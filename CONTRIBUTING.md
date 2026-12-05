@@ -5,7 +5,7 @@ Thank you for contributing to `teve`. If you use a coding agent, see [AGENTS.md]
 ## Prerequisites
 
 - **Node.js** 24 or later
-- **pnpm** 12 (`pnpm install` applies `patches/@temporalio__ai-sdk@1.24.0.patch`)
+- **pnpm** 12
 - **Temporal CLI** (`temporal` on `PATH` for integration tests that start a local dev server)
 
 ## Setup & local verification

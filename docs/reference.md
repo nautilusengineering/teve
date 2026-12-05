@@ -2553,8 +2553,6 @@ eve stores the whole stream of a session, so its clients read any session from l
 
 `createTeveWorker({ root, connection, namespace?, taskQueue?, provider?, registry?, dataConverter?, claudeSdk?, toolArtifacts? })` returns a Temporal `Worker` that serves every agent under `root`. Call `run()` on the worker. `taskQueue` and `provider` override the project config. `claudeSdk` is a function that returns the Claude Agent SDK for the [Claude Code harness](#claude-code-harness). The default loads the installed package, and a test passes a scripted SDK.
 
-`createTeveWorker` throws when `@temporalio/ai-sdk` is installed without [teve's patch](how-it-works.md#the-patch-to-temporals-ai-sdk-plugin). The error's message has the three steps that apply the patch. `teve dev` and `teve start` print the same message and exit.
-
 Pass an `AgentRegistry` as `registry` to reload agents while the worker runs. Call `registry.load()` to read the agent files again. `load()` returns one message for each agent that failed to load, and a failed agent keeps its last good version.
 
 `createChannelHandler({ registry, client, taskQueue?, devAgent? })` returns a function that answers a `Request` for one of the project's channel routes with a `Response`, and returns `undefined` for any other request. Call it from a server of your own. `serveChannels(handler, port)` serves the function over HTTP, as `teve start` does. `client` is a `Client` from `@temporalio/client`. `devAgent` names the agent that has the [HTTP channel](#which-agent-has-the-channel) without a `channels/eve.ts`, as `teve dev` does for the agent of its chat. The function also has `receive`, which [starts a conversation from your side](#start-a-conversation-from-your-side).

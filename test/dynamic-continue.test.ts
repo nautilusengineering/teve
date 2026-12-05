@@ -1,6 +1,5 @@
 import { rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { AiSdkPlugin } from "@temporalio/ai-sdk";
 import { historyToJSON } from "@temporalio/common/lib/proto-utils.js";
 import { defaultPayloadConverter } from "@temporalio/common";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
@@ -12,6 +11,7 @@ import { temporalCliPath } from "../src/connect.js";
 import { DEFAULT_TASK_QUEUE, DYNAMIC_FRAME_QUERY, SESSION_WORKFLOW, type SessionInput } from "../src/types.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
 import { createActivities } from "../src/activities.js";
+import { createModelActivities, workflowBundlerOptions } from "../src/model-activity.js";
 import { DYNAMIC_RUN_BYTES } from "../src/dynamic-state.js";
 import { createMockProvider } from "./mock-model.js";
 import { copyFixture } from "./helpers.js";
@@ -126,9 +126,10 @@ test("a run over the dynamic history budget finishes its turn and carries a larg
       connection: environment.nativeConnection,
       taskQueue: DEFAULT_TASK_QUEUE,
       workflowsPath: fileURLToPath(new URL("../src/workflow.ts", import.meta.url)),
-      plugins: [new AiSdkPlugin({ modelProvider: createMockProvider().provider })],
+      bundlerOptions: workflowBundlerOptions,
       activities: {
         ...activities,
+        ...createModelActivities(createMockProvider().provider),
         loadAgent: async (name: string, turn: Parameters<typeof activities.loadAgent>[1], snapshot: string) =>
           await activities.loadAgent(name, turn, snapshot, DYNAMIC_RUN_BYTES + 1),
       },

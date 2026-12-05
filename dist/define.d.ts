@@ -1,10 +1,10 @@
 import type { Approval, ApprovalPolicy } from "./approval/definition.js";
 import type { ParentSession } from "./execution/tasks/types.js";
 import type { TokenResult, ToolAuthOptions, ToolAuthProvider } from "./tools/auth.js";
-import type { AiSdkPluginOptions } from "@temporalio/ai-sdk";
 import type { Duration } from "@temporalio/common";
 import type { FlexibleSchema, JSONValue, ModelMessage } from "ai";
 import type { SessionAuthContext } from "./channels/shims/channel.js";
+import type { ModelProvider } from "./model-activity.js";
 import type { AgentModelOptionsDefinition } from "./prompt-cache.js";
 import type { Harness, StructuredOutput } from "./types.js";
 import type { MessagePart } from "./vendor/eve/shared/message-content.js";
@@ -260,7 +260,7 @@ export interface ClientToolDefinition<INPUT = any> extends Pick<ToolDefinition<I
 }
 export interface TeveConfig {
     /** AI SDK provider that resolves every agent's `model`. Default: the AI Gateway. */
-    provider?: AiSdkPluginOptions["modelProvider"];
+    provider?: ModelProvider;
     /** Temporal task queue for the worker and its sessions. Default `"teve"`. */
     taskQueue?: string;
     /**

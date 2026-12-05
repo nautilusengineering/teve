@@ -2,14 +2,13 @@ import type { ToolArtifactStorage } from "./tool-artifacts.js";
 import { toolMediaMiddleware } from "./tool-media-middleware.js";
 import { fileURLToPath } from "node:url";
 import { log } from "@temporalio/activity";
-import { AiSdkPlugin, type AiSdkPluginOptions } from "@temporalio/ai-sdk";
 import { type NativeConnection, Worker, type WorkerOptions } from "@temporalio/worker";
 import { gateway, wrapProvider } from "ai";
 import { type ActivityOptions, createActivities } from "./activities.js";
 import { fileMiddleware } from "./files.js";
 import { AgentRegistry, loadConfig } from "./loader.js";
+import { createModelActivities, type Model, type ModelProvider, workflowBundlerOptions } from "./model-activity.js";
 import { gatewayContextWindow } from "./model-catalog.js";
-import { pluginPatchProblem } from "./plugin-patch.js";
 import { modelCacheProfile } from "./prompt-cache.js";
 import { refusalMiddleware } from "./refusal.js";
 import { requestBodyMiddleware, takesKeepWarm } from "./request-body.js";
@@ -49,12 +48,12 @@ export interface TeveWorkerOptions {
   /** Overrides `taskQueue` from `teve.config.ts`. */
   taskQueue?: string;
   /** Overrides `provider` from `teve.config.ts`. */
-  provider?: AiSdkPluginOptions["modelProvider"];
+  provider?: ModelProvider;
   /**
    * Models of the worker's own, by ID, such as a model that a ChatGPT plan pays for. An ID that it returns
    * nothing for goes to `provider`, or to the AI Gateway.
    */
-  models?: (modelId: string) => ReturnType<AiSdkPluginOptions["modelProvider"]["languageModel"]> | undefined;
+  models?: (modelId: string) => Model | undefined;
   /**
    * The context window of a model, in tokens. A session compacts by it. For an ID that it returns nothing for,
    * a worker with no `provider` reads the AI Gateway's list, and a worker with one knows no window.
@@ -82,9 +81,6 @@ export interface TeveWorkerOptions {
  * you already deploy; `teve start` does the same from the command line.
  */
 export async function createTeveWorker(options: TeveWorkerOptions): Promise<Worker> {
-  const unpatched = pluginPatchProblem();
-  if (unpatched !== undefined) throw new Error(unpatched);
-
   const config = await loadConfig(options.root);
   const registry = options.registry ?? new AgentRegistry(options.root);
   if (!options.registry) {
@@ -96,7 +92,7 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
   const provider = options.provider ?? config.provider;
   const base = provider ?? gateway;
   const own = options.models;
-  const models: AiSdkPluginOptions["modelProvider"] =
+  const models: ModelProvider =
     own === undefined
       ? base
       : {
@@ -122,38 +118,39 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
     // cancellation responsive.
     defaultHeartbeatThrottleInterval: "2 seconds",
     maxHeartbeatThrottleInterval: "2 seconds",
-    activities: createActivities(registry, {
-      ...(options.toolArtifacts !== undefined && { toolArtifacts: options.toolArtifacts }),
-      modelProfile: (modelId, promptCache) => {
-        let model: ReturnType<NonNullable<typeof provider>["languageModel"]>;
-        try {
-          model = models.languageModel(modelId);
-        } catch {
-          return undefined;
-        }
-        return modelCacheProfile(model, promptCache);
-      },
-      keepsWarm: (modelId) => {
-        try {
-          return takesKeepWarm(models.languageModel(modelId));
-        } catch {
-          return false;
-        }
-      },
-      ...((options.contextWindow !== undefined || provider === undefined) && {
-        contextWindow: async (modelId: string) =>
-          (await options.contextWindow?.(modelId)) ?? (provider === undefined ? await gatewayWindow(modelId) : undefined),
+    bundlerOptions: workflowBundlerOptions,
+    activities: {
+      ...createActivities(registry, {
+        ...(options.toolArtifacts !== undefined && { toolArtifacts: options.toolArtifacts }),
+        modelProfile: (modelId, promptCache) => {
+          let model: ReturnType<NonNullable<typeof provider>["languageModel"]>;
+          try {
+            model = models.languageModel(modelId);
+          } catch {
+            return undefined;
+          }
+          return modelCacheProfile(model, promptCache);
+        },
+        keepsWarm: (modelId) => {
+          try {
+            return takesKeepWarm(models.languageModel(modelId));
+          } catch {
+            return false;
+          }
+        },
+        ...((options.contextWindow !== undefined || provider === undefined) && {
+          contextWindow: async (modelId: string) =>
+            (await options.contextWindow?.(modelId)) ?? (provider === undefined ? await gatewayWindow(modelId) : undefined),
+        }),
+        ...(options.claudeSdk !== undefined && { claudeSdk: options.claudeSdk }),
+        ...(options.claudeCredentials !== undefined && { claudeCredentials: options.claudeCredentials }),
+        ...(options.dataConverter?.externalStorage !== undefined && {
+          claudeTranscriptLimitBytes: CLAUDE_TRANSCRIPT_STORED_LIMIT_BYTES,
+        }),
       }),
-      ...(options.claudeSdk !== undefined && { claudeSdk: options.claudeSdk }),
-      ...(options.claudeCredentials !== undefined && { claudeCredentials: options.claudeCredentials }),
-      ...(options.dataConverter?.externalStorage !== undefined && {
-        claudeTranscriptLimitBytes: CLAUDE_TRANSCRIPT_STORED_LIMIT_BYTES,
-      }),
-    }),
-    plugins: [
-      new AiSdkPlugin({
+      ...createModelActivities(
         // Hydrate files before choosing provider tools. Request-body middleware must be closest to the provider.
-        modelProvider: wrapProvider({
+        wrapProvider({
           provider: models,
           languageModelMiddleware: [
             fileMiddleware(registry),
@@ -162,8 +159,8 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
             refusalMiddleware(),
             requestBodyMiddleware(),
           ],
-        }),
-      }),
-    ],
+        })
+      ),
+    },
   });
 }

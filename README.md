@@ -67,23 +67,7 @@ You need Node 24 or later, pnpm, and an Anthropic API key. teve starts its own l
 	pnpm add github:nautilusengineering/teve zod
 	```
 
-2. Apply teve's patch to Temporal's AI SDK plugin. pnpm does not apply the patch of a dependency, and a worker does not start without it. Copy the patch file into your project.
-
-	```bash
-	mkdir -p patches
-	cp node_modules/teve/patches/@temporalio__ai-sdk@1.24.0.patch patches/
-	```
-
-	Add the patch to `pnpm-workspace.yaml`.
-
-	```yaml
-	patchedDependencies:
-	  '@temporalio/ai-sdk@1.24.0': patches/@temporalio__ai-sdk@1.24.0.patch
-	```
-
-	Then run `pnpm install` again. [How teve works](docs/how-it-works.md#the-patch-to-temporals-ai-sdk-plugin) says what the patch changes.
-
-3. Write `agent/agent.ts`.
+2. Write `agent/agent.ts`.
 
 	```ts
 	import { defineAgent } from "teve";
@@ -91,9 +75,9 @@ You need Node 24 or later, pnpm, and an Anthropic API key. teve starts its own l
 	export default defineAgent({ model: "anthropic/claude-opus-5.5" });
 	```
 
-4. Write the system prompt in `agent/instructions.md`.
+3. Write the system prompt in `agent/instructions.md`.
 
-5. Add a tool in `agent/tools/`. The file name is the tool name that the model sees.
+4. Add a tool in `agent/tools/`. The file name is the tool name that the model sees.
 
 	```ts
 	// agent/tools/get_weather.ts
@@ -109,7 +93,7 @@ You need Node 24 or later, pnpm, and an Anthropic API key. teve starts its own l
 	});
 	```
 
-6. Run `pnpm teve dev`.
+5. Run `pnpm teve dev`.
 
 A model ID such as `anthropic/claude-opus-5.5` goes to the AI Gateway, which reads `AI_GATEWAY_API_KEY`. To call a provider directly, set `provider` in `teve.config.ts`. The [reference](docs/reference.md#project-config) shows how.
 

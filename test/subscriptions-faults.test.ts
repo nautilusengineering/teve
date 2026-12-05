@@ -1,4 +1,3 @@
-import { AiSdkPlugin } from "@temporalio/ai-sdk";
 import { Context } from "@temporalio/activity";
 import type { Client } from "@temporalio/client";
 import { defaultPayloadConverter } from "@temporalio/common";
@@ -14,7 +13,7 @@ import {
   REGISTER_SUBSCRIPTION_UPDATE, ROUTE_CAN_UPDATE_THRESHOLD, SUBSCRIPTION_ROUTE_WORKFLOW, SubscriptionCapacityError,
   type DeliverSubscriptionEventInput, type RegisterSubscriptionRequest, type SubscriptionRoute, type SubscriptionRouteInput,
 } from "../src/subscriptions/types.js";
-import { createMockProvider } from "./mock-model.js";
+import { workflowBundlerOptions } from "../src/model-activity.js";
 
 const taskQueue = "subscription-faults";
 const deliveries: (DeliverSubscriptionEventInput & { runId: string | undefined })[] = [];
@@ -29,7 +28,7 @@ beforeAll(async () => {
   worker = await Worker.create({
     connection: environment.nativeConnection,
     taskQueue,
-    plugins: [new AiSdkPlugin({ modelProvider: createMockProvider().provider })],
+    bundlerOptions: workflowBundlerOptions,
     workflowsPath: new URL("../src/workflow.ts", import.meta.url).pathname,
     activities: {
       async deliverSubscriptionEvent(delivery: DeliverSubscriptionEventInput) {

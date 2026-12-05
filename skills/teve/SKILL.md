@@ -27,18 +27,6 @@ agent/
 
 Names are derived from filenames — do not duplicate `name` fields inside definitions.
 
-## Required `@temporalio/ai-sdk` patch
-
-`createTeveWorker` verifies at startup that `@temporalio/ai-sdk@1.24.0` is patched (for real `AbortSignal` forwarding, reasoning metadata preservation, and 2-second heartbeats). In a pnpm project:
-
-1. Copy `node_modules/teve/patches/@temporalio__ai-sdk@1.24.0.patch` into `patches/`.
-2. Add to `pnpm-workspace.yaml`:
-   ```yaml
-   patchedDependencies:
-     '@temporalio/ai-sdk@1.24.0': patches/@temporalio__ai-sdk@1.24.0.patch
-   ```
-3. Run `pnpm install`.
-
 ## Local development & production
 
 - `teve dev` — starts a local Temporal dev server (if needed), live-reloading worker, channel server, and browser chat UI.

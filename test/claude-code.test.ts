@@ -3,7 +3,6 @@ import path from "node:path";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
-import { AiSdkPlugin } from "@temporalio/ai-sdk";
 import type { Client } from "@temporalio/client";
 import { ApplicationFailure } from "@temporalio/common";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
@@ -41,6 +40,7 @@ import {
   MAX_TURNS_WRAP_UP_PROMPT,
   QUEUED_TURN,
 } from "../src/claude-code/turn.js";
+import { workflowBundlerOptions } from "../src/model-activity.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
 import type { ClaudeCredentialRequest, ClaudeLimitReport } from "../src/worker.js";
 import { createScriptedClaudeSdk, HANG, LIMIT_REACHED, LIMITED_TOKEN, REFUSED } from "./claude-sdk.js";
@@ -1217,7 +1217,7 @@ test("the runs of these sessions replay on this version's workflow", async () =>
         Worker.runReplayHistory(
           {
             workflowsPath: fileURLToPath(new URL("../src/workflow.ts", import.meta.url)),
-            plugins: [new AiSdkPlugin({ modelProvider: createMockProvider().provider })],
+            bundlerOptions: workflowBundlerOptions,
           },
           history,
           workflowId
@@ -1375,7 +1375,7 @@ export default defineTool({
       Worker.runReplayHistory(
         {
           workflowsPath: fileURLToPath(new URL("../src/workflow.ts", import.meta.url)),
-          plugins: [new AiSdkPlugin({ modelProvider: createMockProvider().provider })],
+          bundlerOptions: workflowBundlerOptions,
         },
         history,
         workflowId

@@ -8,7 +8,3 @@ allowBuilds:
   protobufjs: false
   '@mongodb-js/zstd': false
   node-liblzma: false
-
-# The model Activity needs cancellation, quiet-stream heartbeats, and Anthropic thinking signatures.
-patchedDependencies:
-  '@temporalio/ai-sdk@1.24.0': patches/@temporalio__ai-sdk@1.24.0.patch

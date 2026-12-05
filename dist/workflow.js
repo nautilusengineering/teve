@@ -9,7 +9,6 @@ import { validChildBinding } from "./execution/tasks/path.js";
 import { CHILD_ADMIT, CHILD_BINDING_QUERY, CHILD_CLOSE, CHILD_EXPIRED, CHILD_INTERACTION, CHILD_INTERACTION_CLOSE, CHILD_PARENT_STEERING_QUERY, CHILD_RESPONSE, CHILD_SETTLE, TASK_BINDING_QUERY, TASK_IDLE_MS, } from "./execution/tasks/types.js";
 import { INLINE_SIGN_IN_CALLBACK_NAME_REQUIRED, INLINE_SIGN_IN_NONCE_PREFIX, INLINE_SIGN_IN_REQUIRED, SIGN_IN_CALLBACK_BYTES, } from "./tool-auth-ref.js";
 import { retainToolMedia, toolMediaHandles } from "./tool-media-ref.js";
-import { TemporalProvider } from "@temporalio/ai-sdk/workflow";
 import { defineSearchAttributeKey, HandlerUnfinishedPolicy } from "@temporalio/common";
 import { msToNumber } from "@temporalio/common/lib/time.js";
 import * as wf from "@temporalio/workflow";
@@ -19,6 +18,7 @@ import { afterCompaction, CHECKPOINT_MARKER, compactionLimits, compactMessages, 
 import { rootMessage, utf8Length } from "./shared.js";
 import { clientToolDeclarations, clientToolValue } from "./client-tool-schema.js";
 import { withClientTools } from "./client-tool-turn.js";
+import { activityModels } from "./workflow-model.js";
 import { applyStepDelta, carriedDynamicMemos, dynamicPage, DYNAMIC_CARRY_BYTES, DYNAMIC_FRAME_BYTES, DYNAMIC_RUN_BYTES, DYNAMIC_SNAPSHOT_LIMIT, DYNAMIC_SNAPSHOT_PAGED, DYNAMIC_TURN_BYTES, } from "./dynamic-state.js";
 import { APPROVAL_ID_PREFIX, APPROVAL_OPTIONS, APPROVAL_TIMEOUT_MS, RELAY_ID_PREFIX, identified, Interactions, samePrincipal, CLIENT_TOOL_TIMEOUT_MS, } from "./interactions.js";
 import { KEEP_WARM_MAX_OUTPUT_TOKENS, keepWarmOptions, withoutLastAnswer } from "./keep-warm.js";
@@ -153,13 +153,11 @@ function userContent(texts, files = []) {
 }
 const SETTLED_KEPT = 32;
 const EVENTS_PAGE_BYTES = 256 * 1024;
-const provider = new TemporalProvider({
-    languageModel: {
-        streamingTopic: MODEL_TOPIC,
-        startToCloseTimeout: "10 minutes",
-        retry: { maximumAttempts: 3 },
-        cancellationType: wf.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
-    },
+const provider = activityModels({
+    streamingTopic: MODEL_TOPIC,
+    startToCloseTimeout: "10 minutes",
+    retry: { maximumAttempts: 3 },
+    cancellationType: wf.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
 });
 /**
  * Keep retained event offsets stable across Continue-As-New and bound the carry to the Temporal payload
@@ -2359,9 +2357,7 @@ export async function agentSession(input) {
         const conversation = withoutLastAnswer(messages);
         // An activity that starts late would send the request after the entry is gone, so the activity has the
         // rest of the entry's lifetime and no more.
-        const unstreamed = new TemporalProvider({
-            languageModel: { startToCloseTimeout: "2 minutes", scheduleToCloseTimeout: left, retry: { maximumAttempts: 3 } },
-        });
+        const unstreamed = activityModels({ startToCloseTimeout: "2 minutes", scheduleToCloseTimeout: left, retry: { maximumAttempts: 3 } });
         let settled = false;
         const scope = new wf.CancellationScope();
         const request = scope

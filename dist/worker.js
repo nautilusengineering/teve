@@ -1,14 +1,13 @@
 import { toolMediaMiddleware } from "./tool-media-middleware.js";
 import { fileURLToPath } from "node:url";
 import { log } from "@temporalio/activity";
-import { AiSdkPlugin } from "@temporalio/ai-sdk";
 import { Worker } from "@temporalio/worker";
 import { gateway, wrapProvider } from "ai";
 import { createActivities } from "./activities.js";
 import { fileMiddleware } from "./files.js";
 import { AgentRegistry, loadConfig } from "./loader.js";
+import { createModelActivities, workflowBundlerOptions } from "./model-activity.js";
 import { gatewayContextWindow } from "./model-catalog.js";
-import { pluginPatchProblem } from "./plugin-patch.js";
 import { modelCacheProfile } from "./prompt-cache.js";
 import { refusalMiddleware } from "./refusal.js";
 import { requestBodyMiddleware, takesKeepWarm } from "./request-body.js";
@@ -32,9 +31,6 @@ export { resolveToolArtifact } from "./tool-artifacts.js";
  * you already deploy; `teve start` does the same from the command line.
  */
 export async function createTeveWorker(options) {
-    const unpatched = pluginPatchProblem();
-    if (unpatched !== undefined)
-        throw new Error(unpatched);
     const config = await loadConfig(options.root);
     const registry = options.registry ?? new AgentRegistry(options.root);
     if (!options.registry) {
@@ -68,49 +64,49 @@ export async function createTeveWorker(options) {
         // cancellation responsive.
         defaultHeartbeatThrottleInterval: "2 seconds",
         maxHeartbeatThrottleInterval: "2 seconds",
-        activities: createActivities(registry, {
-            ...(options.toolArtifacts !== undefined && { toolArtifacts: options.toolArtifacts }),
-            modelProfile: (modelId, promptCache) => {
-                let model;
-                try {
-                    model = models.languageModel(modelId);
-                }
-                catch {
-                    return undefined;
-                }
-                return modelCacheProfile(model, promptCache);
-            },
-            keepsWarm: (modelId) => {
-                try {
-                    return takesKeepWarm(models.languageModel(modelId));
-                }
-                catch {
-                    return false;
-                }
-            },
-            ...((options.contextWindow !== undefined || provider === undefined) && {
-                contextWindow: async (modelId) => (await options.contextWindow?.(modelId)) ?? (provider === undefined ? await gatewayWindow(modelId) : undefined),
-            }),
-            ...(options.claudeSdk !== undefined && { claudeSdk: options.claudeSdk }),
-            ...(options.claudeCredentials !== undefined && { claudeCredentials: options.claudeCredentials }),
-            ...(options.dataConverter?.externalStorage !== undefined && {
-                claudeTranscriptLimitBytes: CLAUDE_TRANSCRIPT_STORED_LIMIT_BYTES,
-            }),
-        }),
-        plugins: [
-            new AiSdkPlugin({
-                // Hydrate files before choosing provider tools. Request-body middleware must be closest to the provider.
-                modelProvider: wrapProvider({
-                    provider: models,
-                    languageModelMiddleware: [
-                        fileMiddleware(registry),
-                        toolMediaMiddleware(options.toolArtifacts),
-                        providerToolMiddleware(),
-                        refusalMiddleware(),
-                        requestBodyMiddleware(),
-                    ],
+        bundlerOptions: workflowBundlerOptions,
+        activities: {
+            ...createActivities(registry, {
+                ...(options.toolArtifacts !== undefined && { toolArtifacts: options.toolArtifacts }),
+                modelProfile: (modelId, promptCache) => {
+                    let model;
+                    try {
+                        model = models.languageModel(modelId);
+                    }
+                    catch {
+                        return undefined;
+                    }
+                    return modelCacheProfile(model, promptCache);
+                },
+                keepsWarm: (modelId) => {
+                    try {
+                        return takesKeepWarm(models.languageModel(modelId));
+                    }
+                    catch {
+                        return false;
+                    }
+                },
+                ...((options.contextWindow !== undefined || provider === undefined) && {
+                    contextWindow: async (modelId) => (await options.contextWindow?.(modelId)) ?? (provider === undefined ? await gatewayWindow(modelId) : undefined),
+                }),
+                ...(options.claudeSdk !== undefined && { claudeSdk: options.claudeSdk }),
+                ...(options.claudeCredentials !== undefined && { claudeCredentials: options.claudeCredentials }),
+                ...(options.dataConverter?.externalStorage !== undefined && {
+                    claudeTranscriptLimitBytes: CLAUDE_TRANSCRIPT_STORED_LIMIT_BYTES,
                 }),
             }),
-        ],
+            ...createModelActivities(
+            // Hydrate files before choosing provider tools. Request-body middleware must be closest to the provider.
+            wrapProvider({
+                provider: models,
+                languageModelMiddleware: [
+                    fileMiddleware(registry),
+                    toolMediaMiddleware(options.toolArtifacts),
+                    providerToolMiddleware(),
+                    refusalMiddleware(),
+                    requestBodyMiddleware(),
+                ],
+            })),
+        },
     });
 }

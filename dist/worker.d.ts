@@ -1,8 +1,8 @@
 import type { ToolArtifactStorage } from "./tool-artifacts.js";
-import { type AiSdkPluginOptions } from "@temporalio/ai-sdk";
 import { type NativeConnection, Worker, type WorkerOptions } from "@temporalio/worker";
 import { type ActivityOptions } from "./activities.js";
 import { AgentRegistry } from "./loader.js";
+import { type Model, type ModelProvider } from "./model-activity.js";
 export { type ChannelHandler, type ChannelHandlerOptions, createChannelHandler } from "./channels/host.js";
 export { emitToSubscriptionRoute } from "./subscriptions/client.js";
 export { SessionLineageMismatchError, SubscriptionCapacityError, SubscriptionRevokedError } from "./subscriptions/types.js";
@@ -25,12 +25,12 @@ export interface TeveWorkerOptions {
     /** Overrides `taskQueue` from `teve.config.ts`. */
     taskQueue?: string;
     /** Overrides `provider` from `teve.config.ts`. */
-    provider?: AiSdkPluginOptions["modelProvider"];
+    provider?: ModelProvider;
     /**
      * Models of the worker's own, by ID, such as a model that a ChatGPT plan pays for. An ID that it returns
      * nothing for goes to `provider`, or to the AI Gateway.
      */
-    models?: (modelId: string) => ReturnType<AiSdkPluginOptions["modelProvider"]["languageModel"]> | undefined;
+    models?: (modelId: string) => Model | undefined;
     /**
      * The context window of a model, in tokens. A session compacts by it. For an ID that it returns nothing for,
      * a worker with no `provider` reads the AI Gateway's list, and a worker with one knows no window.

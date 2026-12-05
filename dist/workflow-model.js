@@ -1,0 +1,66 @@
+// Workflow-sandbox safe. The AI SDK calls these models inside a workflow, and each call runs in an activity.
+import { ApplicationFailure } from "@temporalio/common";
+import * as wf from "@temporalio/workflow";
+/** Models whose calls run in the `invokeModel` and `invokeModelStreaming` activities, with these options. */
+export function activityModels({ streamingTopic, ...options }) {
+    const activities = wf.proxyActivities(options);
+    return {
+        languageModel: (modelId) => ({
+            specificationVersion: "v4",
+            provider: "temporal",
+            modelId,
+            supportedUrls: {},
+            async doGenerate(options) {
+                const result = await activities.invokeModel({ modelId, options });
+                // The result is the provider's own. Without this check, a provider that returns nothing fails the
+                // workflow task, and Temporal retries the task without end.
+                if (result == null)
+                    throw ApplicationFailure.nonRetryable("Received undefined response from model activity.");
+                // The activity boundary turns the date into a string.
+                if (result.response?.timestamp) {
+                    const timestamp = new Date(result.response.timestamp);
+                    if (!Number.isNaN(timestamp.getTime()))
+                        result.response.timestamp = timestamp;
+                }
+                return result;
+            },
+            async doStream(options) {
+                if (streamingTopic === undefined) {
+                    throw ApplicationFailure.nonRetryable("This model cannot stream. Pass `streamingTopic` to `activityModels`.");
+                }
+                const result = await activities.invokeModelStreaming({ modelId, options, streamingTopic });
+                // The activity published the parts as they arrived. This stream gives the AI SDK the finished content.
+                const stream = new ReadableStream({
+                    start(controller) {
+                        controller.enqueue({ type: "stream-start", warnings: result.warnings });
+                        result.content.forEach((item, index) => {
+                            const id = `part-${index}`;
+                            if (item.type === "text") {
+                                controller.enqueue({ type: "text-start", id });
+                                controller.enqueue({ type: "text-delta", id, delta: item.text });
+                                controller.enqueue({ type: "text-end", id });
+                            }
+                            else if (item.type === "reasoning") {
+                                controller.enqueue({ type: "reasoning-start", id });
+                                controller.enqueue({ type: "reasoning-delta", id, delta: item.text });
+                                // The AI SDK reads a reasoning block's metadata from the last part that has some. The provider
+                                // needs it, such as Anthropic's thinking signature, to accept the block on the next call.
+                                controller.enqueue({
+                                    type: "reasoning-end",
+                                    id,
+                                    ...(item.providerMetadata !== undefined && { providerMetadata: item.providerMetadata }),
+                                });
+                            }
+                            else {
+                                controller.enqueue(item);
+                            }
+                        });
+                        controller.enqueue({ type: "finish", finishReason: result.finishReason, usage: result.usage });
+                        controller.close();
+                    },
+                });
+                return { stream, request: result.request, response: result.response };
+            },
+        }),
+    };
+}

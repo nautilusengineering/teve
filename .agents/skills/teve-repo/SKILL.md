@@ -11,7 +11,6 @@ Use this skill when developing inside a `teve` checkout. Do **not** use the cons
 
 - Node.js `>= 24` and `pnpm`.
 - Temporal CLI (`temporal`) on `PATH` for integration tests using `TestWorkflowEnvironment.createLocal()`.
-- Never edit `node_modules/@temporalio/ai-sdk` manually — `pnpm install` applies `patches/@temporalio__ai-sdk@1.24.0.patch` automatically via `pnpm-workspace.yaml`.
 
 ## Fast local loop
 
