@@ -15,7 +15,44 @@ agent/
 └── sandbox.ts            # where the agent runs commands and edits files
 ```
 
-## Run the example
+## Create an agent
+
+You need Node 24 or later.
+
+1. Create a project with a starter agent.
+
+	```bash
+	npx @nautilusengineering/teve@latest init my-agent
+	```
+
+	`teve init` writes the project files and installs teve and Zod with npm. To use pnpm, run `pnpm dlx @nautilusengineering/teve@latest init my-agent`.
+
+2. Put your AI Gateway key in `my-agent/.env.local`.
+
+	```bash
+	AI_GATEWAY_API_KEY=...
+	```
+
+3. Start the agent.
+
+	```bash
+	cd my-agent
+	npx teve dev
+	```
+
+The starter agent is in `agent/`. `agent.ts` sets the model, `instructions.md` holds the system prompt, and `tools/get_weather.ts` is a tool named `get_weather` that returns made-up weather. The file name is the tool name that the model sees.
+
+To add teve to a project that you already have, install the package from npm:
+
+```bash
+npm install @nautilusengineering/teve zod
+```
+
+Or run `npx @nautilusengineering/teve@latest init .` in the project. `teve init` writes only the files that the project lacks, and it writes the starter agent only when the project has no `agent/` or `agents/` directory. It installs with the package manager of the project's lockfile.
+
+A model ID such as `anthropic/claude-opus-5.5` goes to the AI Gateway, which reads `AI_GATEWAY_API_KEY`. To call a provider directly, set `provider` in `teve.config.ts`. The [reference](docs/reference.md#project-config) shows how.
+
+## Run the example from this repo
 
 You need Node 24 or later, pnpm, and an Anthropic API key. teve starts its own local Temporal server.
 
@@ -59,37 +96,6 @@ You need Node 24 or later, pnpm, and an Anthropic API key. teve starts its own l
 
 6. Type `/exit`, then run `pnpm example` again. The conversation continues where it stopped, because the dev server keeps its data in `examples/weather/.teve/temporal.db`. Open `http://localhost:8233` to see the session as a workflow in the Temporal UI.
 
-## Create an agent
-
-You need Node 24 or later.
-
-1. Create a project with a starter agent.
-
-	```bash
-	npx @nautilusengineering/teve@latest init my-agent
-	```
-
-	`teve init` writes the project files and installs teve and Zod with npm. To use pnpm, run `pnpm dlx @nautilusengineering/teve@latest init my-agent`.
-
-2. Put your AI Gateway key in `my-agent/.env.local`.
-
-	```bash
-	AI_GATEWAY_API_KEY=...
-	```
-
-3. Start the agent.
-
-	```bash
-	cd my-agent
-	npx teve dev
-	```
-
-The starter agent is in `agent/`. `agent.ts` sets the model, `instructions.md` holds the system prompt, and `tools/get_weather.ts` is a tool named `get_weather` that returns made-up weather. The file name is the tool name that the model sees.
-
-To add teve to a project that you already have, run `npx @nautilusengineering/teve@latest init .` in it. `teve init` writes only the files that the project lacks, and it writes the starter agent only when the project has no `agent/` or `agents/` directory. It installs with the package manager of the project's lockfile.
-
-A model ID such as `anthropic/claude-opus-5.5` goes to the AI Gateway, which reads `AI_GATEWAY_API_KEY`. To call a provider directly, set `provider` in `teve.config.ts`. The [reference](docs/reference.md#project-config) shows how.
-
 ## Give the agent a sandbox
 
 A sandbox is a shell and a file system that belong to one session. An agent with a sandbox gets the tools `bash`, `read_file`, `write_file`, and `edit_file`. A one-line file in `tools/` adds `glob`, `grep`, `web_fetch`, `sleep`, `no_reply`, or `ask_question`. The [reference](docs/reference.md#tools-from-eve) shows the file.
@@ -104,7 +110,7 @@ A sandbox is a shell and a file system that belong to one session. An agent with
 	export default defineSandbox(() => environment.open());
 	```
 
-2. Run `pnpm teve dev` and ask the agent to run a command.
+2. Run `npx teve dev` and ask the agent to run a command.
 
 `DefaultSandbox` uses Docker when a Docker daemon runs on the machine. Under `teve dev` with no Docker daemon, it uses just-bash, a shell inside the teve process with no isolation. The [reference](docs/reference.md#sandbox) lists the other providers.
 
@@ -119,7 +125,7 @@ An agent can run its turns in Claude Code, on a Claude plan or on an API key. Th
 1. Install the Agent SDK at the version that teve names.
 
 	```bash
-	pnpm add @anthropic-ai/claude-agent-sdk@0.3.328
+	npm install @anthropic-ai/claude-agent-sdk@0.3.328
 	```
 
 2. Set `harness` in `agent/agent.ts`.
@@ -136,7 +142,7 @@ An agent can run its turns in Claude Code, on a Claude plan or on an API key. Th
 	export CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-...
 	```
 
-4. Run `pnpm teve dev`.
+4. Run `npx teve dev`.
 
 In this repo, `pnpm example:claude-code` runs such an agent. The [reference](docs/reference.md#claude-code-harness) says what Claude Code gets from the agent, what differs from teve's own loop, and what Anthropic's terms allow a plan token for.
 
@@ -163,7 +169,7 @@ In this repo, `pnpm example:claude-code` runs such an agent. The [reference](doc
 3. Deploy.
 
 	```bash
-	pnpm teve deploy
+	npx teve deploy
 	```
 
 	The first run writes `Dockerfile.teve`, `.dockerignore`, and a `daemons` entry in `vercel.json`. Commit the three files.
@@ -171,7 +177,7 @@ In this repo, `pnpm example:claude-code` runs such an agent. The [reference](doc
 4. Put `TEMPORAL_API_KEY` in `.env.local`, and chat with the deployed agent.
 
 	```bash
-	pnpm teve chat --remote
+	npx teve chat --remote
 	```
 
 `teve dev` ignores `temporal` and stays on the local server. The [reference](docs/reference.md#deploy) lists what `teve deploy` writes and how it differs from `eve deploy`. One deploy to Vercel has run with this command. [How teve works](docs/how-it-works.md#limits-of-this-version) says what that deploy covered.
