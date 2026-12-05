@@ -1,3 +1,4 @@
+// Adapted from `src/activities.ts` of `@temporalio/ai-sdk` 1.24.0 (MIT, see NOTICE).
 import { fileURLToPath } from "node:url";
 import { Context } from "@temporalio/activity";
 import { ApplicationFailure } from "@temporalio/common";
@@ -161,5 +162,13 @@ const polyfills = fileURLToPath(new URL(`./polyfills-workflow.${import.meta.url.
  * bundle, because `ai` reads `TransformStream` when it is evaluated and the workflow sandbox has none.
  */
 export const workflowBundlerOptions: NonNullable<WorkerOptions["bundlerOptions"]> = {
-  webpackConfigHook: (config) => ({ ...config, entry: [polyfills, ...(config.entry as string[])] }),
+  webpackConfigHook: (config) => {
+    if (!Array.isArray(config.entry)) {
+      throw new Error(
+        "teve cannot bundle its workflows: `@temporalio/worker` gave webpack an `entry` that is not an array. " +
+          "Change `workflowBundlerOptions` in `src/model-activity.ts` so that the polyfills are still the first entry."
+      );
+    }
+    return { ...config, entry: [polyfills, ...config.entry] };
+  },
 };

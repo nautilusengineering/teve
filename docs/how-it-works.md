@@ -583,9 +583,11 @@ Some of those files import parts of eve that teve does not have: eve's session c
 
 Two activities run a session's model calls. `invokeModelStreaming` runs a streamed call. `invokeModel` runs a call that does not stream, such as a compaction summary or a keep-warm request. Both are in `src/model-activity.ts`. The model object that the AI SDK calls inside the workflow is in `src/workflow-model.ts`.
 
-Earlier versions of teve took both from version 1.24.0 of `@temporalio/ai-sdk`, Temporal's AI SDK plugin, and patched it. teve now has its own code, and it keeps the plugin's activity names, argument shapes, and result shape. A session that started on the plugin therefore replays on this version. A project that installs teve patches no dependency.
+Earlier versions of teve took both from version 1.24.0 of `@temporalio/ai-sdk`, Temporal's AI SDK plugin, and patched it. teve now has its own code, and it keeps the plugin's activity names, argument shapes, and result shape. A session that started on the plugin therefore replays on this version.
 
-The activities differ from the unpatched plugin's in three ways:
+A project that installs teve patches no dependency. A project that upgrades from an earlier version removes the `@temporalio/ai-sdk` entry from `patchedDependencies` in its `pnpm-workspace.yaml` and deletes the patch file. pnpm otherwise stops the install with `The following patches were not used: @temporalio/ai-sdk@1.24.0`.
+
+A session depends on three things that these activities do and the unpatched plugin's activities did not:
 
 - **They give the provider's call a real abort signal.** The AI SDK puts an `abortSignal` into the options of a model call. The options reach the activity as JSON, and the signal arrives as `{}`. A provider's `fetch` refuses that object with `TypeError: RequestInit: Expected signal ("{}") to be an instance of AbortSignal`. Each activity passes its own cancellation signal in that place, so a cancelled turn also stops the provider's call.
 - **The streaming activity keeps reasoning metadata.** Anthropic attaches a signature to each thinking block, and the provider needs that signature to send the block back on the next call. Without the signature, the provider drops the block and warns `unsupported reasoning metadata`. The signature arrives on a part in the middle of the block. The activity therefore collects the metadata of every part of a block, and the model object in the workflow gives it to the AI SDK with the block's last part.

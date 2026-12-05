@@ -1,4 +1,5 @@
 // Workflow-sandbox safe. The AI SDK calls these models inside a workflow, and each call runs in an activity.
+// Adapted from `src/provider.ts` of `@temporalio/ai-sdk` 1.24.0 (MIT, see NOTICE).
 import { ApplicationFailure } from "@temporalio/common";
 import * as wf from "@temporalio/workflow";
 import type { Model, ModelActivities, ModelPart } from "./model-activity.js";
