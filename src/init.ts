@@ -17,7 +17,7 @@ const GITIGNORE = ["node_modules", ".teve", ".env", ".env.local", ".env.*", "!.e
 export const STARTER_AGENT = "agent/agent.ts";
 
 const STARTER: Record<string, string> = {
-  [STARTER_AGENT]: `import { defineAgent } from "teve";
+  [STARTER_AGENT]: `import { defineAgent } from "@nautilusengineering/teve";
 
 export default defineAgent({ model: "anthropic/claude-opus-5.5" });
 `,
@@ -25,7 +25,7 @@ export default defineAgent({ model: "anthropic/claude-opus-5.5" });
 
 Use \`get_weather\` when someone asks about the weather. Its data is made up, so say so.
 `,
-  "agent/tools/get_weather.ts": `import { defineTool } from "teve";
+  "agent/tools/get_weather.ts": `import { defineTool } from "@nautilusengineering/teve";
 import { z } from "zod";
 
 export default defineTool({
@@ -50,6 +50,7 @@ const LOCKFILES: [string, PackageManager][] = [
 export type PackageManager = "npm" | "pnpm" | "yarn" | "bun";
 
 const teve = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+  name: string;
   version: string;
   dependencies: Record<string, string>;
 };
@@ -99,7 +100,7 @@ export function installTeve(root: string, manager: PackageManager): void {
   };
   const has = (name: string) => manifest.dependencies?.[name] !== undefined || manifest.devDependencies?.[name] !== undefined;
   const missing = [
-    ...(has("teve") ? [] : [`teve@${teve.version}`]),
+    ...(has(teve.name) ? [] : [`${teve.name}@${teve.version}`]),
     ...(has("zod") ? [] : [`zod@${teve.dependencies.zod}`]),
   ];
   const args = missing.length > 0 ? ["add", ...missing] : ["install"];

@@ -1,1 +1,1 @@
-export { default } from "teve/tools/no_reply";
+export { default } from "@nautilusengineering/teve/tools/no_reply";

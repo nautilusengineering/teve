@@ -330,17 +330,17 @@ describe("managed tasks on a native session", () => {
     const main = path.join(root, "agents", "main");
     writeFileSync(path.join(main, "agent.ts"), 'export default { model: "task-root", maxSteps: 16 };');
     writeFileSync(path.join(main, "sandbox.ts"), `
-      import { defineSandbox } from "teve/sandbox";
-      import { JustBashSandbox } from "teve/sandbox/just-bash";
+      import { defineSandbox } from "@nautilusengineering/teve/sandbox";
+      import { JustBashSandbox } from "@nautilusengineering/teve/sandbox/just-bash";
       export const environment = JustBashSandbox.environment();
       export default defineSandbox(() => environment.open());
     `);
-    writeFileSync(path.join(main, "tools", "agent.ts"), 'export { default } from "teve/tools/agent";');
+    writeFileSync(path.join(main, "tools", "agent.ts"), 'export { default } from "@nautilusengineering/teve/tools/agent";');
     const child = path.join(main, "subagents", "reviewer");
     mkdirSync(path.join(child, "tools"), { recursive: true });
     writeFileSync(path.join(child, "agent.ts"), 'export default { model: "task-child", description: "Review work" };');
     writeFileSync(path.join(child, "tools", "gated.ts"), `
-      import { always } from "teve/tools/approval";
+      import { always } from "@nautilusengineering/teve/tools/approval";
       export default {
         description: "A protected action", inputSchema: { type: "object" }, approval: always(),
         execute() {
@@ -350,8 +350,8 @@ describe("managed tasks on a native session", () => {
         },
       };
     `);
-    writeFileSync(path.join(child, "tools", "no_reply.ts"), 'export { default } from "teve/tools/no_reply";');
-    writeFileSync(path.join(child, "tools", "ask_question.ts"), 'export { default } from "teve/tools/ask_question";');
+    writeFileSync(path.join(child, "tools", "no_reply.ts"), 'export { default } from "@nautilusengineering/teve/tools/no_reply";');
+    writeFileSync(path.join(child, "tools", "ask_question.ts"), 'export { default } from "@nautilusengineering/teve/tools/ask_question";');
     writeFileSync(path.join(child, "tools", "who.ts"), `
       export default { description: "Read session identity", inputSchema: { type: "object" }, execute(input, ctx) {
         if (input.wrapper) return { inlineAuthResult: "v2", error: "A field in the data", output: { value: 20 } };
@@ -360,7 +360,7 @@ describe("managed tasks on a native session", () => {
       } };
     `);
     writeFileSync(path.join(child, "tools", "inline_sign_in.ts"), `
-      import { ConnectionAuthorizationRequiredError } from "teve/connections";
+      import { ConnectionAuthorizationRequiredError } from "@nautilusengineering/teve/connections";
       export default {
         description: "A tool that needs a sign-in.", inputSchema: { type: "object" },
         async execute(_, ctx) {
@@ -385,7 +385,7 @@ describe("managed tasks on a native session", () => {
       };
     `);
     writeFileSync(path.join(child, "tools", "snapshot.ts"), `
-      import { defineTool, toolOutput, toolOutputPart } from "teve/tools";
+      import { defineTool, toolOutput, toolOutputPart } from "@nautilusengineering/teve/tools";
       export default defineTool({
         description: "Return a tiny image.", inputSchema: { type: "object" },
         async execute(input, ctx) {
@@ -406,7 +406,7 @@ describe("managed tasks on a native session", () => {
     writeFileSync(path.join(child, "connections", "tracker.ts"), `
       import {
         ConnectionAuthorizationRequiredError, defineInteractiveAuthorization, defineMcpClientConnection,
-      } from "teve/connections";
+      } from "@nautilusengineering/teve/connections";
       export default defineMcpClientConnection({
         url: ${JSON.stringify(mcp.url)},
         description: "A test connection that needs sign-in.",
@@ -423,7 +423,7 @@ describe("managed tasks on a native session", () => {
     const sandboxed = path.join(main, "subagents", "sandboxed");
     cpSync(child, sandboxed, { recursive: true });
     cpSync(path.join(main, "sandbox.ts"), path.join(sandboxed, "sandbox.ts"));
-    writeFileSync(path.join(sandboxed, "tools", "bash.ts"), 'export { default } from "teve/tools/bash";');
+    writeFileSync(path.join(sandboxed, "tools", "bash.ts"), 'export { default } from "@nautilusengineering/teve/tools/bash";');
     const cli = temporalCliPath();
     env = await TestWorkflowEnvironment.createLocal({
       server: {
@@ -436,7 +436,7 @@ describe("managed tasks on a native session", () => {
     writeFileSync(path.join(budget, "agent.ts"), 'export default { model: "task-root", maxSteps: 3 };');
     vi.stubGlobal("teveTestCaptureHeldMemory", memoryCapture.resolve);
     writeFileSync(path.join(main, "memory.ts"), `
-      import { defineMemory } from "teve";
+      import { defineMemory } from "@nautilusengineering/teve";
       export default defineMemory({
         scope: "tasks",
         provider: {

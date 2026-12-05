@@ -1,5 +1,5 @@
-import { ConnectionAuthorizationRequiredError } from "teve/connections";
-import { defineTool, toolOutput, toolOutputPart } from "teve/tools";
+import { ConnectionAuthorizationRequiredError } from "@nautilusengineering/teve/connections";
+import { defineTool, toolOutput, toolOutputPart } from "@nautilusengineering/teve/tools";
 import { z } from "zod";
 
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aDaQAAAAASUVORK5CYII=";

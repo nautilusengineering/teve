@@ -439,24 +439,24 @@ describe("code mode in a Temporal session", () => {
     writeFileSync(path.join(main, "agent.ts"), 'export default { model: "root", maxSteps: 16 };');
     for (const [tool, mode] of [["workflow", "task"], ["foreground", "execute"]]) {
       writeFileSync(path.join(main, "tools", `${tool}.ts`), `
-        import { workflow } from "teve/tools/workflow";
+        import { workflow } from "@nautilusengineering/teve/tools/workflow";
         export default workflow(${mode === "task" ? "" : '{ mode: "execute", maxSubagents: 10 }'});
       `);
     }
     writeFileSync(path.join(main, "tools", "toolbox.ts"), `
-      import { workflow } from "teve/tools/workflow";
+      import { workflow } from "@nautilusengineering/teve/tools/workflow";
       export default workflow({ mode: "execute", tools: true });
     `);
     writeFileSync(path.join(main, "sandbox.ts"), `
-      import { defineSandbox } from "teve/sandbox";
-      import { JustBashSandbox } from "teve/sandbox/just-bash";
+      import { defineSandbox } from "@nautilusengineering/teve/sandbox";
+      import { JustBashSandbox } from "@nautilusengineering/teve/sandbox/just-bash";
       export const environment = JustBashSandbox.environment();
       export default defineSandbox(() => environment.open());
     `);
     mcp = await startMcpServer(new Set(["test-token"]));
     mkdirSync(path.join(main, "connections"), { recursive: true });
     writeFileSync(path.join(main, "connections", "tracker.ts"), `
-      import { ConnectionAuthorizationRequiredError, defineInteractiveAuthorization, defineMcpClientConnection } from "teve/connections";
+      import { ConnectionAuthorizationRequiredError, defineInteractiveAuthorization, defineMcpClientConnection } from "@nautilusengineering/teve/connections";
       export default defineMcpClientConnection({
         url: ${JSON.stringify(mcp.url)}, description: "A connection that needs sign-in.",
         auth: defineInteractiveAuthorization({
@@ -467,8 +467,8 @@ describe("code mode in a Temporal session", () => {
       });
     `);
     writeFileSync(path.join(main, "tools", "guarded.ts"), `
-      import { always } from "teve/tools/approval";
-      import { toolOutput } from "teve/tools";
+      import { always } from "@nautilusengineering/teve/tools/approval";
+      import { toolOutput } from "@nautilusengineering/teve/tools";
       export default {
         description: "Read a protected raw value.",
         inputSchema: { type: "object" },
@@ -496,7 +496,7 @@ describe("code mode in a Temporal session", () => {
         inputSchema: { type: "object" }, outputSchema: { type: "object" },
       };
     `);
-    writeFileSync(path.join(main, "tools", "no_reply.ts"), 'export { default } from "teve/tools/no_reply";');
+    writeFileSync(path.join(main, "tools", "no_reply.ts"), 'export { default } from "@nautilusengineering/teve/tools/no_reply";');
     writeFileSync(path.join(main, "tools", "write_counter.ts"), `
       export default {
         description: "Write to the current sandbox.",
@@ -532,7 +532,7 @@ describe("code mode in a Temporal session", () => {
       writeFileSync(path.join(agent, "agent.ts"), `export default { model: "root", ${options} };`);
       writeFileSync(path.join(agent, "instructions.md"), "Run the requested program.");
       writeFileSync(path.join(agent, "tools", "workflow.ts"),
-        'import { workflow } from "teve/tools/workflow"; export default workflow();');
+        'import { workflow } from "@nautilusengineering/teve/tools/workflow"; export default workflow();');
       writeFileSync(path.join(agent, "subagents", "reviewer", "agent.ts"),
         'export default { model: "child", description: "Review a report", tool: false };');
     }
@@ -962,7 +962,7 @@ describe("code mode in a Temporal session", () => {
     try {
       vi.stubEnv(keyEnv, undefined);
       await expect(new AgentRegistry(fixture).load()).resolves.toEqual([]);
-      writeFileSync(tool, 'import { workflow } from "teve/tools/workflow"; export default workflow();');
+      writeFileSync(tool, 'import { workflow } from "@nautilusengineering/teve/tools/workflow"; export default workflow();');
       vi.stubEnv(previousKeyEnv, key);
       expect((await new AgentRegistry(fixture).load()).join()).toMatch(/workflow\(\) requires TEVE_CODE_MODE_SIGNING_KEY/);
       vi.stubEnv(keyEnv, key);
@@ -980,9 +980,9 @@ describe("code mode in a Temporal session", () => {
     const main = path.join(invalid, "agents", "main");
     const tool = path.join(main, "tools", "workflow.ts");
     try {
-      writeFileSync(tool, 'import { workflow } from "teve/tools/workflow"; export default workflow({ tools: true });');
+      writeFileSync(tool, 'import { workflow } from "@nautilusengineering/teve/tools/workflow"; export default workflow({ tools: true });');
       expect((await new AgentRegistry(invalid).load()).join()).toMatch(/tools: true.*requires mode: "execute"/);
-      writeFileSync(tool, 'import { workflow } from "teve/tools/workflow"; export default workflow();');
+      writeFileSync(tool, 'import { workflow } from "@nautilusengineering/teve/tools/workflow"; export default workflow();');
       writeFileSync(path.join(main, "agent.ts"), 'export default { model: "root", harness: "claude-code" };');
       expect((await new AgentRegistry(invalid).load()).join()).toMatch(/workflow\(\) requires the native harness/);
     } finally {

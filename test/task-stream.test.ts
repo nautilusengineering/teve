@@ -40,9 +40,9 @@ beforeAll(async () => {
   Runtime.install({ logger: new DefaultLogger("ERROR") });
   root = copyFixture("reply-to");
   const main = path.join(root, "agents", "main");
-  writeFileSync(path.join(main, "tools", "agent.ts"), 'export { default } from "teve/tools/agent";');
-  writeFileSync(path.join(main, "tools", "ask_question.ts"), 'export { default } from "teve/tools/ask_question";');
-  writeFileSync(path.join(main, "tools", "read_task.ts"), 'export { default } from "teve/tools/read_task";');
+  writeFileSync(path.join(main, "tools", "agent.ts"), 'export { default } from "@nautilusengineering/teve/tools/agent";');
+  writeFileSync(path.join(main, "tools", "ask_question.ts"), 'export { default } from "@nautilusengineering/teve/tools/ask_question";');
+  writeFileSync(path.join(main, "tools", "read_task.ts"), 'export { default } from "@nautilusengineering/teve/tools/read_task";');
   writeFileSync(path.join(main, "tools", "gate.ts"), `
     export default {
       description: "Run an approved action",
@@ -59,7 +59,7 @@ beforeAll(async () => {
   `);
   mkdirSync(path.join(main, "channels"), { recursive: true });
   writeFileSync(path.join(main, "channels", "eve.ts"), `
-    import { eveChannel } from "teve/channels/eve";
+    import { eveChannel } from "@nautilusengineering/teve/channels/eve";
     export default eveChannel({
       auth: (req) => req.headers.get("x-tenant") === null ? null : ({
         authenticator: "test", principalId: "reader", principalType: "user",

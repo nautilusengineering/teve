@@ -1,1 +1,1 @@
-export { default } from "teve/tools/sleep";
+export { default } from "@nautilusengineering/teve/tools/sleep";

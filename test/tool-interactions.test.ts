@@ -235,15 +235,15 @@ describe("durable approvals", () => {
     writeFileSync(path.join(dynamicAgent, "agent.ts"), 'export default { model: "mock", dynamicDefinitions: "step" };');
     writeFileSync(path.join(dynamicAgent, "instructions.md"), "Use the action requested by the test.");
     writeFileSync(path.join(dynamicAgent, "tools/gate.ts"), gateSource()
-      .replace("export default {", 'import { defineDynamic } from "teve"; export default defineDynamic(() => ({')
+      .replace("export default {", 'import { defineDynamic } from "@nautilusengineering/teve"; export default defineDynamic(() => ({')
       .replace(/};\s*$/, "}));"));
     const steeredAgent = path.join(root, "agents/steered-gate");
     mkdirSync(path.join(steeredAgent, "tools"), { recursive: true });
     writeFileSync(path.join(steeredAgent, "agent.ts"), 'export default { model: "mock", dynamicDefinitions: "step" };');
     writeFileSync(path.join(steeredAgent, "instructions.md"), "Use the action requested by the test.");
-    writeFileSync(path.join(steeredAgent, "tools/sleep.ts"), 'export { default } from "teve/tools/sleep";');
+    writeFileSync(path.join(steeredAgent, "tools/sleep.ts"), 'export { default } from "@nautilusengineering/teve/tools/sleep";');
     writeFileSync(path.join(steeredAgent, "tools/actions.ts"), gateSource()
-      .replace("export default {", `import { defineDynamic } from "teve";
+      .replace("export default {", `import { defineDynamic } from "@nautilusengineering/teve";
         import { steered } from ${JSON.stringify(onceSource)};
         export default defineDynamic((ctx) => ctx.stepNumber === 0 ? {} : { gate: {`)
       .replace(/request: \(\) => [^\n]+/, "request: steered(),")
@@ -269,7 +269,7 @@ describe("durable approvals", () => {
     `);
     writeFileSync(path.join(onceKind, "instructions.md"), "Use the action requested by the test.");
     writeFileSync(path.join(onceKind, "tools/catalog.ts"), `
-      import { defineDynamic } from "teve";
+      import { defineDynamic } from "@nautilusengineering/teve";
       export default defineDynamic((ctx) => ctx.session.auth.current?.principalId === "author" ? {
         local: { description: "An authored tool", inputSchema: { type: "object" }, execute: () => 42 },
       } : {});
@@ -302,10 +302,10 @@ describe("durable approvals", () => {
         .replace(/approval: \{[\s\S]+?\n      \},/, ""));
     }
     for (const [file, source] of Object.entries({
-      agent: 'export { default } from "teve/tools/agent";',
-      read_task: 'export { default } from "teve/tools/read_task";',
-      work: 'import { workflow } from "teve/tools/workflow"; export default workflow();',
-      foreground: 'import { workflow } from "teve/tools/workflow"; export default workflow({ mode: "execute" });',
+      agent: 'export { default } from "@nautilusengineering/teve/tools/agent";',
+      read_task: 'export { default } from "@nautilusengineering/teve/tools/read_task";',
+      work: 'import { workflow } from "@nautilusengineering/teve/tools/workflow"; export default workflow();',
+      foreground: 'import { workflow } from "@nautilusengineering/teve/tools/workflow"; export default workflow({ mode: "execute" });',
       gate: gateSource().replace(
         /request: \(\) => [^\n]+/,
         `request: async ({ toolInput }) => {
@@ -329,10 +329,10 @@ describe("durable approvals", () => {
     }
     writeFileSync(path.join(delegatedSteering, "agent.ts"), 'export default { model: "mock" };');
     writeFileSync(path.join(steeringSpecialist, "agent.ts"), 'export default { model: "mock", description: "Review" };');
-    writeFileSync(path.join(delegatedSteering, "tools/agent.ts"), 'export { default } from "teve/tools/agent";');
+    writeFileSync(path.join(delegatedSteering, "tools/agent.ts"), 'export { default } from "@nautilusengineering/teve/tools/agent";');
     writeFileSync(path.join(delegatedSteering, "tools/work.ts"),
-      'import { workflow } from "teve/tools/workflow"; export default workflow();');
-    writeFileSync(path.join(delegatedSteering, "tools/sleep.ts"), 'export { default } from "teve/tools/sleep";');
+      'import { workflow } from "@nautilusengineering/teve/tools/workflow"; export default workflow();');
+    writeFileSync(path.join(delegatedSteering, "tools/sleep.ts"), 'export { default } from "@nautilusengineering/teve/tools/sleep";');
     registry = new AgentRegistry(root);
     expect(await registry.load()).toEqual([]);
     const cli = temporalCliPath();

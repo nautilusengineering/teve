@@ -10,11 +10,11 @@ const signal = new AbortController().signal;
 const at = "2026-10-09T00:00:00.000Z";
 
 test("the built package resolves each new subpath by name", async () => {
-  expect(Object.keys(await import("teve/events"))).toEqual(expect.arrayContaining(["createStreamChecker", "isTerminal", "isCompleted", "foldEvents"]));
-  expect(Object.keys(await import("teve/sessions")).sort()).toEqual(["EveError", "SessionNotActiveError"]);
-  expect(Object.keys(await import("teve/memory")).sort()).toEqual(["defineMemory", "defineMemoryProvider"]);
-  expect(Object.keys(await import("teve/memory/scope"))).toEqual(["byPrincipal"]);
-  expect(Object.keys(await import("teve/memory/file")).sort()).toEqual(["MemoryDocumentConflictError", "fileMemory", "inMemory"]);
+  expect(Object.keys(await import("@nautilusengineering/teve/events"))).toEqual(expect.arrayContaining(["createStreamChecker", "isTerminal", "isCompleted", "foldEvents"]));
+  expect(Object.keys(await import("@nautilusengineering/teve/sessions")).sort()).toEqual(["EveError", "SessionNotActiveError"]);
+  expect(Object.keys(await import("@nautilusengineering/teve/memory")).sort()).toEqual(["defineMemory", "defineMemoryProvider"]);
+  expect(Object.keys(await import("@nautilusengineering/teve/memory/scope"))).toEqual(["byPrincipal"]);
+  expect(Object.keys(await import("@nautilusengineering/teve/memory/file")).sort()).toEqual(["MemoryDocumentConflictError", "fileMemory", "inMemory"]);
 });
 
 test("teve/events: isTerminal and isCompleted read a fact's type and outcome", () => {

@@ -1,6 +1,6 @@
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { defineMemory, defineMemoryProvider, defineTool } from "teve";
+import { defineMemory, defineMemoryProvider, defineTool } from "@nautilusengineering/teve";
 import { z } from "zod";
 
 const log = (): string => process.env.TEVE_TEST_MEMORY_LOG ?? path.join(process.cwd(), "memory.log");

@@ -43,7 +43,7 @@ beforeAll(async () => {
   writeFileSync(path.join(root, "agents", "patient", "instructions.md"), "You answer questions about the weather.\n");
   writeFileSync(
     path.join(root, "agents", "patient", "agent.ts"),
-    `import { defineAgent } from "teve";\n\nexport default defineAgent({\n  model: "claude-sonnet-5-5",\n  sessionTimeout: "1 hour",\n  eventHistoryBytes: 1_000_000,\n  modelOptions: { promptCacheKeepWarm: { interval: "2 seconds", maxIdle: "13 seconds" } },\n});\n`
+    `import { defineAgent } from "@nautilusengineering/teve";\n\nexport default defineAgent({\n  model: "claude-sonnet-5-5",\n  sessionTimeout: "1 hour",\n  eventHistoryBytes: 1_000_000,\n  modelOptions: { promptCacheKeepWarm: { interval: "2 seconds", maxIdle: "13 seconds" } },\n});\n`
   );
   const registry = new AgentRegistry(root);
   expect(await registry.load()).toEqual([]);

@@ -1,4 +1,4 @@
-import { defineTool } from "teve";
+import { defineTool } from "@nautilusengineering/teve";
 import { z } from "zod";
 
 interface Place {

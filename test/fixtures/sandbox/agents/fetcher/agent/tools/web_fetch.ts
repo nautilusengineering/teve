@@ -1,5 +1,5 @@
-import { defineTool } from "teve";
-import { webFetch } from "teve/tools/web_fetch";
+import { defineTool } from "@nautilusengineering/teve";
+import { webFetch } from "@nautilusengineering/teve/tools/web_fetch";
 
 export default defineTool({
   ...webFetch,

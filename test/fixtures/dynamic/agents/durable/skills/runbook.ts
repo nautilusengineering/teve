@@ -1,4 +1,4 @@
-import { defineDynamic, defineSkill } from "teve/skills";
+import { defineDynamic, defineSkill } from "@nautilusengineering/teve/skills";
 
 export default defineDynamic((ctx) => ctx.session.name !== "cold" ? null : defineSkill({
   description: "A runbook to load.",

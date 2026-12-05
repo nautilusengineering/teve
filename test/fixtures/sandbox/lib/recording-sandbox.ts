@@ -1,6 +1,6 @@
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { defineSandboxProvider, type SandboxConnection, type SandboxSessionContext } from "teve/sandbox/provider";
+import { defineSandboxProvider, type SandboxConnection, type SandboxSessionContext } from "@nautilusengineering/teve/sandbox/provider";
 
 export interface SandboxEvent {
   event: "start" | "resume" | "stop" | "idle" | "end";

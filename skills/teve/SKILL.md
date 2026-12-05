@@ -33,10 +33,10 @@ Names are derived from filenames — do not duplicate `name` fields inside defin
 - `teve dev` — starts a local Temporal dev server (if needed), live-reloading worker, channel server, and browser chat UI.
 - `teve start` — runs the worker and channel server against the configured Temporal cluster (`TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`).
 - `teve chat` — terminal chat client against a running session.
-- `createTeveWorker` / `createChannelHandler` (from `teve/worker`) and `sendMessage` / `submitMessage` / `answerQuestion` (from `teve/client`) embed `teve` inside an existing Node.js service.
+- `createTeveWorker` / `createChannelHandler` (from `@nautilusengineering/teve/worker`) and `sendMessage` / `submitMessage` / `answerQuestion` (from `@nautilusengineering/teve/client`) embed `teve` inside an existing Node.js service.
 
 ## Key authoring rules
 
-- **Channels:** use `defineChannel` from `teve/channels`. Always enforce authentication and body size limits on webhook routes before calling `from(address).send(...)` or emitting events.
+- **Channels:** use `defineChannel` from `@nautilusengineering/teve/channels`. Always enforce authentication and body size limits on webhook routes before calling `from(address).send(...)` or emitting events.
 - **Auth & identity:** pass verified `SessionAuthContext` (`authenticator`, `principalType`, `principalId`, `issuer`, `subject`, `attributes`) from your channel or server; never trust unverified caller headers.
 - **Rollout safety:** deploy Temporal workers with updated workflow definitions before routing traffic to new workflow types or Updates.

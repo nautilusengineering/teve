@@ -121,10 +121,10 @@ beforeAll(async () => {
   Object.assign(globalThis, { [Symbol.for("teve.test.inline-auth")]: { providers, entries, rejected, revoked, nonRetryable } });
   root = copyFixture("connections");
   rmSync(path.join(root, "agents/linker/connections"), { recursive: true });
-  writeFileSync(path.join(root, "agents/linker/tools/ask_question.ts"), 'export { default } from "teve/tools/ask_question";');
+  writeFileSync(path.join(root, "agents/linker/tools/ask_question.ts"), 'export { default } from "@nautilusengineering/teve/tools/ask_question";');
   toolPath = path.join(root, "agents/linker/tools/authorized.ts");
   writeFileSync(toolPath, `
-    import { defineTool } from "teve/tools";
+    import { defineTool } from "@nautilusengineering/teve/tools";
     const test = globalThis[Symbol.for("teve.test.inline-auth")];
 
     export default defineTool({
@@ -447,7 +447,7 @@ test("an opted-in sign-in can resume after a deploy only if the offered tool is 
   const originalInstructions = readFileSync(instructions);
   const originalTool = readFileSync(toolPath);
   try {
-    writeFileSync(agent, 'import { defineAgent } from "teve"; export default defineAgent({ model: "mock", dynamicDefinitions: "turn" });');
+    writeFileSync(agent, 'import { defineAgent } from "@nautilusengineering/teve"; export default defineAgent({ model: "mock", dynamicDefinitions: "turn" });');
     expect(await registry.load()).toEqual([]);
 
     const unchanged = await send("offered-unchanged", "normal", async (asked) => {

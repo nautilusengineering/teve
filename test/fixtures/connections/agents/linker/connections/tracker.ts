@@ -1,4 +1,4 @@
-import { defineInteractiveAuthorization, defineMcpClientConnection } from "teve/connections";
+import { defineInteractiveAuthorization, defineMcpClientConnection } from "@nautilusengineering/teve/connections";
 
 // The test puts a fake identity provider here. This file is bundled apart from
 // the test, so the two meet through a global.

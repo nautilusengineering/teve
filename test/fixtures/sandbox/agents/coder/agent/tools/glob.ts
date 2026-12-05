@@ -1,1 +1,1 @@
-export { default } from "teve/tools/glob";
+export { default } from "@nautilusengineering/teve/tools/glob";

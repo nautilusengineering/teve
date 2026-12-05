@@ -78,16 +78,16 @@ describe("agent folders", () => {
     const root = fixture();
     const tools = path.join(root, "agents/weather/agent/tools");
     writeFileSync(path.join(tools, "by-key.ts"), `
-      import { defineDynamic } from "teve";
-      import { defineTool } from "teve/tools";
+      import { defineDynamic } from "@nautilusengineering/teve";
+      import { defineTool } from "@nautilusengineering/teve/tools";
       export default defineDynamic(() => ({
         inputSchema: defineTool({ description: "First named tool", inputSchema: {}, execute: () => 1 }),
         outputSchema: defineTool({ description: "Second named tool", inputSchema: {}, execute: () => 2 }),
       }));
     `);
     writeFileSync(path.join(tools, "by-file.ts"), `
-      import { defineDynamic } from "teve";
-      import { defineTool } from "teve/tools";
+      import { defineDynamic } from "@nautilusengineering/teve";
+      import { defineTool } from "@nautilusengineering/teve/tools";
       export default defineDynamic(() => defineTool({
         description: "One client tool",
         inputSchema: {},
@@ -181,7 +181,7 @@ describe("reloading", () => {
     const root = fixture();
     const agentFile = path.join(root, "agents", "echo", "agent.ts");
     const agent = (compaction: string) =>
-      writeFileSync(agentFile, `import { defineAgent } from "teve";\nexport default defineAgent({ model: "mock", compaction: ${compaction} });`);
+      writeFileSync(agentFile, `import { defineAgent } from "@nautilusengineering/teve";\nexport default defineAgent({ model: "mock", compaction: ${compaction} });`);
     const registry = new AgentRegistry(root);
 
     expect(await registry.load()).toEqual([]);
@@ -211,7 +211,7 @@ describe("reloading", () => {
     const agent = (modelOptions: string) =>
       writeFileSync(
         agentFile,
-        `import { defineAgent } from "teve";\nexport default defineAgent({ model: "mock", modelOptions: ${modelOptions} } as never);`
+        `import { defineAgent } from "@nautilusengineering/teve";\nexport default defineAgent({ model: "mock", modelOptions: ${modelOptions} } as never);`
       );
     const registry = new AgentRegistry(root);
 
@@ -243,7 +243,7 @@ describe("reloading", () => {
     const agent = (modelOptions: string) =>
       writeFileSync(
         agentFile,
-        `import { defineAgent } from "teve";\nexport default defineAgent({ model: "mock", modelOptions: ${modelOptions} } as never);`
+        `import { defineAgent } from "@nautilusengineering/teve";\nexport default defineAgent({ model: "mock", modelOptions: ${modelOptions} } as never);`
       );
     const registry = new AgentRegistry(root);
     const minutes = (count: number) => count * 60_000;
@@ -294,7 +294,7 @@ describe("reloading", () => {
     const root = fixture();
     const agentFile = path.join(root, "agents", "echo", "agent.ts");
     const agent = (settings: string) =>
-      writeFileSync(agentFile, `import { defineAgent } from "teve";\nexport default defineAgent({ model: "mock", ${settings} } as never);`);
+      writeFileSync(agentFile, `import { defineAgent } from "@nautilusengineering/teve";\nexport default defineAgent({ model: "mock", ${settings} } as never);`);
     const registry = new AgentRegistry(root);
 
     expect(await registry.load()).toEqual([]);
@@ -332,7 +332,7 @@ describe("reloading", () => {
     const instructions = (definition: string) =>
       writeFileSync(
         path.join(dir, "instructions.ts"),
-        `import { defineInstructions } from "teve/instructions";\nexport default defineInstructions(${definition});`
+        `import { defineInstructions } from "@nautilusengineering/teve/instructions";\nexport default defineInstructions(${definition});`
       );
     const registry = new AgentRegistry(root);
 
@@ -351,7 +351,7 @@ describe("reloading", () => {
 
     mkdirSync(path.join(dir, "skills"));
     const skill = (definition: string) =>
-      writeFileSync(path.join(dir, "skills", "notes.ts"), `import { defineSkill } from "teve/skills";\nexport default defineSkill(${definition});`);
+      writeFileSync(path.join(dir, "skills", "notes.ts"), `import { defineSkill } from "@nautilusengineering/teve/skills";\nexport default defineSkill(${definition});`);
     skill('{ description: "Use for notes.", content: "Write notes." }');
     expect(await registry.load()).toEqual([]);
     expect(registry.get("echo").skills).toEqual([{ name: "notes", description: "Use for notes.", content: "Write notes." }]);
@@ -411,12 +411,12 @@ describe("optional default tools", () => {
 
   test("a wrapped import uses a default sandbox and the same projection on the Claude Code harness", async () => {
     const agent = await optionalTools(false, false, {
-      bash: `import { defineTool } from "teve";
-        import { bash } from "teve/tools/bash";
+      bash: `import { defineTool } from "@nautilusengineering/teve";
+        import { bash } from "@nautilusengineering/teve/tools/bash";
         export default defineTool({ ...bash, description: "Run a wrapped command." });`,
-      read_file: `export { default } from "teve/tools/read_file";`,
-      write_file: `export { default } from "teve/tools/write_file";`,
-      edit_file: `export { default } from "teve/tools/edit_file";`,
+      read_file: `export { default } from "@nautilusengineering/teve/tools/read_file";`,
+      write_file: `export { default } from "@nautilusengineering/teve/tools/write_file";`,
+      edit_file: `export { default } from "@nautilusengineering/teve/tools/edit_file";`,
     }, true);
     expect(agent.sandbox?.providerName).toBe("default");
     expect(agent.manifest.tools.map(({ name }) => name)).toEqual(["bash", "edit_file", "read_file", "write_file"]);
@@ -427,9 +427,9 @@ describe("optional default tools", () => {
   test("explicit files can replace or disable optional defaults", async () => {
     const agent = await optionalTools(true, false, {
       bash: `export default { description: "Replacement.", inputSchema: {}, execute: () => "replacement" };`,
-      read_file: `import { disableTool } from "teve"; export default disableTool();`,
-      web_fetch: `import { disableTool } from "teve"; export default disableTool();`,
-      web_search: `import { disableTool } from "teve"; export default disableTool();`,
+      read_file: `import { disableTool } from "@nautilusengineering/teve"; export default disableTool();`,
+      web_fetch: `import { disableTool } from "@nautilusengineering/teve"; export default disableTool();`,
+      web_search: `import { disableTool } from "@nautilusengineering/teve"; export default disableTool();`,
     });
     expect(agent.manifest.tools.map(({ name }) => name)).toEqual(["bash", "edit_file", "write_file"]);
     expect(agent.manifest.tools[0]).toMatchObject({ description: "Replacement." });
@@ -464,7 +464,7 @@ test.each([
 test("a hook on a dynamic agent requires an explicit cadence", async () => {
   const root = fixture();
   writeFileSync(path.join(root, "agents", "echo", "agent.ts"), `
-    import { defineDynamic } from "teve";
+    import { defineDynamic } from "@nautilusengineering/teve";
     export default { model: defineDynamic(() => "mock"), prepareStep() {} };
   `);
   expect(await new AgentRegistry(root).load()).toEqual([expect.stringContaining('require explicit "dynamicDefinitions"')]);
@@ -476,7 +476,7 @@ test("agent and static and dynamic tool approvals survive loading as flags only"
   const source = '({ description: "Test", inputSchema: {}, execute: () => "done", approval: { request: () => true } })';
   writeFileSync(path.join(root, "agents/weather/agent/tools/static_gate.ts"), `export default ${source};`);
   writeFileSync(path.join(root, "agents/weather/agent/tools/dynamic_gate.ts"),
-    `import { defineDynamic } from "teve"; export default defineDynamic(() => ${source});`);
+    `import { defineDynamic } from "@nautilusengineering/teve"; export default defineDynamic(() => ${source});`);
   const registry = new AgentRegistry(root);
   expect(await registry.load()).toEqual([]);
   const fixed = registry.get("weather");
@@ -537,7 +537,7 @@ describe("managed subagent definitions", () => {
     const root = fixture();
     const dir = path.join(root, "agents", "echo", "tools");
     mkdirSync(dir, { recursive: true });
-    writeFileSync(path.join(dir, "agent.ts"), 'export { default } from "teve/tools/agent";');
+    writeFileSync(path.join(dir, "agent.ts"), 'export { default } from "@nautilusengineering/teve/tools/agent";');
     writeFileSync(path.join(dir, "internal.ts"), 'export default { description: "Root only", inputSchema: {}, execute() {}, availableInSubagents: false };');
     addSpecialist(root, 'description: "Reviews changes"');
     const registry = new AgentRegistry(root);
@@ -575,7 +575,7 @@ describe("managed subagent definitions", () => {
     const root = fixture();
     const dir = path.join(root, "agents", "echo", "tools");
     mkdirSync(dir, { recursive: true });
-    writeFileSync(path.join(dir, "reviewer.ts"), 'import { disableTool } from "teve"; export default disableTool();');
+    writeFileSync(path.join(dir, "reviewer.ts"), 'import { disableTool } from "@nautilusengineering/teve"; export default disableTool();');
     const reviewer = addSpecialist(root, 'description: "Reviews changes"');
     const registry = new AgentRegistry(root);
     expect(await registry.load()).toEqual([]);

@@ -122,7 +122,7 @@ beforeAll(async () => {
   const dir = path.join(root, "agents/echo/tools");
   mkdirSync(dir);
   writeFileSync(path.join(dir, "web_search.ts"), `
-    import { webSearch } from "teve/tools/web_search";
+    import { webSearch } from "@nautilusengineering/teve/tools/web_search";
     export default webSearch({ provider: "native" });
   `);
   const registry = new AgentRegistry(root);

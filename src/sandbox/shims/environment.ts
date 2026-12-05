@@ -10,6 +10,8 @@ export const isLocalDevelopmentServer = (): boolean => isEveDevEnvironment();
 
 export const EVE_PACKAGE_NAME = "teve";
 
+const PACKAGE_NAME = "@nautilusengineering/teve";
+
 let installed: { name: string; version: string } | undefined;
 
 export function resolveInstalledPackageInfo(): { name: string; version: string } {
@@ -17,7 +19,7 @@ export function resolveInstalledPackageInfo(): { name: string; version: string }
   for (let directory = path.dirname(fileURLToPath(import.meta.url)); ; directory = path.dirname(directory)) {
     const file = path.join(directory, "package.json");
     const found = existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as { name?: string; version?: string }) : {};
-    if (found.name === EVE_PACKAGE_NAME && found.version !== undefined) {
+    if (found.name === PACKAGE_NAME && found.version !== undefined) {
       installed = { name: found.name, version: found.version };
       return installed;
     }

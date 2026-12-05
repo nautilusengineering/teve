@@ -42,13 +42,13 @@ beforeAll(async () => {
   cpSync(new URL("./fixtures/keep-warm/agents", import.meta.url), path.join(root, "agents"), { recursive: true });
   writeFileSync(
     path.join(root, "agents", "waiter", "agent.ts"),
-    `import { defineAgent } from "teve";\n\nexport default defineAgent({ model: "claude-sonnet-5-5", allowClientTools: true, modelOptions: { promptCacheKeepWarm: { interval: "2 seconds" } } });\n`
+    `import { defineAgent } from "@nautilusengineering/teve";\n\nexport default defineAgent({ model: "claude-sonnet-5-5", allowClientTools: true, modelOptions: { promptCacheKeepWarm: { interval: "2 seconds" } } });\n`
   );
   const managed = path.join(root, "agents", "warm-managed");
   const reviewer = path.join(managed, "subagents", "reviewer");
   mkdirSync(reviewer, { recursive: true });
   mkdirSync(path.join(managed, "tools"));
-  writeFileSync(path.join(managed, "tools", "agent.ts"), 'export { default } from "teve/tools/agent";');
+  writeFileSync(path.join(managed, "tools", "agent.ts"), 'export { default } from "@nautilusengineering/teve/tools/agent";');
   writeFileSync(path.join(managed, "agent.ts"), `
     export default { model: "claude-sonnet-5-5", modelOptions: { promptCacheKeepWarm: { interval: "2 seconds" } } };
   `);

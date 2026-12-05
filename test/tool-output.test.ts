@@ -29,7 +29,7 @@ beforeAll(async () => {
     path.join(root, "agents/fetcher/agent/tools/projected.ts")
   );
   writeFileSync(path.join(root, "agents/coder/agent/tools/projected.ts"), `
-    import { defineTool, offloadContent, toolOutput } from "teve/tools";
+    import { defineTool, offloadContent, toolOutput } from "@nautilusengineering/teve/tools";
     import { z } from "zod";
 
     export default defineTool({
@@ -56,8 +56,8 @@ beforeAll(async () => {
       },
     });`);
   writeFileSync(path.join(root, "agents/coder/agent/tools/command.ts"), `
-    import { defineTool } from "teve";
-    import { bash } from "teve/tools/bash";
+    import { defineTool } from "@nautilusengineering/teve";
+    import { bash } from "@nautilusengineering/teve/tools/bash";
     export default defineTool({
       ...bash,
       execute(input, ctx) {

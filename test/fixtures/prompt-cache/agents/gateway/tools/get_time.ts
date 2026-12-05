@@ -1,4 +1,4 @@
-import { defineTool } from "teve";
+import { defineTool } from "@nautilusengineering/teve";
 
 export default defineTool({
   description: "Get the time in a time zone.",

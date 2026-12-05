@@ -101,7 +101,7 @@ beforeAll(async () => {
     };`);
     writeFileSync(path.join(directory, "instructions.md"), "Handle check suite events.");
     writeFileSync(path.join(directory, "channels", "github.ts"), `
-      import { defineChannel } from "teve/channels";
+      import { defineChannel } from "@nautilusengineering/teve/channels";
       const {
         inboundMessages, channelReplies, eventAttempts, subscriptionGrants,
         delayedDeliverStarted, delayedDeliverRelease,
@@ -137,7 +137,7 @@ beforeAll(async () => {
         } },
       });`);
     writeFileSync(path.join(directory, "channels", "empty.ts"), `
-      import { defineChannel } from "teve/channels";
+      import { defineChannel } from "@nautilusengineering/teve/channels";
       export default defineChannel({ routes: [], experimental: { subscriptions: {
         catalog: [], onEvent() { return null; },
       } } });
@@ -148,9 +148,9 @@ beforeAll(async () => {
         execute(_, ctx) { return ctx.session.auth.current?.principalId; },
       };
     `);
-    writeFileSync(path.join(directory, "tools", "ask_question.ts"), 'export { default } from "teve/tools/ask_question";');
+    writeFileSync(path.join(directory, "tools", "ask_question.ts"), 'export { default } from "@nautilusengineering/teve/tools/ask_question";');
     if (agent === "native") {
-      writeFileSync(path.join(directory, "tools", "sleep.ts"), 'export { default } from "teve/tools/sleep";');
+      writeFileSync(path.join(directory, "tools", "sleep.ts"), 'export { default } from "@nautilusengineering/teve/tools/sleep";');
       writeFileSync(path.join(directory, "tools", "gate.ts"), `
         export default {
           description: "Wait for approval", inputSchema: { type: "object" },

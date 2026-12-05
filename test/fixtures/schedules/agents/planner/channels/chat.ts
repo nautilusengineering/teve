@@ -1,5 +1,5 @@
 import { createMemoryState } from "@chat-adapter/state-memory";
-import { chatSdkChannel, messageContentOf } from "teve/channels/chat-sdk";
+import { chatSdkChannel, messageContentOf } from "@nautilusengineering/teve/channels/chat-sdk";
 import { createTestAdapter } from "../../../lib/chat-adapter.js";
 
 export const { bot, channel, send } = chatSdkChannel({

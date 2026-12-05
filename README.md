@@ -66,10 +66,10 @@ You need Node 24 or later.
 1. Create a project with a starter agent.
 
 	```bash
-	npx teve@latest init my-agent
+	npx @nautilusengineering/teve@latest init my-agent
 	```
 
-	`teve init` writes the project files and installs teve and Zod with npm. To use pnpm, run `pnpm dlx teve@latest init my-agent`.
+	`teve init` writes the project files and installs teve and Zod with npm. To use pnpm, run `pnpm dlx @nautilusengineering/teve@latest init my-agent`.
 
 2. Put your AI Gateway key in `my-agent/.env.local`.
 
@@ -86,7 +86,7 @@ You need Node 24 or later.
 
 The starter agent is in `agent/`. `agent.ts` sets the model, `instructions.md` holds the system prompt, and `tools/get_weather.ts` is a tool named `get_weather` that returns made-up weather. The file name is the tool name that the model sees.
 
-To add teve to a project that you already have, run `npx teve@latest init .` in it. `teve init` writes only the files that the project lacks, and it writes the starter agent only when the project has no `agent/` or `agents/` directory. It installs with the package manager of the project's lockfile.
+To add teve to a project that you already have, run `npx @nautilusengineering/teve@latest init .` in it. `teve init` writes only the files that the project lacks, and it writes the starter agent only when the project has no `agent/` or `agents/` directory. It installs with the package manager of the project's lockfile.
 
 A model ID such as `anthropic/claude-opus-5.5` goes to the AI Gateway, which reads `AI_GATEWAY_API_KEY`. To call a provider directly, set `provider` in `teve.config.ts`. The [reference](docs/reference.md#project-config) shows how.
 
@@ -97,7 +97,7 @@ A sandbox is a shell and a file system that belong to one session. An agent with
 1. Write `agent/sandbox.ts`.
 
 	```ts
-	import { DefaultSandbox, defineSandbox } from "teve/sandbox";
+	import { DefaultSandbox, defineSandbox } from "@nautilusengineering/teve/sandbox";
 
 	export const environment = DefaultSandbox.environment();
 
@@ -110,7 +110,7 @@ A sandbox is a shell and a file system that belong to one session. An agent with
 
 teve stops a Docker or Vercel sandbox when its session has had no message for 5 minutes, and resumes it on the next use. The files stay, and the processes end. The [reference](docs/reference.md#idle-stop) shows how to change that time.
 
-Call `getSandboxState(client, { agent, session })` from `teve/client` to read a session's recorded sandbox identity and idle-stop state without opening the sandbox. The call returns `null` until the session records a sandbox. See the [client API](docs/reference.md#client-api).
+Call `getSandboxState(client, { agent, session })` from `@nautilusengineering/teve/client` to read a session's recorded sandbox identity and idle-stop state without opening the sandbox. The call returns `null` until the session records a sandbox. See the [client API](docs/reference.md#client-api).
 
 ## Run an agent on Claude Code
 
@@ -125,7 +125,7 @@ An agent can run its turns in Claude Code, on a Claude plan or on an API key. Th
 2. Set `harness` in `agent/agent.ts`.
 
 	```ts
-	import { defineAgent } from "teve";
+	import { defineAgent } from "@nautilusengineering/teve";
 
 	export default defineAgent({ model: "claude-opus-5-5", harness: "claude-code" });
 	```
@@ -147,7 +147,7 @@ In this repo, `pnpm example:claude-code` runs such an agent. The [reference](doc
 1. Name the namespace in `teve.config.ts`.
 
 	```ts
-	import { defineConfig } from "teve";
+	import { defineConfig } from "@nautilusengineering/teve";
 
 	export default defineConfig({ temporal: "my-agents.a1b2c" });
 	```

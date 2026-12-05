@@ -1,5 +1,5 @@
-import { byPrincipal, defineDynamicSchedules } from "teve/experimental/schedules";
-import { inMemoryScheduleProvider } from "teve/experimental/schedules/testing";
+import { byPrincipal, defineDynamicSchedules } from "@nautilusengineering/teve/experimental/schedules";
+import { inMemoryScheduleProvider } from "@nautilusengineering/teve/experimental/schedules/testing";
 import { z } from "zod";
 import chat from "../../channels/chat.js";
 
