@@ -1,9 +1,13 @@
-## Summary
+## Why the change
 
-## Changes
+<!-- Exactly one sentence: the problem this PR solves and what becomes possible after it ships. -->
+
+## Special things to note
+
+<!-- 1-3 bullets a reviewer must know: a `wf.patched(...)` marker, a replay fixture, a vendored eve change, a rollout order, a deliberate omission. Write "- None." if there are none. -->
 
 -
 
-## Compatibility and rollout
+## Change outline
 
-<!-- Note any `wf.patched(...)` markers, replay fixtures, or worker-before-caller rollout order. Remove if N/A. -->
+<!-- Show the shape of the change with diff blocks, a shallow file tree, or pseudocode. Do not list every file. See "Write the PR description" in CONTRIBUTING.md. -->
