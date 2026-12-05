@@ -1,0 +1,27 @@
+export { defineChannel, GET, HEAD, OPTIONS, POST } from "./shims/channel.js";
+export type {
+  Channel,
+  ChannelDefinition,
+  ChannelEvent,
+  ChannelEventCatalog,
+  ChannelEventDecision,
+  ChannelEventDefinition,
+  ChannelOccurrence,
+  ChannelOnEvent,
+  ChannelOnSubscribe,
+  ChannelSubscriber,
+  ChannelSubscription,
+  ChannelSubscriptionGrant,
+  ChannelSubscriptionRequest,
+  ChannelSubscriptionsDefinition,
+  EmitChannelEventFn,
+  FetchFileResult,
+  RouteDefinition,
+  RouteHandlerArgs,
+} from "./shims/channel.js";
+export {
+  createGitHubCiChannel,
+  describeGitHubCiEvent,
+  githubCiSubscriptions,
+  verifyGitHubWebhookSignature,
+} from "../subscriptions/github.js";

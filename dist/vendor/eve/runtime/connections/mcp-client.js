@@ -1,0 +1,443 @@
+// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/runtime/connections/mcp-client.ts.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
+import { ConnectionEventActions, isEventAction } from "../../../../connections/shims/eve.js";
+import { ConnectionAuthorizationRequiredError, isConnectionAuthorizationRequiredError, } from "../../connections/errors.js";
+import { holdCallerIdentity } from "./identity-hold.js";
+import { evictScopedToken, resolveScopedToken } from "../../../../connections/shims/eve.js";
+import { resolveConnectionAuthorization } from "../../../../connections/shims/eve.js";
+import { buildConnectionCallbackContext } from "../../../../connections/shims/eve.js";
+import { isObject } from "../../shared/guards.js";
+import { readTurnPrincipals } from "../../../../connections/shims/eve.js";
+import { encodeForwardedPrincipalHeader, FORWARDED_PRINCIPAL_HEADER, } from "../../../../connections/shims/eve.js";
+import { omitProvidedArgumentsFromSchema, resolveProvidedArguments, } from "../../../../connections/shims/eve.js";
+import { createMcpTraceFetch, withMcpToolCallSpan, withMcpToolsListSpan, } from "../../../../connections/shims/eve.js";
+class McpUnauthorizedError extends Error {
+    statusCode = 401;
+    anonymous;
+    constructor(anonymous) {
+        super("MCP HTTP request failed (HTTP 401).");
+        this.anonymous = anonymous;
+    }
+}
+async function checkAuthorizationResponse(response, anonymous) {
+    if (response.status === 401) {
+        await response.body?.cancel();
+        throw new McpUnauthorizedError(anonymous);
+    }
+    return response;
+}
+export class McpConnectionClient {
+    #clientPromise;
+    #client;
+    #toolsPromise;
+    #tools;
+    #connection;
+    #failed = false;
+    #sessionExpired = false;
+    eventActions;
+    constructor(connection) {
+        this.#connection = connection;
+        if (connection.experimental_events !== undefined) {
+            const events = new ConnectionEventActions(connection, connection.experimental_events, () => resolveHeaders(connection), this.#forwardingFetch());
+            this.eventActions = {
+                ownsName: isEventAction,
+                recoveryMetadata: () => events.recoveryMetadata(),
+                metadata: async () => {
+                    try {
+                        return await events.metadata();
+                    }
+                    catch (error) {
+                        return await this.#rethrowClassified(error);
+                    }
+                },
+                execute: async (name, args, options) => {
+                    try {
+                        return await events.execute(name, args, options);
+                    }
+                    catch (error) {
+                        return await this.#rethrowClassified(error);
+                    }
+                },
+            };
+        }
+    }
+    get reusable() {
+        return !this.#failed;
+    }
+    async connect() {
+        if (this.#client !== undefined) {
+            return this.#client;
+        }
+        if (this.#clientPromise !== undefined) {
+            return this.#clientPromise;
+        }
+        this.#clientPromise = this.#createClient();
+        try {
+            this.#client = await this.#clientPromise;
+            return this.#client;
+        }
+        catch (error) {
+            this.#clientPromise = undefined;
+            throw error;
+        }
+    }
+    async #createClient() {
+        const { headers } = await resolveConnectionHeaders(this.#connection, {
+            anonymousWhenAuthorizationRequired: true,
+        });
+        const url = this.#connection.url;
+        const fetch = createMcpTraceFetch({
+            connectionName: this.#connection.connectionName,
+            fetcher: this.#authorizedFetch(Object.keys(headers)),
+            getProtocolVersion: () => this.#client?.initializeResult?.protocolVersion,
+        });
+        const { createMCPClient } = await import("@ai-sdk/mcp");
+        try {
+            return await createMCPClient({
+                protocolVersionDiscovery: this.#connection.protocolVersionDiscovery,
+                transport: { fetch, headers, type: "http", url },
+            });
+        }
+        catch (error) {
+            if (!isMcpHttpFallbackRetryableError(error)) {
+                throw error;
+            }
+            return await createMCPClient({
+                protocolVersionDiscovery: this.#connection.protocolVersionDiscovery,
+                transport: { fetch, headers, type: "sse", url },
+            });
+        }
+    }
+    #authorizedFetch(connectionHeaderNames) {
+        const fetcher = this.#forwardingFetch() ?? globalThis.fetch;
+        return async (request, init) => {
+            const resolve = () => resolveConnectionHeaders(this.#connection, { anonymousWhenAuthorizationRequired: true });
+            const send = async (resolved) => {
+                const headers = new Headers(init?.headers);
+                for (const name of connectionHeaderNames)
+                    headers.delete(name);
+                for (const [name, value] of Object.entries(resolved.headers))
+                    headers.set(name, value);
+                const response = await fetcher(request, { ...init, headers });
+                if (response.status === 404 && headers.has("mcp-session-id"))
+                    this.#sessionExpired = true;
+                return response;
+            };
+            const resolved = await resolve();
+            const response = await send(resolved);
+            if (response.status !== 401 ||
+                resolved.anonymous ||
+                this.#connection.authorization === undefined ||
+                init?.signal?.aborted) {
+                return await checkAuthorizationResponse(response, resolved.anonymous);
+            }
+            await this.#evictCachedToken();
+            const refreshed = await resolve();
+            if (refreshed.anonymous) {
+                return await checkAuthorizationResponse(response, true);
+            }
+            await response.body?.cancel();
+            return await checkAuthorizationResponse(await send(refreshed), refreshed.anonymous);
+        };
+    }
+    #forwardingFetch() {
+        if (this.#connection.forwardPrincipal !== true)
+            return undefined;
+        const connectionName = this.#connection.connectionName;
+        return async (request, init) => {
+            const principals = readTurnPrincipals();
+            if (principals === undefined)
+                return await globalThis.fetch(request, init);
+            holdCallerIdentity(connectionName);
+            const headers = new Headers(init?.headers);
+            headers.set(FORWARDED_PRINCIPAL_HEADER, encodeForwardedPrincipalHeader(principals, connectionName));
+            return await globalThis.fetch(request, { ...init, headers, redirect: "error" });
+        };
+    }
+    async getToolMetadata() {
+        return (await this.#ensureTools()).metadata;
+    }
+    async executeTool(toolName, args, options) {
+        if (this.#connection.forwardPrincipal === true) {
+            holdCallerIdentity(this.#connection.connectionName);
+        }
+        let result;
+        try {
+            await this.#sdkTool(toolName);
+            const resolvedArgs = await resolveProvidedArguments({
+                args,
+                callId: options.callId,
+                connection: this.#connection,
+                toolName,
+            });
+            result = await this.#retryExpiredSession(async () => {
+                const execute = await this.#sdkTool(toolName);
+                return await withMcpToolCallSpan({
+                    arguments: args,
+                    connectionName: this.#connection.connectionName,
+                    execute: async () => await execute(resolvedArgs, { abortSignal: options.abortSignal }),
+                    protocolVersion: this.#client?.initializeResult?.protocolVersion,
+                    toolName,
+                });
+            });
+        }
+        catch (error) {
+            return await this.#rethrowClassified(error, options.abortSignal?.aborted === true);
+        }
+        if (isMcpAuthChallengeResult(result)) {
+            return await this.#requireAuthorization(`the server asked for sign-in to call "${toolName}"`);
+        }
+        return result;
+    }
+    async #sdkTool(toolName) {
+        const execute = (await this.#ensureTools()).tools[toolName]?.execute;
+        if (execute === undefined) {
+            throw new Error(`Tool "${toolName}" not found in connection "${this.#connection.connectionName}".`);
+        }
+        return execute;
+    }
+    async #retryExpiredSession(operation) {
+        try {
+            return await operation();
+        }
+        catch (error) {
+            if (!this.#sessionExpired)
+                throw error;
+            await this.close();
+            return await operation();
+        }
+    }
+    async #ensureTools() {
+        if (this.#tools !== undefined) {
+            return this.#tools;
+        }
+        if (this.#toolsPromise !== undefined) {
+            return this.#toolsPromise;
+        }
+        this.#toolsPromise = this.#fetchTools();
+        try {
+            this.#tools = await this.#toolsPromise;
+            return this.#tools;
+        }
+        catch (error) {
+            this.#toolsPromise = undefined;
+            throw error;
+        }
+    }
+    async #fetchTools() {
+        try {
+            return await this.#retryExpiredSession(() => this.#fetchToolsInner());
+        }
+        catch (error) {
+            return await this.#rethrowClassified(error);
+        }
+    }
+    async #fetchToolsInner() {
+        const client = await this.connect();
+        const listResult = await withMcpToolsListSpan({
+            connectionName: this.#connection.connectionName,
+            execute: () => client.listTools(),
+            protocolVersion: client.initializeResult?.protocolVersion,
+        });
+        const providedArgumentNames = Object.keys(this.#connection.toolCall?.providedArguments ?? {});
+        const projectedTools = listResult.tools.map((tool) => ({
+            ...tool,
+            inputSchema: omitProvidedArgumentsFromSchema(tool.inputSchema, providedArgumentNames),
+        }));
+        const tools = client.toolsFromDefinitions({ tools: projectedTools });
+        const metadata = projectedTools.map((t) => ({
+            annotations: t.annotations,
+            description: t.description ?? "",
+            inputSchema: (t.inputSchema ?? {}),
+            name: t.name,
+            outputSchema: "outputSchema" in t && t.outputSchema !== undefined
+                ? t.outputSchema
+                : undefined,
+        }));
+        return { metadata, tools };
+    }
+    async close() {
+        try {
+            await this.#client?.close();
+        }
+        finally {
+            this.#client = undefined;
+            this.#clientPromise = undefined;
+            this.#toolsPromise = undefined;
+            this.#tools = undefined;
+            this.#failed = false;
+            this.#sessionExpired = false;
+        }
+    }
+    async #rethrowClassified(error, aborted = false) {
+        if (!isMcpAuthRequiredError(error)) {
+            if (this.#sessionExpired || (!aborted && isTransportFailure(error)))
+                this.#failed = true;
+            throw error;
+        }
+        const requestError = [...walkErrorChain(error)].find((candidate) => candidate instanceof McpUnauthorizedError);
+        const anonymous = requestError?.anonymous ??
+            (await resolveConnectionHeaders(this.#connection, {
+                anonymousWhenAuthorizationRequired: true,
+            })).anonymous;
+        return await this.#requireAuthorization(anonymous ? "the server requires sign-in" : "the server rejected the token", anonymous);
+    }
+    async #requireAuthorization(reason, anonymous) {
+        anonymous ??= (await resolveConnectionHeaders(this.#connection, { anonymousWhenAuthorizationRequired: true })).anonymous;
+        if (!anonymous) {
+            await this.#evictCachedToken();
+        }
+        await this.close();
+        throw new ConnectionAuthorizationRequiredError(this.#connection.connectionName, {
+            message: `Connection "${this.#connection.connectionName}" requires authorization (${reason}).`,
+        });
+    }
+    async #evictCachedToken() {
+        const authorization = await resolveConnectionAuthorization(this.#connection);
+        if (authorization === undefined)
+            return;
+        await evictScopedToken({
+            authorization,
+            connection: { url: this.#connection.url },
+            instanceId: this.#connection.instanceId,
+            scope: this.#connection.connectionName,
+        });
+    }
+}
+export function isMcpAuthRequiredError(error) {
+    return readHttpStatus(error) === 401;
+}
+export const MCP_WWW_AUTHENTICATE_META_KEY = "mcp/www_authenticate";
+export function isMcpAuthChallengeResult(result) {
+    if (!isObject(result) || result.isError !== true || !isObject(result._meta)) {
+        return false;
+    }
+    const challenge = result._meta[MCP_WWW_AUTHENTICATE_META_KEY];
+    if (typeof challenge === "string")
+        return challenge.length > 0;
+    return Array.isArray(challenge) && challenge.length > 0;
+}
+function isTransportFailure(error) {
+    if (error instanceof TypeError || readHttpStatus(error) !== undefined)
+        return true;
+    return isObject(error) && error.name === "MCPClientError" && error.code === undefined;
+}
+function isMcpHttpFallbackRetryableError(error) {
+    const status = readHttpStatus(error);
+    return status === 400 || status === 404 || status === 405;
+}
+export function readHttpStatus(error) {
+    for (const candidate of walkErrorChain(error)) {
+        if (!isObject(candidate)) {
+            continue;
+        }
+        const status = readStatusField(candidate);
+        if (status !== undefined) {
+            return status;
+        }
+        const response = candidate.response;
+        if (isObject(response)) {
+            const responseStatus = readStatusField(response);
+            if (responseStatus !== undefined) {
+                return responseStatus;
+            }
+        }
+        if (typeof candidate.message === "string") {
+            const match = /\bHTTP\s+(\d{3})\b/u.exec(candidate.message);
+            if (match?.[1] !== undefined) {
+                return Number(match[1]);
+            }
+        }
+    }
+    return undefined;
+}
+function readStatusField(value) {
+    if (typeof value.status === "number") {
+        return value.status;
+    }
+    if (typeof value.statusCode === "number") {
+        return value.statusCode;
+    }
+    return undefined;
+}
+function* walkErrorChain(error) {
+    let current = error;
+    const seen = new Set();
+    while (current !== undefined && current !== null && !seen.has(current)) {
+        seen.add(current);
+        yield current;
+        if (!isObject(current) || !("cause" in current)) {
+            return;
+        }
+        current = current.cause;
+    }
+}
+export function passesToolFilter(names, filter) {
+    if (filter === undefined) {
+        return true;
+    }
+    if ("allow" in filter) {
+        return names.some((name) => filter.allow.includes(name));
+    }
+    return !names.some((name) => filter.block.includes(name));
+}
+export async function resolveHeaders(connection) {
+    const { headers } = await resolveConnectionHeaders(connection, {
+        anonymousWhenAuthorizationRequired: false,
+    });
+    return headers;
+}
+async function resolveConnectionHeaders(connection, options) {
+    const merged = {};
+    let anonymous = false;
+    const authorization = await resolveConnectionAuthorization(connection);
+    if (authorization !== undefined) {
+        try {
+            const result = await resolveToken(connection, authorization);
+            merged.Authorization = `Bearer ${result.token}`;
+        }
+        catch (error) {
+            if (!options.anonymousWhenAuthorizationRequired ||
+                !isConnectionAuthorizationRequiredError(error)) {
+                throw error;
+            }
+            anonymous = true;
+        }
+    }
+    if (connection.headers !== undefined) {
+        let context;
+        const resolved = await resolveHeadersDefinition(connection.headers, () => (context ??= buildConnectionCallbackContext()));
+        for (const [key, value] of Object.entries(resolved)) {
+            if (authorization !== undefined && key.toLowerCase() === "authorization") {
+                throw new Error(`Connection "${connection.connectionName}" headers must not include an "Authorization" key when "authorization" is also provided.`);
+            }
+            merged[key] = value;
+        }
+    }
+    return { anonymous, headers: merged };
+}
+async function resolveToken(connection, authorization) {
+    return await resolveScopedToken({
+        authorization,
+        connection: { url: connection.url },
+        instanceId: connection.instanceId,
+        scope: connection.connectionName,
+    });
+}
+async function resolveHeadersDefinition(headers, getContext) {
+    if (typeof headers === "function") {
+        return { ...(await headers(getContext())) };
+    }
+    const result = {};
+    const entries = Object.entries(headers);
+    for (const [key, value] of entries) {
+        result[key] = await resolveHeaderValue(value, getContext);
+    }
+    return result;
+}
+async function resolveHeaderValue(value, getContext) {
+    if (typeof value === "function") {
+        return await value(getContext());
+    }
+    return await value;
+}

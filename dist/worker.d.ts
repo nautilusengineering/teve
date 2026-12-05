@@ -1,0 +1,59 @@
+import type { ToolArtifactStorage } from "./tool-artifacts.js";
+import { type AiSdkPluginOptions } from "@temporalio/ai-sdk";
+import { type NativeConnection, Worker, type WorkerOptions } from "@temporalio/worker";
+import { type ActivityOptions } from "./activities.js";
+import { AgentRegistry } from "./loader.js";
+export { type ChannelHandler, type ChannelHandlerOptions, createChannelHandler } from "./channels/host.js";
+export { emitToSubscriptionRoute } from "./subscriptions/client.js";
+export { SessionLineageMismatchError, SubscriptionCapacityError, SubscriptionRevokedError } from "./subscriptions/types.js";
+export { serveChannels } from "./channels/server.js";
+export { connectionIndex } from "./connections/catalog.js";
+export { createConnectionCallbackRoutes } from "./connections/callback-route.js";
+export { AgentRegistry, loadConfig } from "./loader.js";
+export { checkClaudeCredential } from "./claude-code/check.js";
+export type { ClaudeApiCredential, ClaudeCredential, ClaudeCredentialCheck, ClaudeCredentialRequest, ClaudeCredentials, ClaudeLimitReport, ClaudeLimitWindow, ClaudePlanCredential, } from "./claude-code/credentials.js";
+export { createDevScheduleRoutes } from "./schedules/dev-route.js";
+export { type SyncedSchedules, type SyncSchedulesOptions, syncSchedules } from "./schedules/sync.js";
+export { localToolArtifactStore } from "./local-tool-artifacts.js";
+export { resolveToolArtifact } from "./tool-artifacts.js";
+export type { ToolArtifact, ToolArtifactObject, ToolArtifactQuota, ToolArtifactStorage, ToolArtifactStore } from "./tool-artifacts.js";
+export interface TeveWorkerOptions {
+    root: string;
+    toolArtifacts?: ToolArtifactStorage;
+    connection: NativeConnection;
+    namespace?: string;
+    /** Overrides `taskQueue` from `teve.config.ts`. */
+    taskQueue?: string;
+    /** Overrides `provider` from `teve.config.ts`. */
+    provider?: AiSdkPluginOptions["modelProvider"];
+    /**
+     * Models of the worker's own, by ID, such as a model that a ChatGPT plan pays for. An ID that it returns
+     * nothing for goes to `provider`, or to the AI Gateway.
+     */
+    models?: (modelId: string) => ReturnType<AiSdkPluginOptions["modelProvider"]["languageModel"]> | undefined;
+    /**
+     * The context window of a model, in tokens. A session compacts by it. For an ID that it returns nothing for,
+     * a worker with no `provider` reads the AI Gateway's list, and a worker with one knows no window.
+     */
+    contextWindow?: (modelId: string) => Promise<number | undefined> | number | undefined;
+    /** Pass a registry to reload agents while the worker runs. One is created and loaded otherwise. */
+    registry?: AgentRegistry;
+    /**
+     * Use the same data converter on workers and clients. External Storage allows larger carried
+     * transcripts.
+     */
+    dataConverter?: WorkerOptions["dataConverter"];
+    claudeSdk?: ActivityOptions["claudeSdk"];
+    /**
+     * Chooses the Claude credential of each turn on the Claude Code harness,
+     * and hears what Claude Code reports about the plan's limits. Default: the
+     * credential in the worker's environment.
+     */
+    claudeCredentials?: ActivityOptions["claudeCredentials"];
+}
+/**
+ * Creates a Temporal worker that serves every agent in a project. Call
+ * `run()` on the result. Use this to host teve agents inside a worker process
+ * you already deploy; `teve start` does the same from the command line.
+ */
+export declare function createTeveWorker(options: TeveWorkerOptions): Promise<Worker>;

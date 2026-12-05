@@ -1,0 +1,19 @@
+// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/internal/attachments/url-refs.ts.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
+import { SANDBOX_URL_SCHEME } from "./sandbox-refs.js";
+import { CHAT_SDK_FILE_PROTOCOL } from "../../public/channels/chat-sdk/attachment-refs.js";
+const EVE_URL_SCHEME = "eve-url:";
+export function serializeUrlFilePart(url) {
+    return `${EVE_URL_SCHEME}${url.href}`;
+}
+export function isSerializedUrlFilePart(data) {
+    return typeof data === "string" && data.startsWith(EVE_URL_SCHEME);
+}
+export function deserializeUrlFilePart(data) {
+    return new URL(data.slice(EVE_URL_SCHEME.length));
+}
+const INTERNAL_REF_SCHEMES = [EVE_URL_SCHEME, SANDBOX_URL_SCHEME, CHAT_SDK_FILE_PROTOCOL];
+export function hasInternalRefScheme(data) {
+    const protocol = /^\s*([a-z][a-z\d+.-]*:)/i.exec(data)?.[1]?.toLowerCase();
+    return protocol !== undefined && INTERNAL_REF_SCHEMES.includes(protocol);
+}

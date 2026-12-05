@@ -1,0 +1,792 @@
+import type { AddressInfo } from "node:net";
+import { cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import type { Server } from "node:http";
+import path from "node:path";
+import type { Client as TemporalClient } from "@temporalio/client";
+import { defaultPayloadConverter } from "@temporalio/common";
+import { TestWorkflowEnvironment } from "@temporalio/testing";
+import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
+import { afterAll, beforeAll, expect, test, vi } from "vitest";
+import { createChannelHandler } from "../src/channels/host.js";
+import { serveChannels } from "../src/channels/server.js";
+import { claimTool, getMessages, pendingInteractions, sendMessage, sessionStreamOffset, sessionWorkflowId, submitMessage, submitToolResult } from "../src/client.js";
+import { createTeveHttpClient, createToolClaim, type ClientToolDeclaration } from "../src/http-client.js";
+import { temporalCliPath } from "../src/connect.js";
+import { CLEAR_UPDATE, MESSAGE_UPDATE } from "../src/types.js";
+import { Client as EveClient, transcriptOf } from "../src/vendor/eve/client/index.js";
+import { DEVELOPMENT_WORKFLOW_SECRET_ENV } from "../src/vendor/eve/internal/application/dev-transport.js";
+import { stampDevelopmentClientAddress } from "../src/vendor/eve/internal/nitro/dev-client-address.js";
+import { localDev } from "../src/vendor/eve/public/channels/auth.js";
+import type { SessionStreamEvent } from "../src/vendor/eve/protocol/session-event.js";
+import { AgentRegistry, createTeveWorker } from "../src/worker.js";
+import { copyFixture, waitForSessionEvent } from "./helpers.js";
+import { createMockProvider } from "./mock-model.js";
+
+const mock = createMockProvider();
+let root: string;
+let environment: TestWorkflowEnvironment;
+let worker: Worker;
+let registry: AgentRegistry;
+let running: Promise<void>;
+let server: Server;
+let waiterServer: Server;
+let eve: EveClient;
+let waiter: EveClient;
+let baseUrl: string;
+
+const urlOf = (listening: Server) => `http://127.0.0.1:${(listening.address() as AddressInfo).port}`;
+
+beforeAll(async () => {
+  Runtime.install({ logger: new DefaultLogger("ERROR") });
+  process.env.TEVE_DEV = "1";
+  root = copyFixture();
+  writeFileSync(path.join(root, "agents/waiter/agent.ts"), 'export default { model: "mock", allowClientTools: true };');
+  const dynamic = path.join(root, "agents/dynamic-client");
+  mkdirSync(path.join(dynamic, "tools"), { recursive: true });
+  writeFileSync(path.join(dynamic, "instructions.md"), "Use the tool requested by the test.");
+  writeFileSync(path.join(dynamic, "agent.ts"), 'export default { model: "mock-vip", dynamicDefinitions: "step", allowClientTools: true };');
+  writeFileSync(path.join(dynamic, "tools/resolved.ts"), `
+    import { defineDynamic } from "teve";
+    export default defineDynamic(() => ({
+      local_answer: { description: "An authored tool", inputSchema: { type: "object" }, execute: () => "authored" },
+    }));
+  `);
+  writeFileSync(path.join(root, "agents/waiter/tools/gate.ts"), `
+    export default {
+      description: "Keep a draft pending for review.",
+      inputSchema: { type: "object", properties: { draft: { type: "string" } }, required: ["draft"] },
+      approval: { request: () => true, prompt: ({ input }) => "Publish " + input.draft + "?" },
+      execute: ({ draft }) => ({ published: draft }),
+    };
+  `);
+  registry = new AgentRegistry(root);
+  expect(await registry.load()).toEqual([]);
+  const cli = temporalCliPath();
+  environment = await TestWorkflowEnvironment.createLocal(
+    cli ? { server: { executable: { type: "existing-path", path: cli } } } : undefined
+  );
+  worker = await createTeveWorker({ root, registry, connection: environment.nativeConnection, provider: mock.provider });
+  running = worker.run();
+  const { client } = environment;
+  server = await serveChannels(createChannelHandler({ registry, client, devAgent: "weather" }), 0, "127.0.0.1");
+  baseUrl = urlOf(server);
+  eve = new EveClient({ baseUrl });
+  waiterServer = await serveChannels(createChannelHandler({ registry, client, devAgent: "waiter" }), 0, "127.0.0.1");
+  waiter = new EveClient({ baseUrl: urlOf(waiterServer) });
+});
+
+afterAll(async () => {
+  delete process.env.TEVE_DEV;
+  server.close();
+  waiterServer.close();
+  worker.shutdown();
+  await running;
+  await environment.teardown();
+  rmSync(root, { recursive: true, force: true });
+});
+
+const typesOf = (events: SessionStreamEvent[]) => events.map((event) => event.type).filter((type) => type !== "content.delta");
+
+test("eve's client starts a session, and reads the tool call and the reply of its first message", async () => {
+  const { session, delivery } = await eve.sessions.create({ message: "weather in Paris" });
+
+  const events: SessionStreamEvent[] = [];
+  for await (const event of delivery.stream()) events.push(event);
+
+  expect(session.id).toMatch(/^eve-/);
+  expect(typesOf(events)).toEqual([
+    "delivery.admitted",
+    "turn.started",
+    "delivery.consumed",
+    "call.requested",
+    "call.started",
+    "call.settled",
+    "content.completed",
+    "turn.settled",
+    "delivery.settled",
+  ]);
+  const streamed = events.flatMap((event) => (event.type === "content.delta" ? [event.data.delta] : [])).join("");
+  expect(streamed).toContain('"city":"Paris"');
+});
+
+test("a second message continues the same session, and its result has the reply", async () => {
+  const { session, delivery } = await eve.sessions.create({ message: "first" });
+  expect(await delivery.result()).toMatchObject({ outcome: "handled", reply: "You said: first" });
+
+  const second = await session.send("second");
+
+  expect(await second.result()).toMatchObject({ outcome: "handled", reply: "You said: second", sessionId: session.id });
+  expect(transcriptOf((await session.snapshot()).events).messages).toEqual([
+    { role: "user", text: "first" },
+    { role: "assistant", text: "You said: first" },
+    { role: "user", text: "second" },
+    { role: "assistant", text: "You said: second" },
+  ]);
+});
+
+async function read(sessionId: string, startIndex: number) {
+  const response = await fetch(`${baseUrl}/eve/v1/session/${sessionId}/stream?follow=false&startIndex=${startIndex}`);
+  const lines: [index: number, said: string][] = [];
+  let next = startIndex;
+  for (const text of (await response.text()).split("\n").filter((line) => line !== "")) {
+    const record = JSON.parse(text) as { $eve?: string; next?: number; facts?: unknown; progress?: unknown };
+    if (record.$eve === "position") next = Math.max(next, record.next as number);
+    else if (record.$eve === undefined) lines.push([next++, JSON.stringify(record.facts ?? record.progress)]);
+  }
+  return { tail: Number(response.headers.get("x-eve-stream-tail-index")), lines, next };
+}
+
+async function twoTurns() {
+  const { session, delivery } = await eve.sessions.create({ message: "weather in Paris" });
+  await delivery.result();
+  await (await session.send("second")).result();
+  return session.id;
+}
+
+test("a reader that connects later gets the same lines from any index", async () => {
+  const sessionId = await twoTurns();
+  const all = await read(sessionId, 0);
+
+  expect(all.next).toBe(all.tail + 1);
+  expect(all.lines.length).toBeGreaterThan(8);
+  for (let index = 1; index <= all.tail + 1; index++) {
+    const later = await read(sessionId, index);
+    expect(later.lines, `from index ${index}`).toEqual(all.lines.filter(([at]) => at >= index));
+    expect(later.tail).toBe(all.tail);
+    expect(later.next).toBe(all.next);
+  }
+});
+
+test("a reader that connects in the second turn reads the stream from that turn, not from the session's start", async () => {
+  const sessionId = await twoTurns();
+  const all = await read(sessionId, 0);
+  const [secondTurn] = all.lines.filter(([, said]) => said.includes('"turn.started"')).map(([index]) => index - 1).slice(1);
+  expect(secondTurn).toBeGreaterThan(0);
+
+  const handle = environment.client.workflow.getHandle(sessionWorkflowId({ agent: "weather", session: sessionId }));
+  const readsFrom = async () =>
+    ((await handle.fetchHistory()).events ?? []).flatMap((event) => {
+      const input = event.workflowExecutionUpdateAcceptedEventAttributes?.acceptedRequest?.input;
+      if (input?.name !== "__temporal_workflow_stream_poll") return [];
+      return (input.args?.payloads ?? []).map((payload) => defaultPayloadConverter.fromPayload<{ from_offset: number }>(payload).from_offset);
+    });
+  await expect.poll(async () => (await readsFrom()).includes(all.tail)).toBe(true);
+  const before = (await readsFrom()).length;
+
+  const from = all.lines.find(([index]) => index > (secondTurn as number) + 1)?.[0] as number;
+  const later = await read(sessionId, from);
+
+  expect(later.lines).toEqual(all.lines.filter(([at]) => at >= from));
+  expect((await readsFrom()).slice(before)).toEqual([secondTurn]);
+
+  const atEnd = await read(sessionId, all.tail + 1);
+  expect(atEnd.lines).toEqual([]);
+  expect((await readsFrom()).slice(before + 1)).toEqual([]);
+});
+
+test("legacy HTTP create, send and clear return at Update acceptance", async () => {
+  const result = vi.fn(() => new Promise<never>(() => {}));
+  type Options = { args?: unknown[] };
+  const startUpdateWithStart = vi.fn(async (_update: string, _options: Options) => ({ result }));
+  const startUpdate = vi.fn(async (_update: string, _options: Options) => ({ result }));
+  const executeUpdate = vi.fn(async () => { throw new Error("The old clear has not completed."); });
+  const describe = vi.fn(async () => ({ status: { name: "RUNNING" } }));
+  const client = { workflow: {
+    startUpdateWithStart, getHandle: () => ({ startUpdate, executeUpdate, describe }),
+  } } as unknown as TemporalClient;
+  const handle = createChannelHandler({ registry, client, devAgent: "weather" });
+  const post = async (path: string, body: unknown) => {
+    const response = await handle(new Request(`http://localhost/eve/v1/session${path}`, {
+      method: "POST", body: JSON.stringify(body),
+    }), { ip: "127.0.0.1" });
+    expect(response?.status).toBe(200);
+    return await response!.json() as { sessionId: string; status?: string };
+  };
+
+  const { sessionId } = await post("", { message: "first" });
+  await post(`/${sessionId}`, { message: "next", idempotencyKey: "next" });
+  await post(`/${sessionId}/clear`, {});
+  expect(await post(`/${sessionId}`, { answers: null })).toMatchObject({ status: "ready" });
+
+  expect(startUpdateWithStart).toHaveBeenCalledWith(MESSAGE_UPDATE, expect.objectContaining({
+    waitForStage: "ACCEPTED", args: [expect.objectContaining({ text: "first" })],
+  }));
+  expect(startUpdate).toHaveBeenNthCalledWith(1, MESSAGE_UPDATE, expect.objectContaining({
+    waitForStage: "ACCEPTED", updateId: "next", args: [expect.objectContaining({ text: "next" })],
+  }));
+  expect(startUpdate).toHaveBeenNthCalledWith(2, CLEAR_UPDATE, {
+    waitForStage: "ACCEPTED", updateId: expect.stringMatching(/^clear_/),
+  });
+  for (const mock of [startUpdateWithStart, startUpdate]) {
+    const input = mock.mock.calls[0]?.[1].args?.[0];
+    expect(input).not.toHaveProperty("admissionOnly");
+    expect(input).not.toHaveProperty("interactionTransport");
+  }
+  expect(result).not.toHaveBeenCalled();
+  expect(executeUpdate).not.toHaveBeenCalled();
+}, 5000);
+
+test("health and stream route discovery do not resolve the agent", async () => {
+  const { session } = await eve.sessions.create({});
+  const get = vi.spyOn(registry, "get");
+  try {
+    expect((await fetch(`${baseUrl}/eve/v1/health`)).status).toBe(200);
+    expect((await read(session.id, 0)).lines[0]?.[1]).toContain("session.started");
+    expect(get).not.toHaveBeenCalled();
+  } finally {
+    get.mockRestore();
+  }
+});
+
+test("a message to a session that never started gets eve's 409", async () => {
+  const response = await fetch(`${baseUrl}/eve/v1/session/eve-missing`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ message: "hello" }),
+  });
+
+  expect(response.status).toBe(409);
+  expect(await response.json()).toMatchObject({ ok: false, code: "session_not_active" });
+});
+
+test("ending a session closes its stream with a session.ended line", async () => {
+  const { session, delivery } = await eve.sessions.create({ message: "bye" });
+  await delivery.result();
+
+  const end = await fetch(`${baseUrl}/eve/v1/session/${session.id}/end`, { method: "POST" });
+  expect(await end.json()).toMatchObject({ ok: true });
+
+  const response = await fetch(`${baseUrl}/eve/v1/session/${session.id}/stream`);
+  const lines = (await response.text()).trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+  expect(lines.at(-2)).toMatchObject({ facts: [{ type: "session.ended" }] });
+  expect(lines.at(-1)).toEqual({ $eve: "stream.ended" });
+});
+
+test("a question ends the message's delivery, and the answer from eve's client continues the turn", async () => {
+  const colors = {
+    question: "Which color?",
+    options: [
+      { label: "Red", description: "A warm color." },
+      { label: "Blue", description: "A cool color." },
+    ],
+  };
+  const { session, delivery } = await waiter.sessions.create({ message: `call ask_question ${JSON.stringify(colors)}` });
+
+  const asked = await delivery.result();
+  expect(asked).toMatchObject({ outcome: "awaiting-input", reply: undefined });
+  const [question] = asked.interactions;
+  expect(question?.request).toMatchObject({ kind: "question", prompt: "Which color?" });
+  const blue = question?.request.options?.find((option) => option.label === "Blue");
+  expect(blue).toBeDefined();
+
+  const answered = await session.respond([{ interactionId: question?.interactionId as string, optionId: blue?.id as string }]);
+
+  expect(await answered.result()).toMatchObject({
+    outcome: "handled",
+    reply: 'Tool said: {"type":"json","value":{"answer":"Blue","status":"answered"}}',
+  });
+});
+
+test("a file part with an https URL reaches the model, and a file that came as bytes becomes a note", async () => {
+  const { delivery } = await eve.sessions.create({
+    message: [
+      { type: "text", text: "read these" },
+      { type: "file", mediaType: "application/pdf", filename: "report.pdf", data: "https://example.com/report.pdf" },
+      { type: "file", mediaType: "text/plain", filename: "note.txt", data: Buffer.from("hello").toString("base64") },
+    ],
+  });
+  expect(await delivery.result()).toMatchObject({ outcome: "handled" });
+
+  const content = (mock.model.doStreamCalls.at(-1)?.prompt ?? []).flatMap((entry) => (entry.role === "user" ? entry.content : []));
+  expect(content.at(-2)).toEqual({
+    type: "text",
+    text: "read these\nThe file note.txt was not passed on. teve takes a file by reference only.",
+  });
+  expect(content.at(-1)).toMatchObject({ type: "file", mediaType: "application/pdf", filename: "report.pdf", data: { type: "url" } });
+});
+
+test("eve's client cancels a turn, and the stream says which cancel stopped it", async () => {
+  const { session, delivery } = await waiter.sessions.create({ message: 'call sleep {"seconds":600}' });
+  for await (const event of delivery.stream()) {
+    if (event.type === "call.started") break;
+  }
+
+  const cancel = await session.cancel();
+
+  const facts: SessionStreamEvent[] = [];
+  for await (const event of cancel.stream()) facts.push(event);
+  const of = <T extends SessionStreamEvent["type"]>(type: T) =>
+    facts.filter((event): event is Extract<SessionStreamEvent, { type: T }> => event.type === type);
+  expect(of("call.settled").at(-1)?.data).toMatchObject({ outcome: "interrupted", reason: "turn-cancelled" });
+  expect(of("turn.settled").at(-1)?.data).toMatchObject({ outcome: "cancelled", cause: { deliveryId: cancel.deliveryId } });
+  expect(of("delivery.settled").at(-1)?.data).toMatchObject({ deliveryId: cancel.deliveryId, outcome: "applied" });
+
+  expect(await (await session.send("still here")).result()).toMatchObject({ reply: "You said: still here" });
+
+  const idle = await session.cancel();
+  const ignored: SessionStreamEvent[] = [];
+  for await (const event of idle.stream()) ignored.push(event);
+  expect(ignored.at(-1)).toMatchObject({ type: "delivery.settled", data: { deliveryId: idle.deliveryId, outcome: "ignored" } });
+});
+
+test("a second cancel of one turn ends too, so eve's client is not left busy", async () => {
+  const { session, delivery } = await waiter.sessions.create({ message: "hang" });
+  for await (const event of delivery.stream()) {
+    if (event.type === "content.delta") break;
+  }
+
+  const [first, second] = await Promise.all([session.cancel(), session.cancel()]);
+
+  const outcomes = await Promise.all(
+    [first, second].map(async (cancel) => {
+      let outcome: string | undefined;
+      for await (const event of cancel.stream()) {
+        if (event.type === "delivery.settled" && event.data.deliveryId === cancel.deliveryId) outcome = event.data.outcome;
+      }
+      return outcome;
+    })
+  );
+  expect(outcomes.toSorted()).toEqual(["applied", "ignored"]);
+});
+
+test("eve's client clears a session, and the conversation starts over from the next message", async () => {
+  const { session, delivery } = await eve.sessions.create({ message: "first" });
+  await delivery.result();
+
+  const clear = await session.clear();
+
+  const facts: SessionStreamEvent[] = [];
+  for await (const event of clear.stream()) facts.push(event);
+  expect(facts.map((event) => [event.type, event.data])).toEqual([
+    ["delivery.admitted", expect.objectContaining({ deliveryId: clear.deliveryId })],
+    ["context.started", { changeId: clear.deliveryId, kind: "clear", cause: { deliveryId: clear.deliveryId } }],
+    ["context.settled", { changeId: clear.deliveryId, kind: "clear", outcome: "completed", selects: null }],
+    ["delivery.settled", { deliveryId: clear.deliveryId, outcome: "applied" }],
+  ]);
+  expect(await getMessages(environment.client, { agent: "weather", session: session.id })).toEqual([]);
+
+  expect(await (await session.send("second")).result()).toMatchObject({ reply: "You said: second", sessionId: session.id });
+  expect(JSON.stringify(mock.model.doStreamCalls.at(-1)?.prompt)).not.toContain("first");
+  const { events } = await session.snapshot();
+  expect(events.flatMap((event) => (event.type === "turn.started" ? [event.data.follows] : []))).toEqual([null, null]);
+  expect(transcriptOf(events).messages).toEqual([
+    { role: "user", text: "second" },
+    { role: "assistant", text: "You said: second" },
+  ]);
+
+  const all = await read(session.id, 0);
+  for (let index = 1; index <= all.tail + 1; index++) {
+    expect((await read(session.id, index)).lines, `from index ${index}`).toEqual(all.lines.filter(([at]) => at >= index));
+  }
+});
+
+test("eve's client clears a session while a turn runs, and the stream says that the clear stopped the turn", async () => {
+  const { session, delivery } = await waiter.sessions.create({ message: 'call sleep {"seconds":600}' });
+  for await (const event of delivery.stream()) {
+    if (event.type === "call.started") break;
+  }
+
+  const clear = await session.clear();
+
+  const facts: SessionStreamEvent[] = [];
+  for await (const event of clear.stream()) facts.push(event);
+  const of = <T extends SessionStreamEvent["type"]>(type: T) =>
+    facts.filter((event): event is Extract<SessionStreamEvent, { type: T }> => event.type === type);
+  expect(of("turn.settled").at(-1)?.data).toMatchObject({ outcome: "cancelled", cause: { deliveryId: clear.deliveryId } });
+  expect(typesOf(facts).slice(-3)).toEqual(["context.started", "context.settled", "delivery.settled"]);
+  expect(of("delivery.admitted").filter((event) => event.data.deliveryId === clear.deliveryId)).toHaveLength(1);
+  expect(of("delivery.settled").at(-1)?.data).toEqual({ deliveryId: clear.deliveryId, outcome: "applied" });
+
+  expect(await (await session.send("still here")).result()).toMatchObject({ reply: "You said: still here" });
+  expect(transcriptOf((await session.snapshot()).events).messages).toEqual([
+    { role: "user", text: "still here" },
+    { role: "assistant", text: "You said: still here" },
+  ]);
+});
+
+test("a compaction on request is not built: the route answers 501", async () => {
+  const { session, delivery } = await eve.sessions.create({ message: "hello" });
+  await delivery.result();
+
+  const response = await fetch(`${baseUrl}/eve/v1/session/${session.id}/compact`, { method: "POST" });
+
+  expect(response.status).toBe(501);
+  expect(await response.json()).toMatchObject({ ok: false, code: "unsupported" });
+});
+
+test("the routes reach only the sessions that the channel started", async () => {
+  const thread = { agent: "weather", session: "chat:test:t-1" };
+  for await (const _ of sendMessage(environment.client, { ...thread, text: "in the thread" })) {
+  }
+  const path = `${baseUrl}/eve/v1/session/${encodeURIComponent(thread.session)}`;
+
+  const stream = await fetch(`${path}/stream?follow=false`);
+  const sent = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: '{"message":"from outside"}' });
+  const ended = await fetch(`${path}/end`, { method: "POST" });
+
+  for (const response of [stream, sent, ended]) {
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "session_not_active" });
+  }
+  const conversation = JSON.stringify(await getMessages(environment.client, thread));
+  expect(conversation).toContain("in the thread");
+  expect(conversation).not.toContain("from outside");
+});
+
+test("a file part with no media type is refused before a session starts", async () => {
+  const response = await fetch(`${baseUrl}/eve/v1/session`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ message: [{ type: "file", data: "https://example.com/report.pdf" }] }),
+  });
+
+  expect(response.status).toBe(400);
+  expect(response.headers.get("x-eve-session-id")).toBeNull();
+});
+
+test("the server signs the caller's real address, so a caller cannot name another", async () => {
+  const secret = "test-secret";
+  const signed = (address: string) => {
+    const headers = new Headers();
+    stampDevelopmentClientAddress(headers, address, secret);
+    return headers;
+  };
+  process.env[DEVELOPMENT_WORKFLOW_SECRET_ENV] = secret;
+  try {
+    const remote = new Request(`${baseUrl}/eve/v1/session`, { method: "POST", headers: signed("203.0.113.9") });
+    expect(await localDev()(remote)).toBeNull();
+
+    const response = await fetch(`${baseUrl}/eve/v1/session`, { method: "POST", headers: signed("203.0.113.9") });
+    expect(response.status).toBe(200);
+  } finally {
+    delete process.env[DEVELOPMENT_WORKFLOW_SECRET_ENV];
+  }
+});
+
+test("the default channel accepts a caller on this machine, and only while teve dev runs", async () => {
+  const create = (headers: Record<string, string> = {}) => fetch(`${baseUrl}/eve/v1/session`, { method: "POST", headers });
+
+  const fromAnotherSite = await create({ origin: "https://example.com" });
+  expect(fromAnotherSite.status).toBe(401);
+
+  delete process.env.TEVE_DEV;
+  try {
+    const refused = await create();
+    expect(refused.status).toBe(401);
+    expect(refused.headers.get("www-authenticate")).toBe("Bearer");
+    expect(await refused.json()).toMatchObject({ ok: false, code: "unauthorized" });
+    expect(await (await fetch(`${baseUrl}/eve/v1/health`)).json()).toEqual({ ok: true, status: "ready" });
+  } finally {
+    process.env.TEVE_DEV = "1";
+  }
+});
+
+test("channels/eve.ts says who may call the routes, and teve start serves them", async () => {
+  const project = copyFixture();
+  cpSync(path.join(import.meta.dirname, "fixtures/channels/eve.ts"), path.join(project, "agents/echo/channels/eve.ts"));
+  const registry = new AgentRegistry(project);
+  expect(await registry.load()).toEqual([]);
+  const handler = createChannelHandler({ registry, client: environment.client });
+  const started = await serveChannels(handler, 0, "127.0.0.1");
+  try {
+    expect(handler.routes()).toContain("POST /eve/v1/session/:sessionId");
+
+    const refused = await fetch(`${urlOf(started)}/eve/v1/session`, { method: "POST" });
+    expect(refused.status).toBe(401);
+    expect(refused.headers.get("www-authenticate")).toBe('Basic realm="eve", charset="UTF-8"');
+    const stream = await fetch(`${urlOf(started)}/eve/v1/session/eve-any/stream`);
+    expect(stream.status).toBe(401);
+
+    const caller = new EveClient({
+      baseUrl: urlOf(started),
+      auth: { basic: { username: "caller", password: "secret" } },
+    });
+    const { session, delivery } = await caller.sessions.create({ message: "hello" });
+    expect(await delivery.result()).toMatchObject({ outcome: "handled", reply: "You said: hello" });
+    expect(session.id).toMatch(/^eve-/);
+
+    const dev = createChannelHandler({ registry, client: environment.client, devAgent: "weather" });
+    const routes = dev.routes();
+    expect(routes.filter((route) => route === "POST /eve/v1/session")).toHaveLength(1);
+    const created = await dev(new Request("http://127.0.0.1/eve/v1/session", { method: "POST" }));
+    expect(created?.status).toBe(200);
+  } finally {
+    started.close();
+    rmSync(project, { recursive: true, force: true });
+  }
+});
+
+test("HTTP sends prefer a message and legacy questions use the first answer", async () => {
+  const { session, delivery } = await waiter.sessions.create({ message: 'call ask_question {"question":"Which color?","options":[{"label":"Red","description":"Warm."},{"label":"Blue","description":"Cool."}]}' });
+  expect(await delivery.result()).toMatchObject({ outcome: "awaiting-input" });
+  const url = `${urlOf(waiterServer)}/eve/v1/session/${session.id}`;
+  const send = (body: unknown) => fetch(url, { method: "POST", body: JSON.stringify(body) });
+  const opened = (await session.snapshot()).events.find((event) => event.type === "interaction.opened");
+  if (opened?.type !== "interaction.opened") throw new Error("Expected a legacy question.");
+  expect((await send({ message: "Red", answers: [{ interactionId: opened.data.interactionId, optionId: "Blue" }] })).status).toBe(200);
+  const workflowId = sessionWorkflowId({ agent: "waiter", session: session.id });
+  await waitForSessionEvent(environment.client, workflowId, (event) => event.type === "turn.end");
+  expect((await session.snapshot()).events).toContainEqual(expect.objectContaining({
+    type: "interaction.settled", data: expect.objectContaining({ response: { optionId: "Red" } }),
+  }));
+  const next = await session.send('call ask_question {"question":"Which color this time?","options":[{"label":"Red","description":"Warm."},{"label":"Blue","description":"Cool."}]}');
+  expect(await next.result()).toMatchObject({ outcome: "awaiting-input" });
+  const current = (await session.snapshot()).events.findLast((event) => event.type === "interaction.opened");
+  if (current?.type !== "interaction.opened") throw new Error("Expected a second legacy question.");
+  const interactionId = current.data.interactionId;
+  const offset = await sessionStreamOffset(environment.client, { agent: "waiter", session: session.id });
+  expect((await send({ answers: [{ interactionId, optionId: "Blue" }, { interactionId, optionId: "Red" }] })).status).toBe(200);
+  await waitForSessionEvent(environment.client, workflowId, (event) => event.type === "turn.end", offset);
+  expect((await session.snapshot()).events).toContainEqual(expect.objectContaining({
+    type: "interaction.settled", data: expect.objectContaining({ interactionId, response: { optionId: "Blue" } }),
+  }));
+});
+
+test("eve's client pauses for approval and sends a denial without creating a fake user message", async () => {
+  const { session, delivery } = await waiter.sessions.create({ message: 'call gate {"draft":"the release notes"}' });
+  expect(await delivery.result()).toMatchObject({ outcome: "awaiting-input" });
+  const before = await session.snapshot();
+  expect(typesOf([...before.events])).toContain("turn.paused");
+  const facts = before.events.filter((event) => ["call.requested", "call.started", "interaction.opened", "turn.paused"].includes(event.type));
+  expect(facts.map(({ type }) => type)).toEqual(["call.requested", "interaction.opened", "turn.paused"]);
+  const opened = before.events.find((event) => event.type === "interaction.opened");
+  expect(opened).toMatchObject({ data: { request: { kind: "approval", prompt: "Publish the release notes?" } } });
+  if (opened?.type !== "interaction.opened") throw new Error("The tool did not request approval.");
+
+  const response = await session.respond([{ interactionId: opened.data.interactionId, optionId: "deny", text: "Keep the draft private." }]);
+  expect(await response.result()).toMatchObject({ outcome: "applied" });
+  await waitForSessionEvent(environment.client, sessionWorkflowId({ agent: "waiter", session: session.id }), (event) => event.type === "turn.end");
+  const after = await session.snapshot();
+  expect(typesOf([...after.events])).toContain("turn.settled");
+  const lifecycle = after.events.filter((event) => [
+    "response.submitted", "response.admitted", "interaction.settled", "response.settled", "call.started", "call.settled",
+  ].includes(event.type));
+  expect(lifecycle.map(({ type }) => type)).toEqual([
+    "response.submitted", "response.admitted", "interaction.settled", "response.settled", "call.settled",
+  ]);
+  expect(lifecycle[0]).toMatchObject({ data: { deliveryId: response.deliveryId } });
+  expect(lifecycle.at(-1)).toMatchObject({
+    data: { outcome: "rejected", error: { code: "TOOL_EXECUTION_DENIED", message: expect.stringContaining('"Keep the draft private."') } },
+  });
+  expect(transcriptOf(after.events).messages.filter(({ role }) => role === "user")).toHaveLength(1);
+
+  const suffix = await fetch(`${urlOf(waiterServer)}/eve/v1/session/${session.id}/stream?follow=false&startIndex=${before.session.streamIndex}`);
+  const text = await suffix.text();
+  expect(text).toContain('"response.submitted"');
+  expect(text).toContain('"interaction.settled"');
+  expect(text).not.toContain('"interaction.opened"');
+});
+
+test("HTTP batches approve and deny by ID and return one idempotent delivery", async () => {
+  const { session, delivery } = await waiter.sessions.create({ message: "parallel " + JSON.stringify([
+    ["gate", { draft: "draft 1" }], ["gate", { draft: "draft 2" }],
+  ]) });
+  expect(await delivery.result()).toMatchObject({ outcome: "awaiting-input" });
+  const url = `${urlOf(waiterServer)}/eve/v1/session/${session.id}`;
+  const pending = async () => {
+    const result = await fetch(`${url}/interactions`);
+    expect(result.status).toBe(200);
+    return ((await result.json()) as { interactions: { interactionId: string }[] }).interactions;
+  };
+  const workflowId = sessionWorkflowId({ agent: "waiter", session: session.id });
+  await waitForSessionEvent(environment.client, workflowId, (event) => event.type === "turn.paused" && event.awaiting.length === 2);
+  const interactions = await pending();
+  expect(interactions).toHaveLength(2);
+  const [first, second] = interactions;
+  const batch = [
+    { interactionId: first!.interactionId, optionId: "approve" },
+    { interactionId: second!.interactionId, optionId: "deny" },
+  ];
+  const post = async (answers: unknown, key = "review-1") => fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", "idempotency-key": key },
+    body: JSON.stringify({ answers }),
+    signal: AbortSignal.timeout(5000),
+  });
+  const malformed = await post([batch[0], batch[0]]);
+  expect(malformed.status).toBe(400);
+  expect(await pending()).toHaveLength(2);
+  expect(await (await post(batch)).json()).toMatchObject({ ok: true, deliveryId: "review-1" });
+  expect(await (await post(batch)).json()).toMatchObject({ ok: true, deliveryId: "review-1" });
+  expect((await post(batch.slice(0, 1))).status).toBe(409);
+  expect((await post(batch.slice(0, 1), "different")).status).toBe(409);
+  expect(await pending()).toHaveLength(0);
+  await waitForSessionEvent(environment.client, workflowId, (event) => event.type === "turn.end");
+  const events = (await session.snapshot()).events;
+  expect(events.filter((event) => event.type === "call.settled")).toHaveLength(2);
+  expect(events.filter((event) => event.type === "response.submitted")).toHaveLength(2);
+  expect(events.filter((event) => event.type === "delivery.settled" && event.data.deliveryId === "review-1")).toHaveLength(1);
+  expect(events.filter((event) => event.type === "call.started")).toHaveLength(1);
+});
+
+const localAnswer: ClientToolDeclaration = {
+  name: "local_answer", description: "Read the answer from the app.",
+  inputSchema: { type: "object", additionalProperties: false },
+  outputSchema: { type: "string", minLength: 1 },
+};
+
+test("HTTP client tools survive stream reconnect and follow-up declarations expire with the turn", async () => {
+  const http = createTeveHttpClient(waiter);
+  const before = mock.model.doStreamCalls.length;
+  const created = await http.sendMessage(undefined, "call local_answer {}", [localAnswer]);
+  const session = waiter.sessions.attach(created.sessionId);
+  const interactions = () => http.pendingInteractions(created.sessionId);
+  const ref = { agent: "waiter", session: session.id };
+  const workflowId = sessionWorkflowId(ref);
+  await waitForSessionEvent(environment.client, workflowId, (event) => event.type === "turn.paused");
+  const initial = await interactions();
+  expect(initial).toHaveLength(1);
+  const { interactionId, claimed } = initial[0]!;
+  expect(claimed).toBe(false);
+  const snapshot = await session.snapshot();
+  expect(snapshot.events.filter(({ type }) => ["call.requested", "call.started", "interaction.opened", "turn.paused"].includes(type))
+    .map(({ type }) => type)).toEqual(["call.requested", "call.started", "interaction.opened", "turn.paused"]);
+  expect(snapshot.events.find(({ type }) => type === "interaction.opened")).toMatchObject({
+    data: { interactionId, request: { kind: "client-tool" } },
+  });
+  const claim = createToolClaim();
+  await http.claimTool(session.id, interactionId, claim);
+  const reloaded = createTeveHttpClient(new EveClient({ baseUrl: urlOf(waiterServer) }));
+  const [pending] = await reloaded.pendingInteractions(session.id);
+  expect(pending).toMatchObject({ interactionId, claimed: true });
+  expect(JSON.stringify(pending)).not.toMatch(/"claim"|"digest"/);
+  await expect(reloaded.claimTool(session.id, interactionId, createToolClaim())).rejects.toMatchObject({
+    status: 409, code: "interaction_conflict",
+  });
+  await expect(http.submitToolResult(session.id, interactionId, claim, { output: 12 })).rejects.toMatchObject({
+    status: 400, code: "invalid_response",
+  });
+  expect(await interactions()).toHaveLength(1);
+  await reloaded.submitToolResult(session.id, interactionId, claim, { output: "the first answer" });
+  await waitForSessionEvent(environment.client, workflowId, (event) => event.type === "call.settled" && event.outcome === "completed" && "output" in event && event.output === "the first answer");
+  expect((await session.snapshot()).events).toContainEqual(expect.objectContaining({
+    type: "call.settled", data: expect.objectContaining({ output: "the first answer" }),
+  }));
+
+  const hold = await session.send('call gate {"draft":"a queued turn"}');
+  expect(await hold.result()).toMatchObject({ outcome: "awaiting-input" });
+  const { interactionId: gate } = (await interactions())[0]!;
+  const offset = await sessionStreamOffset(environment.client, ref);
+  const next = await http.sendMessage(session.id, "call second_local {}", [{ ...localAnswer, name: "second_local" }]);
+  await waitForSessionEvent(environment.client, workflowId, (event) => event.type === "turn.paused", offset);
+  const followup = await interactions();
+  expect(followup.map(({ toolName }) => toolName)).toEqual(["second_local"]);
+  const { interactionId: second } = followup[0]!;
+  expect(second).not.toBe(gate);
+  const secondClaim = createToolClaim();
+  await http.claimTool(session.id, second, secondClaim);
+  await http.submitToolResult(session.id, second, secondClaim, { output: "the second answer" });
+  await waitForSessionEvent(environment.client, workflowId, (event) => event.type === "call.settled" && event.outcome === "completed" && "output" in event && event.output === "the second answer", offset);
+  expect((await session.snapshot()).events).toContainEqual(expect.objectContaining({
+    type: "call.settled", data: expect.objectContaining({ output: "the second answer" }),
+  }));
+  const queued = await session.send("say after-client", { turnPolicy: "queue" });
+  expect(await queued.result()).toMatchObject({ outcome: "handled", reply: "after-client" });
+
+  const calls = mock.model.doStreamCalls.slice(before);
+  const names = (index: number) => calls[index]?.tools?.flatMap((tool) => "name" in tool ? [tool.name] : []);
+  expect(names(0)).toContain("local_answer");
+  const laterCatalogs = calls.slice(2).map((_, index) => names(index + 2));
+  expect(laterCatalogs.flat()).not.toContain("local_answer");
+  expect(laterCatalogs.flat()).toContain("second_local");
+  const after = await session.snapshot();
+  const followupTurn = after.events.find((event) => event.type === "delivery.consumed" && event.data.deliveryId === next.deliveryId);
+  expect(followupTurn?.scope?.turnId).toBeDefined();
+  expect(after.events.find((event) => event.type === "interaction.settled" && event.data.interactionId === gate))
+    .toMatchObject({ data: { outcome: "withdrawn" } });
+});
+
+test("queued declarations occupy their own turns between ordinary queued deliveries", async () => {
+  const http = createTeveHttpClient(waiter);
+  const created = await http.sendMessage(undefined, "call local_answer {}", [localAnswer]);
+  const session = waiter.sessions.attach(created.sessionId);
+  const { client } = environment;
+  const ref = { agent: "waiter", session: session.id };
+  const auth = { authenticator: "test", principalType: "user", principalId: "other", attributes: {} };
+  const listed = () => http.pendingInteractions(session.id);
+  const workflowId = sessionWorkflowId(ref);
+  await waitForSessionEvent(client, workflowId, (event) => event.type === "turn.paused");
+  const firstInteractions = await listed();
+  expect(firstInteractions).toHaveLength(1);
+  const [first] = firstInteractions;
+  const before = await submitMessage(client, { ...ref, auth, text: "say before", turnPolicy: "queue" });
+  const queued = await submitMessage(client, {
+    ...ref, auth, text: "call queued_local {}", clientTools: [{ ...localAnswer, name: "queued_local" }],
+  });
+  const after = await submitMessage(client, { ...ref, auth, text: "say after", turnPolicy: "queue" });
+  const firstClaim = createToolClaim();
+  await http.claimTool(session.id, first!.interactionId, firstClaim);
+  const offset = await sessionStreamOffset(client, ref);
+  await http.submitToolResult(session.id, first!.interactionId, firstClaim, { output: "first" });
+  await waitForSessionEvent(client, workflowId, (event) => event.type === "turn.paused", offset);
+  const theirInteractions = await pendingInteractions(client, ref, auth);
+  expect(theirInteractions.map(({ toolName }) => toolName)).toEqual(["queued_local"]);
+  const [second] = theirInteractions;
+  expect(await listed()).toEqual([]);
+  const options = { ...ref, interactionId: second!.interactionId, auth, claim: createToolClaim() };
+  await claimTool(client, options);
+  await submitToolResult(client, { ...options, output: "second" });
+  const scopeOf = (events: readonly SessionStreamEvent[], deliveryId: string) =>
+    events.find((event) => event.type === "delivery.consumed" && event.data.deliveryId === deliveryId)?.scope?.turnId;
+  await waitForSessionEvent(client, workflowId, (event) => event.type === "message.user" && event.id === after.deliveryId, offset);
+  const events = (await session.snapshot()).events;
+  expect([before, queued, after].map(({ deliveryId }) => scopeOf(events, deliveryId))).toEqual(["turn_1", "turn_2", "turn_3"]);
+});
+
+test("the HTTP route rejects agent opt-out and a dynamic collision fails before the model", async () => {
+  await expect(createTeveHttpClient(eve).sendMessage(undefined, "hello", [localAnswer])).rejects.toMatchObject({ status: 403 });
+  const invalid = await fetch(`${urlOf(waiterServer)}/eve/v1/session`, {
+    method: "POST", body: JSON.stringify({ message: "hello", clientTools: [{ ...localAnswer, name: "eve__reply" }] }),
+  });
+  expect(invalid.status).toBe(400);
+  expect(await invalid.json()).toMatchObject({ error: expect.stringContaining("avoid reserved names") });
+  const dynamicServer = await serveChannels(createChannelHandler({
+    registry, client: environment.client, devAgent: "dynamic-client",
+  }), 0, "127.0.0.1");
+  try {
+    const baseUrl = urlOf(dynamicServer);
+    const eveClient = new EveClient({ baseUrl });
+    const before = mock.vip.doStreamCalls.length;
+    const delivery = await createTeveHttpClient(eveClient).sendMessage(undefined, "call local_answer {}", [localAnswer]);
+    const session = eveClient.sessions.attach(delivery.sessionId);
+    await waitForSessionEvent(environment.client, sessionWorkflowId({ agent: "dynamic-client", session: session.id }), (event) => event.type === "turn.error");
+    expect((await session.snapshot()).events).toContainEqual(expect.objectContaining({
+      type: "turn.settled", data: expect.objectContaining({ outcome: "failed",
+        error: expect.objectContaining({ message: expect.stringContaining('Client tool "local_answer" collides') }) }),
+    }));
+    expect(mock.vip.doStreamCalls.length).toBe(before);
+  } finally {
+    dynamicServer.close();
+  }
+});
+
+test("unhandled HTTP 500 errors return an opaque message without leaking internal details", async () => {
+  const secretDetail = "internal-db-secret-token-xyz";
+  const brokenClient = {
+    workflow: {
+      startUpdateWithStart: async () => {
+        throw new Error(secretDetail);
+      },
+    },
+  } as unknown as typeof environment.client;
+  const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+  const brokenServer = await serveChannels(
+    createChannelHandler({ registry, client: brokenClient, devAgent: "waiter" }),
+    0,
+    "127.0.0.1",
+  );
+  try {
+    const response = await fetch(`${urlOf(brokenServer)}/eve/v1/session`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ message: "hello" }),
+    });
+    expect(response.status).toBe(500);
+    const payload = await response.json();
+    expect(payload).toEqual({ ok: false, error: "Internal server error." });
+    expect(JSON.stringify(payload)).not.toContain(secretDetail);
+  } finally {
+    brokenServer.close();
+    spy.mockRestore();
+  }
+});

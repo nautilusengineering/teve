@@ -1,0 +1,33 @@
+{
+  "compilerOptions": {
+    "target": "ES2024",
+    "lib": ["ES2024"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "types": ["node"],
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "verbatimModuleSyntax": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "paths": {
+      "teve": ["./src/index.ts"],
+      "teve/sandbox": ["./src/vendor/eve/public/sandbox/index.ts"],
+      "teve/sandbox/boat": ["./src/sandbox/boat/index.ts"],
+      "teve/sandbox/*": ["./src/vendor/eve/public/sandbox/*.ts"],
+      "teve/tools": ["./src/tools/index.ts"],
+      "teve/tools/approval": ["./src/tools/approval/index.ts"],
+      "teve/tools/*": ["./src/tools/*.ts"],
+      "teve/connections": ["./src/connections/index.ts"],
+      "teve/schedules": ["./src/vendor/eve/public/schedules/index.ts"],
+      "teve/experimental/schedules": ["./src/vendor/eve/public/experimental/schedules/index.ts"],
+      "teve/experimental/schedules/temporal": ["./src/schedules/temporal.ts"],
+      "teve/experimental/schedules/testing": ["./src/vendor/eve/public/experimental/schedules/testing.ts"],
+      "teve/channels/chat-sdk": ["./src/vendor/eve/public/channels/chat-sdk/index.ts"],
+      "teve/channels/eve": ["./src/channels/eve.ts"],
+      "teve/channels/auth": ["./src/vendor/eve/public/channels/auth.ts"],
+      "teve/channels/a2a": ["./src/vendor/eve/public/channels/a2a.ts"]
+    }
+  },
+  "include": ["src", "test", "examples"]
+}

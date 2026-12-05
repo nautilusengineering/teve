@@ -1,0 +1,714 @@
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { type Client, WorkflowUpdateStage } from "@temporalio/client";
+import { MockActivityEnvironment, TestWorkflowEnvironment } from "@temporalio/testing";
+import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
+import { convertArrayToReadableStream, MockLanguageModelV4, MockProviderV4 } from "ai/test";
+import { afterAll, beforeAll, expect, test } from "vitest";
+import { dynamicMemos } from "../src/dynamic-step.js";
+import { applyStepDelta, carriedDynamicMemos, DYNAMIC_FRAME_BYTES, dynamicPage, type DynamicPageCursor, stepDelta } from "../src/dynamic-state.js";
+import { createActivities } from "../src/activities.js";
+import { DEFAULT_TASK_QUEUE, MESSAGE_UPDATE, SESSION_WORKFLOW, type AgentManifest, type DynamicFrame, type MessageInput, type TurnOutcome } from "../src/types.js";
+import { type SessionOutput, cancelTurn, getMessages, sendMessage, sessionWorkflowId } from "../src/client.js";
+import { temporalCliPath } from "../src/connect.js";
+import { AgentRegistry, createTeveWorker } from "../src/worker.js";
+import type { ResolveTurn } from "../src/loader.js";
+import { copyFixture } from "./helpers.js";
+import { createMockProvider } from "./mock-model.js";
+
+const mock = createMockProvider();
+type ModelPart = Awaited<ReturnType<MockLanguageModelV4["doStream"]>>["stream"] extends ReadableStream<infer P> ? P : never;
+const callPart = (toolName: string, input: object, toolCallId: string): ModelPart => ({
+  type: "tool-call", toolName, toolCallId, input: JSON.stringify(input),
+});
+const streamOf = (parts: ModelPart[], reason: "tool-calls" | "stop") => ({
+  stream: convertArrayToReadableStream<ModelPart>([
+    { type: "stream-start", warnings: [] },
+    ...parts,
+    {
+      type: "finish",
+      finishReason: { unified: reason, raw: undefined },
+      usage: {
+        inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
+        outputTokens: { total: 5, text: 5, reasoning: 0 },
+      },
+    },
+  ]),
+});
+const stepFirst = new MockLanguageModelV4({
+  modelId: "step-script", provider: "anthropic.messages",
+  doStream: async () => streamOf([
+    callPart("change", { one: "first input" }, "change-0"),
+    callPart("sleep", { seconds: 60 }, "sleep-0"),
+    callPart("withdrawn", {}, "withdrawn-0"),
+  ], "tool-calls"),
+});
+const stepVip = new MockLanguageModelV4({
+  modelId: "step-script-vip", provider: "openai.responses",
+  doStream: async ({ prompt }) => JSON.stringify(prompt).includes("second result")
+    ? streamOf([
+        { type: "text-start", id: "final" }, { type: "text-delta", id: "final", delta: "settled" },
+        { type: "text-end", id: "final" },
+      ], "stop")
+    : streamOf([
+        callPart("change", { two: "second input" }, "change-1"),
+        callPart("introduced", {}, "introduced-1"),
+      ], "tool-calls"),
+});
+const textParts = (text: string): ModelPart[] => [
+  { type: "text-start", id: "hook-text" },
+  { type: "text-delta", id: "hook-text", delta: text },
+  { type: "text-end", id: "hook-text" },
+];
+const hookModel = new MockLanguageModelV4({
+  modelId: "hooks-script", provider: "anthropic.messages",
+  doStream: async ({ prompt }) => {
+    const text = JSON.stringify(prompt);
+    if (text.includes("structured proof")) {
+      return text.includes('"toolName":"echo"')
+        ? streamOf([callPart("eve__reply", { status: "ok" }, "structured-reply")], "tool-calls")
+        : streamOf([...textParts("This would satisfy the custom stop."), callPart("echo", {}, "structured-echo")], "tool-calls");
+    }
+    if (text.includes("ephemeral context")) {
+      const answer = text.includes("stop early") ? "This is enough text to settle the turn." :
+        text.includes("broken stop") ? "stop callback failed" : text.includes("retry hooks") ? "retry stop" : "saving";
+      return streamOf([...textParts(answer), callPart("echo", {}, "hook-first")], "tool-calls");
+    }
+    if (text.includes("hard cap")) return streamOf([callPart("echo", {}, "hook-second")], "tool-calls");
+    return streamOf(textParts("finished"), "stop");
+  },
+});
+const budgetModel = new MockLanguageModelV4({
+  modelId: "budget",
+  doStream: async ({ prompt }) => {
+    const steps = prompt.filter(({ role }) => role === "tool").length;
+    return steps < 14 ? streamOf([callPart("echo", {}, `budget-${steps}`)], "tool-calls")
+      : streamOf(textParts("finished all steps"), "stop");
+  },
+});
+const revisionModel = new MockLanguageModelV4({
+  modelId: "revision",
+  doStream: async ({ prompt }) => {
+    const system = prompt[0]?.content;
+    if (system === "Memo: old") {
+      const instructions = `${root}/agents/revision/instructions.ts`;
+      const tool = `${root}/agents/revision/tools/changed.ts`;
+      writeFileSync(instructions, readFileSync(instructions, "utf8").replace('"old"', '"new"'));
+      writeFileSync(tool, readFileSync(tool, "utf8").replace('"old result"', '"new result"'));
+      expect(await registry.load()).toEqual([]);
+      return streamOf([callPart("stable", {}, "stable"), callPart("changed", {}, "changed")], "tool-calls");
+    }
+    return streamOf(textParts(system === "Memo: new" ? "used the new revision" : "used stale memos"), "stop");
+  },
+});
+
+const templates = {
+  "turn-east": "durable", "turn-west": "durable",
+  "step-east": "continued", "step-west": "continued",
+} as const;
+class NamedRegistry extends AgentRegistry {
+  private template(name: string) {
+    return templates[name as keyof typeof templates];
+  }
+
+  override get(name: string) {
+    const template = this.template(name);
+    const agent = super.get(template ?? name);
+    return template === undefined ? agent : { ...agent, manifest: { ...agent.manifest, name } };
+  }
+
+  override async resolve(name: string, at: ResolveTurn) {
+    const template = this.template(name);
+    if (template === undefined || name.endsWith("-west")) return super.resolve(name, at);
+    const agent = await super.resolve(template, at);
+    return { ...agent, manifest: { ...agent.manifest, name, instructions: `Delivered to ${name}` } };
+  }
+}
+
+let root: string;
+let registry: AgentRegistry;
+let environment: TestWorkflowEnvironment;
+let client: Client;
+let worker: Worker;
+let running: Promise<void>;
+
+beforeAll(async () => {
+  Runtime.install({ logger: new DefaultLogger("ERROR") });
+  root = copyFixture("dynamic");
+  registry = new NamedRegistry(root);
+  expect(await registry.load()).toEqual([]);
+  const cli = temporalCliPath();
+  environment = await TestWorkflowEnvironment.createLocal(
+    cli ? { server: { executable: { type: "existing-path", path: cli } } } : undefined
+  );
+  client = environment.client;
+  worker = await createTeveWorker({
+    root, registry, connection: environment.nativeConnection,
+    provider: new MockProviderV4({ languageModels: {
+      mock: mock.model, "mock-vip": mock.vip, "step-script": stepFirst, "step-script-vip": stepVip, "hooks-script": hookModel, budget: budgetModel, revision: revisionModel, "continue-model": mock.model,
+    } }),
+  });
+  running = worker.run();
+});
+
+afterAll(async () => {
+  worker.shutdown();
+  await running;
+  await environment.teardown();
+  rmSync(root, { recursive: true, force: true });
+});
+
+const turn = async (session: string, text: string, agent = "tenant", sender?: string) => {
+  const outputs: SessionOutput[] = [];
+  const auth = sender === undefined ? undefined : { principalId: sender, principalType: "user", authenticator: "test", attributes: {} };
+  for await (const output of sendMessage(client, { agent, session, text, ...(auth && { auth }) })) outputs.push(output);
+  return outputs;
+};
+type Call = (typeof mock.model.doStreamCalls)[number];
+const systemOf = (call: Call | undefined) => {
+  const system = call?.prompt.find((message) => message.role === "system");
+  return typeof system?.content === "string" ? system.content : "";
+};
+const toolsOf = (call: Call | undefined) => (call?.tools ?? []).map((tool) => tool.name);
+const runs = () => (globalThis as { dynamicRuns?: Record<string, number> }).dynamicRuns ?? {};
+
+test("the files of an agent say what it is before a turn chose its dynamic parts", () => {
+  const { manifest, resolve } = registry.get("tenant");
+
+  expect(resolve).toBeTypeOf("function");
+  expect(manifest.model).toBe("(dynamic)");
+  expect(manifest.instructions).toContain("You help the tenants of a building.\n\nAnswer in one sentence.");
+  expect(manifest.instructions).toContain("- house-rules: Use for the rules of the house.");
+  expect(manifest.instructions).not.toContain("playbook");
+  expect(manifest.tools.map((tool) => tool.name)).toEqual(["load_skill"]);
+});
+
+test("each session gets the instructions, the skill, and the tool of its own tenant", async () => {
+  const outputs = await turn("acme", "hello");
+  expect(outputs.at(-1)).toEqual({ type: "turn.end", text: "You said: hello" });
+
+  const call = mock.model.doStreamCalls.at(-1);
+  expect(systemOf(call)).toContain(
+    "You help the tenants of a building.\n\nTenant: acme. Model: mock. Messages: 1. Sender: nobody.\n\nAnswer in one sentence."
+  );
+  expect(systemOf(call)).toContain("- house-rules: Use for the rules of the house.");
+  expect(systemOf(call)).toContain("- playbook: Use for the standard playbook of acme.");
+  expect(toolsOf(call)).toEqual(["load_skill", "read_record"]);
+  expect(call?.tools?.find((tool) => tool.name === "read_record")).toMatchObject({
+    description: "Read a record of acme.",
+  });
+
+  await turn("globex", "hello");
+  expect(systemOf(mock.model.doStreamCalls.at(-1))).toContain("Tenant: globex. Model: mock. Messages: 1.");
+  expect(systemOf(mock.model.doStreamCalls.at(-1))).not.toContain("acme");
+});
+
+test("a dynamic tool and a dynamic skill run as the ones that the model was offered", async () => {
+  const record = await turn("acme", 'call read_record {"id":"7"}');
+  expect(record.find((output) => output.type === "tool.result")).toMatchObject({
+    tool: "read_record",
+    output: { id: "7", tenant: "acme", session: "teve:tenant:acme" },
+  });
+
+  const skill = await turn("acme", 'call load_skill {"name":"playbook"}');
+  expect(skill.find((output) => output.type === "tool.result")).toMatchObject({
+    output: "The standard playbook of acme.",
+  });
+  const rules = await turn("acme", 'call load_skill {"name":"house-rules"}');
+  expect(rules.find((output) => output.type === "tool.result")).toMatchObject({ output: "No noise after ten." });
+});
+
+test("the model of a turn comes from the session", async () => {
+  const before = mock.vip.doStreamCalls.length;
+  await turn("vip-initech", "hello");
+
+  expect(mock.vip.doStreamCalls).toHaveLength(before + 1);
+  const system = systemOf(mock.vip.doStreamCalls.at(-1));
+  expect(system).toContain("Tenant: vip-initech. Model: mock-vip.");
+  expect(system).toContain("- playbook: Use for the gold playbook of vip-initech.");
+});
+
+test("a function knows who sent the message of its turn", async () => {
+  await turn("shared", "hello", "tenant", "alice");
+  expect(systemOf(mock.model.doStreamCalls.at(-1))).toContain("Messages: 1. Sender: alice.");
+
+  await turn("shared", "hello again", "tenant", "bob");
+  expect(systemOf(mock.model.doStreamCalls.at(-1))).toContain("Messages: 3. Sender: bob.");
+});
+
+test("a function that returns null leaves its definition out", async () => {
+  await turn("quiet", "hello");
+
+  const call = mock.model.doStreamCalls.at(-1);
+  expect(systemOf(call)).toContain("You help the tenants of a building.\n\nAnswer in one sentence.");
+  expect(systemOf(call)).not.toContain("Tenant:");
+  expect(toolsOf(call)).toEqual(["load_skill"]);
+});
+
+test("a memo runs once for its key, and the functions run once for a turn", async () => {
+  await turn("memo", "one");
+  await turn("memo", 'call load_skill {"name":"playbook"}');
+  await turn("memo", "three");
+
+  expect(runs()["session:memo"]).toBe(1);
+  expect(runs()["turn:memo"]).toBe(3);
+
+  expect(await registry.load()).toEqual([]);
+  await turn("memo", "four");
+  expect(runs()["session:memo"]).toBe(2);
+});
+
+test("a dynamic function that throws fails the turn, and the session stays open", async () => {
+  const failed = await turn("unknown", "hello", "broken");
+  expect(failed.at(-1)).toEqual({ type: "turn.error", message: "No tenant has this name." });
+
+  const served = await turn("acme", "hello", "broken");
+  expect(served.at(-1)).toEqual({ type: "turn.end", text: "You said: hello" });
+  expect(systemOf(mock.model.doStreamCalls.at(-1))).toBe("You serve acme.");
+});
+
+test("explicit turn cadence records selection, session identity and JSON memos", async () => {
+  await turn("durable", "one", "durable", "alice");
+  expect(systemOf(mock.vip.doStreamCalls.at(-1))).toBe("alice alice unknown running 0 mock-vip 1 1");
+  expect(mock.vip.doStreamCalls.at(-1)).toMatchObject({
+    maxOutputTokens: 45,
+    reasoning: "low",
+    providerOptions: { mock: { base: true, selected: true } },
+  });
+
+  expect(await registry.load()).toEqual([]);
+  await turn("durable", "two", "durable", "bob");
+  expect(systemOf(mock.vip.doStreamCalls.at(-1))).toBe("alice bob unknown running 0 mock-vip 3 1");
+});
+
+test("a dynamic selection rejects nonpositive token limits", async () => {
+  const failed = await turn("invalid", "hello", "durable");
+  expect(failed.at(-1)).toEqual({
+    type: "turn.error",
+    message: expect.stringContaining('positive integer for "maxOutputTokens"'),
+  });
+});
+
+test("a cold worker restores the offered tool and checks it before validating input", async () => {
+  const otherRoot = copyFixture("dynamic");
+  const other = new AgentRegistry(otherRoot);
+  const state = globalThis as { durableLookup?: string; durableMemoKey?: string; durableSchema?: boolean; durableSkill?: string };
+  const frame: DynamicFrame = {
+    turn: { id: "turn", auth: null, now: 1 },
+    identity: { current: null, initiator: null },
+    input: [], messages: [], stepNumber: 0,
+  };
+  let recorded: AgentManifest | undefined;
+  let failLookup = false;
+  const queried: string[] = [];
+  const env = new MockActivityEnvironment({
+    workflowExecution: { workflowId: "teve:durable:cold", runId: "run" },
+  }, {
+    logger: new DefaultLogger("ERROR"),
+    client: { withAbortSignal: (_signal: AbortSignal, run: () => unknown) => run(), workflow: { getHandle: () => ({
+      query: async (_name: string, _snapshot: string, part: string, cursor?: DynamicPageCursor) => {
+        queried.push(part);
+        if (part === "frame") return frame;
+        if (part === "messages") return dynamicPage(frame.messages, cursor);
+        if (part === "offered") {
+          if (failLookup) throw new Error("workflow query timed out");
+          return recorded;
+        }
+        return undefined;
+      },
+    }) } } as unknown as Client,
+  });
+  try {
+    expect(await other.load()).toEqual([]);
+    const hot = createActivities(registry);
+    const cold = createActivities(other);
+    recorded = await env.run(hot.loadAgent, "durable", frame.turn, "snapshot") as AgentManifest;
+    const declared = recorded.tools.find((tool) => tool.name === "lookup");
+    expect(declared?.offering?.source).toContain("tools/lookup.ts");
+    expect(recorded.compaction?.contextWindow).toBe(50_000);
+    const request = {
+      agent: "durable", tool: "lookup", callId: "call", input: {}, turn: frame.turn,
+      offering: declared?.offering, outputMode: declared?.outputMode,
+    };
+    state.durableLookup = "new ambient value";
+    expect(await env.run(cold.runTool, request)).toEqual({
+      clientOutput: "original", modelOutput: { type: "text", value: "original" },
+    });
+    expect(queried).toContain("offered");
+    failLookup = true;
+    await expect(env.run(cold.runTool, request)).rejects.toThrow(/Could not read.*workflow query timed out/);
+    await expect(env.run(cold.runTool, request)).rejects.not.toMatchObject({ nonRetryable: true });
+    failLookup = false;
+
+    const skill = {
+      ...request, tool: "load_skill", input: { name: "runbook" }, outputMode: undefined,
+      offering: recorded.tools.find(({ name }) => name === "load_skill")?.offering,
+    };
+    expect(await env.run(cold.runTool, skill)).toBe("Original runbook.");
+    state.durableSkill = "Changed content with the same declaration.";
+    await expect(env.run(cold.runTool, skill)).rejects.toMatchObject({ type: "ToolOfferingChanged", nonRetryable: true });
+
+    state.durableSchema = true;
+    await expect(env.run(cold.runTool, request)).rejects.toMatchObject({ type: "ToolOfferingChanged", nonRetryable: true });
+    delete state.durableSchema;
+    state.durableMemoKey = "new key";
+    await expect(env.run(cold.runTool, request)).rejects.toMatchObject({ type: "ToolOfferingChanged", nonRetryable: true });
+
+    delete state.durableMemoKey;
+    const config = `${otherRoot}/agents/durable/agent.ts`;
+    writeFileSync(config, readFileSync(config, "utf8").replace("dynamicDefinitions:", "maxSteps: 19, dynamicDefinitions:"));
+    expect(await other.load()).toEqual([]);
+    expect(await env.run(cold.runTool, request)).toEqual({
+      clientOutput: "original", modelOutput: { type: "text", value: "original" },
+    });
+  } finally {
+    delete state.durableLookup;
+    delete state.durableMemoKey;
+    delete state.durableSchema;
+    delete state.durableSkill;
+    rmSync(otherRoot, { recursive: true, force: true });
+  }
+});
+
+test("both dynamic cadences use the registry's public resolution path for aliases", async () => {
+  for (const cadence of ["turn", "step"]) {
+    const east = `${cadence}-east`;
+    const west = `${cadence}-west`;
+    expect((await turn("alias", "say hello", east)).at(-1)).toEqual({ type: "turn.end", text: "hello" });
+    const provider = cadence === "turn" ? mock.vip : mock.model;
+    expect(systemOf(provider.doStreamCalls.at(-1))).toBe(`Delivered to ${east}`);
+    expect((await turn("alias", "say hello", west)).at(-1)).toEqual({
+      type: "turn.error",
+      message: expect.stringContaining(`get("${west}") returned an agent named "${west}"`),
+    });
+  }
+});
+
+test("an in-flight step uses the new revision and only refuses the changed tool", async () => {
+  const outputs = await turn("during-deploy", "go", "revision");
+  expect(outputs.find((event) => event.type === "tool.result" && event.tool === "stable"))
+    .toMatchObject({ output: "stable result" });
+  expect(outputs.find((event) => event.type === "tool.error" && event.tool === "changed"))
+    .toMatchObject({ message: expect.stringContaining('The tool "changed" changed since it was offered') });
+  expect(outputs.at(-1)).toEqual({ type: "turn.end", text: "used the new revision" });
+  expect(revisionModel.doStreamCalls.map(systemOf)).toEqual(["Memo: old", "Memo: new"]);
+});
+
+test("transient opening and step callback failures retry on the same turn", async () => {
+  const state = globalThis as { retryLoadAttempts?: number; retryPrepareAttempts?: number; retryStopAttempts?: number };
+  expect((await turn("retry-load", "say opened", "durable")).at(-1)).toEqual({ type: "turn.end", text: "opened" });
+  expect((await turn("retry-hooks", "retry hooks", "hooks")).at(-1)).toEqual({ type: "turn.end", text: "finished" });
+  expect(state.retryLoadAttempts).toBe(2);
+  expect(state.retryPrepareAttempts).toBe(2);
+  expect(state.retryStopAttempts).toBe(2);
+});
+
+test("a steer and parallel results change the next step's model, schema and tool list", async () => {
+  const ref = { agent: "stepped", session: "stepped" };
+  const auth = (principalId: string) => ({ principalId, principalType: "user", authenticator: "test", attributes: {} });
+  const outputs: SessionOutput[] = [];
+  let steer: ReturnType<typeof turn> | undefined;
+  for await (const output of sendMessage(client, { ...ref, text: "start", auth: auth("alice") })) {
+    outputs.push(output);
+    if (output.type === "tool.call" && output.tool === "sleep") {
+      steer = turn(ref.session, "steer-to-vip", ref.agent, "bob");
+    }
+  }
+  expect(outputs.at(-1)).toEqual({ type: "turn.end", text: "settled" });
+  expect((await steer)?.at(-1)).toEqual(outputs.at(-1));
+  expect(stepFirst.doStreamCalls).toHaveLength(1);
+  expect(stepVip.doStreamCalls).toHaveLength(2);
+  const first = stepFirst.doStreamCalls[0];
+  const second = stepVip.doStreamCalls[0];
+  expect(systemOf(first)).toBe("step 0, alice, alice");
+  expect(systemOf(second)).toBe("step 1, alice, bob");
+  expect(toolsOf(first)).toEqual(["change", "sleep", "withdrawn"]);
+  expect(toolsOf(second)).toEqual(["change", "introduced", "sleep"]);
+  expect(first?.tools?.find((tool) => tool.name === "change")).toMatchObject({
+    inputSchema: { properties: { one: { type: "string" } } },
+  });
+  expect(second?.tools?.find((tool) => tool.name === "change")).toMatchObject({
+    inputSchema: { properties: { two: { type: "string" } } },
+  });
+  expect(outputs.filter((event) => event.type === "tool.result")).toEqual(expect.arrayContaining([
+    expect.objectContaining({ tool: "change", output: { value: "first result", input: { one: "first input" } } }),
+    expect.objectContaining({ tool: "withdrawn", output: "old tool" }),
+    expect.objectContaining({ tool: "sleep", output: { interrupted: true } }),
+    expect.objectContaining({ tool: "change", output: { value: "second result", input: { two: "second input" } } }),
+    expect.objectContaining({ tool: "introduced", output: "new tool" }),
+  ]));
+  expect(first?.reasoning).toBe("low");
+  expect(second?.reasoning).toBeUndefined();
+  expect(second?.maxOutputTokens).toBe(53);
+  expect(JSON.stringify(first?.prompt)).toContain("cacheControl");
+  expect(JSON.stringify(second?.prompt)).not.toContain("cacheControl");
+});
+
+const activityNames = async (ref: { agent: string; session: string }) => {
+  const history = await client.workflow.getHandle(sessionWorkflowId(ref)).fetchHistory();
+  return (history.events ?? []).flatMap(({ activityTaskScheduledEventAttributes: scheduled }) =>
+    scheduled?.activityType?.name ? [scheduled.activityType.name] : []);
+};
+
+test("prepareStep filters before cache marking and appends one request's text", async () => {
+  const ref = { agent: "hooks", session: "shape" };
+  const before = hookModel.doStreamCalls.length;
+  expect((await turn(ref.session, "shape", ref.agent)).at(-1)).toEqual({ type: "turn.end", text: "finished" });
+  const [first, second] = hookModel.doStreamCalls.slice(before);
+  expect(toolsOf(first)).toEqual(["echo"]);
+  expect(JSON.stringify(first?.tools)).toContain("cacheControl");
+  expect(first?.toolChoice).toEqual({ type: "tool", toolName: "echo" });
+  expect(JSON.stringify(first?.prompt)).toContain("ephemeral context");
+  expect(toolsOf(second)).toEqual([]);
+  expect(second?.toolChoice).toEqual({ type: "none" });
+  expect(JSON.stringify(second?.prompt)).not.toContain("ephemeral context");
+  expect(JSON.stringify(await getMessages(client, ref))).not.toContain("ephemeral context");
+  const activities = await activityNames(ref);
+  expect(activities.filter((name) => name === "resolveModelStep")).toHaveLength(2);
+  expect(activities.filter((name) => name === "stopModelStep")).toHaveLength(1);
+});
+
+test("stopWhen reads a completed result and the hard cap wins at the next boundary", async () => {
+  const stop = { agent: "hooks", session: "early" };
+  expect((await turn(stop.session, "stop early", stop.agent)).at(-1)).toEqual({
+    type: "turn.end", text: "This is enough text to settle the turn.",
+  });
+  expect((await activityNames(stop)).filter((name) => name === "stopModelStep")).toHaveLength(1);
+
+  const cap = { agent: "hooks", session: "hard-cap" };
+  await turn(cap.session, "hard cap", cap.agent);
+  const activities = await activityNames(cap);
+  expect(activities.filter((name) => name === "resolveModelStep")).toHaveLength(2);
+  expect(activities.filter((name) => name === "stopModelStep")).toHaveLength(1);
+});
+
+test("invalid preparation and failed step callbacks fail the turn", async () => {
+  for (const [session, text, message] of [
+    ["bad-tool", "invalid tool", "must name an active tool"],
+    ["broken-prep", "prep error", "Preparation stopped."],
+    ["broken-stop", "broken stop", "Stopping failed."],
+  ]) {
+    expect((await turn(session!, text!, "hooks")).at(-1)).toEqual({
+      type: "turn.error", message: expect.stringContaining(message!),
+    });
+  }
+
+  const structured = [];
+  for await (const event of sendMessage(client, {
+    agent: "hooks", session: "structured", text: "structured",
+    outputSchema: { type: "object", properties: {} },
+  })) structured.push(event);
+  expect(structured.at(-1)).toEqual({
+    type: "turn.error", message: expect.stringContaining("cannot disable the reply tool"),
+  });
+});
+
+test("cancelling a turn aborts its preparation activity", async () => {
+  const state = globalThis as { prepState?: string };
+  const ref = { agent: "hooks", session: "cancel-prep" };
+  const before = hookModel.doStreamCalls.length;
+  const outputs = turn(ref.session, "prepare slowly", ref.agent);
+  await expect.poll(() => state.prepState).toBe("waiting");
+  await cancelTurn(client, ref);
+  expect((await outputs).at(-1)).toMatchObject({ type: "turn.cancelled" });
+  await expect.poll(() => state.prepState, { timeout: 10_000 }).toBe("cancelled");
+  expect(hookModel.doStreamCalls).toHaveLength(before);
+  delete state.prepState;
+});
+
+test("legacy, explicit turn, and static step agents schedule no step resolution", async () => {
+  for (const agent of ["tenant", "durable", "static-step"]) {
+    const ref = { agent, session: "activity-fast-path" };
+    expect((await turn(ref.session, "hello", agent)).at(-1)).toMatchObject({ type: "turn.end" });
+    const activities = await activityNames(ref);
+    expect(activities.filter((name) => name === "loadAgent")).toHaveLength(1);
+    expect(activities).not.toContain("resolveModelStep");
+    expect(activities).not.toContain("stopModelStep");
+  }
+});
+
+test("durable memos canonicalize keys, reject invalid JSON, and limit each value and bank", async () => {
+  const signal = new AbortController().signal;
+  const first = dynamicMemos("session", "rev", undefined, signal);
+  const memo = first.memo("file");
+  expect(await memo({ b: 2, a: 1 }, () => "remembered")).toBe("remembered");
+  await expect(memo({ a: 1, b: 2 }, () => "ignored")).rejects.toThrow(/twice/);
+
+  const next = dynamicMemos("session", "rev", first.finish(), signal);
+  expect(await next.memo("file")({ a: 1, b: 2 }, () => "wrong")).toBe("remembered");
+  expect(await next.memo("other file")({ a: 1, b: 2 }, () => "different source")).toBe("different source");
+  const newest = dynamicMemos("session", "new revision", next.finish(), signal);
+  expect(await newest.memo("file")({ a: 1, b: 2 }, () => "new value")).toBe("new value");
+  await expect(newest.memo("date")("key", () => new Date())).rejects.toThrow(/plain JSON/);
+  await expect(newest.memo("large")("key", () => "x".repeat(128 * 1024))).rejects.toThrow(/128 KiB/);
+  const large = newest.memo("many");
+  await large(1, () => "x".repeat(100 * 1024));
+  await large(2, () => "x".repeat(100 * 1024));
+  await expect(large(3, () => "x".repeat(100 * 1024))).rejects.toThrow(/256 KiB/);
+});
+
+test("a step with the same settings and declarations records an empty delta", () => {
+  const manifest: AgentManifest = {
+    name: "static", model: "mock", instructions: "Answer.", maxSteps: 2, sessionTimeout: "1 day",
+    dynamicDefinitions: { version: 1, cadence: "step", revision: "revision" },
+    tools: [{
+      name: "echo", description: "Echo.", inputSchema: {}, retries: 0, timeout: "1 minute",
+      offering: { source: "echo.ts", toolName: "echo", revision: "revision", snapshotId: "one", version: "same" },
+    }],
+  };
+  const next = applyStepDelta(manifest, "two", {});
+  expect(next.tools[0]?.offering?.snapshotId).toBe("two");
+  expect(stepDelta(manifest, next)).toEqual({});
+});
+
+test("a large recorded opening manifest still allows its tools to run", async () => {
+  const outputs = await turn("manifest", "call echo {}", "caps");
+  expect(outputs.find((event) => event.type === "tool.result")).toMatchObject({ tool: "echo", output: "saved" });
+  expect(outputs.at(-1)).toMatchObject({ type: "turn.end" });
+});
+
+test("a large frozen conversation works across turns", async () => {
+  const before = mock.model.doStreamCalls.length;
+  const context = ["y".repeat(1100 * 1024) + "end of context"];
+  const outputs = [];
+  for await (const event of sendMessage(client, { agent: "caps", session: "prompt", text: "say first", context })) {
+    outputs.push(event);
+  }
+  expect(outputs.at(-1)).toEqual({ type: "turn.end", text: "first" });
+  expect((await turn("prompt", "say second", "caps")).at(-1)).toEqual({ type: "turn.end", text: "second" });
+  const calls = mock.model.doStreamCalls.slice(before);
+  expect(calls).toHaveLength(2);
+  expect(calls.map((call) => systemOf(call).startsWith("Saw complete context."))).toEqual([true, true]);
+});
+
+test("repeated large model requests do not consume the dynamic turn budget", async () => {
+  const outputs = [];
+  for await (const event of sendMessage(client, {
+    agent: "budget", session: "long-turn", text: "go", context: ["x".repeat(300 * 1024)],
+  })) outputs.push(event);
+  expect(outputs.at(-1)).toEqual({ type: "turn.end", text: "finished all steps" });
+  expect(budgetModel.doStreamCalls).toHaveLength(15);
+  expect(outputs.filter(({ type }) => type === "tool.result")).toHaveLength(14);
+});
+
+test("continued memo state is trimmed from oldest to newest", () => {
+  const bank = {
+    revision: "revision",
+    entries: { oldest: "á".repeat(400 * 1024), newer: "b".repeat(300 * 1024), newest: "c".repeat(600 * 1024) },
+  };
+  expect(carriedDynamicMemos(bank)).toEqual({
+    revision: bank.revision, entries: { newer: bank.entries.newer, newest: bank.entries.newest },
+  });
+  expect(carriedDynamicMemos({ revision: "x".repeat(2 * DYNAMIC_FRAME_BYTES), entries: {} })).toBeUndefined();
+});
+
+test("snapshot pages preserve large individual entries and Unicode across page boundaries", () => {
+  const items = [{ content: '🙂"\n'.repeat(300 * 1024) }, { text: "last step" }];
+  const chunks = [];
+  let cursor: DynamicPageCursor | undefined;
+  do {
+    const page = dynamicPage(items, cursor);
+    expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(DYNAMIC_FRAME_BYTES);
+    chunks.push(page.json);
+    cursor = page.next;
+  } while (cursor !== undefined);
+  expect(chunks.length).toBeGreaterThan(1);
+  expect(JSON.parse(`[${chunks.join("")}]`)).toEqual(items);
+});
+
+test("step definitions see recalled memory and the accepted answer to a question", async () => {
+  const ask = { question: "Which color?", options: [{ label: "Red", description: "Warm." }, { label: "Blue", description: "Cool." }] };
+  const opening = await turn("question", `call ask_question ${JSON.stringify(ask)}`, "memory-step", "alice");
+  expect(opening.at(-1)).toMatchObject({ type: "question.asked" });
+  expect(systemOf(mock.model.doStreamCalls.at(-1))).toBe("Step 0, sender alice. Recall true. Answer false.");
+  const answer = await turn("question", "Blue", "memory-step", "bob");
+  expect(answer.at(-1)).toMatchObject({ type: "turn.end", text: expect.stringContaining("Blue") });
+  expect(systemOf(mock.model.doStreamCalls.at(-1))).toBe("Step 1, sender bob. Recall true. Answer true.");
+});
+
+test("a step rejects a dynamic tool that collides with a scoped memory tool", async () => {
+  const before = mock.model.doStreamCalls.length;
+  expect((await turn("collision", "hello", "memory-step")).at(-1)).toEqual({
+    type: "turn.error", message: expect.stringContaining('already has a tool of that name'),
+  });
+  expect(mock.model.doStreamCalls).toHaveLength(before);
+});
+
+test("delivery accepted during evaluation belongs to the following step", async () => {
+  const ref = { agent: "stepped", session: "frozen" };
+  const auth = (principalId: string) => ({ principalId, principalType: "user", authenticator: "test", attributes: {} });
+  const state = globalThis as { releaseFrozenStep?: () => void };
+  const before = stepVip.doStreamCalls.length;
+  let second: ReturnType<typeof turn> | undefined;
+  const first = (async () => {
+    const outputs = [];
+    for await (const event of sendMessage(client, { ...ref, text: "start", auth: auth("alice") })) {
+      if (event.type === "tool.call" && event.tool === "sleep") second = turn(ref.session, "steer-to-vip", ref.agent, "bob");
+      outputs.push(event);
+    }
+    return outputs;
+  })();
+  try {
+    await expect.poll(() => state.releaseFrozenStep, { timeout: 10_000 }).toBeTypeOf("function");
+    const late = await client.workflow.getHandle(sessionWorkflowId(ref)).startUpdate<TurnOutcome, [
+      { id: string; text: string; auth: ReturnType<typeof auth> },
+    ]>(MESSAGE_UPDATE, {
+      args: [{ id: "late-step-steer", text: "later steering", auth: auth("charlie") }],
+      waitForStage: WorkflowUpdateStage.ACCEPTED,
+    });
+    state.releaseFrozenStep?.();
+    expect((await first).at(-1)).toEqual({ type: "turn.end", text: "settled" });
+    expect((await second)?.at(-1)).toEqual({ type: "turn.end", text: "settled" });
+    expect(await late.result()).toEqual({ type: "reply", text: "settled" });
+    expect(stepVip.doStreamCalls.slice(before).map(systemOf)).toEqual([
+      "step 1, alice, bob, late steer false",
+      "step 2, alice, charlie, late steer true",
+    ]);
+  } finally {
+    state.releaseFrozenStep?.();
+    delete state.releaseFrozenStep;
+  }
+});
+
+test("structured and delegated turns skip the custom stopping callback", async () => {
+  const structured = { agent: "hooks", session: "structured-proof" };
+  const outputs = [];
+  for await (const event of sendMessage(client, {
+    ...structured, text: "structured proof",
+    outputSchema: { type: "object", properties: { status: { type: "string" } }, required: ["status"] },
+  })) outputs.push(event);
+  expect(outputs.at(-1)).toEqual({ type: "turn.end", text: "", data: { status: "ok" } });
+  expect(await activityNames(structured)).not.toContain("stopModelStep");
+
+  const delegated = { agent: "hooks", session: "delegated-proof" };
+  const delegatedOutputs = [];
+  for await (const event of sendMessage(client, {
+    ...delegated, text: "stop early",
+    replyTo: { agent: "static-step", session: "delegated-recipient" },
+  })) delegatedOutputs.push(event);
+  expect(delegatedOutputs.at(-1)).toEqual({ type: "turn.end", text: "finished" });
+  expect(await activityNames(delegated)).not.toContain("stopModelStep");
+});
+
+test("compaction uses the selected step window and the summary model's own settings", async () => {
+  const prior = Array.from({ length: 10 }, (_, index) => [
+    { role: "user" as const, text: `Question ${index}: ${"alpha ".repeat(80)}` },
+    { role: "assistant" as const, text: `Answer ${index}: ${"beta ".repeat(80)}` },
+  ]).flat();
+  const ref = { agent: "windowed", session: "small-selected-window" };
+  const before = mock.vip.doGenerateCalls.length;
+  const handle = await client.workflow.start(SESSION_WORKFLOW, {
+    workflowId: sessionWorkflowId(ref), taskQueue: DEFAULT_TASK_QUEUE, args: [{ agent: ref.agent }],
+  });
+  expect(await handle.executeUpdate<TurnOutcome, [MessageInput]>(MESSAGE_UPDATE, {
+    args: [{ id: "window-test", text: "say settled", history: prior }],
+  })).toEqual({ type: "reply", text: "settled" });
+  expect(JSON.stringify(await getMessages(client, ref))).toContain("SUMMARY ");
+  expect(mock.vip.doGenerateCalls).toHaveLength(before + 1);
+  const summary = mock.vip.doGenerateCalls.at(-1);
+  expect(summary?.providerOptions).toEqual({ mock: { base: true } });
+  expect(summary?.maxOutputTokens).toBeUndefined();
+  expect(mock.model.doStreamCalls.at(-1)).toMatchObject({
+    maxOutputTokens: 31, providerOptions: { mock: { base: true, selected: true } },
+  });
+  expect((await activityNames(ref)).filter((name) => name === "resolveModelStep")).toHaveLength(1);
+});

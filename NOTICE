@@ -1,0 +1,42 @@
+teve
+Copyright 2026 teve contributors
+
+This product includes software licensed under the Apache License, Version 2.0.
+
+================================================================================
+Third-Party Notices
+================================================================================
+
+1. eve (src/vendor/eve/)
+   https://github.com/vercel/eve
+   Licensed under the Apache License, Version 2.0 (src/vendor/eve/LICENSE).
+
+   eve
+   Copyright 2026 Vercel, Inc. and contributors
+
+   This product includes software developed at Vercel, Inc.
+   (https://vercel.com/).
+
+   The bundled workflow program runtime is run, Copyright 2023 Vercel, Inc.,
+   licensed under the Apache License, Version 2.0.
+
+   run embeds devalue 5.8.2, quickjs-wasi 3.6.0, and QuickJS under the MIT
+   License. Their notices follow (see also src/vendor/eve/NOTICE):
+
+   - devalue — Copyright (c) 2018-19 devalue contributors (MIT License)
+   - quickjs-wasi — Copyright (c) quickjs-wasi contributors (MIT License)
+   - QuickJS Javascript Engine — Copyright (c) 2017-2026 Fabrice Bellard,
+     Copyright (c) 2017-2025 Charlie Gordon, Copyright (c) 2023-2026 Ben Noordhuis,
+     Copyright (c) 2023-2026 Saúl Ibarra Corretgé (MIT License)
+
+   The edit_file tool is adapted from the edit tool in pi
+   (https://github.com/badlogic/pi-mono) under the MIT License:
+   - pi — Copyright (c) 2025 Mario Zechner (MIT License)
+
+   Full MIT license texts for these embedded components are retained verbatim in
+   src/vendor/eve/NOTICE.
+
+2. durable-harness (src/claude-code/ adaptations)
+   https://github.com/vercel-labs/durable-harness
+   Copyright 2026 Vercel Inc.
+   Licensed under the Apache License, Version 2.0 (src/vendor/durable-harness/LICENSE).

@@ -1,0 +1,66 @@
+// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/tools/provided/glob.ts.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
+import { executeGlobOnSandbox } from "../../execution/sandbox/glob-tool.js";
+import { toolLabel } from "../../../../sandbox/shims/tools.js";
+import { defineTool } from "../../../../sandbox/shims/tools.js";
+import { defineJsonSchema } from "../../../../sandbox/shims/tools.js";
+/**
+ * Input schema for the provided `glob` tool.
+ */
+export const GLOB_INPUT_SCHEMA = defineJsonSchema({
+    type: "object",
+    properties: {
+        limit: {
+            type: "integer",
+            minimum: 1,
+            maximum: 1000,
+            description: "Maximum number of results to return. Defaults to 100.",
+        },
+        path: {
+            type: "string",
+            description: "The directory to search in: absolute, relative to the workspace root, or beginning with $HOME/. " +
+                "Omit to search the workspace root.",
+        },
+        pattern: {
+            type: "string",
+            description: 'The glob pattern to match files against (e.g. "**/*.ts", "src/**/*.js").',
+        },
+    },
+    required: ["pattern"],
+    additionalProperties: false,
+});
+/**
+ * Output schema for the provided `glob` tool.
+ */
+export const GLOB_OUTPUT_SCHEMA = defineJsonSchema({
+    type: "object",
+    properties: {
+        content: { type: "string" },
+        count: { type: "integer" },
+        path: { type: "string" },
+        truncated: { type: "boolean" },
+    },
+    required: ["content", "count", "path", "truncated"],
+    additionalProperties: false,
+});
+/**
+ * Framework-owned executor that delegates to the default sandbox.
+ */
+export const glob = frameworkTool(defineTool({
+    label: { start: (input) => toolLabel("Find", input.pattern) },
+    description: [
+        "Fast file pattern matching tool that works with any codebase size.",
+        "",
+        "Usage:",
+        '- Supports glob patterns like "**/*.js" or "src/**/*.ts".',
+        "- Returns matching file paths.",
+        "- Call this tool in parallel when you know there are multiple patterns to search for.",
+    ].join("\n"),
+    async execute(input, ctx) {
+        return await executeGlobOnSandbox(await ctx.getSandbox(), input);
+    },
+    inputSchema: GLOB_INPUT_SCHEMA,
+    outputSchema: GLOB_OUTPUT_SCHEMA,
+}));
+export default glob;
+import { frameworkTool } from "../../../../sandbox/shims/tools.js";

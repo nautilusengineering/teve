@@ -1,0 +1,75 @@
+const STANDARD_PROJECTED_CLAIM_KEYS = new Set(["aud", "exp", "iat", "iss", "jti", "nbf", "sub"]);
+function normalizeJwtClaims(payload) {
+    const normalized = {};
+    for (const [key, value] of Object.entries(payload)) {
+        if (typeof value === "string") {
+            normalized[key] = value;
+            continue;
+        }
+        if (Array.isArray(value) && value.every((item) => typeof item === "string")) {
+            normalized[key] = Object.freeze([...value]);
+        }
+    }
+    return Object.freeze(normalized);
+}
+function createJwtAttributeProjection(payload) {
+    const claims = normalizeJwtClaims(payload);
+    return Object.freeze(Object.fromEntries(Object.entries(claims).filter(([key]) => !STANDARD_PROJECTED_CLAIM_KEYS.has(key))));
+}
+export function areTokenClaimMatchersSatisfied(payload, matchers) {
+    const normalizedClaims = normalizeJwtClaims(payload);
+    if (matchers.subjects !== undefined) {
+        const subject = typeof payload.sub === "string" ? payload.sub : null;
+        if (subject === null ||
+            !matchers.subjects.some((pattern) => matchesWildcardPattern(pattern, subject))) {
+            return false;
+        }
+    }
+    if (matchers.claims === undefined) {
+        return true;
+    }
+    return Object.entries(matchers.claims).every(([claimName, expectedValues]) => {
+        const claimValue = normalizedClaims[claimName];
+        if (claimValue === undefined) {
+            return false;
+        }
+        if (typeof claimValue === "string") {
+            return expectedValues.includes(claimValue);
+        }
+        return claimValue.some((value) => expectedValues.includes(value));
+    });
+}
+export function createJwtAuthenticatedCallerPrincipal(input) {
+    const issuer = readFirstStringClaim(input.payload, [...(input.issuerClaims ?? []), "iss"]);
+    const subjectClaim = input.subjectClaim ?? "sub";
+    const subject = readFirstStringClaim(input.payload, [subjectClaim]);
+    if (issuer === undefined || subject === undefined) {
+        throw new Error(`Expected verified JWT payloads to include string iss and ${subjectClaim} claims.`);
+    }
+    const claims = normalizeJwtClaims(input.payload);
+    return {
+        attributes: createJwtAttributeProjection(input.payload),
+        authenticator: input.authenticator,
+        claims,
+        issuer,
+        principalId: `${issuer}:${subject}`,
+        principalType: input.principalType,
+        subject,
+    };
+}
+function readFirstStringClaim(payload, claimNames) {
+    for (const claimName of claimNames) {
+        const value = payload[claimName];
+        if (typeof value === "string" && value.length > 0) {
+            return value;
+        }
+    }
+    return undefined;
+}
+function matchesWildcardPattern(pattern, value) {
+    if (!pattern.includes("*")) {
+        return pattern === value;
+    }
+    const escaped = pattern.replaceAll(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*");
+    return new RegExp(`^${escaped}$`).test(value);
+}

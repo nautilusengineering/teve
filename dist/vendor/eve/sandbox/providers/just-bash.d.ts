@@ -1,0 +1,10 @@
+import type { JustBashSandboxCreateOptions } from "../../public/sandbox/just-bash-sandbox.js";
+import { type WithPrepareOption } from "../../public/sandbox/provider.js";
+import type { SandboxSession } from "../../public/sandbox/index.js";
+/** just-bash create options plus `prepare`, which receives a {@link SandboxSession}. */
+export type JustBashEnvironmentOptions = WithPrepareOption<JustBashSandboxCreateOptions, SandboxSession>;
+/**
+ * Sandbox provider that gives each session a pure-JavaScript shell and virtual filesystem, with no
+ * container, VM, native processes, or network isolation.
+ */
+export declare const JustBashSandbox: import("../provider.js").SandboxProvider<WithPrepareOption<JustBashSandboxCreateOptions, SandboxSession>, undefined, SandboxSession>;

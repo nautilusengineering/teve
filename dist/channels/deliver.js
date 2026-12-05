@@ -1,0 +1,388 @@
+import { taskFact } from "./task-facts.js";
+import { assertJsonBudget, DynamicDefinitionError, plainJson } from "../dynamic-step.js";
+import { MODEL_TOPIC } from "../types.js";
+import { emptySessionView, foldLine } from "../vendor/eve/protocol/session-projection/fold.js";
+import { snapshotOf } from "../vendor/eve/protocol/session-projection/session-view.js";
+const HANDLER_TIMEOUT_MS = 60_000;
+export const textOf = (message) => typeof message === "string"
+    ? message
+    : (message ?? []).flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+const sessionOf = (input, auth) => ({
+    id: input.sessionId,
+    auth: { current: auth, initiator: auth },
+    turn: { id: input.turnId, sequence: 0 },
+});
+/** eve's tables use objects with no prototype. JSON gives them one back, so this takes it away again. */
+function restoreTables(saved) {
+    const tables = emptySessionView();
+    for (const [name, value] of Object.entries((saved ?? {}))) {
+        const empty = tables[name];
+        tables[name] =
+            typeof empty === "object" && empty !== null && Object.getPrototypeOf(empty) === null
+                ? Object.assign(Object.create(null), value)
+                : value;
+    }
+    return tables;
+}
+const initialState = (definition) => structuredClone((definition.state ?? {}));
+async function channelContext(definition, state, session) {
+    const context = { ...definition.context?.(state, { session }), state, session };
+    // A Chat SDK bot connects its adapters on its first webhook. A worker that
+    // restarted has served no webhook, so connect them here.
+    await context.bot?.initialize?.();
+    return context;
+}
+export function projectDynamicChannel(definition, channel, scheduled) {
+    if (channel === undefined)
+        return { name: null, kind: scheduled ? "schedule" : "unknown", metadata: {} };
+    const raw = definition?.metadata?.(channel.state ?? definition.state ?? {}) ?? {};
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+        throw new DynamicDefinitionError("Dynamic channel metadata must be a JSON object.");
+    }
+    const { audience: _audience, credentials: _credentials, ...projected } = raw;
+    const metadata = plainJson(projected, "Dynamic channel metadata");
+    assertJsonBudget(metadata, 32 * 1024, "Dynamic channel metadata");
+    const kind = channel.name === "eve" && definition === undefined ? "http" : `channel:${channel.name}`;
+    return { name: channel.name, kind, metadata };
+}
+export async function receiveDelivery(definition, input) {
+    const state = {
+        ...(input.channel.state ?? initialState(definition)),
+        ...input.delivery.state,
+    };
+    const context = await channelContext(definition, state, sessionOf(input, input.auth));
+    const replacement = await definition.deliver?.(input.delivery, context);
+    const delivered = (replacement ?? input.delivery);
+    return { state, ...(delivered.message !== undefined ? { message: textOf(delivered.message) } : {}) };
+}
+export function translator(input, tables) {
+    const { turnId } = input;
+    const scope = { turnId };
+    let published;
+    const commit = (...facts) => ({
+        at: new Date(published ?? Date.now()).toISOString(),
+        facts,
+    });
+    let step = 0;
+    let parts = new Map();
+    let begun = input.begins === undefined;
+    const startedTasks = new Map();
+    const narration = () => [...parts.values()]
+        .filter((part) => part.text !== "")
+        .map((part) => ({
+        type: "content.completed",
+        scope,
+        data: { partId: part.partId, kind: "text", value: part.text, phase: "narration" },
+    }));
+    const settleQuestion = (callId, output, failed) => {
+        const row = tables.interactions[callId];
+        if (row === undefined || row.status !== "open")
+            return [];
+        const answer = output?.status === "answered"
+            ? output.answer
+            : undefined;
+        const option = row.request.options?.find((candidate) => candidate.id === answer || candidate.label === answer);
+        return [
+            {
+                type: "interaction.settled",
+                scope,
+                data: answer !== undefined
+                    ? { interactionId: callId, outcome: "accepted", response: option ? { optionId: option.id } : { text: answer } }
+                    : failed !== undefined
+                        ? { interactionId: callId, outcome: "failed", reason: failed }
+                        : { interactionId: callId, outcome: "withdrawn", reason: "superseded-by-message" },
+            },
+        ];
+    };
+    const modelDecoder = new TextDecoder();
+    return {
+        lines(item) {
+            published = item.topic === MODEL_TOPIC ? undefined : item.data.at;
+            if (item.topic === MODEL_TOPIC) {
+                if (!begun)
+                    return { lines: [], ends: false };
+                const part = JSON.parse(modelDecoder.decode(item.data));
+                if (part.type === "text-delta" && part.id !== undefined && part.delta) {
+                    const known = parts.get(part.id);
+                    const text = known ?? { partId: `${turnId}:${step}:${part.id}`, text: "" };
+                    text.text += part.delta;
+                    parts.set(part.id, text);
+                    const data = { partId: text.partId, delta: part.delta, ...(known === undefined && { kind: "text" }) };
+                    return { lines: [{ progress: { type: "content.delta", scope, data } }], ends: false };
+                }
+                if (part.type === "finish") {
+                    const reason = typeof part.finishReason === "string" ? part.finishReason : part.finishReason?.unified;
+                    if (reason !== "tool-calls")
+                        return { lines: [], ends: false };
+                    const facts = narration();
+                    parts = new Map();
+                    step += 1;
+                    return { lines: facts.length > 0 ? [commit(...facts)] : [], ends: false };
+                }
+                return { lines: [], ends: false };
+            }
+            const event = item.data;
+            if (!begun) {
+                if (event.type !== "message.user" || event.id === undefined || !input.begins?.includes(event.id)) {
+                    return { lines: [], ends: false };
+                }
+                begun = true;
+                const started = {
+                    type: "turn.started",
+                    scope,
+                    data: { turnId, cause: { deliveryId: event.id }, follows: null },
+                };
+                return { lines: [commit(started)], ends: false };
+            }
+            const taskId = event.type === "child.opened" ? startedTasks.get(event.owner.callId) : undefined;
+            const fact = taskFact(event, taskId === undefined ? scope : { ...scope, taskId });
+            if (fact !== undefined) {
+                if (event.type === "call.started" && event.taskId !== undefined)
+                    startedTasks.set(event.callId, event.taskId);
+                return { lines: [commit(fact)], ends: false };
+            }
+            switch (event.type) {
+                case "call.requested":
+                case "call.started":
+                case "call.settled":
+                case "interaction.opened":
+                case "interaction.settled":
+                case "response.submitted":
+                case "response.admitted":
+                case "response.settled":
+                case "turn.paused": {
+                    const { type, at: _at, ...data } = event;
+                    return { lines: [commit({ type, scope, data })], ends: type === "turn.paused" };
+                }
+                case "call.progress": {
+                    const { callId, output } = event;
+                    return { lines: [{ progress: { type: "call.progress", scope, data: { callId, output: output } } }], ends: false };
+                }
+                case "tool.call":
+                    if (event.channelProjected)
+                        return { lines: [], ends: false };
+                    return {
+                        lines: [
+                            commit({
+                                type: "call.requested",
+                                scope,
+                                data: {
+                                    callId: event.callId,
+                                    owner: { turnId },
+                                    capability: { kind: "tool", name: event.tool },
+                                    input: event.input,
+                                },
+                            }, ...(event.delegated ? [] : [{ type: "call.started", scope, data: { callId: event.callId } }])),
+                        ],
+                        ends: false,
+                    };
+                case "question.asked":
+                    return {
+                        lines: [
+                            commit({
+                                type: "interaction.opened",
+                                scope,
+                                data: {
+                                    interactionId: event.callId,
+                                    subject: { callId: event.callId },
+                                    request: { kind: "question", ...event.question },
+                                },
+                            }, { type: "turn.paused", scope, data: { turnId, awaiting: [{ interactionId: event.callId }] } }),
+                        ],
+                        ends: true,
+                    };
+                case "signin.asked": {
+                    const { type: _type, attemptId, name, callId: _call, tool: _tool, principalId, ...challenge } = event;
+                    return {
+                        lines: [
+                            commit({
+                                type: "interaction.opened",
+                                scope,
+                                data: {
+                                    interactionId: attemptId,
+                                    subject: { turnId },
+                                    request: {
+                                        kind: "sign-in",
+                                        prompt: event.instructions ?? `Authorization required for ${name}`,
+                                        ...(event.url !== undefined && { link: { url: event.url } }),
+                                        signIn: { name, ...challenge },
+                                    },
+                                    ...(principalId !== undefined && { audience: { principalIds: [principalId] } }),
+                                },
+                            }, { type: "turn.paused", scope, data: { turnId, awaiting: [{ interactionId: attemptId }] } }),
+                        ],
+                        ends: true,
+                    };
+                }
+                case "signin.settled": {
+                    if (tables.interactions[event.attemptId]?.status !== "open")
+                        return { lines: [], ends: false };
+                    const { attemptId: interactionId, outcome, reason } = event;
+                    const data = { interactionId, outcome, ...(reason !== undefined && { reason }) };
+                    return { lines: [commit({ type: "interaction.settled", scope, data })], ends: false };
+                }
+                case "tool.result":
+                    if (event.channelProjected || startedTasks.has(event.callId))
+                        return { lines: [], ends: false };
+                    return {
+                        lines: [
+                            commit(...settleQuestion(event.callId, event.output), {
+                                type: "call.settled",
+                                scope,
+                                data: { callId: event.callId, outcome: "completed", output: event.output },
+                            }),
+                        ],
+                        ends: false,
+                    };
+                case "tool.error": {
+                    if (event.channelProjected || startedTasks.has(event.callId))
+                        return { lines: [], ends: false };
+                    const error = { code: "TOOL_FAILED", message: event.message };
+                    return {
+                        lines: [
+                            commit(...settleQuestion(event.callId, undefined, event.message), {
+                                type: "call.settled",
+                                scope,
+                                data: { callId: event.callId, outcome: "failed", error },
+                            }),
+                        ],
+                        ends: false,
+                    };
+                }
+                case "turn.end": {
+                    const facts = [];
+                    const reply = [];
+                    if (event.text !== "") {
+                        // The reply takes its text from the session, not from the pieces that streamed. A
+                        // retry of this activity starts in the middle of the stream and still posts all of it.
+                        const partId = [...parts.values()].at(-1)?.partId ?? `${turnId}:${step}:reply`;
+                        reply.push(partId);
+                        facts.push({
+                            type: "content.completed",
+                            scope,
+                            data: { partId, kind: "text", value: event.text, phase: "reply" },
+                        });
+                    }
+                    facts.push({ type: "turn.settled", scope, data: { turnId, outcome: "completed", reply } });
+                    return { lines: [commit(...facts)], ends: true };
+                }
+                case "turn.error":
+                    return {
+                        lines: [
+                            commit({
+                                type: "turn.settled",
+                                scope,
+                                data: { turnId, outcome: "failed", error: { code: "TURN_FAILED", message: event.message } },
+                            }),
+                        ],
+                        ends: true,
+                    };
+                case "turn.cancelled": {
+                    const waited = Object.values(tables.interactions).filter((row) => row.status === "open");
+                    const ran = Object.values(tables.calls).filter((row) => row.status !== "settled" && "turnId" in row.owner && row.owner.turnId === turnId);
+                    return {
+                        lines: [
+                            commit(...waited.map((row) => ({
+                                type: "interaction.settled",
+                                scope,
+                                data: { interactionId: row.interactionId, outcome: "interrupted", reason: "Cancelled." },
+                            })), ...ran.map((row) => ({
+                                type: "call.settled",
+                                scope,
+                                data: { callId: row.callId, outcome: "interrupted", reason: "turn-cancelled" },
+                            })), {
+                                type: "turn.settled",
+                                scope,
+                                data: { turnId, outcome: "cancelled", ...(event.id !== undefined && { cause: { deliveryId: event.id } }) },
+                            }),
+                        ],
+                        ends: true,
+                    };
+                }
+                default:
+                    return { lines: [], ends: false };
+            }
+        },
+    };
+}
+export async function* sessionEvents(input, items) {
+    const tables = restoreTables(input.channel.tables);
+    const translate = translator(input, tables);
+    for await (const item of items) {
+        const { lines, ends } = translate.lines(item);
+        for (const line of lines) {
+            foldLine(tables, line, tables.position);
+            if ("progress" in line)
+                yield line.progress;
+            else
+                yield* line.facts;
+        }
+        if (ends)
+            return;
+    }
+}
+export async function deliverSegment(definition, input, items, checkpoint = () => undefined) {
+    const state = input.channel.state ?? initialState(definition);
+    const tables = restoreTables(input.channel.tables);
+    const session = sessionOf(input, input.channel.auth ?? null);
+    const channel = await channelContext(definition, state, session);
+    const translate = translator(input, tables);
+    const events = (definition.events ?? {});
+    const background = [];
+    const within = async (work, name) => {
+        let timer;
+        const late = new Promise((_resolve, reject) => {
+            timer = setTimeout(() => reject(new Error(`The channel's handler for ${name} took more than ${HANDLER_TIMEOUT_MS / 1000} seconds.`)), HANDLER_TIMEOUT_MS);
+        });
+        try {
+            await Promise.race([work, late]);
+        }
+        finally {
+            clearTimeout(timer);
+        }
+    };
+    const run = async (line) => {
+        const position = tables.position;
+        foldLine(tables, line, position);
+        const context = (index) => ({
+            channel,
+            session,
+            position: { line: position, index },
+            view: snapshotOf(tables),
+            waitUntil: (task) => void background.push(task.catch(() => undefined)),
+        });
+        if ("progress" in line) {
+            await within(events[line.progress.type]?.(line.progress, context(0)), line.progress.type);
+            return;
+        }
+        for (const [index, fact] of line.facts.entries()) {
+            await within(events[fact.type]?.(fact, context(index)), fact.type);
+        }
+        await within(events.committed?.(line, context(line.facts.length)), "committed");
+    };
+    let offset = input.channel.offset;
+    let ended = false;
+    let begun = input.begins === undefined;
+    for await (const item of items) {
+        const { lines, ends } = translate.lines(item);
+        for (const line of lines)
+            await run(line);
+        offset = item.offset + 1;
+        begun ||= lines.length > 0;
+        ended = ends && lines.some((line) => "facts" in line && line.facts.some((fact) => fact.type === "turn.settled"));
+        checkpoint({ state, tables: ended ? undefined : tables, offset, begun });
+        if (ends)
+            break;
+    }
+    if (background.length > 0) {
+        let timer;
+        await Promise.race([
+            Promise.all(background),
+            new Promise((resolve) => {
+                timer = setTimeout(resolve, 30_000);
+                timer.unref?.();
+            }),
+        ]).finally(() => clearTimeout(timer));
+    }
+    return { state, tables: ended ? undefined : tables, offset };
+}

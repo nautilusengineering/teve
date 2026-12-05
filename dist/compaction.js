@@ -1,0 +1,463 @@
+import { artifactLabel, toolMediaHandle } from "./tool-media-ref.js";
+import { utf8Length } from "./shared.js";
+export const DEFAULT_COMPACTION_THRESHOLD = 0.9;
+export const UNKNOWN_WINDOW_THRESHOLD = 100_000;
+const TARGET_SHARE = 0.5;
+const RECENT_WINDOW_SIZE = 10;
+const KEPT_TAIL_TOKENS = 20_000;
+const DEFAULT_ESTIMATE_RATIO = 1.6;
+const PAYLOAD_LIMIT = 2_000;
+const COMPACT_PAYLOAD_LIMIT = 280;
+const DEGRADED_TEXT_LIMIT = 2_000;
+const DEGRADE_SLACK_CHARS = 64;
+const MIN_CLIP_CHARS = 40;
+const SUMMARY_REQUEST_SHARE = 0.9;
+const IMAGE_TOKENS = 4_784;
+export const CHECKPOINT_MARKER = "Summary of our conversation so far:";
+export const RESUMPTION_MESSAGE = "Continue.";
+const SYSTEM_PROMPT = `You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
+
+Include:
+
+- Current progress and key decisions made
+- Important context, constraints, or user preferences
+- What remains to be done, with clear next steps
+- Any critical data, examples, or references needed to continue
+
+Be concise, structured, and focused on helping the next LLM seamlessly continue the work. Write in the same language as the conversation. Do not continue the conversation, answer its questions, or invent facts. Only output the handoff summary.`;
+const CHECKPOINT_PROMPT = `Update the previous checkpoint with the newer information in the conversation. If there is no previous checkpoint, create one from the conversation.
+
+Make completed work explicit so the next model does not repeat it. Keep completed work separate from current and remaining work, and do not describe completed work as pending unless later messages show it must be redone. Preserve exact file paths, function names, commands, error messages, identifiers, and measured values when they are needed to continue.
+
+Large tool outputs are the main thing to compress: reduce each to the findings the next model needs — what was searched or read, what it established, and the exact identifiers involved — rather than reproducing the output. The next model cannot see the originals, so nothing it would need to act on may be lost.`;
+export const HANDOFF_REQUEST = `${SYSTEM_PROMPT}\n\n${CHECKPOINT_PROMPT}`;
+const CAPPED_RESULT_PREFIX = "[Truncated by teve: tool result reduced during context compaction. Re-run the tool if you need the full output.]\n\n";
+const NO_SUMMARY = "(The summary did not fit in the context window.)";
+const OMITTED_FILE_NOTE = "[teve: a file in this message was omitted during context compaction: it is too large for the context window.]";
+export function compactionLimits(settings) {
+    const window = settings.contextWindow;
+    const threshold = window === undefined ? UNKNOWN_WINDOW_THRESHOLD : Math.max(1, Math.floor(window * settings.threshold));
+    const summaryWindow = settings.summaryContextWindow;
+    return {
+        threshold,
+        target: Math.min(threshold, Math.floor((window ?? UNKNOWN_WINDOW_THRESHOLD) * TARGET_SHARE)),
+        summary: summaryWindow ?? window ?? UNKNOWN_WINDOW_THRESHOLD,
+    };
+}
+const ratioOf = (state) => state.estimateRatio ?? DEFAULT_ESTIMATE_RATIO;
+export function estimateTokens(value) {
+    let mediaTokens = 0;
+    const serialized = JSON.stringify(value, (_key, candidate) => {
+        if (candidate === null || typeof candidate !== "object")
+            return candidate;
+        const part = candidate;
+        if ((part.type !== "file" && part.type !== "image" && part.type !== "media") || typeof part.mediaType !== "string") {
+            return candidate;
+        }
+        if (part.mediaType.startsWith("image/"))
+            mediaTokens += IMAGE_TOKENS;
+        return { mediaType: part.mediaType, type: part.type };
+    });
+    return Math.ceil(utf8Length(serialized ?? "") / 4) + mediaTokens;
+}
+const PROMPT_OVERHEAD_TOKENS = estimateTokens([
+    { role: "system", content: SYSTEM_PROMPT },
+    { role: "user", content: formatPrompt({ previousCheckpoint: "", transcript: "" }) },
+]);
+export function inputTokenCount(messages, state, overhead = 0) {
+    const { inputTokens, promptMessages } = state;
+    const real = (estimate) => Math.ceil(estimate * ratioOf(state));
+    if (inputTokens === undefined || promptMessages === undefined || promptMessages > messages.length) {
+        return real(estimateTokens(messages) + overhead);
+    }
+    const appended = messages.slice(promptMessages);
+    return inputTokens + (appended.length === 0 ? 0 : real(estimateTokens(appended)));
+}
+export function shouldCompact(messages, state, limits, overhead = 0) {
+    return messages.length > 0 && inputTokenCount(messages, state, overhead) + PROMPT_OVERHEAD_TOKENS > limits.threshold;
+}
+export function withMeasurement(state, call) {
+    if (call.inputTokens === undefined || call.inputTokens <= 0)
+        return state;
+    const estimated = estimateTokens(call.prompt) + (call.overhead ?? 0);
+    return {
+        ...(state.lastStage !== undefined && state.inputTokens === undefined && { lastStage: state.lastStage }),
+        estimateRatio: estimated > 0 ? call.inputTokens / estimated : state.estimateRatio,
+        inputTokens: call.inputTokens,
+        promptMessages: call.prompt.length,
+    };
+}
+/** The state after a compaction: the prompt changed, so the provider's count no longer applies. */
+export function afterCompaction(state, stage) {
+    return { ...(state.estimateRatio !== undefined && { estimateRatio: state.estimateRatio }), lastStage: stage };
+}
+export class CompactionOverLimitError extends Error {
+    name = "CompactionOverLimitError";
+}
+const overLimit = (room) => new CompactionOverLimitError(`The agent's instructions and tools leave only ~${Math.max(0, room)} tokens for the conversation, too few to compact it. Shorten the instructions, remove tools, or raise \`compaction.threshold\`.`);
+const user = (content) => ({ role: "user", content });
+const isFramework = (message) => message.role === "user" && (message.content === CHECKPOINT_MARKER || message.content === RESUMPTION_MESSAGE);
+export async function compactMessages(messages, state, limits, summarize, overhead = 0) {
+    const { conversation, previousCheckpoint } = extractPreviousCheckpoint(messages);
+    // The limits are in tokens as the provider counts them. The messages are measured by estimate,
+    // so each limit becomes an estimate, and the instructions and the tools come off it.
+    const ratio = ratioOf(state);
+    const room = Math.floor(limits.threshold / ratio) - overhead;
+    const targetRoom = Math.floor(limits.target / ratio) - overhead;
+    if (room <= 0)
+        throw overLimit(room);
+    const budget = Math.min(KEPT_TAIL_TOKENS, Math.floor(room / 2));
+    const capped = capToolResults(conversation);
+    // The message that the model answers. A compaction that drops it from the kept messages puts it back.
+    const currentIndex = capped.findLastIndex((message) => message.role === "user" && !isFramework(message));
+    const current = capped[currentIndex];
+    const fit = current === undefined ? undefined : fitCurrentMessage(current, budget);
+    const replay = fit?.replay ?? current;
+    let keep = selectRecentWindowSize(capped, budget);
+    if (replay !== undefined && currentIndex < capped.length - keep) {
+        keep = selectRecentWindowSize(capped, Math.max(0, budget - estimateTokens([replay])));
+    }
+    const within = (candidate) => estimateTokens(candidate) <= room;
+    const noFiles = current === undefined ? undefined : omitFiles(current);
+    const floorCut = noFiles === undefined ? undefined : fitCurrentMessage(noFiles, 1)?.replay;
+    const floorRequest = noFiles !== undefined && floorCut !== undefined && estimateTokens([floorCut]) < estimateTokens([noFiles])
+        ? floorCut
+        : noFiles;
+    const floor = resumeAfter(checkpointHead(""), floorRequest, Number.POSITIVE_INFINITY);
+    if (!within(floor))
+        throw overLimit(room);
+    const { recent } = splitForCompaction(capped, keep);
+    const summary = await summarize(createCompactionPrompt({
+        messages: fit === undefined ? capped : capped.map((message, index) => (index === currentIndex ? fit.cut : message)),
+        previousCheckpoint,
+        transcriptBudgetTokens: Math.max(1, Math.floor((limits.summary / ratio) * SUMMARY_REQUEST_SHARE)),
+    }));
+    const reachesTarget = (candidate) => estimateTokens(candidate) <= targetRoom;
+    // A compaction that follows one that was not enough starts with the next smaller option.
+    const start = state.lastStage === undefined ? "tail" : state.lastStage === "tail" ? "text-tail" : "summary-only";
+    if (start === "tail") {
+        const verbatim = resumeAfter([...checkpointHead(summary), ...recent], replay, room);
+        if (reachesTarget(verbatim))
+            return { messages: verbatim, stage: "tail" };
+    }
+    if (start !== "summary-only") {
+        const stripped = resumeAfter([...checkpointHead(summary), ...withoutToolMessages(recent)], replay, room);
+        if (reachesTarget(stripped))
+            return { messages: stripped, stage: "text-tail" };
+    }
+    const noTail = resumeAfter(checkpointHead(summary), replay, room);
+    if (within(noTail))
+        return { messages: noTail, stage: "summary-only" };
+    const withClippedSummary = (request) => {
+        const build = (chars) => resumeAfter(checkpointHead(chars < MIN_CLIP_CHARS ? sliceUtf16Safe(summary, chars) : clipMiddle(summary, chars)), request, room);
+        if (!within(build(0)))
+            return undefined;
+        let low = 0;
+        let high = summary.length;
+        while (low < high) {
+            const mid = Math.ceil((low + high) / 2);
+            if (within(build(mid)))
+                low = mid;
+            else
+                high = mid - 1;
+        }
+        return build(low);
+    };
+    const clipped = withClippedSummary(replay);
+    if (clipped !== undefined)
+        return { messages: clipped, stage: "summary-only" };
+    const requestBudget = room - estimateTokens(resumeAfter(checkpointHead(""), undefined, room));
+    const request = noFiles === undefined ? undefined : (fitCurrentMessage(noFiles, requestBudget)?.replay ?? noFiles);
+    return {
+        messages: withClippedSummary(request) ?? withClippedSummary(floorRequest) ?? floor,
+        stage: "summary-only",
+    };
+}
+const checkpointHead = (summary) => [
+    user(CHECKPOINT_MARKER),
+    { role: "assistant", content: summary === "" ? NO_SUMMARY : summary },
+];
+function extractPreviousCheckpoint(messages) {
+    const [marker, checkpoint] = messages;
+    if (marker?.role !== "user" || marker.content !== CHECKPOINT_MARKER || checkpoint?.role !== "assistant") {
+        return { conversation: [...messages], previousCheckpoint: undefined };
+    }
+    return { conversation: messages.slice(2), previousCheckpoint: assistantText(checkpoint) };
+}
+function resumeAfter(messages, replay, threshold) {
+    const lastRole = messages.at(-1)?.role;
+    const alreadyKept = replay !== undefined && messages.some((message) => message.role === "user" && message.content === replay.content);
+    if (lastRole !== undefined && lastRole !== "assistant") {
+        const fits = replay !== undefined && !alreadyKept && estimateTokens([replay]) <= threshold;
+        return lastRole === "tool" && fits ? [...messages, replay] : messages;
+    }
+    return [...messages, replay !== undefined && !alreadyKept ? replay : user(RESUMPTION_MESSAGE)];
+}
+function selectRecentWindowSize(messages, budget) {
+    const maxKeep = Math.min(RECENT_WINDOW_SIZE, Math.max(messages.length - 1, 0));
+    let keep = 0;
+    let tokens = 0;
+    for (let index = messages.length - 1; index >= 0 && keep < maxKeep; index -= 1) {
+        const size = estimateTokens([messages[index]]);
+        if (tokens + size > budget)
+            break;
+        tokens += size;
+        keep += 1;
+    }
+    return keep;
+}
+/** Splits off the last `keep` messages. The kept part never starts with the result of a call that was cut off. */
+function splitForCompaction(messages, keep) {
+    if (keep <= 0)
+        return { older: [...messages], recent: [] };
+    let split = messages.length - keep;
+    while (split < messages.length && opensWithEarlierResult(messages[split]))
+        split += 1;
+    return { older: messages.slice(0, split), recent: messages.slice(split) };
+}
+function opensWithEarlierResult(message) {
+    if (message.role === "tool")
+        return true;
+    if (message.role !== "assistant" || typeof message.content === "string")
+        return false;
+    const calls = new Set(message.content.flatMap((part) => (part.type === "tool-call" ? [part.toolCallId] : [])));
+    return message.content.some((part) => part.type === "tool-result" && !calls.has(part.toolCallId));
+}
+function withoutToolMessages(messages) {
+    return messages.flatMap((message) => {
+        if (message.role === "tool")
+            return [];
+        if (message.role !== "assistant")
+            return [message];
+        const text = assistantText(message);
+        return text.length > 0 ? [{ role: "assistant", content: text }] : [];
+    });
+}
+function assistantText(message) {
+    if (typeof message.content === "string")
+        return message.content.trim();
+    return message.content
+        .flatMap((part) => (part.type === "text" ? [part.text] : []))
+        .join("")
+        .trim();
+}
+function capToolResults(messages) {
+    return messages.map((message) => {
+        if (message.role !== "tool")
+            return message;
+        let changed = false;
+        const content = message.content.map((part) => {
+            if (part.type !== "tool-result")
+                return part;
+            const serialized = serializeToolOutput(part.output);
+            if (serialized.length <= PAYLOAD_LIMIT)
+                return part;
+            changed = true;
+            return {
+                ...part,
+                output: {
+                    type: part.output.type === "error-text" ? "error-text" : "text",
+                    value: `${CAPPED_RESULT_PREFIX}${clipMiddle(serialized, PAYLOAD_LIMIT - CAPPED_RESULT_PREFIX.length)}`,
+                },
+            };
+        });
+        return changed ? { ...message, content } : message;
+    });
+}
+function serializeToolOutput(output) {
+    const candidate = output;
+    if (candidate !== null &&
+        typeof candidate === "object" &&
+        (candidate.type === "text" || candidate.type === "error-text") &&
+        typeof candidate.value === "string") {
+        return candidate.value;
+    }
+    return JSON.stringify(output) ?? "";
+}
+function omitFiles(message) {
+    if (typeof message.content === "string")
+        return message;
+    const parts = [];
+    let noted = false;
+    for (const part of message.content) {
+        if (part.type === "text")
+            parts.push(part);
+        else if (!noted) {
+            noted = true;
+            parts.push({ type: "text", text: OMITTED_FILE_NOTE });
+        }
+    }
+    return noted ? { ...message, content: parts } : message;
+}
+function messageText(message) {
+    if (typeof message.content === "string")
+        return message.content;
+    const texts = message.content.flatMap((part) => (part.type === "text" ? [part.text] : []));
+    return texts.length === 0 ? undefined : texts.join("");
+}
+function fitCurrentMessage(message, budget) {
+    const text = messageText(message);
+    if (text === undefined || budget <= 0 || estimateTokens([message]) <= budget)
+        return undefined;
+    const note = (omitted) => `\n\n[teve: ${omitted} characters from the middle of this message were cut during context compaction to fit the context window.]\n\n`;
+    const split = (start, end) => splitMessageText(message, start, end, note(end - start));
+    let keptChars = Math.floor(budget * 4);
+    while (keptChars > 0) {
+        keptChars = Math.min(keptChars, text.length);
+        const lead = Math.floor(keptChars * 0.2);
+        const start = sliceUtf16Safe(text, lead).length;
+        let end = text.length - (keptChars - lead);
+        const after = text.charCodeAt(end);
+        if (after >= 0xdc00 && after <= 0xdfff)
+            end += 1;
+        if (start < end) {
+            const fitted = split(start, end);
+            if (estimateTokens([fitted.replay]) <= budget)
+                return fitted;
+        }
+        keptChars = Math.floor(keptChars * 0.9) - 1;
+    }
+    return split(0, text.length);
+}
+function splitMessageText(message, start, end, note) {
+    if (typeof message.content === "string") {
+        return {
+            cut: { ...message, content: message.content.slice(start, end) },
+            replay: {
+                ...message,
+                content: `${message.content.slice(0, start)}${note}${message.content.slice(end)}`,
+            },
+        };
+    }
+    let offset = 0;
+    let noted = false;
+    const cutParts = [];
+    const replay = [];
+    for (const part of message.content) {
+        if (part.type !== "text") {
+            cutParts.push(part);
+            replay.push(part);
+            continue;
+        }
+        const from = Math.max(0, Math.min(part.text.length, start - offset));
+        const to = Math.max(from, Math.min(part.text.length, end - offset));
+        offset += part.text.length;
+        if (to > from)
+            cutParts.push({ ...part, text: part.text.slice(from, to) });
+        const cutHere = to > from && !noted;
+        if (cutHere)
+            noted = true;
+        const text = `${part.text.slice(0, from)}${cutHere ? note : ""}${part.text.slice(to)}`;
+        if (text.length > 0)
+            replay.push({ ...part, text });
+    }
+    if (!noted)
+        replay.push({ type: "text", text: note });
+    return {
+        cut: { ...message, content: cutParts },
+        replay: { ...message, content: replay },
+    };
+}
+export function createCompactionPrompt(input) {
+    const entries = input.messages.map((message) => ({ role: message.role, content: renderMessage(message) }));
+    const previousCheckpoint = input.previousCheckpoint?.trim() ?? "(none)";
+    let omitted = 0;
+    const format = () => formatPrompt({ previousCheckpoint, transcript: formatTranscript(entries.slice(omitted), omitted) });
+    if (input.transcriptBudgetTokens !== undefined) {
+        let excessTokens = estimateTokens(format()) - input.transcriptBudgetTokens;
+        for (let index = 0; index < entries.length && excessTokens > 0; index += 1) {
+            const entry = entries[index];
+            const limit = Math.max(DEGRADED_TEXT_LIMIT, entry.content.length - Math.ceil(excessTokens * 4) - DEGRADE_SLACK_CHARS);
+            const degraded = renderMessage(input.messages[index], limit);
+            if (degraded.length >= entry.content.length)
+                continue;
+            excessTokens -= (utf8Length(entry.content) - utf8Length(degraded)) / 4;
+            entries[index] = { role: entry.role, content: degraded };
+        }
+        while (excessTokens > 0 && omitted < entries.length - 1) {
+            excessTokens -= utf8Length(formatEntry(entries[omitted])) / 4;
+            omitted += 1;
+        }
+    }
+    return { system: SYSTEM_PROMPT, prompt: format() };
+}
+function formatPrompt(input) {
+    return `<previous-checkpoint>
+${input.previousCheckpoint}
+</previous-checkpoint>
+
+<conversation>
+Conversation transcript:
+${input.transcript}
+</conversation>
+
+${CHECKPOINT_PROMPT}`;
+}
+const formatEntry = (entry) => `### ${entry.role}\n${entry.content.trim()}\n\n`;
+function formatTranscript(entries, omitted = 0) {
+    const sections = entries.filter((entry) => entry.content.trim().length > 0).map((entry) => formatEntry(entry).trimEnd());
+    if (omitted > 0) {
+        sections.unshift(`(${omitted} earlier messages are left out here. The conversation is longer than this model can read.)`);
+    }
+    return sections.length === 0 ? "(empty)" : sections.join("\n\n");
+}
+function renderMessage(message, textLimit) {
+    if (typeof message.content === "string")
+        return renderText(message.content, textLimit);
+    const payloadLimit = textLimit === undefined ? PAYLOAD_LIMIT : COMPACT_PAYLOAD_LIMIT;
+    return message.content
+        .map((part) => {
+        switch (part.type) {
+            case "text":
+                return renderText(part.text, textLimit);
+            case "file":
+                return `Attached file ${part.filename ?? "attachment"} (${part.mediaType})`;
+            case "tool-call": {
+                const input = part.input === undefined ? "" : capPayload(JSON.stringify(part.input) ?? "", payloadLimit);
+                return input ? `Called ${part.toolName} with ${input}` : `Called ${part.toolName}`;
+            }
+            case "tool-result": {
+                const status = part.output.type === "error-text" || part.output.type === "error-json" ? "errored" : "returned";
+                const shown = part.output.type === "content" && part.output.value.some((item) => toolMediaHandle(item) !== undefined)
+                    ? { ...part.output, value: part.output.value.map((item) => item.type === "file" && toolMediaHandle(item) !== undefined
+                            ? { type: "text", text: artifactLabel(item) }
+                            : item) }
+                    : part.output;
+                const output = capPayload(serializeToolOutput(shown), payloadLimit);
+                return output ? `Tool ${part.toolName} ${status} ${output}` : `Tool ${part.toolName} ${status}`;
+            }
+            default:
+                return "";
+        }
+    })
+        .filter((rendered) => rendered.length > 0)
+        .join("\n")
+        .trim();
+}
+const renderText = (value, limit) => (limit === undefined ? value.trim() : capText(value, limit));
+/** The first `limit` UTF-16 units of a string, never half of a surrogate pair. */
+function sliceUtf16Safe(value, limit) {
+    if (limit <= 0)
+        return "";
+    if (value.length <= limit)
+        return value;
+    const last = value.charCodeAt(limit - 1);
+    return value.slice(0, last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit);
+}
+const elisionMarker = (omitted) => ` … [${omitted} chars omitted] … `;
+function clipMiddle(value, limit) {
+    if (value.length <= limit)
+        return value;
+    const kept = limit - elisionMarker(value.length).length;
+    const head = sliceUtf16Safe(value, Math.ceil(kept * 0.6));
+    let tailStart = value.length - (kept - head.length);
+    const first = value.charCodeAt(tailStart);
+    if (first >= 0xdc00 && first <= 0xdfff)
+        tailStart += 1;
+    return `${head}${elisionMarker(tailStart - head.length)}${value.slice(tailStart)}`;
+}
+const capPayload = (value, limit) => clipMiddle(value.replace(/\s+/g, " ").trim(), limit);
+function capText(value, limit) {
+    const normalized = value.replace(/\s+/g, " ").trim();
+    return normalized.length <= limit ? normalized : `${sliceUtf16Safe(normalized, limit).trimEnd()}…`;
+}

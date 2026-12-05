@@ -1,0 +1,43 @@
+// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/execution/sandbox/bindings/local-provider-utils.ts.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
+import { randomUUID } from "node:crypto";
+import { access, cp, mkdir, rename, rm, utimes } from "node:fs/promises";
+import { dirname, join } from "node:path";
+export async function pathExists(path) {
+    try {
+        await access(path);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+export async function copyDirectoryAtomically(sourcePath, targetPath) {
+    const temporaryTargetPath = `${targetPath}.${randomUUID()}.tmp`;
+    await rm(temporaryTargetPath, { force: true, recursive: true });
+    await mkdir(dirname(targetPath), { recursive: true });
+    try {
+        await cp(sourcePath, temporaryTargetPath, { recursive: true, verbatimSymlinks: true });
+        await rename(temporaryTargetPath, targetPath);
+    }
+    catch (error) {
+        await rm(temporaryTargetPath, { force: true, recursive: true }).catch(() => { });
+        if (await pathExists(targetPath)) {
+            return;
+        }
+        throw error;
+    }
+}
+export async function touchDirectory(path) {
+    const now = new Date();
+    await utimes(path, now, now);
+}
+export function resolveLocalProviderTemplateRootPath(cacheDirectory, providerCacheName, templateKey) {
+    return join(resolveLocalProviderTemplatesDirectory(cacheDirectory, providerCacheName), templateKey);
+}
+export function resolveLocalProviderTemplatesDirectory(cacheDirectory, providerCacheName) {
+    return join(cacheDirectory, providerCacheName, "templates");
+}
+export function resolveLocalProviderSessionRootPath(cacheDirectory, providerCacheName, sessionKey) {
+    return join(cacheDirectory, providerCacheName, "sessions", sessionKey);
+}

@@ -1,0 +1,153 @@
+import { fitStringPrefix, utf8Length } from "../../shared.js";
+import { TASK_CANCEL as TASK_CANCEL_TOOL_NAME, TASK_WAIT as TASK_WAIT_TOOL_NAME } from "./types.js";
+export function taskReceipt(task, started) {
+    const { taskId } = task.binding;
+    return started
+        ? `Started task ${taskId}. Its result will arrive in a <task_result> message. To send it another message, call ${task.target.name} again with taskId ${taskId}.`
+        : `Sent to task ${taskId}. Its reply will arrive in a <task_result> message.`;
+}
+// Adapted from execution/tasks/render.ts and shared/format-duration.ts in vercel/eve@372281a.
+// Copyright 2026 Vercel, Inc. Apache-2.0. See src/vendor/eve/LICENSE.
+export const TASK_WAIT_DESCRIPTION = `Wait silently until a running task produces a <task_result>, a new message arrives, or timeoutSeconds pass (never stops a task). Call sparingly—only when withholding a reply while waiting; otherwise reply now and results still arrive automatically.`;
+export const TASK_WAIT_TIMEOUT_DESCRIPTION = "Optional max wait in seconds (default 1800, no upper limit). Omit unless waiting >30m; don't poll with short timeouts.";
+export const TASK_CANCEL_DESCRIPTION = "Stop a task's current work (any already-finished result still arrives). Ends agent/one-shot tasks; resumable tasks stay callable by taskId.";
+const TASK_ID_SOURCE = 'from its "Started task" receipt or [Tasks] note';
+export const TASK_CANCEL_TASK_ID_DESCRIPTION = `Task id to stop, ${TASK_ID_SOURCE}.`;
+const TASK_SYSTEM_BLOCK_OPENING = [
+    "Tasks",
+    '- A call that returns "Started task <id>" is a task: it keeps working while you continue. Every agent call is a task.',
+    "- Each result arrives once, in a <task_result> message. Until then you know nothing about it, so don't guess or report its result.",
+    "- Ending your reply doesn't end your turn. While tasks work, eve holds your turn and calls you again with each result.",
+];
+const TASK_SYSTEM_BLOCK_CLOSING = [
+    "- Don't redo work you delegated. Never use sleep or shell commands to wait for a task.",
+    `- To correct or continue an agent, or any task that accepts more input, call its tool again with its taskId. A new message never stops your tasks: answer it if it asks you something, decide whether it changes the work, then keep each task, correct an agent by taskId, or stop a task with ${TASK_CANCEL_TOOL_NAME}.`,
+];
+export const TASK_SYSTEM_BLOCK = [
+    ...TASK_SYSTEM_BLOCK_OPENING,
+    `- If you have nothing to tell the person until a result arrives, call ${TASK_WAIT_TOOL_NAME}. Start every independent task first, then wait.`,
+    "- If the person should hear from you now, for example to confirm work is underway when they don't need the result yet, reply. When results arrive, report them without repeating yourself.",
+    ...TASK_SYSTEM_BLOCK_CLOSING,
+].join("\n");
+export const FINAL_REPLY_TASK_SYSTEM_BLOCK = [
+    ...TASK_SYSTEM_BLOCK_OPENING,
+    `- Only your final reply reaches your caller. While tasks work, call ${TASK_WAIT_TOOL_NAME} instead of replying. Start every independent task first, then wait.`,
+    ...TASK_SYSTEM_BLOCK_CLOSING,
+].join("\n");
+export const AGENT_SERVE_TOOL_DESCRIPTION = "Runs asynchronously as a task with no prior conversation context. Batch independent calls before waiting; pass taskId only to follow up with an existing agent, or omit to start a new one.";
+export const TASK_ID_INPUT_DESCRIPTION = `Existing task id (${TASK_ID_SOURCE}) to continue; omit to start a new task.`;
+export const renderStoppedTask = (id) => `Stopped ${id}; it won't report back.`;
+export function renderUnknownCancelTaskError(taskId) {
+    return `No task "${taskId}" is in this session. Copy an id from a "Started task" receipt or the [Tasks] note.`;
+}
+export function renderTooManyTasksError(max, workingIds) {
+    return `${String(max)} tasks are already working (${workingIds.join(", ")}). Wait with ${TASK_WAIT_TOOL_NAME} or stop one with ${TASK_CANCEL_TOOL_NAME}, then try again.`;
+}
+export function renderTaskWaitResult(result, waitedMs) {
+    switch (result.status) {
+        case "settled":
+            return renderSettledWait(result.settled, result.working);
+        case "timeout":
+            return `Stopped waiting after ${formatDuration(waitedMs)}; ${countWorking(result.working)}. ${resultsArriveLater(result.working.length)}`;
+        case "interrupt":
+            return `A new message arrived, so the wait ended after ${formatDuration(waitedMs)}; ${countWorking(result.working)}. Read the message, answer it if it asks you something, and decide whether it changes this work: ${interruptChoices(result.working.length)}`;
+    }
+}
+function renderSettledWait(settled, working) {
+    if (settled.length === 0 && working.length === 0)
+        return "No tasks are working.";
+    const sentences = [];
+    if (settled.length > 0) {
+        const outcomes = settled.map((task) => `${task.id} ${task.status}`);
+        const follows = settled.length === 1 ? "its result follows" : "their results follow";
+        sentences.push(`${joinList(outcomes)}; ${follows}.`);
+    }
+    if (working.length > 0) {
+        sentences.push(`${capitalize(countWorking(working))}: ${working.join(", ")}.`);
+        const pending = working.length === 1 ? "its result" : "their results";
+        sentences.push(`If your reply needs ${pending}, call ${TASK_WAIT_TOOL_NAME} again before replying.`);
+    }
+    return sentences.join(" ");
+}
+function countWorking(working) {
+    return working.length === 1
+        ? "1 task is still working"
+        : `${String(working.length)} tasks are still working`;
+}
+function resultsArriveLater(workingCount) {
+    return workingCount === 1
+        ? "Its result arrives before your turn ends; wait again only if you need it now."
+        : "Their results arrive before your turn ends; wait again only if you need them now.";
+}
+function interruptChoices(workingCount) {
+    const keep = workingCount === 1 ? "keep the task" : "keep the tasks";
+    return `${keep}, call an agent again with its taskId to correct it, or stop a task with ${TASK_CANCEL_TOOL_NAME}.`;
+}
+function formatDuration(ms) {
+    if (ms < 1_000)
+        return `${String(Math.max(0, Math.round(ms)))}ms`;
+    const totalSeconds = Math.round(ms / 1_000);
+    const hours = Math.floor(totalSeconds / 3_600);
+    const minutes = Math.floor((totalSeconds % 3_600) / 60);
+    const seconds = totalSeconds % 60;
+    const parts = [];
+    if (hours > 0)
+        parts.push(`${String(hours)}h`);
+    if (minutes > 0)
+        parts.push(`${String(minutes)}m`);
+    if (seconds > 0)
+        parts.push(`${String(seconds)}s`);
+    return parts.join(" ");
+}
+export function renderTasksNote(input) {
+    const lines = ["[Tasks]", "<tasks>"];
+    for (const task of input.working) {
+        lines.push(`<task ${listedTaskAttributes(task)} status="working"/>`);
+    }
+    lines.push("</tasks>");
+    if (input.idle.length > 0) {
+        lines.push("<idle>");
+        for (const task of input.idle)
+            lines.push(`<task ${listedTaskAttributes(task)}/>`);
+        lines.push("</idle>");
+    }
+    return lines.join("\n");
+}
+function listedTaskAttributes(task) {
+    return `id="${escapeAttribute(task.id)}" tool="${escapeAttribute(task.tool)}"`;
+}
+function joinList(items) {
+    if (items.length <= 1)
+        return items.join("");
+    return `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`;
+}
+function capitalize(text) {
+    return text.charAt(0).toUpperCase() + text.slice(1);
+}
+function escapeAttribute(value) {
+    return value
+        .replaceAll("&", "&amp;")
+        .replaceAll('"', "&quot;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;");
+}
+export const TASK_RESULTS_MAX_BYTES = 50 * 1024;
+export const TASK_RESULTS_MAX_LINES = 2_000;
+export function taskResultSize(text) {
+    return { bytes: utf8Length(text) + 1, lines: text.split("\n").length };
+}
+export function truncateTaskResult(text) {
+    const fits = (value) => {
+        const { bytes, lines } = taskResultSize(value.replaceAll("</task_result", "<\\/task_result"));
+        return bytes <= TASK_RESULTS_MAX_BYTES && lines <= TASK_RESULTS_MAX_LINES;
+    };
+    if (fits(text))
+        return text;
+    const preview = (cutoff) => text.slice(0, cutoff) + `\n[truncated: ${text.length - cutoff} UTF-16 code units omitted. Use read_task to read the rest.]`;
+    return preview(fitStringPrefix(text, TASK_RESULTS_MAX_BYTES, (cutoff) => fits(preview(cutoff))));
+}
+export function renderTaskResult(id, tool, status, output) {
+    const body = truncateTaskResult(typeof output === "string" ? output : JSON.stringify(output ?? null))
+        .replaceAll("</task_result", "<\\/task_result");
+    return { ...taskResultSize(body), content: `<task_result ${listedTaskAttributes({ id, tool })} status="${status}">${body}</task_result>` };
+}

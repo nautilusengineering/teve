@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Build, guards, and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install Temporal CLI
+        run: |
+          curl -sSf https://temporal.download/cli.sh | sh
+          echo "$HOME/.temporalio/bin" >> "$GITHUB_PATH"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Build and verify dist sync
+        run: |
+          pnpm build
+          if ! git diff --quiet -- dist/ || [ -n "$(git ls-files --others --exclude-standard -- dist/)" ]; then
+            echo "::error::dist/ is out of sync with src/ or ui/. Run \`pnpm build\` and commit the updated dist/ artifacts."
+            git status --short -- dist/
+            exit 1
+          fi
+
+      - name: Invariant guards
+        run: pnpm guard:invariants
+
+      - name: Temporal replay tests
+        run: pnpm vitest run test/replay.test.ts
+
+      - name: Full test suite
+        run: pnpm vitest run --exclude test/replay.test.ts

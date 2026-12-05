@@ -1,0 +1,275 @@
+import type { ModelMessage } from "ai";
+import { describe, expect, test } from "vitest";
+import {
+  afterCompaction,
+  CHECKPOINT_MARKER,
+  CompactionOverLimitError,
+  compactionLimits,
+  compactMessages,
+  createCompactionPrompt,
+  estimateTokens,
+  inputTokenCount,
+  RESUMPTION_MESSAGE,
+  shouldCompact,
+  withMeasurement,
+} from "../src/compaction.js";
+
+const user = (content: string): ModelMessage => ({ role: "user", content });
+const assistant = (content: string): ModelMessage => ({ role: "assistant", content });
+const words = (word: string, chars: number) => `${word} `.repeat(Math.ceil(chars / (word.length + 1))).slice(0, chars);
+
+const toolRound = (id: string, output: string): ModelMessage[] => [
+  { role: "assistant", content: [{ type: "tool-call", toolCallId: id, toolName: "search", input: { query: id } }] },
+  { role: "tool", content: [{ type: "tool-result", toolCallId: id, toolName: "search", output: { type: "text", value: output } }] },
+];
+
+const conversation = (): ModelMessage[] => [
+  ...Array.from({ length: 10 }, (_, index) => [
+    user(`question ${index} ${words("alpha", 480)}`),
+    assistant(`answer ${index} ${words("beta", 480)}`),
+  ]).flat(),
+  user("the last question"),
+];
+
+const limits = compactionLimits({ threshold: 0.5, contextWindow: 4_000 });
+const summarize = async () => "the summary";
+
+describe("when a session compacts", () => {
+  test("the limits come from the context window, or from 100,000 tokens when nobody knows it", () => {
+    expect(limits).toEqual({ threshold: 2_000, target: 2_000, summary: 4_000 });
+    expect(compactionLimits({ threshold: 0.9, contextWindow: 200_000 })).toEqual({
+      threshold: 180_000,
+      target: 100_000,
+      summary: 200_000,
+    });
+    expect(compactionLimits({ threshold: 0.9 })).toEqual({ threshold: 100_000, target: 50_000, summary: 100_000 });
+    expect(compactionLimits({ threshold: 0.9, contextWindow: 1_000_000, summaryContextWindow: 128_000 }).summary).toBe(128_000);
+  });
+
+  test("an estimate counts four bytes for a token, and an image by its kind", () => {
+    expect(estimateTokens("abcd".repeat(100))).toBe(Math.ceil(402 / 4));
+    expect(estimateTokens("é".repeat(100))).toBe(Math.ceil(202 / 4));
+    expect(estimateTokens("漢".repeat(100))).toBe(Math.ceil(302 / 4));
+    const image = { type: "file", mediaType: "image/png", data: "x".repeat(40_000) };
+    expect(estimateTokens([image])).toBeLessThan(5_000);
+    expect(estimateTokens([image])).toBeGreaterThan(4_784);
+  });
+
+  test("the count starts from what the provider reported and adds an estimate of the messages since", () => {
+    const messages = conversation();
+    expect(inputTokenCount(messages, {})).toBe(Math.ceil(estimateTokens(messages) * 1.6));
+    expect(inputTokenCount(messages, {}, 500)).toBe(Math.ceil((estimateTokens(messages) + 500) * 1.6));
+
+    const prompt = messages.slice(0, 19);
+    const measured = withMeasurement({}, { inputTokens: 9_000, prompt, overhead: 500 });
+    const ratio = 9_000 / (estimateTokens(prompt) + 500);
+    expect(measured).toMatchObject({ inputTokens: 9_000, promptMessages: 19, estimateRatio: ratio });
+    expect(inputTokenCount(messages, measured, 500)).toBe(9_000 + Math.ceil(estimateTokens(messages.slice(19)) * ratio));
+    expect(inputTokenCount(messages.slice(0, 5), measured)).toBe(Math.ceil(estimateTokens(messages.slice(0, 5)) * ratio));
+  });
+
+  test("the ratio compares the provider's count with an estimate that has the instructions and the tools", () => {
+    const measured = withMeasurement({}, { inputTokens: 15_020, prompt: [user("hi")], overhead: 15_000 });
+    expect(measured.estimateRatio).toBeGreaterThan(0.9);
+    expect(measured.estimateRatio).toBeLessThan(1.1);
+  });
+
+  test("a conversation under the threshold stays as it is, and one over it is compacted", () => {
+    expect(shouldCompact(conversation().slice(0, 4), {}, limits)).toBe(false);
+    expect(shouldCompact(conversation(), {}, limits)).toBe(true);
+    expect(shouldCompact([user("hi")], { inputTokens: 1_900, promptMessages: 0 }, limits)).toBe(true);
+    expect(shouldCompact([], {}, limits)).toBe(false);
+  });
+});
+
+describe("a compaction", () => {
+  test("puts a summary first and keeps the most recent messages word for word", async () => {
+    const messages = conversation();
+    const prompts: { system: string; prompt: string }[] = [];
+    const result = await compactMessages(messages, { estimateRatio: 1 }, limits, async (prompt) => {
+      prompts.push(prompt);
+      return "the summary";
+    });
+
+    expect(result.stage).toBe("tail");
+    expect(result.messages.slice(0, 2)).toEqual([user(CHECKPOINT_MARKER), assistant("the summary")]);
+    const kept = result.messages.slice(2);
+    expect(kept.length).toBeGreaterThan(1);
+    expect(kept).toEqual(messages.slice(-kept.length));
+    expect(kept.at(-1)).toBe(messages.at(-1));
+    expect(estimateTokens(result.messages)).toBeLessThan(estimateTokens(messages) / 2);
+
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]?.system).toContain("CONTEXT CHECKPOINT COMPACTION");
+    expect(prompts[0]?.prompt).toContain("<previous-checkpoint>\n(none)\n</previous-checkpoint>");
+    expect(prompts[0]?.prompt).toContain("### user\nquestion 0 alpha");
+    expect(prompts[0]?.prompt).toContain("### user\nthe last question");
+  });
+
+  test("of a compacted conversation updates the earlier summary and keeps one marker", async () => {
+    const first = await compactMessages(conversation(), {}, limits, summarize);
+    const grown = [...first.messages, assistant(words("gamma", 6_000)), user(words("delta", 3_000)), assistant("ok"), user("next")];
+
+    let asked = "";
+    const second = await compactMessages(grown, {}, limits, async ({ prompt }) => {
+      asked = prompt;
+      return "the second summary";
+    });
+
+    expect(asked).toContain("<previous-checkpoint>\nthe summary\n</previous-checkpoint>");
+    expect(asked.split("the summary")).toHaveLength(2);
+    expect(second.messages.slice(0, 2)).toEqual([user(CHECKPOINT_MARKER), assistant("the second summary")]);
+    expect(second.messages.filter((message) => message.content === CHECKPOINT_MARKER)).toHaveLength(1);
+    expect(second.messages.at(-1)).toEqual(user("next"));
+  });
+
+  test("never keeps a tool result without the call that it answers", async () => {
+    const messages = [
+      ...conversation().slice(0, 12),
+      user("look it up"),
+      ...toolRound("a", words("one", 2_400)),
+      ...toolRound("b", words("two", 1_200)),
+    ];
+    const result = await compactMessages(messages, {}, limits, summarize);
+
+    const kept = result.messages.slice(2);
+    const calls = new Set(
+      kept.flatMap((message) =>
+        message.role === "assistant" && typeof message.content !== "string"
+          ? message.content.flatMap((part) => (part.type === "tool-call" ? [part.toolCallId] : []))
+          : []
+      )
+    );
+    const results = kept.flatMap((message) =>
+      message.role === "tool" ? message.content.flatMap((part) => (part.type === "tool-result" ? [part.toolCallId] : [])) : []
+    );
+    expect(results.length).toBeGreaterThan(0);
+    for (const id of results) expect(calls.has(id)).toBe(true);
+    expect(kept[0]?.role).not.toBe("tool");
+  });
+
+  test("shortens a long tool result and says so to the model", async () => {
+    const messages = [...conversation().slice(0, 12), user("look it up"), ...toolRound("a", words("one", 9_000))];
+    const result = await compactMessages(messages, {}, limits, summarize);
+
+    const toolMessage = result.messages.find((message) => message.role === "tool");
+    const output = toolMessage?.role === "tool" && toolMessage.content[0]?.type === "tool-result" ? toolMessage.content[0].output : undefined;
+    expect(output).toMatchObject({ type: "text" });
+    const value = (output as { value: string }).value;
+    expect(value.length).toBeLessThanOrEqual(2_000);
+    expect(value).toContain("[Truncated by teve: tool result reduced during context compaction.");
+    expect(value).toContain("chars omitted");
+  });
+
+  test("puts the person's message back when the kept messages no longer hold it", async () => {
+    const question = user("please research this for me");
+    const rounds = Array.from({ length: 6 }, (_, index) => toolRound(`call-${index}`, words("found", 1_500))).flat();
+    const result = await compactMessages([...conversation().slice(0, 8), question, ...rounds], {}, limits, summarize);
+
+    expect(result.messages.filter((message) => message.content === question.content)).toHaveLength(1);
+    expect(result.messages.at(-1)).toBe(question);
+    expect(result.messages.at(-2)?.role).toBe("tool");
+  });
+
+  test("ends with a request to continue when the conversation ends with the model's own message", async () => {
+    const messages = [...conversation(), assistant("the last answer")];
+    const result = await compactMessages(messages, {}, limits, summarize);
+
+    expect(result.messages.at(-1)).toEqual(user(RESUMPTION_MESSAGE));
+    const again = await compactMessages([...result.messages, assistant(words("more", 9_000))], {}, limits, summarize);
+    expect(again.messages.filter((message) => message.content === RESUMPTION_MESSAGE).length).toBeLessThanOrEqual(1);
+  });
+
+  test("keeps less when the compaction before it was not enough", async () => {
+    const messages = [...conversation().slice(0, 12), user("look it up"), ...toolRound("a", words("one", 1_200)), assistant("found it"), user("thanks")];
+    const kept = (await compactMessages(messages, {}, limits, summarize)).messages;
+    expect(kept.some((message) => message.role === "tool")).toBe(true);
+
+    const state = afterCompaction({}, "tail");
+    const textOnly = await compactMessages(messages, state, limits, summarize);
+    expect(textOnly.stage).toBe("text-tail");
+    expect(textOnly.messages.some((message) => message.role === "tool")).toBe(false);
+    expect(textOnly.messages.at(-1)).toEqual(user("thanks"));
+
+    const summaryOnly = await compactMessages(messages, afterCompaction({}, "text-tail"), limits, summarize);
+    expect(summaryOnly.stage).toBe("summary-only");
+    expect(summaryOnly.messages).toEqual([user(CHECKPOINT_MARKER), assistant("the summary"), user("thanks")]);
+  });
+
+  test("keeps the stage of the last compaction for one model call", () => {
+    const compacted = afterCompaction({ inputTokens: 5, promptMessages: 2, estimateRatio: 1.2 }, "tail");
+    expect(compacted).toEqual({ estimateRatio: 1.2, lastStage: "tail" });
+
+    const first = withMeasurement(compacted, { inputTokens: 700, prompt: [user("a")] });
+    expect(first).toMatchObject({ lastStage: "tail", inputTokens: 700, promptMessages: 1 });
+    const second = withMeasurement(first, { inputTokens: 800, prompt: [user("a"), assistant("b")] });
+    expect(second.lastStage).toBeUndefined();
+    expect(withMeasurement(second, { inputTokens: undefined, prompt: [] })).toBe(second);
+  });
+
+  test("cuts the middle out of a message that is longer than the window allows", async () => {
+    const huge = user(`start of the request ${words("filler", 30_000)} end of the request`);
+    const result = await compactMessages([user("hello"), assistant("hi"), huge], {}, limits, summarize);
+
+    const last = result.messages.at(-1);
+    const text = typeof last?.content === "string" ? last.content : "";
+    expect(text).toContain("start of the request");
+    expect(text).toContain("end of the request");
+    expect(text).toContain("characters from the middle of this message were cut during context compaction");
+    expect(estimateTokens(result.messages)).toBeLessThanOrEqual(limits.threshold);
+  });
+
+  test("fails when the summary alone cannot fit", async () => {
+    const tiny = compactionLimits({ threshold: 0.001, contextWindow: 4_000 });
+    await expect(compactMessages(conversation(), {}, tiny, summarize)).rejects.toBeInstanceOf(CompactionOverLimitError);
+  });
+
+  test("fails when the instructions and the tools leave no room for the conversation", async () => {
+    const failed = compactMessages(conversation(), {}, limits, summarize, 5_000);
+    await expect(failed).rejects.toBeInstanceOf(CompactionOverLimitError);
+    await expect(failed).rejects.toThrow("leave only ~0 tokens for the conversation");
+
+    const withOverhead = await compactMessages(conversation(), {}, limits, summarize, 600);
+    const without = await compactMessages(conversation(), {}, limits, summarize);
+    expect(withOverhead.messages.length).toBeLessThan(without.messages.length);
+  });
+
+  test("never leaves an empty message where a summary had no room", async () => {
+    const small = compactionLimits({ threshold: 0.5, contextWindow: 400 });
+    const result = await compactMessages(
+      [user("hello"), assistant("hi"), user(words("request", 380))],
+      {},
+      small,
+      async () => words("summary", 5_000)
+    );
+
+    expect(result.stage).toBe("summary-only");
+    for (const message of result.messages) expect(message.content).not.toBe("");
+    expect(result.messages[1]?.role).toBe("assistant");
+    expect(estimateTokens(result.messages)).toBeLessThanOrEqual(Math.floor(small.threshold / 1.6));
+  });
+
+  test("asks for a summary with a request that fits the model that writes it", async () => {
+    const mixed = compactionLimits({ threshold: 0.5, contextWindow: 400_000, summaryContextWindow: 4_000 });
+    const long = Array.from({ length: 40 }, (_, index) => [user(words(`q${index}`, 4_000)), assistant(words(`a${index}`, 4_000))]).flat();
+    let request = "";
+    await compactMessages([...long, user("the end")], { inputTokens: 250_000, promptMessages: 81, estimateRatio: 1 }, mixed, async ({ prompt }) => {
+      request = prompt;
+      return "the summary";
+    });
+
+    expect(estimateTokens(request)).toBeLessThanOrEqual(mixed.summary);
+    expect(request).toContain("### user\nthe end");
+    expect(request).toMatch(/\(\d+ earlier messages are left out here\./);
+    expect(request).not.toContain("q0 q0");
+  });
+
+  test("shortens the transcript for the summary when it is longer than the threshold", () => {
+    const long = [user(words("first", 20_000)), assistant(words("second", 20_000)), user("the end")];
+    const whole = createCompactionPrompt({ messages: long, previousCheckpoint: undefined });
+    const fitted = createCompactionPrompt({ messages: long, previousCheckpoint: undefined, transcriptBudgetTokens: 2_000 });
+
+    expect(fitted.prompt.length).toBeLessThan(whole.prompt.length / 2);
+    expect(fitted.prompt).toContain("### user\nthe end");
+  });
+});

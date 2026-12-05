@@ -1,0 +1,58 @@
+// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/channel/http-error.ts.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
+import { EveError } from "../shared/eve-error.js";
+/**
+ * Error that rejects a channel request with a chosen HTTP status. Throw it from a
+ * `routeAuth` auth function or from `eveChannel({ onMessage })`, and eve answers with
+ * {@link HttpError.response}: a `{ ok: false, code, error }` JSON body with
+ * `cache-control: no-store`. Other thrown errors answer `500`.
+ *
+ * ```ts
+ * throw new HttpError(402, { code: "payment_required", message: "Upgrade your plan." });
+ * ```
+ */
+export class HttpError extends EveError {
+    static errorName = "HttpError";
+    /** HTTP status of {@link HttpError.response}, from `400` to `599`. */
+    status;
+    #headers;
+    constructor(status, opts = {}) {
+        super(opts.code ?? "request_rejected", opts.message ?? "The request was rejected.");
+        if (!Number.isInteger(status) || status < 400 || status > 599) {
+            throw new RangeError(`HttpError status must be an integer from 400 to 599, got ${status}.`);
+        }
+        this.status = status;
+        this.#headers = new Headers(opts.headers);
+        this.#headers.set("cache-control", "no-store");
+    }
+    /** A new response for this error on every read, so one error instance can be thrown again. */
+    get response() {
+        return Response.json({ code: this.code, error: this.message, ok: false }, { headers: new Headers(this.#headers), status: this.status });
+    }
+}
+/**
+ * {@link HttpError} with status `429` and code `"rate_limited"`, for a caller over a
+ * rate limit or quota.
+ *
+ * ```ts
+ * throw new TooManyRequestsError({ retryAfter: 60 });
+ * ```
+ */
+export class TooManyRequestsError extends HttpError {
+    static errorName = "TooManyRequestsError";
+    constructor(opts = {}) {
+        super(429, {
+            code: opts.code ?? "rate_limited",
+            message: opts.message ?? "Too many requests. Try again later.",
+            headers: opts.retryAfter === undefined
+                ? undefined
+                : { "retry-after": formatRetryAfter(opts.retryAfter) },
+        });
+    }
+}
+function formatRetryAfter(seconds) {
+    if (!Number.isFinite(seconds)) {
+        throw new RangeError(`TooManyRequestsError retryAfter must be a finite number, got ${seconds}.`);
+    }
+    return String(Math.max(0, Math.ceil(seconds)));
+}

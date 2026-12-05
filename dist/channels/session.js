@@ -1,0 +1,214 @@
+import { createHash, randomUUID } from "node:crypto";
+import { WithStartWorkflowOperation, WorkflowNotFoundError } from "@temporalio/client";
+import { ApplicationFailure } from "@temporalio/common";
+import { endSession, respond, sessionWorkflowId } from "../client.js";
+import { identified, usesRespondUpdate } from "../interactions.js";
+import { channelFileUrl } from "../files.js";
+import { ANSWER_UPDATE, CANCEL_UPDATE, CLEAR_UPDATE, MESSAGE_UPDATE, OPEN_QUESTION_QUERY, SESSION_WORKFLOW, } from "../types.js";
+import { contextScopeValue, withContextScopeValue } from "../sandbox/shims/context.js";
+import { buildInvocationAttributes } from "../vendor/eve/internal/invocation/metadata.js";
+import { textOf } from "./deliver.js";
+import { answerDeliveryId } from "./session-lines.js";
+import { SessionNotActiveError, } from "./shims/channel.js";
+// Share the route's async context between the compiled package and modules loaded directly from source.
+const SESSION_HOST = Symbol.for("teve.session-host-storage");
+export const withSessionHost = (host, route) => withContextScopeValue(SESSION_HOST, host, route);
+export function currentSessionHost() {
+    const host = contextScopeValue(SESSION_HOST);
+    if (host === undefined)
+        throw new Error("This function works only inside a route that teve's channel handler runs.");
+    return host;
+}
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** Restrict a caller-supplied session ID to this channel before attaching a workflow handle. */
+export const isOwnSession = (host, sessionId) => sessionId.startsWith(`${host.channel}-`) && UUID.test(sessionId.slice(host.channel.length + 1));
+const fileUrl = (data) => data instanceof URL
+    ? data
+    : typeof data === "string" && /^https:\/\//i.test(data) && URL.canParse(data)
+        ? new URL(data)
+        : undefined;
+export function messageParts(message, host) {
+    if (typeof message === "string")
+        return { text: message };
+    const files = [];
+    const notes = [];
+    for (const part of message) {
+        if (part.type !== "file")
+            continue;
+        const url = fileUrl(part.data);
+        if (url === undefined) {
+            notes.push(`The file ${part.filename ?? "without a name"} was not passed on. teve takes a file by reference only.`);
+            continue;
+        }
+        files.push({
+            url: url.protocol === "https:" ? url.href : channelFileUrl({ agent: host.agent, channel: host.channel, url: url.href }),
+            mediaType: part.mediaType,
+            ...(part.filename !== undefined && { filename: part.filename }),
+        });
+    }
+    return {
+        text: [textOf(message), ...notes].filter((text) => text !== "").join("\n"),
+        ...(files.length > 0 && { files }),
+    };
+}
+export function sessionOperations(host) {
+    const { client } = host;
+    const workflowIdOf = (sessionId) => sessionWorkflowId({ agent: host.agent, session: sessionId });
+    const named = (token) => `${host.channel}-${createHash("sha256").update(token, "utf8").digest("base64url").slice(0, 32)}`;
+    const active = async (command) => {
+        try {
+            return await command();
+        }
+        catch (error) {
+            if (error instanceof WorkflowNotFoundError)
+                throw new SessionNotActiveError();
+            throw error;
+        }
+    };
+    const attachSession = (sessionId) => {
+        const handle = client.workflow.getHandle(workflowIdOf(sessionId));
+        return {
+            id: sessionId,
+            send: (message, options = {}) => active(async () => {
+                const input = {
+                    id: options.deliveryId ?? options.idempotencyKey ?? `delivery_${randomUUID()}`,
+                    ...messageParts(message, host),
+                    // The caller that the route's policy accepted is the sender. A user-scoped connection gets a token for them.
+                    ...(options.auth != null && { auth: options.auth }),
+                    ...(options.clientTools !== undefined && { clientTools: options.clientTools }),
+                    ...(options.clientToolsAllowedByChannel && { clientToolsAllowedByChannel: true }),
+                    ...(options.context !== undefined && { context: options.context }),
+                    ...(options.turnPolicy !== undefined && { turnPolicy: options.turnPolicy }),
+                    ...(options.interactionTransport === "http" && {
+                        interactionTransport: "http",
+                        ...(options.admissionOnly !== false && { admissionOnly: true }),
+                    }),
+                };
+                const update = await handle.startUpdate(MESSAGE_UPDATE, {
+                    args: [input],
+                    updateId: input.id,
+                    waitForStage: "ACCEPTED",
+                });
+                if (input.admissionOnly)
+                    await update.result();
+                return { sessionId, deliveryId: input.id };
+            }),
+            respond: (answers, options = {}) => active(async () => {
+                const [answer] = answers;
+                if (answer === undefined)
+                    throw new Error("respond() requires at least one answer.");
+                if (options.interactionTransport === "http" && answers.some(({ interactionId }) => usesRespondUpdate(interactionId))) {
+                    if (!answers.every(({ interactionId }) => usesRespondUpdate(interactionId))) {
+                        throw ApplicationFailure.nonRetryable("Submit protected and legacy question answers separately.", "InteractionInvalid");
+                    }
+                    if (!identified(options.auth)) {
+                        throw ApplicationFailure.nonRetryable("An identified responder is required.", "InteractionForbidden");
+                    }
+                    const receipt = await respond(client, {
+                        agent: host.agent, session: sessionId, auth: options.auth, answers,
+                        deliveryId: options.deliveryId ?? options.idempotencyKey ?? `delivery_${randomUUID()}`,
+                    });
+                    return { sessionId, deliveryId: receipt.deliveryId };
+                }
+                if ((await handle.query(OPEN_QUESTION_QUERY)) !== answer.interactionId) {
+                    throw new SessionNotActiveError("The session does not wait for an answer to this question.");
+                }
+                const input = {
+                    callId: answer.interactionId,
+                    answer: answer.optionId ?? answer.text ?? "",
+                    ...(options.auth !== undefined && { auth: options.auth }),
+                    ...(options.deliveryId !== undefined && { id: options.deliveryId }),
+                    admissionOnly: true,
+                };
+                await handle.executeUpdate(ANSWER_UPDATE, {
+                    args: [input],
+                    ...(options.deliveryId !== undefined && { updateId: options.deliveryId }),
+                });
+                return { sessionId, deliveryId: options.deliveryId ?? answerDeliveryId(input.callId) };
+            }),
+            cancel: (options = {}) => active(async () => {
+                const deliveryId = `cancel_${randomUUID()}`;
+                await handle.executeUpdate(CANCEL_UPDATE, {
+                    args: [{
+                            ...(options.turnId !== undefined && { turnId: options.turnId }),
+                            ...(options.auth !== undefined && { auth: options.auth }),
+                        }],
+                    updateId: deliveryId,
+                });
+                return { sessionId, deliveryId };
+            }),
+            clear: (options = {}) => active(async () => {
+                const deliveryId = `clear_${randomUUID()}`;
+                const update = { updateId: deliveryId, waitForStage: "ACCEPTED" };
+                if (options.interactionTransport === "http") {
+                    await handle.executeUpdate(CLEAR_UPDATE, {
+                        updateId: deliveryId, args: [{ auth: options.auth, admissionOnly: true }],
+                    });
+                }
+                else if (options.auth === undefined) {
+                    await handle.startUpdate(CLEAR_UPDATE, update);
+                }
+                else {
+                    await handle.startUpdate(CLEAR_UPDATE, { ...update, args: [{ auth: options.auth }] });
+                }
+                return { sessionId, deliveryId };
+            }),
+            end: () => endSession(client, { agent: host.agent, session: sessionId }),
+            async active() {
+                try {
+                    return (await handle.describe()).status.name === "RUNNING";
+                }
+                catch (error) {
+                    if (error instanceof WorkflowNotFoundError)
+                        return false;
+                    throw error;
+                }
+            },
+        };
+    };
+    return {
+        workflowIdOf,
+        attachSession,
+        async resolveSession(token) {
+            const session = attachSession(named(token));
+            return (await session.active()) ? session : undefined;
+        },
+        async createSession(input) {
+            const sessionId = input.continuationToken === undefined ? `${host.channel}-${randomUUID()}` : named(input.continuationToken);
+            const start = {
+                workflowId: workflowIdOf(sessionId),
+                taskQueue: host.taskQueue,
+                args: [{ agent: host.agent }],
+                workflowIdConflictPolicy: "USE_EXISTING",
+                ...(input.externalInvocation !== undefined && { memo: buildInvocationAttributes(input.externalInvocation) }),
+            };
+            const message = input.input?.message;
+            if (message === undefined) {
+                await client.workflow.start(SESSION_WORKFLOW, start);
+                return { sessionId };
+            }
+            const first = {
+                id: input.deliveryId ?? `delivery_${randomUUID()}`,
+                ...messageParts(message, host),
+                ...(input.auth != null && { auth: input.auth }),
+                ...(input.input?.clientTools !== undefined && { clientTools: input.input.clientTools }),
+                ...(input.input?.clientToolsAllowedByChannel && { clientToolsAllowedByChannel: true }),
+                ...(input.input?.context !== undefined && { context: input.input.context }),
+                ...(input.input?.turnPolicy !== undefined && { turnPolicy: input.input.turnPolicy }),
+                ...(input.interactionTransport === "http" && {
+                    interactionTransport: "http",
+                    ...(input.admissionOnly !== false && { admissionOnly: true }),
+                }),
+            };
+            const update = await client.workflow.startUpdateWithStart(MESSAGE_UPDATE, {
+                args: [first],
+                updateId: first.id,
+                waitForStage: "ACCEPTED",
+                startWorkflowOperation: new WithStartWorkflowOperation(SESSION_WORKFLOW, start),
+            });
+            if (first.admissionOnly)
+                await update.result();
+            return { sessionId, deliveryId: first.id };
+        },
+    };
+}

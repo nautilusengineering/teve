@@ -1,0 +1,1288 @@
+import { clientToolValue } from "./client-tool-schema.js";
+import { APPROVAL_INPUT_BYTES, approvalMemoryKey, checkApprovalDefinition, evaluateApproval } from "./approval/evaluation.js";
+import { catalogCallName, CALL_TOOL_NAME, SEARCH_TOOL_NAME } from "./connections/catalog-tools.js";
+import { subscriptionSources } from "./connections/catalog.js";
+import { fromJSONSchema } from "zod";
+import { approvalExempt, isManagedTaskTool, isTaskRead } from "./execution/tasks/tools.js";
+import { delegatedActivities } from "./subagents/session.js";
+import { isInternalAgent } from "./subagents/discovery.js";
+import { validChildBinding } from "./execution/tasks/path.js";
+import { CHILD_BINDING_QUERY, TASK_IDLE_MS } from "./execution/tasks/types.js";
+import { inlineToolAuthorization } from "./tools/inline-auth.js";
+import { INLINE_SIGN_IN_REQUIRED } from "./tool-auth-ref.js";
+import { ApplicationFailure, Context, log } from "@temporalio/activity";
+import { WithStartWorkflowOperation, WorkflowNotFoundError, WorkflowUpdateFailedError } from "@temporalio/client";
+import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
+import { deliverSegment, projectDynamicChannel, receiveDelivery, } from "./channels/deliver.js";
+import { UNKNOWN_WINDOW_THRESHOLD } from "./compaction.js";
+import { runClaudeTurn } from "./claude-code/turn.js";
+import { callConnection, PUBLIC_URL_ENV, startConnectionSignIn, } from "./connections/runtime.js";
+import { DYNAMIC_RESULT_BYTES, DYNAMIC_SNAPSHOT_LIMIT, DYNAMIC_SNAPSHOT_PAGED, stepDelta } from "./dynamic-state.js";
+import { assertJsonBudget, digest, DynamicDefinitionError, dynamicMemos, MissingOfferingMemoError, offeringVersion, plainJson, readStepPreparation, } from "./dynamic-step.js";
+import { PROGRAM_LIMITS } from "./execution/code-mode/limits.js";
+import { callableInProgram } from "./execution/code-mode/catalog.js";
+import { toSchema } from "./loader.js";
+import { memoryOperationId, qualifyMemoryTools, readRecall, recalledMessage, resolveMemoryScope, } from "./memory.js";
+import { ContextContainer, contextStorage, SandboxKey } from "./sandbox/shims/context.js";
+import { dispatchFixedSchedule, dispatchOccurrence, occurrenceHost, PermanentScheduleError, reportOccurrenceFailure, setScheduleCaller, } from "./schedules/runtime.js";
+import { msToNumber } from "@temporalio/common/lib/time.js";
+import { artifactScope, releaseToolArtifactMedia, toolArtifactTarget, updateToolArtifactLease } from "./tool-artifacts.js";
+import { archiveToolClientResult, projectStoredToolResult } from "./tools/media-result.js";
+import { withToolMedia } from "./tools/read-file-media.js";
+import { registerChannelSubscription, retireSessionSubscriptions as retireSubscriptions, stopChannelSubscription, } from "./subscriptions/client.js";
+import { deliveryIdempotencyKey } from "./subscriptions/keys.js";
+import { parseSubscriptionStop, prepareChannelSubscription } from "./subscriptions/tools.js";
+import { DELIVER_EVENT_UPDATE, SESSION_QUEUE_MAX_BYTES, SUBSCRIPTION_CAPACITY_ERROR, SUBSCRIPTION_DEADLINE_EXPIRED, SUBSCRIPTION_INVALID_REQUEST, SUBSCRIPTION_LINEAGE_MISMATCH_ERROR, SUBSCRIPTION_QUEUE_FULL_ERROR, SUBSCRIPTION_REVOKED_ERROR, SUBSCRIPTION_REGISTRATION_REJECTED, SubscriptionCapacityError, } from "./subscriptions/types.js";
+import { DYNAMIC_FRAME_QUERY, EVENTS_TOPIC, isDelegatedWorkflowId, MESSAGE_UPDATE, MESSAGES_QUERY, MODEL_TOPIC, sessionNameOfWorkflowId, SESSION_WORKFLOW, } from "./types.js";
+import { REPLY_TOOL_NAME } from "./vendor/eve/protocol/reply-tool.js";
+import { withModelCall } from "./vendor/eve/runtime/connections/identity-hold.js";
+import { ReadFileStateKey } from "./vendor/eve/execution/tools/file-state.js";
+const HEARTBEAT_INTERVAL_MS = 4_000;
+export function createActivities(registry, options = {}) {
+    async function childFor(name, binding) {
+        if (!isInternalAgent(name))
+            return undefined;
+        const context = Context.current();
+        const execution = context.info.workflowExecution;
+        if (execution === undefined)
+            throw ApplicationFailure.nonRetryable("A delegated agent needs a session binding.");
+        const child = binding ?? await context.client.workflow.getHandle(execution.workflowId, execution.runId)
+            .query(CHILD_BINDING_QUERY);
+        if (child === undefined || !validChildBinding(child, execution.workflowId)) {
+            throw ApplicationFailure.nonRetryable("Invalid delegated session binding.");
+        }
+        return child;
+    }
+    async function withHeartbeat(run, options = {}) {
+        const context = Context.current();
+        const timer = options.enabled === false
+            ? undefined
+            : setInterval(() => (options.details ? context.heartbeat(options.details()) : context.heartbeat()), HEARTBEAT_INTERVAL_MS);
+        try {
+            return await run(context);
+        }
+        finally {
+            clearInterval(timer);
+        }
+    }
+    const artifactTarget = (idleMs) => {
+        const context = Context.current();
+        const delegated = isDelegatedWorkflowId(context.info.workflowExecution?.workflowId);
+        return delegated
+            ? toolArtifactTarget(options.toolArtifacts, context, Math.min(idleMs, TASK_IDLE_MS), 0)
+            : toolArtifactTarget(options.toolArtifacts, context, idleMs);
+    };
+    async function agentFor(name, turn, binding, loaded) {
+        if (turn === undefined)
+            return loaded ?? registry.get(name);
+        const context = Context.current();
+        const sessionId = context.info.workflowExecution?.workflowId ?? "";
+        const child = await childFor(name, binding);
+        return await registry.resolve(name, {
+            ...(loaded !== undefined && { loaded: { name, agent: loaded } }),
+            ...(child !== undefined && { child }),
+            sessionId,
+            turn,
+            messages: () => context.client.workflow.getHandle(sessionId).query(MESSAGES_QUERY),
+            abortSignal: context.cancellationSignal,
+        });
+    }
+    const cacheProfile = (modelId, promptCache) => {
+        try {
+            return options.modelProfile?.(modelId, promptCache);
+        }
+        catch (error) {
+            throw ApplicationFailure.nonRetryable(error instanceof Error ? error.message : String(error), "PromptCacheRefused");
+        }
+    };
+    async function profileManifest(agent, name, turn, scoped) {
+        const loaded = await turnManifest(agent, name, turn, scoped);
+        // The session carries Claude Code's transcript, and how much it can carry depends on this worker. The
+        // activity's result is in the session's history, so a replay decides with the same size.
+        const sized = loaded.harness === "claude-code" && options.claudeTranscriptLimitBytes !== undefined
+            ? { ...loaded, claudeTranscriptLimitBytes: options.claudeTranscriptLimitBytes }
+            : loaded;
+        const modelProfile = loaded.harness === undefined ? cacheProfile(loaded.model, agent.promptCache) : undefined;
+        const profiled = modelProfile === undefined ? sized : { ...sized, modelProfile };
+        const keepsWarm = agent.keepWarm !== undefined && modelProfile?.anthropicCache !== undefined && options.keepsWarm?.(loaded.model) === true;
+        const manifest = keepsWarm ? { ...profiled, cacheKeepWarm: agent.keepWarm } : profiled;
+        const { compaction } = manifest;
+        if (compaction === undefined)
+            return manifest;
+        const separateSummary = compaction.model !== undefined && agent.dynamic !== undefined;
+        if (options.contextWindow === undefined && !separateSummary)
+            return manifest;
+        const [contextWindow, summaryWindow] = await Promise.all([
+            compaction.contextWindow ?? options.contextWindow?.(manifest.model),
+            compaction.model === undefined ? undefined : options.contextWindow?.(compaction.model),
+        ]);
+        const summaryContextWindow = summaryWindow ?? (separateSummary ? UNKNOWN_WINDOW_THRESHOLD : undefined);
+        return {
+            ...manifest,
+            compaction: {
+                ...compaction,
+                ...(contextWindow !== undefined && { contextWindow }),
+                ...(summaryContextWindow !== undefined && { summaryContextWindow }),
+            },
+        };
+    }
+    async function readDynamic(snapshot, part, cursor) {
+        const context = Context.current();
+        const execution = context.info.workflowExecution;
+        if (execution === undefined)
+            throw new DynamicDefinitionError("Dynamic definitions require a workflow run.");
+        let value;
+        try {
+            value = await context.client.workflow.getHandle(execution.workflowId, execution.runId)
+                .query(DYNAMIC_FRAME_QUERY, snapshot, part, ...(cursor === undefined ? [] : [cursor]));
+        }
+        catch (error) {
+            if (context.cancellationSignal.aborted)
+                throw error;
+            throw new Error(`Could not read the dynamic snapshot (${part}): ${error instanceof Error ? error.message : String(error)}`);
+        }
+        if (value === DYNAMIC_SNAPSHOT_LIMIT)
+            throw new DynamicDefinitionError(DYNAMIC_SNAPSHOT_LIMIT);
+        return value;
+    }
+    async function readDynamicPages(snapshot, part, cursor) {
+        const chunks = [];
+        do {
+            const page = await readDynamic(snapshot, part, cursor);
+            chunks.push(page.json);
+            cursor = page.next;
+        } while (cursor !== undefined);
+        return JSON.parse(`[${chunks.join("")}]`);
+    }
+    async function readSnapshotValue(snapshot, part) {
+        const value = await readDynamic(snapshot, part);
+        if (value !== DYNAMIC_SNAPSHOT_PAGED)
+            return value;
+        const [restored] = await readDynamicPages(snapshot, part, { index: 0, offset: 0 });
+        return restored;
+    }
+    const readFrame = (snapshot) => readSnapshotValue(snapshot, "frame");
+    function channelProjection(agent, frame) {
+        const channel = frame.identity.channel;
+        return projectDynamicChannel(channel === undefined ? undefined : agent.channels.get(channel.name), channel, frame.turn.schedule !== undefined);
+    }
+    function dynamicContext(name, sessionId, frame, channel, snapshot) {
+        let messages;
+        return {
+            session: {
+                id: sessionId,
+                agent: name,
+                ...(frame.turn.parent !== undefined && { parent: frame.turn.parent }),
+                name: sessionNameOfWorkflowId(sessionId, name),
+                auth: { initiator: frame.identity.initiator, current: frame.identity.current },
+            },
+            channel,
+            turn: { id: frame.turn.id, input: frame.input, status: "running" },
+            now: new Date(frame.turn.now),
+            stepNumber: frame.stepNumber,
+            messages: async () => structuredClone(await (messages ??= readDynamicPages(snapshot, "messages"))),
+        };
+    }
+    function failDynamic(error) {
+        if (error instanceof DynamicDefinitionError && !Context.current().cancellationSignal.aborted) {
+            throw ApplicationFailure.nonRetryable(error.message, "DynamicDefinitionsError");
+        }
+        throw error;
+    }
+    async function resolveRegistry(name, frame, dynamic, loaded, binding) {
+        const child = await childFor(name, binding);
+        return await registry.resolve(name, {
+            ...(loaded !== undefined && { loaded: { name, agent: loaded } }),
+            ...(child !== undefined && { child }),
+            sessionId: dynamic.context.session.id,
+            turn: frame.turn,
+            messages: dynamic.context.messages,
+            abortSignal: Context.current().cancellationSignal,
+            dynamic,
+        });
+    }
+    function referenceOf(tool, agent, snapshotId, revision, memos, recorded) {
+        const source = agent.tools.get(tool.name)?.source ??
+            (isManagedTaskTool(tool) ? `task:${tool.name}` : tool.connection ? `connection:${tool.name}` : tool.providerTool ? `provider:${tool.name}` : `memory:${tool.name}`);
+        const { offering: _offering, ...declaration } = tool;
+        const skills = source === "builtin:load_skill" ? agent.skills : undefined;
+        const sourceDigest = recorded === undefined || recorded.sourceDigest !== undefined ? agent.toolSourceDigest?.(source) : undefined;
+        const bundleDigest = recorded === undefined || recorded.bundleDigest !== undefined ? agent.toolBundleDigest?.(source) : undefined;
+        const policyDigest = recorded === undefined || recorded.policyDigest !== undefined ? agent.approvalPolicyDigest : undefined;
+        const executable = {
+            ...(bundleDigest !== undefined && { bundleDigest }),
+            ...(policyDigest !== undefined && { policyDigest }),
+        };
+        return {
+            snapshotId,
+            revision,
+            source,
+            toolName: tool.name,
+            ...(sourceDigest !== undefined && { sourceDigest }),
+            ...executable,
+            version: offeringVersion(declaration, source, memos?.forSource(source), sourceDigest, skills, bundleDigest === undefined && policyDigest === undefined ? undefined : executable),
+        };
+    }
+    // The key includes the workflow run because a turn ID can repeat after a reset.
+    const offerings = new Map();
+    const offeringKey = (snapshot, revision) => {
+        const info = Context.current().info;
+        return JSON.stringify([info.namespace, info.workflowExecution?.workflowId, info.workflowExecution?.runId, snapshot, revision]);
+    };
+    function rememberOffering(snapshot, revision, agent, manifest) {
+        const key = offeringKey(snapshot, revision);
+        offerings.delete(key);
+        offerings.set(key, { agent, manifest });
+        if (offerings.size > 64)
+            offerings.delete(offerings.keys().next().value);
+    }
+    async function checkedOffering(args) {
+        const ref = args.offering;
+        const context = Context.current();
+        const matches = (candidate) => candidate !== undefined && candidate.toolName === args.tool && candidate.toolName === ref.toolName &&
+            candidate.snapshotId === ref.snapshotId && candidate.definitionSnapshotId === ref.definitionSnapshotId &&
+            candidate.scope === ref.scope && candidate.source === ref.source && candidate.sourceDigest === ref.sourceDigest &&
+            candidate.bundleDigest === ref.bundleDigest && candidate.policyDigest === ref.policyDigest &&
+            candidate.revision === ref.revision && candidate.version === ref.version;
+        const mismatch = () => ApplicationFailure.nonRetryable(`The tool "${args.tool}" changed since it was offered, so the call didn't run. If the task still needs it, request it again.`, "ToolOfferingChanged");
+        try {
+            const current = registry.get(args.agent);
+            const revision = ref.scope === "turn" ? current.approvalRevision() : current.dynamic?.revision;
+            const recorded = await readSnapshotValue(ref.snapshotId, "offered");
+            const expected = recorded?.tools.find((tool) => tool.name === args.tool);
+            if (!matches(expected?.offering) || expected?.outputMode !== args.outputMode) {
+                throw mismatch();
+            }
+            // The old turn-scoped offers checked their whole deployment revision. For
+            // newer offers, only an identical executable and policy can cross revisions.
+            if (revision !== ref.revision &&
+                (ref.bundleDigest === undefined && (ref.scope === "turn" || ref.sourceDigest === undefined) ||
+                    ref.policyDigest !== current.approvalPolicyDigest))
+                throw mismatch();
+            if ((ref.sourceDigest !== undefined && current.toolSourceDigest?.(ref.source) !== ref.sourceDigest) ||
+                (ref.bundleDigest !== undefined && current.toolBundleDigest?.(ref.source) !== ref.bundleDigest) ||
+                (ref.policyDigest !== undefined && current.approvalPolicyDigest !== ref.policyDigest))
+                throw mismatch();
+            const definitionSnapshot = ref.definitionSnapshotId ?? ref.snapshotId;
+            const cached = revision === ref.revision
+                ? offerings.get(offeringKey(definitionSnapshot, ref.revision)) : undefined;
+            const cachedTool = cached?.manifest.tools.find((tool) => tool.name === args.tool);
+            if (cached && cachedTool?.offering?.version === ref.version && cachedTool.offering.source === ref.source &&
+                cachedTool.outputMode === args.outputMode)
+                return cached.agent;
+            const verifyRestored = async (agent, frame, toCandidate) => {
+                const scoped = ref.source.startsWith("memory:") ? await memoryTools(agent, args.agent, frame.turn) : new Map();
+                const manifest = await turnManifest(agent, args.agent, frame.turn, scoped);
+                const rebuilt = manifest.tools.find((tool) => tool.name === args.tool);
+                if (!rebuilt || !matches(toCandidate(rebuilt)))
+                    throw mismatch();
+                return { ...agent, tools: new Map([...agent.tools, ...scoped]) };
+            };
+            if (ref.scope === "turn") {
+                const frame = await readFrame(definitionSnapshot);
+                // Legacy dynamic closures have no durable inputs to rebuild from after eviction.
+                // Explicit dynamicDefinitions uses the recorded restoration path below.
+                if (current.resolve !== undefined && current.tools.get(args.tool)?.source !== ref.source) {
+                    throw mismatch();
+                }
+                const restored = recorded.sandbox && !current.sandbox ? { ...current, sandbox: current.dynamicToolSandbox?.() } : current;
+                return await verifyRestored(restored, frame, (rebuilt) => ({
+                    ...referenceOf(rebuilt, restored, ref.snapshotId, ref.revision, undefined, ref),
+                    scope: "turn",
+                }));
+            }
+            const descriptor = recorded.dynamicDefinitions;
+            if (descriptor?.channel === undefined)
+                throw new DynamicDefinitionError("The recorded offering has no channel projection.");
+            const frame = await readFrame(definitionSnapshot);
+            const sessionId = context.info.workflowExecution?.workflowId ?? "";
+            const memos = dynamicMemos(sessionId, ref.revision, descriptor.memos, context.cancellationSignal, true);
+            try {
+                const agent = await resolveRegistry(args.agent, frame, {
+                    context: dynamicContext(args.agent, sessionId, frame, descriptor.channel, definitionSnapshot),
+                    memo: memos.memo,
+                    log: registry.log,
+                    optedIn: true,
+                    restore: { source: ref.source, model: recorded.model, sandbox: recorded.sandbox },
+                }, current);
+                return await verifyRestored(agent, frame, (rebuilt) => {
+                    const restored = referenceOf(rebuilt, agent, ref.snapshotId, ref.revision, memos, ref);
+                    return { ...restored, ...(ref.definitionSnapshotId && { definitionSnapshotId: ref.definitionSnapshotId }) };
+                });
+            }
+            finally {
+                memos.close();
+            }
+        }
+        catch (error) {
+            if (!context.cancellationSignal.aborted) {
+                if (error instanceof MissingOfferingMemoError)
+                    throw mismatch();
+                // Keep offering lookup failures retryable through approval's policy error boundary.
+                if (ref.scope === "turn" && !(error instanceof DynamicDefinitionError))
+                    throw ApplicationFailure.fromError(error);
+            }
+            return failDynamic(error);
+        }
+    }
+    async function resolveDynamic(name, fixed, snapshot, stage, historyBytes, binding) {
+        const dynamic = fixed.dynamic;
+        if (dynamic === undefined) {
+            throw ApplicationFailure.nonRetryable("The agent no longer enables dynamic definitions.", "DynamicDefinitionsError");
+        }
+        const baseline = dynamic.perStep === true && stage === "opening";
+        const context = Context.current();
+        const sessionId = context.info.workflowExecution?.workflowId ?? "";
+        try {
+            const frame = await readFrame(snapshot);
+            const channel = channelProjection(fixed, frame);
+            const prior = () => readDynamic(snapshot, "memos");
+            const memos = dynamicMemos(sessionId, dynamic.revision, prior, context.cancellationSignal);
+            try {
+                const agent = baseline ? fixed : await resolveRegistry(name, frame, {
+                    context: dynamicContext(name, sessionId, frame, channel, snapshot), memo: memos.memo, log: registry.log, optedIn: true,
+                }, fixed, binding);
+                if (agent.dynamic?.revision !== undefined && agent.dynamic.revision !== dynamic.revision) {
+                    throw new Error("The agent was reloaded during definition resolution.");
+                }
+                const scoped = baseline ? new Map() : await memoryTools(agent, name, frame.turn);
+                const profiled = baseline ? fixed.manifest : await profileManifest(agent, name, frame.turn, scoped);
+                const manifest = {
+                    ...profiled,
+                    tools: profiled.tools.map((tool) => ({
+                        ...tool,
+                        offering: referenceOf(tool, agent, snapshot, dynamic.revision, memos),
+                    })),
+                    dynamicDefinitions: {
+                        version: 1, ...dynamic, channel,
+                        ...(historyBytes !== undefined && { historyBytes }),
+                        ...(!baseline && { memos: memos.finish() }),
+                    },
+                };
+                if (stage === "opening") {
+                    assertJsonBudget([manifest.dynamicDefinitions, manifest.tools.map(({ offering }) => offering)], DYNAMIC_RESULT_BYTES, "The opening dynamic metadata");
+                }
+                rememberOffering(snapshot, dynamic.revision, { ...agent, tools: new Map([...agent.tools, ...scoped]) }, manifest);
+                return manifest;
+            }
+            finally {
+                memos.close();
+            }
+        }
+        catch (error) {
+            return failDynamic(error);
+        }
+    }
+    const scopeContext = (agent, sessionId, turn) => ({
+        agent,
+        session: { id: sessionId, auth: { current: turn?.auth ?? null } },
+        channel: turn?.channel === undefined ? null : { name: turn.channel },
+    });
+    async function scopedSlots(agent, name, sessionId, turn) {
+        const slots = await Promise.all([...agent.memory].map(async ([slot, definition]) => {
+            const scope = await resolveMemoryScope(slot, definition, scopeContext(name, sessionId, turn));
+            return scope === null ? [] : [{ slot, definition, scope }];
+        }));
+        return slots.flat();
+    }
+    /**
+     * The tools of an agent's memory slots for one turn, by qualified name. eve asks a provider for its tools
+     * on each turn, with the turn's scope, and again after a restart. So does each activity here.
+     */
+    async function memoryTools(agent, name, turn) {
+        if (agent.memory.size === 0)
+            return new Map();
+        const context = Context.current();
+        const sessionId = context.info.workflowExecution?.workflowId ?? "";
+        const tools = new Map();
+        const taken = new Set(agent.manifest.tools.map((tool) => tool.name));
+        for (const { slot, definition, scope } of await scopedSlots(agent, name, sessionId, turn)) {
+            const made = await definition.provider.tools?.({
+                memory: { scope, slot },
+                session: { id: sessionId, auth: { current: turn.auth } },
+                channel: turn.channel === undefined ? null : { name: turn.channel },
+                abortSignal: context.cancellationSignal,
+            });
+            for (const [qualified, tool] of qualifyMemoryTools(slot, definition, made)) {
+                if (taken.has(qualified) || tools.has(qualified)) {
+                    const Failure = agent.dynamic === undefined ? Error : DynamicDefinitionError;
+                    throw new Failure(`Memory slot "${slot}" has a tool "${qualified}", and the agent already has a tool of that name.`);
+                }
+                checkApprovalDefinition(tool.approval, qualified);
+                if (tool.approval !== undefined && agent.manifest.harness === "claude-code") {
+                    throw new Error(`${qualified}: tool approval requires the native harness.`);
+                }
+                tools.set(qualified, { definition: tool, schema: toSchema(tool.inputSchema) });
+            }
+        }
+        return tools;
+    }
+    async function turnManifest(agent, name, turn, scoped) {
+        if (turn === undefined || agent.memory.size === 0)
+            return agent.manifest;
+        const tools = scoped ?? await memoryTools(agent, name, turn);
+        const added = await Promise.all([...tools].map(async ([toolName, tool]) => {
+            const { $schema: _dialect, ...inputSchema } = (await tool.schema.jsonSchema);
+            return {
+                name: toolName,
+                description: tool.definition.description,
+                inputSchema,
+                timeout: tool.definition.timeout ?? "5 minutes",
+                retries: tool.definition.retries ?? 0,
+                ...(tool.definition.approval !== undefined && { approval: true }),
+                ...(tool.definition.execute !== undefined && tool.definition.readOnly === true && { readOnly: true }),
+                ...(tool.definition.toModelOutput && { outputMode: "views-v1" }),
+            };
+        }));
+        return { ...agent.manifest, tools: [...agent.manifest.tools, ...added] };
+    }
+    function schedulesOf(agent) {
+        const context = Context.current();
+        return occurrenceHost({ registry, client: context.client, taskQueue: context.info.taskQueue }, agent);
+    }
+    const scheduleHost = (agent) => schedulesOf(agent).host;
+    const permanent = (error) => error instanceof PermanentScheduleError ? ApplicationFailure.nonRetryable(error.message, error.name) : error;
+    function toolSession(sessionId, session, fallbackTurnId, authOverride) {
+        return {
+            id: sessionId,
+            ...(session?.parent !== undefined && { parent: session.parent }),
+            turn: { id: session?.turnId ?? fallbackTurnId, sequence: session?.turnSequence ?? 0 },
+            auth: {
+                current: authOverride !== undefined ? authOverride : (session?.auth ?? null),
+                initiator: session?.initiator ?? null,
+                ...(session?.steeredBy && { steeredBy: session.steeredBy }),
+                ...(session?.steeredByUnidentified && { steeredByUnidentified: true }),
+            },
+        };
+    }
+    function approvalSession(args) {
+        return toolSession(Context.current().info.workflowExecution?.workflowId ?? "", args.session, args.turn?.id ?? "");
+    }
+    function fingerprint(args, value) {
+        const json = plainJson(value, "Validated approval input");
+        assertJsonBudget(json, APPROVAL_INPUT_BYTES, "Approval input");
+        return digest(JSON.stringify([args.session?.turnId ?? args.turn?.id, args.callId, args.tool, args.offering, json,
+            ...(args.clientDeclaration === undefined ? [] : [args.clientDeclaration]),
+            ...(args.programAgent === undefined ? [] : [args.programAgent.target]),
+        ]));
+    }
+    function requireOffering(args) {
+        if (!args.offering)
+            throw ApplicationFailure.nonRetryable("The tool has no recorded approval offering.", "ApprovalUnavailable");
+    }
+    function approvalContext(args, input) {
+        return {
+            callId: args.callId,
+            toolName: args.programAgent?.target ?? args.tool,
+            toolInput: structuredClone(input),
+            session: approvalSession(args),
+            abortSignal: Context.current().cancellationSignal,
+        };
+    }
+    function programJson(output) {
+        let value;
+        try {
+            value = JSON.stringify(output ?? null);
+        }
+        catch {
+        }
+        if (value === undefined)
+            throw ApplicationFailure.nonRetryable("Tool output must be JSON-serializable.", "InvalidToolOutput");
+        if (Buffer.byteLength(value) > PROGRAM_LIMITS.hostValue) {
+            throw ApplicationFailure.nonRetryable("Host output exceeds 16 KiB.", "ProgramHostOutputLimit");
+        }
+        return JSON.parse(value);
+    }
+    async function validatedProgramOutput(output, definition) {
+        if (definition.outputSchema === undefined)
+            return programJson(output);
+        const schema = toSchema(definition.outputSchema);
+        const validate = schema.validate;
+        if (validate !== undefined) {
+            const result = await validate(output);
+            if (result.success)
+                return programJson(result.value);
+        }
+        else {
+            const validator = fromJSONSchema(await schema.jsonSchema);
+            if ((await validator.safeParseAsync(output)).success)
+                return programJson(output);
+        }
+        throw ApplicationFailure.nonRetryable("InvalidToolOutput: the result does not match the tool's output schema.", "InvalidToolOutput");
+    }
+    async function validatedApprovalInput(tool, input, clientTool) {
+        const clientInput = clientTool === undefined ? undefined : clientToolValue(clientTool.inputSchema, input, "Client tool input").value;
+        if (tool.schema.validate) {
+            const validated = await tool.schema.validate(input);
+            if (!validated.success)
+                throw new Error("The proposed tool input is invalid.");
+            return clientTool === undefined ? plainJson(validated.value, "Validated approval input")
+                : clientToolValue(clientTool.inputSchema, validated.value, "Validated client tool input").value;
+        }
+        if (clientTool !== undefined)
+            return clientInput;
+        const json = plainJson(input, "Approval input");
+        const schema = fromJSONSchema(await tool.schema.jsonSchema);
+        if (!(await schema.safeParseAsync(json)).success)
+            throw new Error("The proposed tool input is invalid.");
+        return json;
+    }
+    function verifyApproval(args, value, agent, tool) {
+        if (args.approval === undefined) {
+            if ((!agent.approval && !agent.rootApproval || isTaskRead(tool.definition)) && !tool.definition.approval)
+                return;
+            throw ApplicationFailure.nonRetryable("The tool requires an approval check before execution.", "ApprovalUnavailable");
+        }
+        if (args.approval.fingerprint !== fingerprint(args, value)) {
+            throw ApplicationFailure.nonRetryable("The validated tool input changed after approval.", "ToolOfferingChanged");
+        }
+    }
+    function safePolicyFailure(error) {
+        if (Context.current().cancellationSignal.aborted)
+            throw error;
+        throw ApplicationFailure.nonRetryable("The tool approval policy could not be evaluated.", "ApprovalPolicyError");
+    }
+    async function execute(args, sandboxed) {
+        let agent;
+        try {
+            if (args.programTool)
+                requireOffering(args);
+            agent = args.offering === undefined ? await agentFor(args.agent, args.turn) : await checkedOffering(args);
+        }
+        catch (error) {
+            if (args.inlineAuthPhase !== undefined && error instanceof ApplicationFailure && error.type === "ToolOfferingChanged") {
+                return { error: error.message };
+            }
+            throw error;
+        }
+        // The offering has already verified the current declaration. Bind the callback to the recorded revision.
+        const revision = args.offering?.revision ?? agent.authRevision;
+        if (args.inlineAuthPhase !== undefined && args.inlineAuthPhase.request.revision !== revision) {
+            return { error: "The tool definition changed during sign-in. Request the tool again to start a new authorization." };
+        }
+        const tool = agent.tools.get(args.tool) ??
+            (args.turn === undefined || args.offering !== undefined ? undefined : (await memoryTools(agent, args.agent, args.turn)).get(args.tool));
+        if (!tool)
+            throw ApplicationFailure.nonRetryable(`Agent "${args.agent}" has no tool "${args.tool}".`);
+        const executeTool = tool.definition.execute;
+        if (executeTool === undefined)
+            throw ApplicationFailure.nonRetryable("This tool must be completed by a client.", "ClientToolUnavailable");
+        const checked = tool.schema.validate ? await tool.schema.validate(args.input) : undefined;
+        if (checked && !checked.success) {
+            throw ApplicationFailure.nonRetryable(`Invalid input for ${args.tool}: ${checked.error.message}`);
+        }
+        const value = checked ? checked.value : args.input;
+        if (args.approval || agent.approval || agent.rootApproval || tool.definition.approval) {
+            try {
+                if (args.approval !== undefined)
+                    requireOffering(args);
+                verifyApproval(args, value, agent, tool);
+            }
+            catch (error) {
+                if (error instanceof ApplicationFailure)
+                    throw error;
+                safePolicyFailure(error);
+            }
+        }
+        const context = Context.current();
+        const sessionId = context.info.workflowExecution?.workflowId ?? "";
+        const session = args.session ?? {
+            turnId: args.turn?.id ?? "",
+            turnSequence: 0,
+            auth: args.turn?.auth ?? null,
+            initiator: null,
+        };
+        const authorization = inlineToolAuthorization({
+            agent: args.agent, tool: args.tool, callId: args.callId, revision: revision ?? "",
+            caller: {
+                sessionId, turnId: session.turnId, auth: session.auth,
+                steeredBy: session.steeredBy, steeredByUnidentified: session.steeredByUnidentified,
+            },
+            interactive: revision !== undefined,
+            claude: agent.manifest.harness === "claude-code",
+            publicUrl: process.env[PUBLIC_URL_ENV] || registry.publicUrl,
+            phase: args.inlineAuthPhase,
+        });
+        let opening;
+        const getSandbox = async () => {
+            if (!sandboxed || !agent.sandbox) {
+                throw new Error(`Agent "${args.agent}" has no sandbox. Add a sandbox.ts file to its directory.`);
+            }
+            opening ??= agent.sandbox.open(sandboxed.session, sandboxed.record.session);
+            return (await opening).sandbox;
+        };
+        const container = new ContextContainer();
+        setScheduleCaller(container, {
+            host: scheduleHost(args.agent),
+            sessionId,
+            turn: args.turn,
+            auth: session.auth,
+            initiator: session.initiator,
+            steeredBy: session.steeredBy,
+            steeredByUnidentified: session.steeredByUnidentified,
+        });
+        if (sandboxed) {
+            container.set(ReadFileStateKey, { byTarget: sandboxed.record.readFiles });
+            container.set(SandboxKey, { get: getSandbox });
+        }
+        const patch = async () => {
+            if (!sandboxed)
+                return undefined;
+            const changes = {};
+            const opened = await opening?.catch(() => undefined);
+            const session = opened?.record();
+            if (opened && session?.generation !== sandboxed.record.session?.generation)
+                changes.session = session;
+            if (opening !== undefined) {
+                // An open that failed may have started the sandbox, so it counts as running, as in eve.
+                const idleTimeoutMs = opened === undefined || opened.running()
+                    ? agent.sandbox?.idleTimeoutMs(opened === undefined ? sandboxed.record.session : (session ?? null))
+                    : undefined;
+                if (idleTimeoutMs !== sandboxed.record.running?.idleTimeoutMs) {
+                    changes.running = idleTimeoutMs === undefined ? null : { idleTimeoutMs };
+                }
+            }
+            const before = sandboxed.record.readFiles;
+            const readFiles = Object.entries(container.get(ReadFileStateKey)?.byTarget ?? {}).filter(([target, stamp]) => before[target]?.contentHash !== stamp.contentHash);
+            if (readFiles.length > 0)
+                changes.readFiles = Object.fromEntries(readFiles);
+            return Object.keys(changes).length > 0 ? changes : undefined;
+        };
+        // Temporal delivers cancellation with the reply to a heartbeat. Calls
+        // scheduled before unsandboxed tools gained a heartbeat keep their old cadence.
+        try {
+            return await withHeartbeat(async () => {
+                const result = await contextStorage.run(container, () => withModelCall(async () => {
+                    const rawOutput = await executeTool.call(tool.definition, value, {
+                        agent: args.agent,
+                        sessionId,
+                        session: toolSession(sessionId, session, session.turnId),
+                        ...(args.approval?.responder && { approval: { responder: args.approval.responder } }),
+                        callId: args.callId,
+                        toolName: args.tool,
+                        abortSignal: context.cancellationSignal,
+                        getSandbox,
+                        getToken: authorization.getToken,
+                        requireAuth: authorization.requireAuth,
+                    });
+                    const auth = await authorization.interrupted();
+                    if (auth.error !== undefined || auth.inlineAuth?.request || auth.inlineAuth?.started)
+                        return auth;
+                    if (!authorization.safeOutput(rawOutput)) {
+                        return { ...auth, error: "The tool returned a credential in its result. Return data fetched with the credential instead." };
+                    }
+                    const output = args.programTool ? await validatedProgramOutput(rawOutput, tool.definition) : rawOutput;
+                    if (args.programTool && !authorization.safeOutput(output)) {
+                        return { ...auth, error: "The tool returned a credential in its result. Return data fetched with the credential instead." };
+                    }
+                    if (args.outputMode !== "views-v1")
+                        return { ...auth, output: output ?? null };
+                    const target = await artifactTarget(msToNumber(agent.manifest.sessionTimeout));
+                    const claude = agent.manifest.harness === "claude-code";
+                    const views = await withToolMedia(target !== undefined || claude, () => projectStoredToolResult(tool.definition, output, {
+                        callId: args.callId,
+                        toolName: args.tool,
+                        getSandbox: async () => (sandboxed ? await getSandbox() : undefined),
+                    }, { target, claude, signal: context.cancellationSignal, allowProjection: authorization.safeOutput }));
+                    return { ...auth, views };
+                }));
+                return { ...result, sandbox: await patch() };
+            }, { enabled: Boolean(context.info.heartbeatTimeoutMs) });
+        }
+        catch (error) {
+            // A sandboxed call that a cancel stopped still reports what it changed in the sandbox. The cancel can be for
+            // the turn alone, and the session then goes on with the sandbox.
+            const stopped = sandboxed !== undefined && context.cancellationSignal.aborted;
+            const auth = context.cancellationSignal.aborted ? {} : await authorization.interrupted();
+            if (auth.error !== undefined || auth.inlineAuth?.request || auth.inlineAuth?.started) {
+                return { ...auth, sandbox: await patch() };
+            }
+            const safe = authorization.redactError(error);
+            if (!stopped && (!sandboxed || !tool.builtin) && auth.inlineAuth === undefined)
+                throw safe;
+            return { ...auth, error: safe instanceof Error ? safe.message : String(safe), sandbox: await patch() };
+        }
+        finally {
+            const opened = await opening?.catch(() => undefined);
+            await opened?.close().catch(() => undefined);
+        }
+    }
+    const sandboxOf = (agent, state) => {
+        const loaded = registry.get(agent);
+        return loaded.sandbox ?? (state?.providerName === "default" ? loaded.dynamicToolSandbox?.() : undefined);
+    };
+    const channelOf = (agent, channel) => {
+        const definition = registry.get(agent).channels.get(channel);
+        if (!definition)
+            throw ApplicationFailure.nonRetryable(`Agent "${agent}" has no channel "${channel}".`);
+        return definition;
+    };
+    return {
+        async runWorkflowProgramStep(input) {
+            const { runWorkflowProgramStep } = await import("./execution/code-mode/sandbox.js");
+            return runWorkflowProgramStep(input, Context.current().cancellationSignal);
+        },
+        async receiveFromChannel({ agent, ...args }) {
+            return await receiveDelivery(channelOf(agent, args.channel.name), args);
+        },
+        async prepareSubscription(input) {
+            return await prepareChannelSubscription(registry.get(input.agent).channels, input);
+        },
+        async commitSubscription({ prepared, ...registration }) {
+            const context = Context.current();
+            const { agent, channelName, event, input, ttlMs } = prepared;
+            try {
+                return await context.client.withAbortSignal(context.cancellationSignal, () => registerChannelSubscription(context.client, { agent, channelName, event, input, ttlMs, ...registration }));
+            }
+            catch (error) {
+                const failure = error instanceof WorkflowUpdateFailedError ? error.cause : undefined;
+                const rejected = error instanceof SubscriptionCapacityError || (failure instanceof ApplicationFailure &&
+                    (failure.type === SUBSCRIPTION_INVALID_REQUEST || failure.type === SUBSCRIPTION_DEADLINE_EXPIRED));
+                if (rejected) {
+                    // A previous attempt may have committed before its reply was lost.
+                    const type = context.info.attempt === 1 ? SUBSCRIPTION_REGISTRATION_REJECTED : undefined;
+                    throw ApplicationFailure.nonRetryable(failure?.message ?? error.message, type);
+                }
+                throw error;
+            }
+        },
+        async stopSubscription({ value, ...caller }) {
+            const id = parseSubscriptionStop(value);
+            const context = Context.current();
+            const result = await context.client.withAbortSignal(context.cancellationSignal, () => stopChannelSubscription(context.client, { ...caller, id, reason: "caller" }));
+            if (!result.stopped)
+                throw ApplicationFailure.nonRetryable("Unknown subscription for this caller.");
+            return id;
+        },
+        async deliverSubscriptionEvent({ route, binding, occurrence, deadlineAt }) {
+            let agent;
+            try {
+                agent = registry.get(route.agent);
+            }
+            catch {
+                return "retire";
+            }
+            const onEvent = agent.channels.get(route.channelName)?.experimental?.subscriptions?.onEvent;
+            if (onEvent === undefined)
+                return "retire";
+            if (deadlineAt <= Date.now())
+                return "filtered";
+            let text;
+            try {
+                text = await onEvent({
+                    auth: binding.auth, sessionId: binding.sessionId,
+                    event: { id: occurrence.id, name: route.event, data: occurrence.data },
+                    subscription: { id: binding.watchId, channelName: route.channelName, event: route.event, input: route.input },
+                });
+            }
+            catch (error) {
+                if (error instanceof Error && "code" in error && error.code === SUBSCRIPTION_REVOKED_ERROR)
+                    return "retire";
+                return "retryable";
+            }
+            if (text === null)
+                return "filtered";
+            if (typeof text !== "string" || text === "") {
+                log.warn("Channel onEvent must return a nonempty string or null.", { agent: route.agent, channel: route.channelName });
+                return "filtered";
+            }
+            const delivery = {
+                watchId: binding.watchId, firstExecutionRunId: binding.firstExecutionRunId,
+                idempotencyKey: deliveryIdempotencyKey(binding.watchId, occurrence.id), deadlineAt,
+                channelName: route.channelName, eventName: route.event, occurrenceId: occurrence.id, text, auth: binding.auth,
+            };
+            if (Buffer.byteLength(JSON.stringify(delivery)) > SESSION_QUEUE_MAX_BYTES) {
+                log.warn("Channel onEvent produced a subscription delivery larger than the session queue.", {
+                    agent: route.agent, channel: route.channelName,
+                });
+                return "filtered";
+            }
+            const now = Date.now();
+            if (deadlineAt <= now)
+                return "filtered";
+            const { client } = Context.current();
+            try {
+                const handle = client.workflow.getHandle(binding.sessionId, undefined, { firstExecutionRunId: binding.firstExecutionRunId });
+                return await client.connection.withDeadline(Math.min(deadlineAt, now + 25_000), () => handle.executeUpdate(DELIVER_EVENT_UPDATE, {
+                    args: [delivery],
+                }));
+            }
+            catch (error) {
+                if (error instanceof WorkflowNotFoundError)
+                    return "retire";
+                const failure = error instanceof WorkflowUpdateFailedError ? error.cause : undefined;
+                if (failure instanceof ApplicationFailure) {
+                    switch (failure.type) {
+                        case SUBSCRIPTION_LINEAGE_MISMATCH_ERROR:
+                        case SUBSCRIPTION_REVOKED_ERROR:
+                            return "retire";
+                        case SUBSCRIPTION_QUEUE_FULL_ERROR:
+                        case SUBSCRIPTION_CAPACITY_ERROR:
+                            return "retryable";
+                    }
+                    if (failure.nonRetryable)
+                        return "filtered";
+                }
+                return "retryable";
+            }
+        },
+        async retireSessionSubscriptions(input) {
+            await retireSubscriptions(Context.current().client, input);
+        },
+        /** Heartbeat the last delivered stream position so an Activity retry resumes without posting twice. */
+        async deliverToChannel({ agent, ...args }) {
+            const context = Context.current();
+            const definition = channelOf(agent, args.channel.name);
+            const reached = context.info.heartbeatDetails;
+            const input = reached === undefined
+                ? args
+                : {
+                    ...args,
+                    channel: { ...args.channel, state: reached.state, tables: reached.tables, offset: reached.offset },
+                    ...(reached.begun && { begins: undefined }),
+                };
+            const stream = WorkflowStreamClient.create(context.client, args.sessionId);
+            let latest = reached;
+            return await withHeartbeat(() => Promise.race([
+                deliverSegment(definition, input, stream.subscribe([EVENTS_TOPIC, MODEL_TOPIC], input.channel.offset, { resultType: true }), (checkpoint) => {
+                    latest = checkpoint;
+                    context.heartbeat(checkpoint);
+                }),
+                context.cancelled,
+            ]), { details: () => latest });
+        },
+        async runConnectionTool(args) {
+            return await withHeartbeat(async (context) => {
+                const sessionId = context.info.workflowExecution?.workflowId ?? "";
+                if (args.programTool)
+                    requireOffering(args);
+                const agent = args.offering === undefined ? registry.get(args.agent) : await checkedOffering(args);
+                if ((agent.approval || agent.rootApproval) && args.tool === CALL_TOOL_NAME &&
+                    !agent.connections.some(({ connectionName }) => connectionName === catalogCallName(args.input))) {
+                    throw ApplicationFailure.nonRetryable("Approval is unavailable for a deferred connection or tool call.", "ApprovalUnavailable");
+                }
+                const result = await callConnection(agent.connections, {
+                    sessionId, turnId: args.turnId, auth: args.auth,
+                    steeredBy: args.session?.steeredBy, steeredByUnidentified: args.session?.steeredByUnidentified,
+                }, { tool: args.tool, input: args.input, ...(args.completed !== undefined && { completed: args.completed }) }, { callId: args.callId, abortSignal: context.cancellationSignal }, {
+                    ...(args.tool === SEARCH_TOOL_NAME && !isInternalAgent(args.agent) && args.session?.parent === undefined && {
+                        subscriptions: subscriptionSources(agent.channels),
+                    }),
+                    deferred: {
+                        tools: [...agent.deferred].map(([name, tool]) => ({
+                            name,
+                            description: tool.definition.description,
+                            inputSchema: tool.inputSchema,
+                        })),
+                        async call(name, input) {
+                            const tool = agent.deferred.get(name);
+                            const checked = tool.schema.validate ? await tool.schema.validate(input) : undefined;
+                            if (checked && !checked.success)
+                                throw new Error(`Invalid input for ${name}: ${checked.error.message}`);
+                            const authorization = inlineToolAuthorization({
+                                agent: args.agent, tool: name, callId: args.callId, revision: agent.authRevision ?? "",
+                                caller: {
+                                    sessionId, turnId: args.turnId, auth: args.auth,
+                                    steeredBy: args.session?.steeredBy, steeredByUnidentified: args.session?.steeredByUnidentified,
+                                },
+                                interactive: false,
+                                claude: agent.manifest.harness === "claude-code",
+                            });
+                            try {
+                                const output = await tool.definition.execute(checked ? checked.value : input, {
+                                    agent: args.agent,
+                                    sessionId,
+                                    session: toolSession(sessionId, args.session, args.turnId, args.auth),
+                                    callId: args.callId,
+                                    toolName: name,
+                                    abortSignal: context.cancellationSignal,
+                                    getSandbox: () => Promise.reject(new Error("A deferred tool has no sandbox.")),
+                                    getToken: authorization.getToken,
+                                    requireAuth: authorization.requireAuth,
+                                });
+                                const auth = await authorization.interrupted();
+                                if (auth.error !== undefined)
+                                    throw new Error(auth.error);
+                                if (!authorization.safeOutput(output))
+                                    throw new Error("The tool returned a credential in its result.");
+                                if (!args.programTool)
+                                    return output;
+                                const validated = await validatedProgramOutput(output, tool.definition);
+                                if (!authorization.safeOutput(validated))
+                                    throw new Error("The tool returned a credential in its result.");
+                                return validated;
+                            }
+                            catch (error) {
+                                throw authorization.redactError(error);
+                            }
+                        },
+                    },
+                    prepare: (container) => setScheduleCaller(container, {
+                        host: scheduleHost(args.agent),
+                        sessionId,
+                        turn: args.turn,
+                        auth: args.auth,
+                        initiator: args.session?.initiator ?? null,
+                        steeredBy: args.session?.steeredBy,
+                        steeredByUnidentified: args.session?.steeredByUnidentified,
+                    }),
+                });
+                if (args.programTool && result.error === undefined && result.signIn === undefined) {
+                    try {
+                        return { ...result, output: programJson(result.output) };
+                    }
+                    catch (error) {
+                        return { ...result, output: undefined, error: error instanceof Error ? error.message : String(error) };
+                    }
+                }
+                return result;
+            });
+        },
+        async startSignIn(args) {
+            const connection = registry
+                .get(args.agent)
+                .connections.find((candidate) => candidate.connectionName === args.connection);
+            if (!connection) {
+                throw ApplicationFailure.nonRetryable(`Agent "${args.agent}" has no connection "${args.connection}".`);
+            }
+            const sessionId = Context.current().info.workflowExecution?.workflowId ?? "";
+            return await startConnectionSignIn(connection, { sessionId, turnId: args.turnId, auth: args.auth }, { attemptId: args.attemptId, nonce: args.nonce, publicUrl: process.env[PUBLIC_URL_ENV] || registry.publicUrl });
+        },
+        async loadAgent(name, turn, snapshot, historyBytes, options) {
+            const child = options === true ? undefined : options;
+            const clientTools = options === true;
+            if (isInternalAgent(name)) {
+                const workflowId = Context.current().info.workflowExecution?.workflowId ?? "";
+                if (child === undefined || !validChildBinding(child, workflowId)) {
+                    throw ApplicationFailure.nonRetryable("This agent is available only as a delegated session.");
+                }
+            }
+            const withTaskBudget = (agent) => agent.tasks === undefined || historyBytes === undefined ? agent :
+                { ...agent, tasks: { ...agent.tasks, historyBytes } };
+            const fixed = registry.get(name);
+            const clientToolCatalog = clientTools ? {
+                deferred: [...fixed.deferred.keys()],
+                connectionPrefixes: fixed.connections.map(({ connectionName }) => `${connectionName}__`),
+                ...(fixed.approval && { policyRevision: fixed.approvalRevision() }),
+            } : undefined;
+            if (fixed.dynamic === undefined || turn === undefined || snapshot === undefined) {
+                const agent = await agentFor(name, turn, child, fixed);
+                const scoped = turn === undefined ? undefined : await memoryTools(agent, name, turn);
+                const profile = withTaskBudget(await profileManifest(agent, name, turn, scoped));
+                const manifest = clientToolCatalog === undefined ? profile : { ...profile, clientToolCatalog };
+                const toolProgram = manifest.tools.some(({ program }) => program?.tools === true);
+                if (snapshot === undefined || turn === undefined ||
+                    (!toolProgram && !manifest.approval && !manifest.tools.some((tool) => tool.approval || tool.clientOutputSchema)))
+                    return manifest;
+                const revision = fixed.approvalRevision();
+                const tools = manifest.tools.map((tool) => {
+                    if (!(toolProgram && callableInProgram(tool)) &&
+                        (approvalExempt(tool) || tool.providerTool || (!manifest.approval && !tool.approval && !tool.clientOutputSchema)))
+                        return tool;
+                    return { ...tool, offering: { ...referenceOf(tool, agent, snapshot, revision), scope: "turn" } };
+                });
+                const offered = { ...manifest, tools };
+                rememberOffering(snapshot, revision, { ...agent, tools: new Map([...agent.tools, ...(scoped ?? [])]) }, offered);
+                return offered;
+            }
+            return await withHeartbeat(async () => {
+                const manifest = withTaskBudget(await resolveDynamic(name, fixed, snapshot, "opening", historyBytes, child));
+                return clientToolCatalog === undefined ? manifest : { ...manifest, clientToolCatalog };
+            });
+        },
+        async resolveModelStep(name, _revision, snapshot, previous, needsReply = false) {
+            return await withHeartbeat(async (context) => {
+                try {
+                    const fixed = registry.get(name);
+                    const recorded = await readSnapshotValue(previous, "recorded");
+                    const resolved = recorded.dynamicDefinitions?.perStep === true;
+                    const next = resolved && fixed.dynamic !== undefined ? await resolveDynamic(name, fixed, snapshot, "step") : recorded;
+                    const delta = next !== recorded ? stepDelta(recorded, next) : undefined;
+                    let directive;
+                    if (fixed.prepareStep !== undefined) {
+                        const frame = await readFrame(snapshot);
+                        const sessionId = context.info.workflowExecution?.workflowId ?? "";
+                        const channel = (resolved ? next.dynamicDefinitions?.channel : undefined) ?? channelProjection(fixed, frame);
+                        const author = dynamicContext(name, sessionId, frame, channel, snapshot);
+                        const steps = await readDynamicPages(snapshot, "steps");
+                        const tools = next.tools.map(({ name }) => name);
+                        if (needsReply)
+                            tools.push(REPLY_TOOL_NAME);
+                        directive = readStepPreparation(await fixed.prepareStep({
+                            ...author,
+                            model: {
+                                id: next.model,
+                                reasoning: next.reasoning,
+                                maxOutputTokens: next.maxOutputTokens,
+                                modelContextWindowTokens: next.compaction?.contextWindow,
+                                modelOptions: { providerOptions: next.providerOptions },
+                            },
+                            steps,
+                            tools,
+                            abortSignal: context.cancellationSignal,
+                        }), tools, needsReply ? REPLY_TOOL_NAME : undefined);
+                    }
+                    const revision = fixed.dynamic?.revision;
+                    const result = {
+                        ...(delta !== undefined && { delta }),
+                        ...(delta === undefined && revision !== undefined && revision !== recorded.dynamicDefinitions?.revision && { revision }),
+                        ...(directive !== undefined && { directive }),
+                    };
+                    assertJsonBudget(result, DYNAMIC_RESULT_BYTES, "The recorded model step");
+                    return result;
+                }
+                catch (error) {
+                    return failDynamic(error);
+                }
+            });
+        },
+        async stopModelStep(name, _revision, snapshot) {
+            return await withHeartbeat(async (context) => {
+                try {
+                    const fixed = registry.get(name);
+                    if (fixed.stopWhen === undefined)
+                        return false;
+                    const steps = await readDynamicPages(snapshot, "steps");
+                    const stop = await fixed.stopWhen({ steps, abortSignal: context.cancellationSignal });
+                    if (typeof stop !== "boolean")
+                        throw new DynamicDefinitionError("stopWhen must return a boolean.");
+                    return stop;
+                }
+                catch (error) {
+                    return failDynamic(error);
+                }
+            });
+        },
+        async recallMemory({ agent: name, turn, sequence, input }) {
+            const context = Context.current();
+            const sessionId = context.info.workflowExecution?.workflowId ?? "";
+            const fixed = registry.get(name);
+            const agent = fixed.dynamic ? fixed : await agentFor(name, turn, undefined, fixed);
+            const slots = await scopedSlots(agent, name, sessionId, turn);
+            const recalled = await Promise.all(slots.map(async ({ slot, definition, scope }) => {
+                const messages = readRecall(slot, await definition.provider.recall["turn.started"]({
+                    memory: { scope, slot },
+                    messages: input,
+                    operationId: memoryOperationId(sessionId, turn.id, "turn.started", slot),
+                    abortSignal: context.cancellationSignal,
+                    session: { id: sessionId, auth: { current: turn.auth } },
+                    turn: { id: turn.id, sequence, input },
+                }));
+                return messages.length === 0 ? [] : [recalledMessage(slot, messages)];
+            }));
+            return recalled.flat();
+        },
+        async captureMemory({ agent: name, phase, turn, sequence, input, messages, compaction, step }) {
+            const context = Context.current();
+            const sessionId = context.info.workflowExecution?.workflowId ?? "";
+            const fixed = registry.get(name);
+            const agent = fixed.dynamic ? fixed : await agentFor(name, turn ?? undefined, undefined, fixed);
+            const slots = await scopedSlots(agent, name, sessionId, turn);
+            await Promise.all(slots.map(async ({ slot, definition, scope }) => {
+                const capture = definition.provider.capture?.[phase];
+                if (capture === undefined)
+                    return;
+                await capture({
+                    memory: { scope, slot },
+                    messages,
+                    operationId: memoryOperationId(sessionId, turn?.id ?? null, phase, slot, step),
+                    abortSignal: context.cancellationSignal,
+                    session: { id: sessionId, auth: { current: turn?.auth ?? null } },
+                    turn: turn === null ? null : { id: turn.id, sequence, input },
+                    ...(compaction !== undefined && { compaction }),
+                });
+            }));
+        },
+        async evaluateToolApproval(args, memory, pending, recheck = false) {
+            if (args.clientDeclaration === undefined)
+                requireOffering(args);
+            const memoryKey = approvalMemoryKey(args);
+            return await withHeartbeat(async () => {
+                try {
+                    if (args.clientDeclaration !== undefined) {
+                        const agent = registry.get(args.agent);
+                        if (agent.approvalRevision() !== args.clientDeclaration.policyRevision) {
+                            throw ApplicationFailure.nonRetryable("The agent's approval policy changed since the tool was offered.", "ToolOfferingChanged");
+                        }
+                        const input = clientToolValue(args.clientDeclaration.inputSchema, args.input, "Client tool input").value;
+                        const result = await evaluateApproval(agent.approval, undefined, approvalContext(args, input), { memory, memoryKey, pending, recheck });
+                        return { ...result, input, fingerprint: fingerprint(args, input) };
+                    }
+                    const agent = await checkedOffering(args);
+                    if (args.tool === CALL_TOOL_NAME) {
+                        throw ApplicationFailure.nonRetryable("Approval is unavailable for a deferred connection or tool call.", "ApprovalUnavailable");
+                    }
+                    const tool = agent.tools.get(args.tool);
+                    const capability = agent.manifest.tools.find(({ name }) => name === args.tool);
+                    if (args.programAgent !== undefined) {
+                        const { target, input: proposed } = args.programAgent;
+                        if (capability?.workflow !== "program" || !agent.manifest.tasks?.targets.some(({ name }) => name === target)) {
+                            throw new Error("The program's subagent is unavailable.");
+                        }
+                        const input = plainJson(proposed, "Program delegation input");
+                        const result = await evaluateApproval(agent.approval, undefined, approvalContext(args, input), { memory, memoryKey, pending, recheck });
+                        return { ...result, input, fingerprint: fingerprint(args, input) };
+                    }
+                    if (tool === undefined && capability?.workflow !== "agent")
+                        throw new Error("The tool is unavailable.");
+                    const clientTool = args.clientTool ? agent.manifest.tools.find(({ name }) => name === args.tool) : undefined;
+                    if (args.clientTool && clientTool?.clientOutputSchema === undefined)
+                        throw new Error("The client tool is unavailable.");
+                    const input = tool === undefined ? plainJson(args.input, "Delegated input") :
+                        await validatedApprovalInput(tool, args.input, clientTool);
+                    if (tool === undefined && !(await fromJSONSchema(capability.inputSchema).safeParseAsync(input)).success) {
+                        throw new Error("The proposed delegation input is invalid.");
+                    }
+                    const checked = fingerprint(args, input);
+                    const policies = [agent.rootApproval, agent.approval].filter((policy) => policy !== undefined);
+                    const result = await evaluateApproval(policies, tool?.definition.approval, approvalContext(args, input), {
+                        memory, memoryKey, pending, recheck, agentDenyOnly: capability?.workflow === "program",
+                    });
+                    return { ...result, input, fingerprint: checked };
+                }
+                catch (error) {
+                    if (error instanceof ApplicationFailure)
+                        throw error;
+                    safePolicyFailure(error);
+                }
+            });
+        },
+        async authorizeToolApproval(args, interactionId, expectedInput, response) {
+            requireOffering(args);
+            const agent = await checkedOffering(args);
+            const tool = agent.tools.get(args.tool);
+            if (!tool)
+                return { status: "rejected", reason: "The tool is unavailable." };
+            const policy = tool.definition.approval;
+            if (typeof policy !== "object" || policy.response === undefined) {
+                return { status: "rejected", reason: "The approval response policy is unavailable." };
+            }
+            try {
+                const clientTool = args.clientTool ? agent.manifest.tools.find(({ name }) => name === args.tool) : undefined;
+                if (args.clientTool && clientTool?.clientOutputSchema === undefined)
+                    throw new Error("The client tool is unavailable.");
+                const toolInput = await validatedApprovalInput(tool, args.input, clientTool);
+                if (expectedInput !== fingerprint(args, toolInput)) {
+                    return { status: "rejected", reason: "The proposed tool input changed." };
+                }
+                const { id, turn, auth } = approvalSession(args);
+                const result = await policy.response({
+                    request: { interactionId, callId: args.callId, toolName: args.tool, toolInput, principal: auth.current },
+                    response,
+                    session: { id, turn, initiator: auth.initiator },
+                });
+                if (result.status === "allowed")
+                    return { status: "allowed" };
+                if (result.status === "rejected" && typeof result.reason === "string") {
+                    return { status: "rejected", reason: result.reason.slice(0, 1024) };
+                }
+                throw new Error("Invalid response policy result.");
+            }
+            catch (error) {
+                safePolicyFailure(error);
+            }
+        },
+        async archiveToolResult(output, idleMs) {
+            const target = await artifactTarget(idleMs);
+            return target ? await archiveToolClientResult(output, target) : undefined;
+        },
+        async leaseToolArtifacts(idleMs, operation) {
+            const target = await artifactTarget(idleMs);
+            if (target)
+                await updateToolArtifactLease(target, operation);
+        },
+        async closeDelegatedArtifactLease(workflowId, firstRunId, expiresAt) {
+            const storage = options.toolArtifacts;
+            if (storage === undefined)
+                return;
+            const { namespace } = Context.current().info;
+            await updateToolArtifactLease({
+                store: storage.store,
+                scope: artifactScope(storage.project, namespace, workflowId, firstRunId),
+                expiresAt,
+            }, "close");
+        },
+        async releaseConversationMedia(handles) {
+            const target = await artifactTarget(0);
+            if (target)
+                await releaseToolArtifactMedia(target, handles);
+        },
+        async runTool(args) {
+            const result = await execute(args);
+            if (args.inlineAuthMode === "v2")
+                return { ...result, inlineAuthResult: "v2" };
+            if (args.inlineAuthMode === "v1")
+                return result;
+            if (args.inlineAuthPhase !== undefined)
+                return result;
+            if (result.error !== undefined)
+                throw ApplicationFailure.nonRetryable(result.error);
+            if (result.inlineAuth?.request !== undefined) {
+                throw ApplicationFailure.nonRetryable("The tool needs authorization.", INLINE_SIGN_IN_REQUIRED, result.inlineAuth.request);
+            }
+            return result.views ?? result.output;
+        },
+        async runClaudeCodeTurn(args) {
+            const manifest = args.recordedManifest ?? await turnManifest(await agentFor(args.agent, args.turn), args.agent, args.turn);
+            return await runClaudeTurn(args, {
+                manifest,
+                ...(options.claudeSdk !== undefined && { sdk: options.claudeSdk }),
+                ...(options.claudeCredentials !== undefined && { credentials: options.claudeCredentials }),
+            });
+        },
+        async runSandboxTool({ sandbox, sandboxSession, ...args }) {
+            return await execute(args, { record: sandbox, session: sandboxSession });
+        },
+        async stopIdleSandbox(args) {
+            try {
+                await sandboxOf(args.agent, args.session)?.stopIdle(args.sandboxSession, args.session);
+            }
+            catch (error) {
+                log.warn("teve could not stop an idle session's sandbox. The provider's own timeout still applies.", {
+                    error: error instanceof Error ? error.message : String(error),
+                });
+            }
+        },
+        async dispatchScheduleOccurrence({ agent, ...input }) {
+            try {
+                return { sessionIds: await dispatchOccurrence(schedulesOf(agent), input) };
+            }
+            catch (error) {
+                throw permanent(error);
+            }
+        },
+        async runFixedSchedule({ agent, ...run }) {
+            try {
+                return { sessionIds: await dispatchFixedSchedule(schedulesOf(agent), run) };
+            }
+            catch (error) {
+                throw permanent(error);
+            }
+        },
+        async failScheduleOccurrence({ agent, ...input }) {
+            await reportOccurrenceFailure(registry.get(agent), input);
+        },
+        /**
+         * Return after admission. Retrying this Activity must reuse the message ID so the recipient executes it
+         * once.
+         */
+        async sendToSession({ agent, workflowId, message }) {
+            const context = Context.current();
+            await context.client.workflow.startUpdateWithStart(MESSAGE_UPDATE, {
+                args: [message],
+                updateId: message.id,
+                waitForStage: "ACCEPTED",
+                startWorkflowOperation: new WithStartWorkflowOperation(SESSION_WORKFLOW, {
+                    workflowId,
+                    taskQueue: context.info.taskQueue,
+                    args: [{ agent }],
+                    workflowIdConflictPolicy: "USE_EXISTING",
+                }),
+            });
+        },
+        ...delegatedActivities(registry, checkedOffering),
+        async endSandbox(args) {
+            await sandboxOf(args.agent, args.session)?.end(args.sandboxSession, args.session, args.reason);
+        },
+    };
+}

@@ -1,0 +1,28 @@
+// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/protocol/session-projection/display-name.ts.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
+export function displayName(identifier) {
+    const words = lastSegment(identifier)
+        .replace(/([a-z0-9])([A-Z])/gu, "$1 $2")
+        .replace(/([A-Z]+)([A-Z][a-z])/gu, "$1 $2")
+        .split(SEPARATORS)
+        .filter((word) => word !== "")
+        .map((word) => (word.length > 1 && word === word.toUpperCase() ? word : word.toLowerCase()));
+    return words.length === 0 ? identifier : words.join(" ");
+}
+export function displayTitle(identifier) {
+    return capitalize(displayName(identifier));
+}
+export function displayProperName(identifier) {
+    const name = lastSegment(identifier)
+        .split(SEPARATORS)
+        .filter((word) => word !== "")
+        .join(" ");
+    return name === "" ? identifier : capitalize(name);
+}
+const SEPARATORS = /[\s_-]+/u;
+function lastSegment(identifier) {
+    return identifier.split("__").findLast((segment) => segment !== "") ?? identifier;
+}
+function capitalize(text) {
+    return text.charAt(0).toUpperCase() + text.slice(1);
+}

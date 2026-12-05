@@ -1,0 +1,8 @@
+node_modules
+.teve
+.claude/
+.env
+.env.local
+.env.*
+!.env.example
+test/.tmp-*

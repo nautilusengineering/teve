@@ -1,0 +1,29 @@
+import type { ModelMessage } from "ai";
+export interface ToolArtifact {
+    kind: "media" | "result";
+    handle: string;
+    mediaType: string;
+    size: number;
+    filename?: string;
+}
+export interface ToolMediaPart {
+    type: "file";
+    data: {
+        type: "reference";
+        reference: {
+            teve: string;
+        };
+    };
+    mediaType: string;
+    filename?: string;
+}
+export declare function toolMediaHandle(part: {
+    type: string;
+    data?: unknown;
+}): string | undefined;
+export declare function toolMediaHandles(messages: ModelMessage[]): Set<string>;
+export declare function retainToolMedia(before: ModelMessage[], after: ModelMessage[], newestLimit?: number): ModelMessage[];
+export declare function artifactLabel(part: {
+    mediaType: string;
+    filename?: string;
+}): string;

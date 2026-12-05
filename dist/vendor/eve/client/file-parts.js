@@ -1,0 +1,36 @@
+const BASE64_CHUNK_SIZE = 0x8000;
+export function createDataUrlFilePart(input) {
+    const part = {
+        data: `data:${input.mediaType};base64,${bytesToBase64(input.bytes)}`,
+        mediaType: input.mediaType,
+        type: "file",
+    };
+    return input.filename === undefined || input.filename.length === 0
+        ? part
+        : { ...part, filename: input.filename };
+}
+export function createTextWithFileContent(input) {
+    const textPart = { text: input.text, type: "text" };
+    const filePart = createDataUrlFilePart(input);
+    return [textPart, filePart];
+}
+export function messageForRequest(message) {
+    if (typeof message === "string")
+        return message;
+    return message.map((part) => {
+        if (part.type !== "file")
+            return part;
+        if (!(part.data instanceof Uint8Array || part.data instanceof ArrayBuffer))
+            return part;
+        const base64 = bytesToBase64(new Uint8Array(part.data));
+        return { ...part, data: `data:${part.mediaType};base64,${base64}` };
+    });
+}
+function bytesToBase64(bytes) {
+    let binary = "";
+    for (let offset = 0; offset < bytes.length; offset += BASE64_CHUNK_SIZE) {
+        const chunk = bytes.subarray(offset, offset + BASE64_CHUNK_SIZE);
+        binary += String.fromCodePoint(...chunk);
+    }
+    return btoa(binary);
+}

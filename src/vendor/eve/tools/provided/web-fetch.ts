@@ -1,0 +1,96 @@
+// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/tools/provided/web-fetch.ts.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
+import { type WebFetchInput, executeWebFetchTool } from "../../execution/web-fetch/execute.js";
+import { toolLabel } from "../../../../sandbox/shims/tools.js";
+import { defineTool, type ToolDefinition } from "../../../../sandbox/shims/tools.js";
+import { defineJsonSchema } from "../../../../sandbox/shims/tools.js";
+
+/**
+ * Input to the provided `web_fetch` tool: the `https:` URL to fetch, the format to return, and a
+ * timeout in seconds.
+ */
+export interface WebFetchToolInput {
+  format?: "markdown" | "text" | "html";
+  timeout?: number;
+  url: string;
+}
+
+/**
+ * Result of the provided `web_fetch` tool: the fetched content, its content type, the URL, and
+ * whether the content was truncated.
+ */
+export interface WebFetchToolOutput {
+  content: string;
+  contentType: string;
+  truncated: boolean;
+  url: string;
+}
+
+export const WEB_FETCH_INPUT_SCHEMA = defineJsonSchema<WebFetchToolInput>(
+  {
+    type: "object",
+    properties: {
+      format: {
+        type: "string",
+        enum: ["markdown", "text", "html"],
+        description:
+          'The format to return the content in (text, markdown, or html). HTML responses are automatically converted to the requested format. Defaults to "markdown".',
+      },
+      timeout: {
+        type: "number",
+        description: "Optional timeout in seconds, greater than 0. Defaults to 30, max 120.",
+      },
+      url: {
+        type: "string",
+        description: "The fully-formed URL to fetch content from. Must start with https://.",
+      },
+    },
+    required: ["url"],
+    additionalProperties: false,
+  },
+  (input) =>
+    input.timeout !== undefined && !(input.timeout > 0)
+      ? "timeout must be greater than 0 seconds."
+      : undefined,
+);
+
+export const WEB_FETCH_OUTPUT_SCHEMA = defineJsonSchema<WebFetchToolOutput>({
+  type: "object",
+  properties: {
+    content: { type: "string" },
+    contentType: { type: "string" },
+    truncated: { type: "boolean" },
+    url: { type: "string" },
+  },
+  required: ["content", "contentType", "truncated", "url"],
+  additionalProperties: false,
+});
+
+/**
+ * The provided `web_fetch` tool, which lets the agent fetch an `https:` URL and read its content as
+ * Markdown, plain text, or HTML.
+ */
+export const webFetch: ToolDefinition<WebFetchToolInput, WebFetchToolOutput> = frameworkTool(
+  defineTool({
+    label: { start: (input) => toolLabel("Fetch", input.url) },
+    description: [
+      "Fetch a webpage and return its content in the requested format. Use this to retrieve and analyze content from URLs.",
+      "",
+      "Usage notes:",
+      "- The URL must be a fully-formed valid URL starting with https://",
+      "- HTML responses are automatically converted to markdown or plain text based on the requested format",
+      '- Format options: "markdown" (default), "text", or "html"',
+      "- Default timeout is 30 seconds (max 120 seconds)",
+      "- Maximum response size is 5 MB; content is further capped at the shared tool-output budget (50 KB / 2000 lines)",
+      "- This tool is read-only and does not modify any files",
+    ].join("\n"),
+    async execute(input, ctx) {
+      return await executeWebFetchTool(input as WebFetchInput, { abortSignal: ctx.abortSignal });
+    },
+    inputSchema: WEB_FETCH_INPUT_SCHEMA,
+    outputSchema: WEB_FETCH_OUTPUT_SCHEMA,
+  }),
+);
+
+export default webFetch;
+import { frameworkTool } from "../../../../sandbox/shims/tools.js";

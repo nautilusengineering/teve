@@ -1,0 +1,307 @@
+import { assistantMessages, importedMessages, userMessage, } from "./messages.js";
+import { isFactType } from "../protocol/session-events/catalog.js";
+import { emptyPreviews, emptySessionView, foldReceivedEvent, } from "../protocol/session-projection/fold.js";
+import { conversation, runTurn } from "../protocol/session-projection/selectors.js";
+import { snapshotOf, } from "../protocol/session-projection/session-view.js";
+import { callPlace, interaction, interactionPlace, } from "../protocol/session-projection/reader.js";
+import { answersDeliveryId } from "../shared/answers-delivery-id.js";
+export class Conversation {
+    view = emptySessionView();
+    previews = emptyPreviews();
+    #through;
+    #committedThrough;
+    #uncommitted = [];
+    #pendingAnswers = new Map();
+    #submissions = [];
+    #holdUnconfirmedMessages = false;
+    #agents = new Map();
+    #messages = new Map();
+    #users = new Map();
+    #imported = new Map();
+    #submissionIds = new Map();
+    #changed = "all";
+    #state;
+    #viewCopy;
+    #viewPosition = -1;
+    observe(event) {
+        const position = event.meta?.position;
+        const through = this.#through;
+        if (position !== undefined &&
+            through !== undefined &&
+            (position.line < through.line ||
+                (position.line === through.line && position.index <= through.index)))
+            return false;
+        if (position !== undefined)
+            this.#through = position;
+        this.#uncommitted.push(event);
+        if (event.meta?.endOfLine === false)
+            return true;
+        const committed = this.#uncommitted;
+        this.#uncommitted = [];
+        this.#committedThrough = this.#through;
+        for (const fact of committed) {
+            foldReceivedEvent(this.view, fact, this.previews);
+            if (fact.type === "delivery.consumed" && (fact.data.history?.length ?? 0) > 0)
+                this.#imported.set(fact.data.deliveryId, importedMessages(fact.data.deliveryId, fact.data.history));
+            if (isFactType(fact.type))
+                this.#viewCopy = undefined;
+            for (const turnId of touchedTurns(this.view, this.previews, fact))
+                this.#touch(turnId);
+        }
+        this.#forgetAdmittedAnswers();
+        this.#state = undefined;
+        return true;
+    }
+    advancePosition(position) {
+        if (this.#uncommitted.length !== 0 || position <= this.view.position)
+            return;
+        this.view.position = position;
+        this.#state = undefined;
+        this.#viewCopy = undefined;
+    }
+    discardUncommitted() {
+        this.#uncommitted = [];
+        this.#through = this.#committedThrough;
+    }
+    answer(answers) {
+        const entries = answers.map((answer) => ({
+            answer,
+            deliveryId: undefined,
+        }));
+        for (const entry of entries) {
+            if (this.view.interactions[entry.answer.interactionId]?.status === "open") {
+                this.#pendingAnswers.set(entry.answer.interactionId, entry);
+            }
+        }
+        this.#answersChanged();
+        const retract = () => {
+            for (const entry of entries) {
+                const id = entry.answer.interactionId;
+                if (this.#pendingAnswers.get(id) === entry)
+                    this.#pendingAnswers.delete(id);
+            }
+            this.#answersChanged();
+        };
+        retract.accept = (deliveryId) => {
+            for (const entry of entries)
+                entry.deliveryId = deliveryId;
+            this.#forgetAdmittedAnswers();
+            this.#answersChanged();
+        };
+        return retract;
+    }
+    confirmSubmission(id, deliveryId) {
+        this.#submissionIds.set(deliveryId, id);
+        this.#state = undefined;
+    }
+    holdUnconfirmedMessages(hold) {
+        if (this.#holdUnconfirmedMessages === hold)
+            return;
+        this.#holdUnconfirmedMessages = hold;
+        this.#state = undefined;
+    }
+    setSubmissions(submissions) {
+        this.#submissions = submissions;
+        this.#state = undefined;
+    }
+    get submissions() {
+        return this.#submissions;
+    }
+    observeAgent(sessionId, observation) {
+        this.#agents.set(sessionId, observation);
+        this.#state = undefined;
+    }
+    get state() {
+        if (this.#state !== undefined)
+            return this.#state;
+        const { previews, view } = this;
+        const interactions = this.#interactions();
+        const changed = this.#changed === "all"
+            ? undefined
+            : new Set([
+                ...this.#changed,
+                ...Object.values(view.turns).flatMap((turn) => turn.status === "running" ? [turn.turnId] : []),
+            ]);
+        const derived = assistantMessages({ interactions, previews, view }, changed);
+        if (changed === undefined)
+            this.#messages = new Map();
+        for (const [turnId, messages] of derived) {
+            if (messages.length === 0)
+                this.#messages.delete(turnId);
+            else
+                this.#messages.set(turnId, messages);
+        }
+        this.#changed = new Set();
+        const state = {
+            agents: this.#agentSessions(),
+            view: this.#frozenView,
+            messages: this.#orderedMessages(),
+        };
+        this.#state = state;
+        return state;
+    }
+    get #frozenView() {
+        if (this.#viewCopy !== undefined && this.#viewPosition === this.view.position)
+            return this.#viewCopy;
+        this.#viewPosition = this.view.position;
+        return (this.#viewCopy = snapshotOf(this.view, this.previews));
+    }
+    #touch(turnId) {
+        if (this.#changed !== "all")
+            this.#changed.add(turnId);
+    }
+    #answersChanged() {
+        this.#changed = "all";
+        this.#state = undefined;
+    }
+    #interactions() {
+        const interactions = {};
+        for (const interactionId of Object.keys(this.view.interactions)) {
+            const shown = interaction(this.view, interactionId);
+            if (shown === undefined)
+                continue;
+            const answer = this.#pendingAnswers.get(interactionId)?.answer;
+            interactions[interactionId] =
+                answer !== undefined && shown.status === "open" ? { ...shown, answer } : shown;
+        }
+        return interactions;
+    }
+    #orderedMessages() {
+        const turnIds = conversation(this.view).map((turn) => turn.turnId);
+        const inConversation = new Set(turnIds);
+        const sent = new Map();
+        const imported = new Map();
+        for (const row of Object.values(this.view.deliveries)) {
+            if (row.consumedAt === undefined || row.turnId === undefined)
+                continue;
+            const at = row.consumedAt;
+            const history = (this.#imported.get(row.deliveryId) ?? []).map((message) => ({
+                at,
+                message,
+            }));
+            if (history.length > 0)
+                imported.set(row.turnId, [...(imported.get(row.turnId) ?? []), ...history]);
+            const submissionId = this.#submissionIds.get(row.deliveryId);
+            let message = this.#users.get(row.deliveryId);
+            if (this.#holdUnconfirmedMessages && message === undefined && submissionId === undefined)
+                continue;
+            if (message === undefined) {
+                message = userMessage(row);
+                if (message === undefined)
+                    continue;
+                this.#users.set(row.deliveryId, message);
+            }
+            const shown = submissionId === undefined
+                ? message
+                : { ...message, id: `optimistic:${submissionId}:user` };
+            const placed = { at: row.consumedAt, message: shown };
+            const messages = sent.get(row.turnId);
+            if (messages === undefined)
+                sent.set(row.turnId, [placed]);
+            else
+                messages.push(placed);
+        }
+        const local = new Map();
+        for (const submission of this.#submissions) {
+            const turnId = submission.turnId !== undefined && inConversation.has(submission.turnId)
+                ? submission.turnId
+                : undefined;
+            const message = {
+                id: `optimistic:${submission.id}:user`,
+                metadata: {
+                    optimistic: true,
+                    status: submission.error === undefined ? "submitted" : "failed",
+                },
+                parts: [{ text: submission.message, type: "text" }],
+                role: "user",
+            };
+            const messages = local.get(turnId);
+            if (messages === undefined)
+                local.set(turnId, [message]);
+            else
+                messages.push(message);
+        }
+        const messages = [];
+        for (const turnId of turnIds) {
+            const placed = [
+                ...(imported.get(turnId) ?? []).map((entry) => ({ ...entry, rank: -1 })),
+                ...(sent.get(turnId) ?? []).map((entry) => ({ ...entry, rank: 0 })),
+                ...(this.#messages.get(turnId) ?? []).map((entry) => ({ ...entry, rank: 1 })),
+            ].sort((a, b) => a.at - b.at || a.rank - b.rank);
+            messages.push(...placed.map((entry) => entry.message), ...(local.get(turnId) ?? []));
+        }
+        messages.push(...(local.get(undefined) ?? []));
+        return messages;
+    }
+    #agentSessions() {
+        const agents = {};
+        for (const child of Object.values(this.view.children)) {
+            const callId = "callId" in child.owner ? child.owner.callId : undefined;
+            const agent = {
+                owner: child.owner,
+                name: child.name,
+                observation: this.#agents.get(child.sessionId) ?? { status: "not-followed" },
+                sessionId: child.sessionId,
+            };
+            if (callId !== undefined) {
+                agent.callId = callId;
+                agent.turnId = callPlace(this.view, callId)?.turnId;
+                agent.taskId = this.view.calls[callId]?.taskId;
+            }
+            else if ("taskId" in child.owner)
+                agent.taskId = child.owner.taskId;
+            agents[child.sessionId] = agent;
+        }
+        return agents;
+    }
+    #forgetAdmittedAnswers() {
+        for (const [id, pending] of this.#pendingAnswers) {
+            if (pending.deliveryId !== undefined &&
+                (this.view.deliveries[pending.deliveryId] !== undefined ||
+                    this.view.deliveries[answersDeliveryId(pending.deliveryId)] !== undefined)) {
+                this.#pendingAnswers.delete(id);
+                this.#answersChanged();
+            }
+        }
+    }
+}
+/** The conversation a complete read of a session's stream shows. */
+export function conversationOf(events) {
+    const conversation = new Conversation();
+    for (const event of events)
+        conversation.observe(event);
+    return conversation.state;
+}
+function touchedTurns(view, previews, event) {
+    const scope = event.scope;
+    const data = (event.data ?? {});
+    const turns = new Set();
+    const add = (turnId) => {
+        if (turnId !== undefined)
+            turns.add(turnId);
+    };
+    add(scope?.turnId);
+    if (typeof data.turnId === "string")
+        add(data.turnId);
+    const runId = typeof data.runId === "string"
+        ? data.runId
+        : typeof data.partId === "string"
+            ? (view.parts[data.partId]?.runId ?? previews.parts[data.partId]?.runId)
+            : undefined;
+    if (runId !== undefined)
+        add(runTurn(view, runId));
+    if (typeof data.callId === "string")
+        add(callPlace(view, data.callId)?.turnId);
+    const interactionId = typeof data.interactionId === "string"
+        ? data.interactionId
+        : typeof data.responseId === "string"
+            ? view.responses[data.responseId]?.interactionId
+            : undefined;
+    const row = interactionId === undefined ? undefined : view.interactions[interactionId];
+    if (row !== undefined) {
+        add(interactionPlace(view, row).turnId);
+        if ("callId" in row.subject)
+            add(callPlace(view, row.subject.callId)?.turnId);
+    }
+    return [...turns];
+}

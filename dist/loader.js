@@ -1,0 +1,1203 @@
+import { authoredClientSchema } from "./client-tool-schema.js";
+import { checkApprovalDefinition } from "./approval/evaluation.js";
+import { readFile } from "./tools/read_file.js";
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { msToNumber } from "@temporalio/common/lib/time.js";
+import { asSchema, jsonSchema } from "ai";
+import { build, formatMessages } from "esbuild";
+import { DEFAULT_COMPACTION_THRESHOLD } from "./compaction.js";
+import { isDisabledTool, isDynamic, MODEL_REASONING_LEVELS, } from "./define.js";
+import { checkDynamicDefinition, digest, DynamicDefinitionError, plainJson } from "./dynamic-step.js";
+import { CACHE_TTL_MS, KEEP_WARM_INTERVAL_MS, KEEP_WARM_MAX_IDLE_MS } from "./keep-warm.js";
+import { findProject } from "./project.js";
+import { ANTHROPIC_PROMPT_CACHE_TTLS, } from "./prompt-cache.js";
+import { channelDefinition } from "./channels/shims/channel.js";
+import { CALL_TIMEOUT_MS, catalogToolManifests, connectionIndex, deferredToolIndex, subscriptionIndex, subscriptionSources, } from "./connections/catalog.js";
+import { subscriptionTools as builtInSubscriptionTools, subscriptionToolSource } from "./subscriptions/tools.js";
+import { isEveTool, requiresSandbox, SANDBOX_TOOLS, workflowToolKind } from "./sandbox/builtin-tools.js";
+import { AgentSandbox, buildSandboxResources } from "./sandbox/runtime.js";
+import { memorySlotManifest, readMemory } from "./memory.js";
+import { readSchedules } from "./schedules/load.js";
+import { canonicalJson, expectObjectRecord, expectOnlyKnownKeys } from "./shared.js";
+import { WEB_SEARCH_TOOL_NAME } from "./tools/provider-tool-id.js";
+import { defaultWebSearch, isWebSearchToolDefinition, WEB_SEARCH_TOOL_DESCRIPTION, } from "./vendor/eve/tools/provided/web-search.js";
+import { WEB_SEARCH_FALLBACK_PROVIDERS, WEB_SEARCH_PROVIDERS } from "./vendor/eve/shared/web-search.js";
+import webFetch from "./tools/web_fetch.js";
+import { sessionNameOfWorkflowId, STRUCTURED_OUTPUTS } from "./types.js";
+import rootAgentTool from "./tools/agent.js";
+import { internalAgentName, isInternalAgent, requireNativeTasks, specialistLocations } from "./subagents/discovery.js";
+import { readProgramSigningKeys } from "./execution/code-mode/signing-keys.js";
+import { programOptions } from "./execution/code-mode/tool.js";
+import { isTaskRead, taskTools } from "./execution/tasks/tools.js";
+import { TASK_CANCEL, TASK_WAIT } from "./execution/tasks/types.js";
+import { assertNotConnectionOwned } from "./vendor/eve/connections/ownership.js";
+import { defineSandbox } from "./vendor/eve/public/definitions/sandbox.js";
+import { DefaultSandbox } from "./vendor/eve/sandbox/providers/default.js";
+import { isSandboxEnvironment } from "./vendor/eve/shared/sandbox-environment.js";
+import { normalizeAuthorizationSpec } from "./vendor/eve/shared/validate-authorization.js";
+const MODULE_FILE = /\.(ts|mts|js|mjs)$/;
+const TEST_FILE = /\.(test|spec)\./;
+const NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const SKILL_TOOL = "load_skill";
+const SANDBOX_FILE = /^sandbox\.(ts|mts|js|mjs)$/;
+const INSTRUCTIONS_FILE = /^instructions\.(md|ts|mts|js|mjs)$/;
+const DYNAMIC_MODEL = "(dynamic)";
+const RESOLVED_KEPT = 256;
+const MEMOS_KEPT = 1_024;
+const SANDBOX_SELECTOR = Symbol.for("eve.sandbox-selector");
+const PARENT_SANDBOX = Symbol.for("eve.sandbox-parent-definition");
+async function importModules(root, outDir, files) {
+    if (files.length === 0)
+        return new Map();
+    const result = await build({
+        entryPoints: files,
+        absWorkingDir: root,
+        outdir: outDir,
+        outbase: root,
+        bundle: true,
+        splitting: true,
+        format: "esm",
+        platform: "node",
+        target: "node24",
+        packages: "external",
+        entryNames: "[dir]/[name]-[hash]",
+        chunkNames: "chunks/[name]-[hash]",
+        metafile: true,
+        logLevel: "silent",
+    }).catch(async (failure) => {
+        const messages = await formatMessages(failure.errors ?? [], { kind: "error", color: false });
+        throw new Error(messages.join("\n").trim() || String(failure));
+    });
+    const entries = await Promise.all(Object.entries(result.metafile.outputs)
+        .filter(([, output]) => output.entryPoint !== undefined)
+        .map(async ([outFile, output]) => {
+        const exports = (await import(pathToFileURL(path.resolve(root, outFile)).href));
+        return [path.resolve(root, output.entryPoint), { exports, file: outFile }];
+    }));
+    return new Map(entries);
+}
+const listFiles = (dir) => existsSync(dir) ? readdirSync(dir).filter((name) => statSync(path.join(dir, name)).isFile()) : [];
+const listTree = (dir) => existsSync(dir)
+    ? readdirSync(dir, { recursive: true, withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .map((entry) => path.relative(dir, path.join(entry.parentPath, entry.name)))
+        .toSorted()
+    : [];
+function parseMarkdown(source) {
+    const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(source);
+    if (!match)
+        return { body: source.trim() };
+    const description = /^description:\s*(.+)$/m.exec(match[1] ?? "")?.[1]?.trim().replace(/^(["'])(.*)\1$/, "$2");
+    return { description, body: source.slice(match[0].length).trim() };
+}
+function readSkills(dir) {
+    if (!existsSync(dir))
+        return [];
+    return readdirSync(dir)
+        .sort()
+        .flatMap((entry) => {
+        const packaged = path.join(dir, entry, "SKILL.md");
+        const file = entry.endsWith(".md") ? path.join(dir, entry) : existsSync(packaged) ? packaged : undefined;
+        if (!file)
+            return [];
+        const name = entry.replace(/\.md$/, "");
+        if (!NAME.test(name))
+            throw new Error(`Skill name "${name}" must be letters, digits, "_" or "-".`);
+        const parsed = parseMarkdown(readFileSync(file, "utf8"));
+        const firstLine = parsed.body.split("\n").find((line) => line.trim() !== "") ?? name;
+        return [
+            {
+                name,
+                description: parsed.description ?? firstLine.slice(0, 200),
+                content: parsed.body,
+                ...(file === packaged ? { dir: path.join(dir, entry) } : {}),
+            },
+        ];
+    });
+}
+export function toSchema(input) {
+    const isAiSdkSchema = typeof input === "object" && Symbol.for("vercel.ai.schema") in input;
+    if (typeof input === "function" || isAiSdkSchema || "~standard" in input) {
+        return asSchema(input);
+    }
+    return jsonSchema(input);
+}
+function skillTool(skills, inSandbox) {
+    return {
+        description: "Load a skill's full instructions by name.",
+        readOnly: true,
+        inputSchema: {
+            type: "object",
+            properties: { name: { type: "string", enum: skills.map((skill) => skill.name) } },
+            required: ["name"],
+            additionalProperties: false,
+        },
+        execute(input) {
+            const skill = skills.find((candidate) => candidate.name === input.name);
+            if (!skill)
+                throw new Error(`No skill named "${input.name}". Skills: ${skills.map((s) => s.name).join(", ")}.`);
+            const hasFiles = inSandbox && skill.dir !== undefined && readdirSync(skill.dir).length > 1;
+            return hasFiles
+                ? `${skill.content}\n\nThe files of this skill are in $HOME/.agents/skills/${skill.name}/ in the sandbox.`
+                : skill.content;
+        },
+    };
+}
+const isDirectory = (target) => existsSync(target) && statSync(target).isDirectory();
+function findSandboxFile(dir, relative) {
+    const sandboxDir = path.join(dir, "sandbox");
+    const beside = listFiles(dir).find((name) => SANDBOX_FILE.test(name));
+    if (!isDirectory(sandboxDir))
+        return beside ? path.join(dir, beside) : undefined;
+    if (beside) {
+        throw new Error(`${relative}/${beside} and ${relative}/sandbox/ both exist. Move the file to ${relative}/sandbox/sandbox.ts.`);
+    }
+    const inside = listFiles(sandboxDir).find((name) => SANDBOX_FILE.test(name));
+    return inside ? path.join(sandboxDir, inside) : null;
+}
+function readSandboxDefinition(root, file, module) {
+    const logicalPath = path.relative(root, file);
+    const selector = module?.exports.default;
+    if (typeof selector !== "function" || Reflect.get(selector, SANDBOX_SELECTOR) !== true) {
+        throw new Error(`${logicalPath} must default-export defineSandbox(() => environment.open()).`);
+    }
+    if (Reflect.get(selector, PARENT_SANDBOX) === true) {
+        throw new Error(`${logicalPath} uses defineParentSandbox(), which shares a parent agent's sandbox. teve requires independent sandboxes.`);
+    }
+    const environment = module?.exports.environment;
+    if (!isSandboxEnvironment(environment)) {
+        throw new Error(`${logicalPath} must export the environment that its selector opens: export const environment = DefaultSandbox.environment().`);
+    }
+    // As in eve, only the sandbox file's own source names its template. A change to a file that it imports builds
+    // no new template. Put what the template depends on in the sandbox file, or in the environment's options.
+    const revision = createHash("sha256").update("sandbox-source\0").update(readFileSync(file)).digest("hex");
+    return { selector: selector, environment, logicalPath, revision };
+}
+function defaultSandboxDefinition(logicalPath) {
+    const environment = DefaultSandbox.environment();
+    return { selector: defineSandbox(() => environment.open()), environment, logicalPath, revision: "default" };
+}
+const UNSUPPORTED_CONNECTION_FIELDS = ["approval", "experimental", "forwardPrincipal", "instanceKey", "toolCall"];
+function readConnection(logicalPath, name, exported) {
+    const definition = (exported ?? {});
+    if (typeof definition.url !== "string" || typeof definition.description !== "string") {
+        throw new Error(`${logicalPath} must default-export defineMcpClientConnection({ url, description }).`);
+    }
+    if (!NAME.test(name))
+        throw new Error(`Connection name "${name}" must be letters, digits, "_" or "-".`);
+    const unsupported = UNSUPPORTED_CONNECTION_FIELDS.find((field) => definition[field] !== undefined);
+    if (unsupported !== undefined)
+        throw new Error(`${logicalPath} sets \`${unsupported}\`, which teve does not support.`);
+    const { auth } = definition;
+    return {
+        connectionName: name,
+        description: definition.description,
+        url: definition.url,
+        protocol: "mcp",
+        ...(auth !== undefined && {
+            authorization: typeof auth === "function"
+                ? auth
+                : normalizeAuthorizationSpec(auth, `${logicalPath}:`),
+        }),
+        ...(definition.headers !== undefined && { headers: definition.headers }),
+        ...(definition.tools !== undefined && { tools: definition.tools }),
+        ...(typeof definition.protocolVersionDiscovery === "boolean" && {
+            protocolVersionDiscovery: definition.protocolVersionDiscovery,
+        }),
+    };
+}
+function findInstructionFiles(dir, relative, optional = false) {
+    const roots = listFiles(dir)
+        .filter((name) => INSTRUCTIONS_FILE.test(name))
+        .toSorted();
+    if (roots.length > 1)
+        throw new Error(`${relative} has ${roots.join(" and ")}. Keep one of them.`);
+    const folder = path.join(dir, "instructions");
+    const inFolder = listFiles(folder)
+        .filter((name) => (name.endsWith(".md") || MODULE_FILE.test(name)) && !TEST_FILE.test(name))
+        .toSorted();
+    const files = [...roots.map((name) => path.join(dir, name)), ...inFolder.map((name) => path.join(folder, name))];
+    if (files.length === 0 && !optional)
+        throw new Error(`${relative}/instructions.md is missing.`);
+    return files;
+}
+function readInstructions(logicalPath, value) {
+    const definition = value;
+    if (typeof definition?.content !== "string") {
+        throw new Error(`${logicalPath} must give defineInstructions({ content }).`);
+    }
+    if (definition.role !== undefined && definition.role !== "system") {
+        throw new Error(`${logicalPath} sets \`role: "${String(definition.role)}"\`. teve supports system instructions only.`);
+    }
+    return definition.content.trim();
+}
+const isSkillDefinition = (value) => typeof value?.content === "string";
+function readSkill(logicalPath, name, value) {
+    if (!NAME.test(name))
+        throw new Error(`Skill name "${name}" must be letters, digits, "_" or "-".`);
+    const definition = value;
+    if (typeof definition?.content !== "string" || typeof definition.description !== "string") {
+        throw new Error(`${logicalPath} must give defineSkill({ description, content }).`);
+    }
+    const unsupported = ["files", "deferred"].find((field) => definition[field] !== undefined);
+    if (unsupported !== undefined) {
+        throw new Error(`${logicalPath} sets \`${unsupported}\`, which teve does not support. A skill with files is a skills/<name>/ directory.`);
+    }
+    return { name, description: definition.description, content: definition.content.trim() };
+}
+function isToolDefinition(value) {
+    if (value === null || typeof value !== "object" || Array.isArray(value))
+        return false;
+    const definition = value;
+    return typeof definition.description === "string" && definition.inputSchema !== undefined &&
+        (typeof definition.execute === "function" || definition.outputSchema !== undefined);
+}
+function dynamicEntries(source, result, isOne) {
+    if (result === null || result === undefined)
+        return [];
+    if (isOne(result))
+        return [[source.slug, result]];
+    if (typeof result !== "object" || Array.isArray(result)) {
+        throw new Error(`${source.file} must return a definition, an object of definitions by name, or null.`);
+    }
+    return Object.entries(result);
+}
+/**
+ * Checks `modelOptions.promptCache`. From internal/authored-definition/core.ts in vercel/eve@08034cde67d2
+ * (Copyright 2026 Vercel, Inc., Apache-2.0; see src/vendor/eve/LICENSE).
+ */
+function normalizeAgentPromptCache(value, message) {
+    const record = expectObjectRecord(value, `${message} "modelOptions.promptCache" must be an object.`);
+    expectOnlyKnownKeys(record, ["anthropic"], `${message} In "modelOptions.promptCache":`);
+    if (record.anthropic === undefined)
+        return {};
+    const anthropic = expectObjectRecord(record.anthropic, `${message} "modelOptions.promptCache.anthropic" must be an object.`);
+    expectOnlyKnownKeys(anthropic, ["ttl"], `${message} In "modelOptions.promptCache.anthropic":`);
+    const ttl = anthropic.ttl;
+    if (ttl === undefined)
+        return { anthropic: {} };
+    if (!ANTHROPIC_PROMPT_CACHE_TTLS.includes(ttl)) {
+        throw new Error(`${message} "modelOptions.promptCache.anthropic.ttl" must be "5m" or "1h"; received ${JSON.stringify(ttl)}.`);
+    }
+    return { anthropic: { ttl: ttl } };
+}
+/**
+ * Provider-option validation is adapted from internal/authored-module.ts in vercel/eve@08034cde67d2.
+ * Copyright 2026 Vercel, Inc., Apache-2.0; see src/vendor/eve/LICENSE.
+ */
+function expectProviderOptions(value, message) {
+    const problem = `${message} "modelOptions.providerOptions" must be an object that has a JSON object for each provider's name.`;
+    const record = expectObjectRecord(value, problem);
+    const providerOptions = {};
+    for (const [key, entryValue] of Object.entries(record)) {
+        const entry = expectObjectRecord(entryValue, problem);
+        let json;
+        try {
+            json = JSON.stringify(entry);
+        }
+        catch {
+        }
+        if (json === undefined)
+            throw new Error(problem);
+        providerOptions[key] = JSON.parse(json);
+    }
+    return providerOptions;
+}
+function readKeepWarm(value, ttl, message) {
+    const name = '"modelOptions.promptCacheKeepWarm"';
+    if (value === undefined || value === false)
+        return undefined;
+    const record = value === true ? {} : expectObjectRecord(value, `${message} ${name} must be true, false, or an object.`);
+    expectOnlyKnownKeys(record, ["interval", "maxIdle"], `${message} In ${name}:`);
+    const milliseconds = (key, standard) => {
+        if (record[key] === undefined)
+            return standard;
+        let ms = Number.NaN;
+        try {
+            ms = msToNumber(record[key]);
+        }
+        catch {
+        }
+        if (!(ms > 0)) {
+            throw new Error(`${message} ${name}.${key} must be a duration above zero, such as "50 minutes"; received ${JSON.stringify(record[key])}.`);
+        }
+        return ms;
+    };
+    const ttlMs = CACHE_TTL_MS[ttl];
+    const intervalMs = milliseconds("interval", KEEP_WARM_INTERVAL_MS[ttl]);
+    if (intervalMs >= ttlMs) {
+        throw new Error(`${message} ${name}.interval must be shorter than the cache lives, which is ${ttl === "1h" ? "1 hour" : "5 minutes"} with ttl "${ttl}"; received ${JSON.stringify(record.interval)}.`);
+    }
+    return { intervalMs, maxIdleMs: milliseconds("maxIdle", KEEP_WARM_MAX_IDLE_MS[ttl]), ttlMs };
+}
+function readModelOptions(logicalPath, config) {
+    if (config.modelOptions === undefined)
+        return {};
+    const message = `${logicalPath}:`;
+    const record = expectObjectRecord(config.modelOptions, `${message} "modelOptions" must be an object.`);
+    expectOnlyKnownKeys(record, ["promptCache", "promptCacheKeepWarm", "providerOptions"], `${message} In "modelOptions":`);
+    const promptCache = record.promptCache === undefined ? undefined : normalizeAgentPromptCache(record.promptCache, message);
+    const keepWarm = readKeepWarm(record.promptCacheKeepWarm, promptCache?.anthropic?.ttl ?? "5m", message);
+    return {
+        ...(promptCache !== undefined && { promptCache }),
+        ...(record.providerOptions !== undefined && { providerOptions: expectProviderOptions(record.providerOptions, message) }),
+        ...(keepWarm !== undefined && { keepWarm }),
+    };
+}
+function readStructuredOutput(logicalPath, config) {
+    const { structuredOutput } = config;
+    if (structuredOutput === undefined)
+        return undefined;
+    if (!STRUCTURED_OUTPUTS.includes(structuredOutput)) {
+        throw new Error(`${logicalPath}: \`structuredOutput\` must be "reply-tool" or "provider"; received ${JSON.stringify(structuredOutput)}.`);
+    }
+    return structuredOutput === "provider" ? "provider" : undefined;
+}
+function readCompaction(logicalPath, config) {
+    if (config.compaction === false)
+        return undefined;
+    const { threshold = DEFAULT_COMPACTION_THRESHOLD, model, contextWindow } = config.compaction ?? {};
+    if (typeof threshold !== "number" || !(threshold > 0 && threshold <= 1)) {
+        throw new Error(`${logicalPath}: \`compaction.threshold\` must be a number above 0 and at most 1.`);
+    }
+    if (contextWindow !== undefined && !(Number.isInteger(contextWindow) && contextWindow > 0)) {
+        throw new Error(`${logicalPath}: \`compaction.contextWindow\` must be a number of tokens.`);
+    }
+    return {
+        threshold,
+        ...(model !== undefined && { model }),
+        ...(contextWindow !== undefined && { contextWindow }),
+    };
+}
+async function loadAgent(root, location, log, child, parentPolicy) {
+    const relative = path.relative(root, location.dir) || ".";
+    const instructionFiles = findInstructionFiles(location.dir, relative, child === "specialist");
+    const agentFile = listFiles(location.dir).find((name) => /^agent\.(ts|mts|js|mjs)$/.test(name));
+    if (!agentFile)
+        throw new Error(`${relative}/agent.ts is missing.`);
+    const toolsDir = path.join(location.dir, "tools");
+    const toolFiles = listFiles(toolsDir).filter((name) => MODULE_FILE.test(name) && !TEST_FILE.test(name));
+    const sandboxFile = findSandboxFile(location.dir, relative);
+    const channelsDir = path.join(location.dir, "channels");
+    const channelFiles = (child === "copy" ? [] : listFiles(channelsDir)).filter((name) => MODULE_FILE.test(name) && !TEST_FILE.test(name));
+    const connectionsDir = path.join(location.dir, "connections");
+    const connectionFiles = listFiles(connectionsDir).filter((name) => MODULE_FILE.test(name) && !TEST_FILE.test(name));
+    const skillsDir = path.join(location.dir, "skills");
+    const skillFiles = listFiles(skillsDir).filter((name) => MODULE_FILE.test(name) && !TEST_FILE.test(name));
+    const memoryDir = path.join(location.dir, "memory");
+    const memoryDirFiles = listFiles(memoryDir).filter((name) => MODULE_FILE.test(name) && !TEST_FILE.test(name));
+    const memoryFile = listFiles(location.dir).find((name) => /^memory\.(ts|mts|js|mjs)$/.test(name));
+    if (memoryFile !== undefined && memoryDirFiles.length > 0) {
+        throw new Error(`${relative} has both ${memoryFile} and a memory/ directory. Use one of them.`);
+    }
+    const memoryFiles = child === "copy" ? [] :
+        memoryFile !== undefined
+            ? [["memory", path.join(location.dir, memoryFile), `${relative}/${memoryFile}`]]
+            : memoryDirFiles
+                .toSorted()
+                .map((name) => [name.replace(MODULE_FILE, ""), path.join(memoryDir, name), `${relative}/memory/${name}`]);
+    const schedulesDir = path.join(location.dir, "schedules");
+    const scheduleFiles = (child === "copy" ? [] : listTree(schedulesDir)).filter((name) => !TEST_FILE.test(name));
+    const unread = scheduleFiles.find((name) => !MODULE_FILE.test(name) && !name.endsWith(".md"));
+    if (unread !== undefined) {
+        throw new Error(`${relative}/schedules/${unread}: a schedule is a markdown file or a module.`);
+    }
+    if (child === "specialist" && (channelFiles.length > 0 || scheduleFiles.length > 0)) {
+        throw new Error(`${relative}: subagents cannot define channels or schedules.`);
+    }
+    const buildDir = path.join(root, ".teve", "build", location.name);
+    const modules = await importModules(root, buildDir, [
+        path.join(location.dir, agentFile),
+        ...toolFiles.map((name) => path.join(toolsDir, name)),
+        ...channelFiles.map((name) => path.join(channelsDir, name)),
+        ...connectionFiles.map((name) => path.join(connectionsDir, name)),
+        ...scheduleFiles.filter((name) => MODULE_FILE.test(name)).map((name) => path.join(schedulesDir, name)),
+        ...(sandboxFile ? [sandboxFile] : []),
+        ...instructionFiles.filter((file) => MODULE_FILE.test(file)),
+        ...skillFiles.map((name) => path.join(skillsDir, name)),
+        ...memoryFiles.map(([, file]) => file),
+    ]);
+    const memory = new Map(memoryFiles.map(([slot, file, logicalPath]) => [slot, readMemory(logicalPath, slot, modules.get(file)?.exports.default)]));
+    const config = modules.get(path.join(location.dir, agentFile))?.exports.default;
+    if (typeof config?.model !== "string" && !isDynamic(config?.model)) {
+        throw new Error(`${relative}/${agentFile} must default-export defineAgent({ model }).`);
+    }
+    const specialists = child === "copy" ? [] : specialistLocations(location);
+    if (child === "specialist" && specialists.length > 0)
+        throw new Error(`${relative}: nested subagents are unsupported.`);
+    if (child !== undefined || specialists.length > 0)
+        requireNativeTasks(config.harness);
+    const specialist = child === "specialist" ? (() => {
+        const description = config.description?.trim();
+        if (!description)
+            throw new Error(`${relative}/${agentFile}: a subagent needs a description.`);
+        if (config.tool !== undefined && config.tool !== false) {
+            throw new Error(`${relative}/${agentFile}: deferred subagents are unsupported. Use false to hide this tool.`);
+        }
+        return { description, exposed: config.tool !== false };
+    })() : undefined;
+    const compaction = readCompaction(`${relative}/${agentFile}`, config);
+    const { promptCache, providerOptions, keepWarm: configuredKeepWarm } = readModelOptions(`${relative}/${agentFile}`, config);
+    const keepWarm = child === "copy" ? undefined : configuredKeepWarm;
+    const structuredOutput = readStructuredOutput(`${relative}/${agentFile}`, config);
+    const { approval, defaultTools, harness, dynamicDefinitions, prepareStep, stopWhen } = config;
+    if (config.allowClientTools !== undefined && typeof config.allowClientTools !== "boolean") {
+        throw new Error(`${relative}/${agentFile}: allowClientTools must be a boolean.`);
+    }
+    if (config.allowClientTools && harness === "claude-code") {
+        throw new Error(`${relative}/${agentFile}: client tools require the native harness.`);
+    }
+    checkApprovalDefinition(approval, `${relative}/${agentFile}`, true);
+    if (approval !== undefined && harness === "claude-code") {
+        throw new Error(`${relative}/${agentFile}: tool approval requires the native harness.`);
+    }
+    let approvalRevision;
+    const bundledFiles = [...modules.values()].map(({ file }) => file).sort();
+    const approvalRevisionOf = () => approvalRevision ??= digest(JSON.stringify([
+        bundledFiles, deploymentRevision(root, false),
+        ...(parentPolicy === undefined ? [] : [parentPolicy.revision()]),
+    ]));
+    if (prepareStep !== undefined && typeof prepareStep !== "function") {
+        throw new Error(`${relative}/${agentFile}: "prepareStep" must be a function.`);
+    }
+    if (stopWhen !== undefined && typeof stopWhen !== "function") {
+        throw new Error(`${relative}/${agentFile}: "stopWhen" must be a function.`);
+    }
+    if (harness === "claude-code" && (prepareStep !== undefined || stopWhen !== undefined)) {
+        throw new Error(`${relative}/${agentFile}: step callbacks require the native harness.`);
+    }
+    if (keepWarm !== undefined && prepareStep !== undefined) {
+        throw new Error(`${relative}/${agentFile}: "prepareStep" cannot keep the prompt cache warm.`);
+    }
+    if (dynamicDefinitions !== undefined && dynamicDefinitions !== "turn" && dynamicDefinitions !== "step") {
+        throw new Error(`${relative}/${agentFile}: "dynamicDefinitions" must be "turn" or "step".`);
+    }
+    if (dynamicDefinitions === "step" && (harness === "claude-code" || keepWarm !== undefined)) {
+        throw new Error(`${relative}/${agentFile}: step cadence requires the native harness and cannot keep the prompt cache warm.`);
+    }
+    if (defaultTools !== undefined && typeof defaultTools !== "boolean") {
+        throw new Error(`${relative}/${agentFile}: "defaultTools" must be a boolean.`);
+    }
+    if (harness !== undefined && harness !== "claude-code") {
+        throw new Error(`${relative}/${agentFile}: \`harness\` must be "claude-code" when it is set.`);
+    }
+    const instructionSources = instructionFiles.map((file) => {
+        if (file.endsWith(".md"))
+            return readFileSync(file, "utf8").trim();
+        const logicalPath = path.relative(root, file);
+        const exported = modules.get(file)?.exports.default;
+        if (!isDynamic(exported))
+            return readInstructions(logicalPath, exported);
+        return { file: logicalPath, slug: "", dynamic: exported };
+    });
+    const staticSkills = readSkills(skillsDir);
+    const dynamicSkills = [];
+    for (const file of skillFiles.toSorted()) {
+        const slug = file.replace(MODULE_FILE, "");
+        const logicalPath = `${relative}/skills/${file}`;
+        const exported = modules.get(path.join(skillsDir, file))?.exports.default;
+        if (isDynamic(exported)) {
+            if (!NAME.test(slug))
+                throw new Error(`Skill name "${slug}" must be letters, digits, "_" or "-".`);
+            dynamicSkills.push({ file: logicalPath, slug, dynamic: exported });
+            continue;
+        }
+        if (staticSkills.some((skill) => skill.name === slug)) {
+            throw new Error(`${logicalPath} has the name of another skill of the agent.`);
+        }
+        staticSkills.push(readSkill(logicalPath, slug, exported));
+    }
+    const connections = connectionFiles
+        .toSorted()
+        .map((file) => readConnection(`${relative}/connections/${file}`, file.replace(MODULE_FILE, ""), modules.get(path.join(connectionsDir, file))?.exports.default));
+    const connectionNames = connections.map((connection) => connection.connectionName);
+    for (const [slot] of memory) {
+        if (connectionNames.includes(slot)) {
+            throw new Error(`${relative}: the memory slot "${slot}" has the name of a connection. Rename one of them.`);
+        }
+    }
+    const schedules = readSchedules(location.name, scheduleFiles.map((file) => ({
+        logicalPath: `${relative}/schedules/${file}`,
+        slug: file.replace(/\.(md|ts|mts|js|mjs)$/, "").split(path.sep).join("/"),
+        ...(file.endsWith(".md")
+            ? { markdown: readFileSync(path.join(schedulesDir, file), "utf8") }
+            : { exported: modules.get(path.join(schedulesDir, file))?.exports.default }),
+    })), new Set(toolFiles.map((file) => file.replace(MODULE_FILE, ""))));
+    const deferred = new Map(await Promise.all(schedules.deferred.map(async ([name, definition]) => {
+        const schema = toSchema(definition.inputSchema);
+        const { $schema: _dialect, ...inputSchema } = (await schema.jsonSchema);
+        return [name, { definition, schema, inputSchema }];
+    })));
+    const channels = new Map(channelFiles.map((file) => {
+        const definition = channelDefinition(modules.get(path.join(channelsDir, file))?.exports.default);
+        if (definition === undefined) {
+            throw new Error(`${relative}/channels/${file} must default-export a channel, such as the \`channel\` that chatSdkChannel() returns.`);
+        }
+        const subscriptions = definition.experimental?.subscriptions;
+        if (subscriptions !== undefined && (!subscriptions ||
+            !(Array.isArray(subscriptions.catalog) || typeof subscriptions.catalog === "function") ||
+            typeof subscriptions.onEvent !== "function")) {
+            throw new Error(`${relative}/channels/${file}: experimental.subscriptions requires catalog and onEvent.`);
+        }
+        return [file.replace(MODULE_FILE, ""), definition];
+    }));
+    const sources = child === undefined ? subscriptionSources(channels) : [];
+    const subscriptionTools = sources.length === 0 ? [] : builtInSubscriptionTools;
+    const catalog = catalogToolManifests({ connections: connections.length > 0, deferred: deferred.size > 0, subscriptions: sources });
+    const readTool = (logicalPath, name, value, hasSkills) => {
+        assertNotConnectionOwned({
+            connectionNames,
+            name,
+            remedy: "Rename the tool or the connection.",
+            subject: `${logicalPath}: tool`,
+        });
+        if (catalog.some((tool) => tool.name === name)) {
+            throw new Error(`${logicalPath} has the name of a tool that teve adds for the agent's connections.`);
+        }
+        if (subscriptionTools.some(([taken]) => taken === name)) {
+            throw new Error(`${logicalPath} has the name of a tool that teve adds for channel subscriptions.`);
+        }
+        if (schedules.tools.some(([taken]) => taken === name) || deferred.has(name)) {
+            throw new Error(`${logicalPath} has the name of a tool that teve adds for the agent's schedules.`);
+        }
+        const definition = value;
+        if (!NAME.test(name))
+            throw new Error(`Tool name "${name}" must be letters, digits, "_" or "-".`);
+        if (name === SKILL_TOOL && hasSkills) {
+            throw new Error(`${logicalPath} has the name of the built-in ${SKILL_TOOL} tool.`);
+        }
+        if (typeof definition?.description !== "string" ||
+            !definition.inputSchema) {
+            throw new Error(`${logicalPath} must default-export defineTool({ description, inputSchema, execute }).`);
+        }
+        if (definition.execute !== undefined && typeof definition.execute !== "function") {
+            throw new Error(`${logicalPath}: execute must be a function.`);
+        }
+        if (definition.execute === undefined) {
+            if (harness === "claude-code")
+                throw new Error(`${logicalPath}: client tools require the native harness.`);
+            if (!definition.outputSchema)
+                throw new Error(`${logicalPath}: a client tool requires outputSchema.`);
+            if (workflowToolKind(definition) || definition.toModelOutput !== undefined ||
+                definition.timeout !== undefined || definition.retries !== undefined) {
+                throw new Error(`${logicalPath}: client tools cannot configure an executor or result projection.`);
+            }
+        }
+        checkApprovalDefinition(definition.approval, logicalPath);
+        if (definition.approval !== undefined && (harness === "claude-code" || workflowToolKind(definition))) {
+            throw new Error(`${logicalPath}: tool approval requires a tool that executes on the native harness.`);
+        }
+        if (definition.toModelOutput !== undefined && typeof definition.toModelOutput !== "function") {
+            throw new Error(`${logicalPath}: "toModelOutput" must be a function.`);
+        }
+        if (programOptions(definition) !== undefined && harness === "claude-code") {
+            throw new Error(`${logicalPath}: workflow() requires the native harness.`);
+        }
+        if (definition.toModelOutput && workflowToolKind(definition)) {
+            throw new Error(`${logicalPath}: a tool that runs in the workflow cannot set "toModelOutput".`);
+        }
+        return [name, definition, logicalPath];
+    };
+    const dynamicTools = [];
+    const sourcePrefix = `${relative}/tools/`;
+    const hashToolSource = (file) => createHash("sha256").update(readFileSync(path.join(toolsDir, file))).digest("hex");
+    const sourceDigests = dynamicDefinitions !== undefined || prepareStep !== undefined || stopWhen !== undefined
+        ? new Map(toolFiles.map((file) => [sourcePrefix + file, hashToolSource(file)])) : undefined;
+    const toolSourceDigest = (source) => {
+        if (sourceDigests !== undefined)
+            return sourceDigests.get(source);
+        // An opted-in turn can reach a new deployment that removed the option.
+        const file = source.slice(sourcePrefix.length);
+        return source.startsWith(sourcePrefix) && toolFiles.includes(file) ? hashToolSource(file) : undefined;
+    };
+    const disabled = new Set();
+    let explicitSearch;
+    let rootCopyDescription;
+    const childCanUse = (definition) => child === undefined || (definition.execute !== undefined && workflowToolKind(definition) !== "agent" && programOptions(definition) === undefined && definition.availableInSubagents !== false);
+    const authored = toolFiles.flatMap((file) => {
+        const name = file.replace(MODULE_FILE, "");
+        const logicalPath = `${relative}/tools/${file}`;
+        const exported = modules.get(path.join(toolsDir, file))?.exports.default;
+        if (isDisabledTool(exported)) {
+            disabled.add(name);
+            return [];
+        }
+        if (isWebSearchToolDefinition(exported)) {
+            if (name !== WEB_SEARCH_TOOL_NAME) {
+                throw new Error(`${logicalPath}: webSearch() must be exported from a web_search tool file.`);
+            }
+            if (harness === "claude-code") {
+                throw new Error(`${logicalPath}: provider-managed web_search is unavailable on the Claude Code harness.`);
+            }
+            if (!WEB_SEARCH_PROVIDERS.includes(exported.provider) ||
+                (exported.fallback !== undefined &&
+                    (exported.provider !== "native" || !WEB_SEARCH_FALLBACK_PROVIDERS.includes(exported.fallback)))) {
+                throw new Error(`${logicalPath}: invalid webSearch() provider or fallback.`);
+            }
+            explicitSearch = exported;
+            return [];
+        }
+        if (!isDynamic(exported)) {
+            const entry = readTool(logicalPath, name, exported, staticSkills.length > 0);
+            if (workflowToolKind(entry[1]) === "agent") {
+                if (child !== undefined)
+                    return [];
+                if (name !== "agent")
+                    throw new Error(`${logicalPath}: the root copy must use the agent tool name.`);
+                requireNativeTasks(harness);
+                rootCopyDescription = entry[1].description;
+                return [];
+            }
+            return childCanUse(entry[1]) ? [entry] : [];
+        }
+        if (!NAME.test(name))
+            throw new Error(`Tool name "${name}" must be letters, digits, "_" or "-".`);
+        dynamicTools.push({ file: logicalPath, slug: name, dynamic: exported });
+        return [];
+    });
+    const inheritedPolicy = approval === undefined ? undefined : { approval, revision: approvalRevisionOf };
+    const children = new Map();
+    const targets = [];
+    if (rootCopyDescription !== undefined) {
+        const agent = internalAgentName(location.name, "agent");
+        children.set(agent, await loadAgent(root, { ...location, name: agent }, log, "copy"));
+        targets.push({ name: "agent", description: rootCopyDescription, agent, exposed: true });
+    }
+    for (const { target, location: nested } of specialists) {
+        const loaded = await loadAgent(root, nested, log, "specialist", inheritedPolicy);
+        if (disabled.has(target))
+            continue;
+        const visibility = loaded.specialist;
+        if (visibility.exposed) {
+            readTool(`${relative}/subagents/${target}`, target, rootAgentTool, staticSkills.length > 0);
+            if (toolFiles.some((file) => file.replace(MODULE_FILE, "") === target)) {
+                throw new Error(`${relative}/subagents/${target}: a tool file already has this name.`);
+            }
+        }
+        children.set(nested.name, loaded);
+        targets.push({ name: target, agent: nested.name, ...visibility });
+    }
+    const hasProgram = authored.some(([, definition]) => programOptions(definition) !== undefined);
+    if (hasProgram)
+        readProgramSigningKeys();
+    const hasTaskControls = hasProgram || targets.some(({ exposed }) => exposed);
+    if (hasTaskControls) {
+        for (const name of [TASK_WAIT, TASK_CANCEL]) {
+            readTool(relative, name, rootAgentTool, staticSkills.length > 0);
+            if (toolFiles.some((file) => file.replace(MODULE_FILE, "") === name)) {
+                throw new Error(`${relative}: "${name}" is reserved for managed tasks.`);
+            }
+        }
+    }
+    const sandboxDir = path.join(location.dir, "sandbox");
+    let sandbox;
+    const getSandbox = () => sandbox ??= new AgentSandbox({
+        root,
+        agent: location.name,
+        sandboxDir,
+        definition: sandboxFile
+            ? readSandboxDefinition(root, sandboxFile, modules.get(sandboxFile))
+            : defaultSandboxDefinition(path.relative(root, sandboxDir)),
+        resources: buildSandboxResources({
+            buildDir,
+            workspaceDir: path.join(sandboxDir, "workspace"),
+            skillDirs: staticSkills.flatMap((skill) => (skill.dir ? [{ name: skill.name, dir: skill.dir }] : [])),
+        }),
+        log,
+    });
+    const configuredSandbox = sandboxFile !== undefined || defaultTools === true || authored.some(([, definition]) => requiresSandbox(definition))
+        ? getSandbox()
+        : undefined;
+    const provenance = deploymentRevision(root, false);
+    const authRevision = digest(JSON.stringify([bundledFiles, provenance]));
+    const policyDigest = approval === undefined && parentPolicy === undefined ? undefined : digest(JSON.stringify([
+        modules.get(path.join(location.dir, agentFile))?.file,
+        ...(parentPolicy === undefined ? [] : [parentPolicy.revision()]),
+        ...provenance.slice(1),
+    ]));
+    const toolBundleDigest = (source) => {
+        if (!source.startsWith(sourcePrefix))
+            return undefined;
+        const file = modules.get(path.join(toolsDir, source.slice(sourcePrefix.length)))?.file;
+        return file === undefined ? undefined : digest(JSON.stringify([file, ...provenance.slice(1)]));
+    };
+    const assemble = async (parts) => {
+        const { skills } = parts;
+        const sandbox = configuredSandbox ?? (parts.restoreSandbox || parts.tools.some(([, tool]) => requiresSandbox(tool)) ? getSandbox() : undefined);
+        const taken = new Set(parts.tools.map(([name]) => name));
+        for (const { name, exposed } of targets)
+            if (exposed)
+                taken.add(name);
+        if (defaultTools === true) {
+            for (const [name] of schedules.tools)
+                taken.add(name);
+            for (const name of deferred.keys())
+                taken.add(name);
+        }
+        const search = disabled.has(WEB_SEARCH_TOOL_NAME) || taken.has(WEB_SEARCH_TOOL_NAME)
+            ? undefined
+            : explicitSearch ?? (defaultTools === true && harness !== "claude-code" ? defaultWebSearch : undefined);
+        const builtin = [
+            ...(skills.length > 0 ? [[SKILL_TOOL, skillTool(skills, sandbox !== undefined)]] : []),
+            ...(sandbox && defaultTools !== false ? SANDBOX_TOOLS.filter(([name]) => !taken.has(name)).map(([name, definition]) => [name, name === "read_file" && defaultTools === true ? readFile : definition]) : []),
+            ...(defaultTools === true && !taken.has("web_fetch") ? [["web_fetch", webFetch]] : []),
+        ].filter(([name]) => !disabled.has(name));
+        const tools = new Map([
+            ...parts.tools.map(([name, definition, source]) => [name, definition, isEveTool(definition), source]),
+            ...schedules.tools.map(([name, definition]) => [name, definition, false, `schedule:${name}`]),
+            ...subscriptionTools.map(([name, definition]) => [name, definition, false, subscriptionToolSource(name)]),
+            ...builtin.map(([name, definition]) => [name, definition, true, `builtin:${name}`]),
+        ]
+            .toSorted(([a], [b]) => a.localeCompare(b))
+            .map(([name, definition, isBuiltin, source]) => [name, { definition, schema: toSchema(definition.inputSchema), builtin: isBuiltin, source }]));
+        const skillIndex = skills.length === 0 || disabled.has(SKILL_TOOL)
+            ? ""
+            : [
+                "\n\n## Skills\n",
+                `Before a task that one of these skills covers, call \`${SKILL_TOOL}\` with its name and follow what it returns.\n`,
+                ...skills.map((skill) => `- ${skill.name}: ${skill.description}`),
+            ].join("\n");
+        return {
+            skills,
+            tools,
+            authRevision,
+            toolSourceDigest,
+            toolBundleDigest,
+            ...(policyDigest !== undefined && { approvalPolicyDigest: policyDigest }),
+            sandbox,
+            approval,
+            ...(parentPolicy && { rootApproval: parentPolicy.approval }),
+            approvalRevision: approvalRevisionOf,
+            ...(configuredSandbox === undefined && dynamicTools.length > 0 && { dynamicToolSandbox: getSandbox }),
+            channels,
+            connections,
+            schedules: schedules.collections,
+            fixedSchedules: schedules.fixed,
+            deferred,
+            memory,
+            ...(promptCache !== undefined && { promptCache }),
+            ...(keepWarm !== undefined && { keepWarm }),
+            ...(children.size > 0 && { children }),
+            ...(specialist !== undefined && { specialist }),
+            manifest: {
+                name: location.name,
+                ...(child === undefined && config.allowClientTools && { allowClientTools: true }),
+                ...((approval !== undefined || parentPolicy !== undefined) && { approval: true }),
+                ...((approval !== undefined || parentPolicy !== undefined) && connections.length > 0 && {
+                    approvalExemptSignIns: connections.map(({ connectionName }) => connectionName),
+                }),
+                ...((hasProgram || targets.length > 0) && { tasks: { version: 1, targets } }),
+                model: parts.model,
+                instructions: parts.instructions.filter((text) => text !== "").join("\n\n") +
+                    skillIndex +
+                    connectionIndex(connections) +
+                    deferredToolIndex(schedules.deferredSets) +
+                    subscriptionIndex(sources),
+                maxSteps: config.maxSteps ?? 20,
+                sessionTimeout: config.sessionTimeout ?? "30 days",
+                ...(config.eventHistoryBytes !== undefined &&
+                    config.eventHistoryBytes > 0 && { eventHistoryBytes: config.eventHistoryBytes }),
+                tools: [
+                    ...taskTools({ version: 1, targets }, hasProgram),
+                    // A call can wait for the connection for five minutes, and it runs once: a retry could repeat what the first attempt did.
+                    ...catalog.map((tool) => ({
+                        ...tool,
+                        timeout: CALL_TIMEOUT_MS + 60_000,
+                        retries: 0,
+                        connection: true,
+                    })),
+                    ...(search === undefined ? [] : [{
+                            name: WEB_SEARCH_TOOL_NAME,
+                            description: WEB_SEARCH_TOOL_DESCRIPTION,
+                            inputSchema: { type: "object" },
+                            timeout: "5 minutes",
+                            retries: 0,
+                            providerTool: {
+                                provider: search.provider,
+                                ...(search.fallback !== undefined && { fallback: search.fallback }),
+                            },
+                        }]),
+                    ...(await Promise.all([...tools].map(async ([name, tool]) => {
+                        const schema = await tool.schema.jsonSchema;
+                        const workflow = workflowToolKind(tool.definition);
+                        if (tool.definition.execute === undefined) {
+                            const label = tool.source ?? name;
+                            const outputSchema = await toSchema(tool.definition.outputSchema).jsonSchema;
+                            return {
+                                name, description: tool.definition.description,
+                                inputSchema: authoredClientSchema(schema, `${label} inputSchema`),
+                                clientOutputSchema: authoredClientSchema(outputSchema, `${label} outputSchema`),
+                                timeout: "15 minutes", retries: 0, outputMode: "views-v1",
+                                ...(tool.definition.approval !== undefined && { approval: true }),
+                            };
+                        }
+                        const { $schema: _dialect, ...inputSchema } = schema;
+                        const program = programOptions(tool.definition);
+                        return {
+                            name,
+                            description: tool.definition.description,
+                            inputSchema,
+                            timeout: tool.definition.timeout ?? "5 minutes",
+                            retries: tool.definition.retries ?? 0,
+                            ...(tool.source === subscriptionToolSource(name) && { subscription: true }),
+                            ...(workflow ? { workflow } : {}),
+                            ...(tool.definition.approval !== undefined && { approval: true }),
+                            ...(program !== undefined && { program }),
+                            ...(isTaskRead(tool.definition) && { taskRead: true }),
+                            ...(tool.definition.readOnly === true && { readOnly: true }),
+                            ...(tool.definition.toModelOutput && { outputMode: "views-v1" }),
+                        };
+                    }))),
+                ],
+                ...(sandbox ? { sandbox: true } : {}),
+                ...(compaction !== undefined ? { compaction } : {}),
+                ...(harness !== undefined ? { harness } : {}),
+                ...(providerOptions !== undefined && { providerOptions }),
+                ...(dynamicDefinitions !== undefined && compaction?.model !== undefined && providerOptions !== undefined && {
+                    summaryProviderOptions: providerOptions,
+                }),
+                ...(structuredOutput !== undefined && { structuredOutput }),
+                ...(memory.size > 0 && {
+                    memory: [...memory].map(([slot, definition]) => memorySlotManifest(slot, definition)),
+                }),
+            },
+        };
+    };
+    const { model } = config;
+    const dynamicInstructions = instructionSources.some((source) => typeof source !== "string");
+    const hasDynamic = typeof model !== "string" || dynamicInstructions || dynamicSkills.length > 0 || dynamicTools.length > 0;
+    if (hasDynamic && dynamicDefinitions === undefined && (prepareStep !== undefined || stopWhen !== undefined)) {
+        throw new Error(`${relative}/${agentFile}: step callbacks on a dynamic agent require explicit "dynamicDefinitions".`);
+    }
+    const dynamic = dynamicDefinitions === undefined && prepareStep === undefined && stopWhen === undefined ? undefined : {
+        cadence: dynamicDefinitions ?? "turn",
+        ...(prepareStep !== undefined && { prepare: true }),
+        ...(stopWhen !== undefined && { stop: true }),
+        ...(dynamicDefinitions === "step" && hasDynamic && { perStep: true }),
+        revision: digest(JSON.stringify([
+            ...bundledFiles,
+            instructionSources.filter((source) => typeof source === "string"),
+            staticSkills.map(({ name, description, content }) => [name, description, content]),
+            deploymentRevision(root),
+            ...(parentPolicy === undefined ? [] : [parentPolicy.revision()]),
+        ])),
+    };
+    const fixed = await assemble({
+        model: typeof model === "string" ? model : DYNAMIC_MODEL,
+        instructions: instructionSources.filter((source) => typeof source === "string"),
+        skills: staticSkills,
+        tools: authored,
+    });
+    if (!hasDynamic) {
+        return { ...fixed, dynamic, prepareStep, stopWhen };
+    }
+    return {
+        ...fixed,
+        dynamic,
+        prepareStep,
+        stopWhen,
+        async resolve(turn) {
+            const agentPath = `${relative}/${agentFile}`;
+            const { restore } = turn;
+            const choose = async () => {
+                if (typeof model === "string")
+                    return model;
+                const context = { ...turn.context, memo: turn.memo(agentPath) };
+                if (turn.optedIn)
+                    Object.defineProperty(context, "model", { get() {
+                            throw new DynamicDefinitionError("ctx.model is available only after the model has been selected.");
+                        } });
+                return await model.resolve(context);
+            };
+            const chosen = restore?.model ?? await choose();
+            if (!turn.optedIn && (typeof chosen !== "string" || chosen === "")) {
+                throw new Error(`${agentPath}: the function that chooses the model must return a model ID.`);
+            }
+            const validate = (check) => checkDynamicDefinition(turn.optedIn, check);
+            const selection = turn.optedIn ? validate(() => readSelection(chosen, agentPath, harness)) : { model: chosen };
+            const context = (file) => ({
+                ...turn.context,
+                model: { id: selection.model },
+                memo: turn.memo(file),
+            });
+            const [instructions, skillResults, toolResults] = await Promise.all([
+                Promise.all((restore === undefined ? instructionSources : []).map(async (source) => {
+                    if (typeof source === "string")
+                        return source;
+                    const result = await source.dynamic.resolve(context(source.file));
+                    return result === null || result === undefined ? "" : validate(() => readInstructions(source.file, result));
+                })),
+                Promise.all((restore === undefined || restore.source === `builtin:${SKILL_TOOL}` ? dynamicSkills : []).map(async (source) => {
+                    const result = await source.dynamic.resolve(context(source.file));
+                    return validate(() => dynamicEntries(source, result, isSkillDefinition).map(([name, definition]) => readSkill(source.file, name, definition)));
+                })),
+                Promise.all(dynamicTools.filter((source) => restore === undefined || source.file === restore.source).map(async (source) => {
+                    const result = await source.dynamic.resolve(context(source.file));
+                    return { source, entries: validate(() => dynamicEntries(source, result, isToolDefinition)) };
+                })),
+            ]);
+            const skills = [...staticSkills];
+            const dynamicNames = new Set();
+            for (const skill of skillResults.flat()) {
+                if (dynamicNames.has(skill.name)) {
+                    turn.log(`${agentPath}: two dynamic skills are named "${skill.name}". teve keeps the first.`);
+                    continue;
+                }
+                dynamicNames.add(skill.name);
+                const index = skills.findIndex((candidate) => candidate.name === skill.name);
+                if (index >= 0)
+                    skills[index] = skill;
+                else
+                    skills.push(skill);
+            }
+            const tools = [...authored];
+            for (const { source, entries } of toolResults) {
+                for (const [name, definition] of entries) {
+                    if (!childCanUse(definition))
+                        continue;
+                    if (workflowToolKind(definition) === "agent" || programOptions(definition) !== undefined ||
+                        targets.some((target) => target.exposed && target.name === name) ||
+                        (hasTaskControls && (name === TASK_WAIT || name === TASK_CANCEL))) {
+                        turn.log(`${source.file}: "${name}" conflicts with a managed subagent tool.`);
+                        continue;
+                    }
+                    if (disabled.has(name) && requiresSandbox(definition))
+                        continue;
+                    if (tools.some(([taken]) => taken === name) || (explicitSearch && name === WEB_SEARCH_TOOL_NAME)) {
+                        turn.log(`${source.file}: the agent already has a tool named "${name}". teve keeps the first.`);
+                        continue;
+                    }
+                    tools.push(validate(() => readTool(source.file, name, definition, skills.length > 0)));
+                }
+            }
+            const clash = skills.length > 0 && tools.find(([name]) => name === SKILL_TOOL);
+            if (clash)
+                validate(() => {
+                    throw new Error(`${agentPath}: a tool has the name of the built-in ${SKILL_TOOL} tool.`);
+                });
+            const built = await assemble({ model: selection.model, instructions, skills, tools, restoreSandbox: restore?.sandbox });
+            const { modelOptions, reasoning, maxOutputTokens, modelContextWindowTokens } = selection;
+            const selectedCache = modelOptions?.promptCache;
+            const effectiveCache = selectedCache === undefined ? promptCache : {
+                ...promptCache, ...selectedCache,
+                ...(selectedCache.anthropic !== undefined && {
+                    anthropic: { ...promptCache?.anthropic, ...selectedCache.anthropic },
+                }),
+            };
+            const effectiveKeepWarm = selectedCache === undefined || keepWarm === undefined ? keepWarm :
+                validate(() => readKeepWarm(config.modelOptions?.promptCacheKeepWarm, effectiveCache?.anthropic?.ttl ?? "5m", `${agentPath}:`));
+            const selectedOptions = modelOptions?.providerOptions;
+            return {
+                ...built,
+                dynamic,
+                ...(effectiveCache !== undefined && { promptCache: effectiveCache }),
+                ...(effectiveKeepWarm !== undefined && { keepWarm: effectiveKeepWarm }),
+                manifest: {
+                    ...built.manifest,
+                    ...(reasoning !== undefined && { reasoning }),
+                    ...(maxOutputTokens !== undefined && { maxOutputTokens }),
+                    ...(modelContextWindowTokens !== undefined && built.manifest.compaction !== undefined && {
+                        compaction: { ...built.manifest.compaction, contextWindow: modelContextWindowTokens },
+                    }),
+                    ...(turn.optedIn && compaction?.model !== undefined && providerOptions !== undefined && {
+                        summaryProviderOptions: providerOptions,
+                    }),
+                    ...(selectedOptions !== undefined && {
+                        providerOptions: {
+                            ...providerOptions,
+                            ...Object.fromEntries(Object.entries(selectedOptions).map(([provider, options]) => [provider, { ...providerOptions?.[provider], ...options }])),
+                        },
+                    }),
+                },
+            };
+        },
+    };
+}
+function deploymentRevision(root, required = true) {
+    const provenance = [];
+    const files = ["pnpm-lock.yaml", "package-lock.json", "yarn.lock", "bun.lock", "bun.lockb"];
+    for (let dir = root;; dir = path.dirname(dir)) {
+        const lock = files.find((file) => existsSync(path.join(dir, file)));
+        if (lock !== undefined) {
+            provenance.push(lock, digest(readFileSync(path.join(dir, lock)).toString("base64")));
+            break;
+        }
+        if (path.dirname(dir) === dir)
+            break;
+    }
+    const deployment = process.env.TEVE_DEPLOYMENT_REVISION?.trim();
+    if (required && !deployment && provenance.length === 0) {
+        throw new Error("Dynamic definitions need a project lockfile or an immutable TEVE_DEPLOYMENT_REVISION.");
+    }
+    return [deployment ?? null, ...provenance];
+}
+function readSelection(value, file, harness) {
+    const label = `${file}: the function that chooses the model`;
+    const record = typeof value === "string" ? { model: value } :
+        expectObjectRecord(plainJson(value, label), `${label} must return a model ID or selection.`);
+    expectOnlyKnownKeys(record, ["model", "reasoning", "modelContextWindowTokens", "modelOptions", "maxOutputTokens"], label);
+    if (typeof record.model !== "string" || record.model.trim() === "") {
+        throw new Error(`${label} must return a nonempty model ID.`);
+    }
+    const reasoning = record.reasoning;
+    if (reasoning !== undefined && !MODEL_REASONING_LEVELS.includes(reasoning)) {
+        throw new Error(`${label} returned an invalid reasoning level.`);
+    }
+    for (const key of ["modelContextWindowTokens", "maxOutputTokens"]) {
+        if (record[key] !== undefined && (!Number.isSafeInteger(record[key]) || Number(record[key]) <= 0)) {
+            throw new Error(`${label} must return a positive integer for "${key}".`);
+        }
+    }
+    if (harness === "claude-code" && Object.keys(record).length > 1) {
+        throw new Error(`${label} can only select a model ID on the Claude Code harness.`);
+    }
+    if (record.modelOptions === undefined)
+        return record;
+    const options = expectObjectRecord(record.modelOptions, `${label}: "modelOptions" must be an object.`);
+    expectOnlyKnownKeys(options, ["promptCache", "providerOptions"], label);
+    return {
+        ...record,
+        modelOptions: readModelOptions(file, { model: record.model, modelOptions: options }),
+    };
+}
+function trim(map, limit) {
+    for (const key of map.keys()) {
+        if (map.size <= limit)
+            return;
+        map.delete(key);
+    }
+}
+/** Loads the optional `teve.config.ts` from the project root. */
+export async function loadConfig(root) {
+    const file = listFiles(root).find((name) => /^teve\.config\.(ts|mts|js|mjs)$/.test(name));
+    if (!file)
+        return {};
+    const modules = await importModules(root, path.join(root, ".teve", "build", "_config"), [path.join(root, file)]);
+    return modules.get(path.join(root, file))?.exports.default ?? {};
+}
+/**
+ * The agents a worker serves. Activities read from it on every call, so
+ * `load()` after a file change takes effect without restarting the worker.
+ */
+export class AgentRegistry {
+    root;
+    agents = new Map();
+    resolved = new Map();
+    memos = new Map();
+    /**
+     * The address that a browser reaches this project's routes at. A sign-in's
+     * callback URL starts with it. `teve dev` sets it to its own server, and
+     * `TEVE_PUBLIC_URL` overrides it.
+     */
+    publicUrl;
+    log = (message) => console.log(message);
+    constructor(root) {
+        this.root = root;
+        rmSync(path.join(root, ".teve", "build"), { recursive: true, force: true });
+    }
+    async prepareSandboxes() {
+        await Promise.all([...this.agents.values()].map((agent) => agent.sandbox?.prepare()));
+    }
+    /**
+     * Loads every agent from disk and returns one message per agent that failed.
+     * A failed agent keeps its last good version, so a typo during `teve dev`
+     * does not break sessions that are running.
+     */
+    async load() {
+        const results = await Promise.all(findProject(this.root).agents.map((location) => loadAgent(this.root, location, (message) => this.log(message)).then((agent) => ({ name: location.name, agent, error: undefined }), (error) => ({
+            name: location.name,
+            agent: undefined,
+            error: error instanceof Error ? error.message : String(error),
+        }))));
+        this.agents = new Map(results.flatMap((result) => {
+            const agent = result.agent ?? this.agents.get(result.name);
+            return agent ? [[result.name, agent], ...(agent.children ?? [])] : [];
+        }));
+        this.resolved.clear();
+        this.memos.clear();
+        return results.flatMap((result) => (result.error ? [`${result.name}: ${result.error}`] : []));
+    }
+    async resolve(name, at) {
+        const agent = at.loaded?.name === name ? at.loaded.agent : this.get(name);
+        if (agent.resolve === undefined)
+            return agent;
+        // The functions build the agent from its files. A registry whose `get` returns a changed agent
+        // would lose its changes here without a word, so it has to build the turn's agent itself.
+        const validate = (built) => {
+            if (built.manifest.name === agent.manifest.name)
+                return built;
+            const Failure = at.dynamic === undefined ? Error : DynamicDefinitionError;
+            throw new Failure(`The registry's get("${name}") returned an agent named "${agent.manifest.name}", and its dynamic definitions built "${built.manifest.name}". A registry that changes what get() returns must override resolve() too.`);
+        };
+        // Each snapshot has its own context and memo bank. A later attempt can rebuild it.
+        if (at.dynamic !== undefined)
+            return validate(await agent.resolve(at.dynamic));
+        const key = canonicalJson([name, at.sessionId, at.turn.id]);
+        const cached = this.resolved.get(key);
+        if (cached !== undefined)
+            return await cached;
+        const build = agent.resolve({
+            context: {
+                session: {
+                    id: at.sessionId,
+                    agent: name,
+                    ...(at.turn.parent !== undefined && { parent: at.turn.parent }),
+                    name: sessionNameOfWorkflowId(at.sessionId, name),
+                    auth: { current: at.turn.auth },
+                },
+                channel: at.turn.channel === undefined ? null : { name: at.turn.channel },
+                turn: { id: at.turn.id },
+                now: new Date(at.turn.now),
+                messages: at.messages,
+            },
+            memo: (file) => this.memo(canonicalJson([name, at.sessionId, file]), at.abortSignal),
+            log: (message) => this.log(message),
+        });
+        const building = build.then(validate);
+        this.resolved.set(key, building);
+        trim(this.resolved, RESOLVED_KEPT);
+        building.catch(() => {
+            if (this.resolved.get(key) === building)
+                this.resolved.delete(key);
+        });
+        return await building;
+    }
+    memo(scope, abortSignal) {
+        const used = new Set();
+        return async (key, run) => {
+            const canonical = canonicalJson(key ?? null);
+            if (used.has(canonical))
+                throw new Error("A dynamic function used one memo key twice in one run. Give each memo its own key.");
+            used.add(canonical);
+            const id = `${scope}\n${canonical}`;
+            let saved = this.memos.get(id);
+            if (saved === undefined) {
+                const running = (async () => JSON.stringify((await run({ abortSignal })) ?? null))();
+                saved = running;
+                this.memos.set(id, running);
+                trim(this.memos, MEMOS_KEPT);
+                running.catch(() => {
+                    if (this.memos.get(id) === running)
+                        this.memos.delete(id);
+                });
+            }
+            return JSON.parse(await saved);
+        };
+    }
+    get(name) {
+        const agent = this.agents.get(name);
+        if (!agent)
+            throw new Error(`No agent named "${name}". Agents: ${this.names().join(", ") || "none"}.`);
+        return agent;
+    }
+    /** Channel discovery for agents loaded from disk. Virtual agents can supply their own channel mapping. */
+    channelsFor(name) {
+        return this.agents.get(name)?.channels ?? this.get(name).channels;
+    }
+    names() {
+        return [...this.agents.keys()].filter((name) => !isInternalAgent(name));
+    }
+}

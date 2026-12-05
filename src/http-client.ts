@@ -1,0 +1,64 @@
+import { clientJson, clientToolDeclarations, type ClientToolDeclaration } from "./client-tool-schema.js";
+import type { ClientToolReceipt, ClientToolResult, PendingInteraction } from "./interactions.js";
+import { createToolClaim } from "./shared.js";
+import { Client } from "./vendor/eve/client/client.js";
+import type { ClientOptions } from "./vendor/eve/client/types.js";
+import { createEveSessionRoutePath, EVE_SESSION_ROUTE_PATH } from "./vendor/eve/protocol/routes.js";
+import type { MessageContent } from "./vendor/eve/shared/message-content.js";
+
+export type { ClientToolDeclaration, ClientToolReceipt, ClientToolResult, PendingInteraction };
+
+export interface ClientToolMessageOptions {
+  signal?: AbortSignal;
+  turnPolicy?: "steer" | "queue";
+  idempotencyKey?: string;
+}
+
+type DeliveryReceipt = { sessionId: string; deliveryId: string };
+
+/** Make one secret for each interaction and retain it through retries. */
+export { createToolClaim };
+
+/** The client-tool routes use the same auth and header resolution as eve's HTTP client. */
+export function createTeveHttpClient(options: ClientOptions | Client) {
+  const client = options instanceof Client ? options : new Client(options);
+  const request = async <T>(path: string, body?: object, signal?: AbortSignal): Promise<T> => {
+    const response = await client.fetch(path, {
+      signal,
+      ...(body !== undefined && {
+        method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json" },
+      }),
+    });
+    const data = await response.json().catch(() => undefined) as { ok?: unknown; error?: unknown; code?: unknown } | undefined;
+    if (!response.ok || data?.ok !== true) {
+      throw Object.assign(new Error(typeof data?.error === "string" ? data.error : `Teve returned HTTP ${response.status}.`),
+        { status: response.status, code: data?.code });
+    }
+    return data as T;
+  };
+  const interactionPath = (sessionId: string) => `${createEveSessionRoutePath(sessionId)}/interactions`;
+  const fulfillmentPath = (sessionId: string, interactionId: string, command: "claim" | "result") =>
+    `${interactionPath(sessionId)}/${encodeURIComponent(interactionId)}/${command}`;
+
+  return {
+    async sendMessage(sessionId: string | undefined, message: MessageContent, declarations: readonly ClientToolDeclaration[], options: ClientToolMessageOptions = {}) {
+      const clientTools = clientToolDeclarations(declarations);
+      const { signal, turnPolicy, idempotencyKey } = options;
+      return request<DeliveryReceipt>(sessionId === undefined ? EVE_SESSION_ROUTE_PATH : createEveSessionRoutePath(sessionId),
+        { message, clientTools, turnPolicy, idempotencyKey }, signal);
+    },
+    async pendingInteractions(sessionId: string, signal?: AbortSignal) {
+      const { interactions } = await request<{ interactions: PendingInteraction[] }>(interactionPath(sessionId), undefined, signal);
+      return interactions;
+    },
+    claimTool(sessionId: string, interactionId: string, claim: string, signal?: AbortSignal) {
+      return request<ClientToolReceipt>(fulfillmentPath(sessionId, interactionId, "claim"), { claim }, signal);
+    },
+    async submitToolResult(sessionId: string, interactionId: string, claim: string, result: ClientToolResult, signal?: AbortSignal) {
+      return request<ClientToolReceipt>(fulfillmentPath(sessionId, interactionId, "result"),
+        { ...clientJson(result, "Client tool result", 65 * 1024, true).value as ClientToolResult, claim }, signal);
+    },
+  };
+}
+
+export type TeveHttpClient = ReturnType<typeof createTeveHttpClient>;

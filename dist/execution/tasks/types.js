@@ -1,0 +1,15 @@
+export const RELAY_ID_PREFIX = "child_interaction_";
+export const CHILD_INTERACTION = "teve.tasks.interaction.v1";
+export const CHILD_RESPONSE = "teve.tasks.response.v1";
+export const CHILD_INTERACTION_CLOSE = "teve.tasks.interaction.close.v1";
+export const CHILD_ADMIT = "teve.tasks.admit.v1";
+export const CHILD_SETTLE = "teve.tasks.settle.v1";
+export const CHILD_CLOSE = "teve.tasks.close.v1";
+export const CHILD_EXPIRED = "teve.tasks.expired.v1";
+export const TASK_BINDING_QUERY = "teve.tasks.binding.v1";
+export const CHILD_PARENT_STEERING_QUERY = "teve.tasks.parent-steering.v1";
+export const CHILD_BINDING_QUERY = "teve.tasks.child.v1";
+export const TASK_WAIT = "eve__task_wait";
+export const TASK_CANCEL = "eve__task_cancel";
+export const TASK_IDLE_MS = 30 * 60_000;
+export const TASK_CALL_MS = 15 * 60_000;

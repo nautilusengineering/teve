@@ -1,0 +1,77 @@
+// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/execution/sandbox/dockerfile.ts.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
+import { createHash, randomUUID } from "node:crypto";
+import { access, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { expectDockerSuccess } from "./bindings/docker-utils.js";
+export async function materializeSandboxDockerfile(input) {
+    let content;
+    try {
+        content = await input.files.read("Dockerfile");
+    }
+    catch (error) {
+        if (error instanceof Error && "code" in error && error.code === "ENOENT")
+            return undefined;
+        throw error;
+    }
+    const paths = await input.files.list();
+    const hash = createHash("sha256");
+    const contents = await Promise.all(paths.map(async (path) => ({ content: await input.files.read(path), path })));
+    for (const file of contents)
+        hash.update(file.path).update("\0").update(file.content).update("\0");
+    const contentHash = hash.digest("hex");
+    const contextPath = join(input.storagePath, "dockerfiles", contentHash);
+    try {
+        await access(join(contextPath, "Dockerfile"));
+        return { contentHash, contextPath, path: join(contextPath, "Dockerfile") };
+    }
+    catch (error) {
+        if (!isFileNotFoundError(error))
+            throw error;
+    }
+    const temporaryPath = `${contextPath}.${randomUUID()}.tmp`;
+    await Promise.all(contents.map(async (file) => {
+        const target = join(temporaryPath, file.path);
+        await mkdir(dirname(target), { recursive: true });
+        await writeFile(target, file.content);
+    }));
+    if (!paths.includes("Dockerfile")) {
+        await mkdir(temporaryPath, { recursive: true });
+        await writeFile(join(temporaryPath, "Dockerfile"), content);
+    }
+    await mkdir(dirname(contextPath), { recursive: true });
+    try {
+        await rename(temporaryPath, contextPath);
+    }
+    catch (error) {
+        try {
+            await access(join(contextPath, "Dockerfile"));
+        }
+        catch {
+            throw error;
+        }
+    }
+    finally {
+        await rm(temporaryPath, { force: true, recursive: true });
+    }
+    return { contentHash, contextPath, path: join(contextPath, "Dockerfile") };
+}
+export function dockerfileImageReference(input) {
+    return `eve-sandbox-dockerfile:${createHash("sha256")
+        .update(`${input.templateKey}:${input.dockerfile.contentHash}`)
+        .digest("hex")
+        .slice(0, 24)}`;
+}
+export async function buildSandboxDockerfile(input) {
+    expectDockerSuccess(await input.cli.run([
+        "build",
+        "--file",
+        input.dockerfile.path,
+        "--tag",
+        input.imageReference,
+        input.dockerfile.contextPath,
+    ]), `build sandbox Dockerfile "${input.dockerfile.path}"`);
+}
+function isFileNotFoundError(error) {
+    return error instanceof Error && "code" in error && error.code === "ENOENT";
+}

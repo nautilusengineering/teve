@@ -1,0 +1,138 @@
+import type { SessionAuthContext } from "../../channels/shims/channel.js";
+import { type ConnectionAuthorizationChallenge } from "../../vendor/eve/connections/errors.js";
+import { ContextKey } from "../../vendor/eve/context/key.js";
+import { type AuthorizationCallback, type AuthorizationDefinition, type ConnectionAuthResolver, type ConnectionAuthorizationContext, type ConnectionCallbackContext, type ConnectionClient, type ConnectionPrincipal, type HeadersDefinition, type TokenResult, type ToolFilterDefinition } from "../../vendor/eve/shared/connection-types.js";
+import type { JsonValue } from "../../vendor/eve/shared/json.js";
+export declare const SIGN_IN_DECLINED = "access_denied";
+export declare const ConnectionSessionKey: ContextKey<{
+    readonly id: string;
+    readonly turnId: string;
+}>;
+export interface SessionContext {
+    readonly session: {
+        readonly id: string;
+        readonly auth: {
+            readonly current: SessionAuthContext | null;
+            readonly initiator: SessionAuthContext | null;
+        };
+        readonly turn: {
+            readonly id: string;
+            readonly sequence: number;
+        };
+    };
+    getSandbox(): Promise<never>;
+}
+export declare function buildConnectionCallbackContext(): ConnectionCallbackContext;
+export declare const readTurnPrincipals: () => undefined;
+export declare const FORWARDED_PRINCIPAL_HEADER = "eve-forwarded-principal";
+export declare function encodeForwardedPrincipalHeader(..._arguments: unknown[]): string;
+export type ConnectionEventsBackend = unknown;
+export declare const readConnectionEventsBackend: (_value: unknown) => undefined;
+export interface ResolvedConnectionDefinition {
+    readonly connectionName: string;
+    readonly description: string;
+    readonly url: string;
+    readonly protocol: "mcp";
+    readonly authorization?: Readonly<AuthorizationDefinition> | ConnectionAuthResolver;
+    readonly headers?: Readonly<HeadersDefinition>;
+    readonly tools?: Readonly<ToolFilterDefinition>;
+    readonly protocolVersionDiscovery?: boolean;
+    readonly experimental_events?: undefined;
+    readonly forwardPrincipal?: boolean;
+    readonly toolCall?: {
+        readonly providedArguments?: undefined;
+    };
+    readonly instanceId?: undefined;
+}
+export interface ConnectionRegistry {
+    dispose(): Promise<void>;
+    getClient(connectionName: string): ConnectionClient;
+    getConnectionNames(): readonly string[];
+    getConnections(): readonly ResolvedConnectionDefinition[];
+}
+export declare class ConnectionEventActions {
+    constructor(..._arguments: unknown[]);
+    metadata(): Promise<never>;
+    recoveryMetadata(): never;
+    execute(..._arguments: unknown[]): Promise<never>;
+}
+export declare const isEventAction: (_name: string) => boolean;
+export declare const omitProvidedArgumentsFromSchema: <T>(schema: T, _names: readonly string[]) => T;
+export declare const resolveProvidedArguments: (input: {
+    readonly args: unknown;
+    readonly [field: string]: unknown;
+}) => Promise<unknown>;
+type Traced<T> = {
+    readonly [field: string]: unknown;
+} & T;
+export declare const createMcpTraceFetch: (input: Traced<{
+    readonly fetcher: typeof fetch;
+}>) => typeof fetch;
+export declare const withMcpToolCallSpan: <T>(input: Traced<{
+    readonly execute: () => Promise<T>;
+}>) => Promise<T>;
+export declare const withMcpToolsListSpan: <T>(input: Traced<{
+    readonly execute: () => Promise<T>;
+}>) => Promise<T>;
+export interface HarnessToolDefinition {
+    readonly name: string;
+    readonly description: string;
+    readonly inputSchema: Record<string, unknown>;
+    readonly outputSchema?: undefined;
+    readonly deferred?: boolean;
+    readonly frameworkTool?: boolean;
+    readonly label?: unknown;
+    readonly execute?: (input: any) => unknown;
+}
+export interface CatalogSkill {
+    readonly deferred: boolean;
+    readonly description: string;
+    readonly name: string;
+    readonly path?: string;
+}
+export declare function connectionSignInEntry(_registry: ConnectionRegistry, connection: ResolvedConnectionDefinition): HarnessToolDefinition;
+export declare function resolveConnectionAuthorization(connection: ResolvedConnectionDefinition, ctx?: SessionContext): Promise<Readonly<AuthorizationDefinition> | undefined>;
+export interface AuthorizationResult {
+    readonly name: string;
+    readonly attemptId: string;
+    readonly instanceId?: undefined;
+    readonly hookUrl: string;
+    readonly resume?: JsonValue;
+    readonly callback: AuthorizationCallback;
+    readonly principal?: ConnectionPrincipal;
+}
+export declare const PendingAuthorizationResultKey: ContextKey<readonly AuthorizationResult[]>;
+export declare const getAuthorizationResults: () => readonly AuthorizationResult[];
+export interface SignInOutcome {
+    readonly name: string;
+    readonly attemptId: string;
+    readonly ok: boolean;
+    readonly message?: string;
+    readonly reason?: string;
+}
+export declare const SignInOutcomesKey: ContextKey<SignInOutcome[]>;
+export interface ScopedAuthorization {
+    readonly instanceId?: undefined;
+    readonly scope: string;
+    readonly authorization: Readonly<AuthorizationDefinition>;
+    readonly connection: ConnectionAuthorizationContext;
+}
+export declare class SignInRequiredError extends Error {
+    readonly connection: string;
+    readonly name = "SignInRequiredError";
+    constructor(connection: string);
+}
+export declare function createAuthorizationExecution(): {
+    complete(scoped: ScopedAuthorization): Promise<void>;
+    isJustAuthorized: (scoped: ScopedAuthorization) => boolean;
+    handleError(error: unknown, scoped?: ScopedAuthorization): never;
+};
+export declare function resolveScopedToken(input: ScopedAuthorization): Promise<TokenResult>;
+export declare function evictScopedToken(input: ScopedAuthorization): Promise<void>;
+/** Vercel Connect accepts a local callback URL only on `localhost`. */
+export declare function resolveAuthorizationCallbackUrl(input: {
+    readonly authorization: Readonly<AuthorizationDefinition>;
+    readonly callbackUrl: string;
+}): string;
+export declare function stampChallengeDisplayName(challenge: ConnectionAuthorizationChallenge, authorization: Readonly<AuthorizationDefinition>): ConnectionAuthorizationChallenge;
+export {};

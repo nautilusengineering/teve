@@ -1,0 +1,51 @@
+// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/public/experimental/schedules/client.ts.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
+import { normalizeInstrumentationChannelKind } from "../../../shared/instrumentation-channel-kind.js";
+import { loadContext } from "../../../../../sandbox/shims/context.js";
+import { normalizeScheduleCollectionDefinition } from "../../../internal/authored-definition/schedule-collection.js";
+import { readScheduleCollectionSource } from "../../../shared/schedule-collection-definition.js";
+import { AuthKey, InitiatorAuthKey, SessionIdKey, ContinuationTokenKey, ChannelInstrumentationKey, SteeredByKey, } from "../../../../../sandbox/shims/context.js";
+import { readSessionSchedule } from "../../../context/session-schedule.js";
+import { namedScopeDefinition } from "../../../runtime/schedules/named-scope.js";
+import { createScheduleCollectionClient, } from "../../../runtime/schedules/collection-client.js";
+/**
+ * Binds a dynamic schedules definition to a client whose scope is authorized on every operation.
+ * A definition with named `scopes` takes the one to act in as `options.scope`.
+ */
+export async function schedules(collection, options = {}) {
+    if (collection.scopes === undefined) {
+        if (options.scope !== undefined)
+            throw new Error(`schedules(): this definition declares no "scopes", so it takes no scope "${options.scope}".`);
+        return await bindScheduleCollection(collection);
+    }
+    if (options.scope === undefined)
+        throw new Error(`schedules(): this definition declares scopes; pass one as { scope }: ${Object.keys(collection.scopes).join(", ")}.`);
+    return await bindScheduleCollection(namedScopeDefinition(collection, options.scope));
+}
+export async function bindScheduleCollection(collection) {
+    const identity = readScheduleCollectionSource(collection);
+    if (identity === undefined)
+        throw new Error("schedules(): argument must be a defineDynamicSchedules() definition exported from a module in agent/schedules/.");
+    const definition = normalizeScheduleCollectionDefinition(collection, `Invalid dynamic schedules definition ${identity.logicalPath}.`);
+    const context = loadContext();
+    const steeredBy = context.get(SteeredByKey);
+    return createScheduleCollectionClient(definition, {
+        abortSignal: new AbortController().signal,
+        session: {
+            id: context.get(SessionIdKey) ?? "",
+            schedule: readSessionSchedule(context),
+            auth: {
+                current: context.get(AuthKey) ?? null,
+                initiator: context.get(InitiatorAuthKey) ?? null,
+                ...(steeredBy !== undefined && steeredBy.length > 0 && { steeredBy }),
+            },
+        },
+        channel: {
+            kind: normalizeInstrumentationChannelKind(context.get(ChannelInstrumentationKey)?.kind),
+            continuationToken: context.get(ContinuationTokenKey),
+            metadata: context.get(ChannelInstrumentationKey)?.metadata ?? {},
+        },
+        application: identity.application,
+        collection: identity.collection,
+    });
+}

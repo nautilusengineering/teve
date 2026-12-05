@@ -1,0 +1,119 @@
+import { taskFact } from "./task-facts.js";
+import { EVENTS_TOPIC, MODEL_TOPIC, type PublishedEvent as TeveEvent, turnIdOf } from "../types.js";
+import type { SessionEvent as EveEvent } from "../vendor/eve/protocol/session-event.js";
+import type { StoredLine } from "../vendor/eve/protocol/session-events/envelope.js";
+import { emptySessionView, foldLine } from "../vendor/eve/protocol/session-projection/fold.js";
+import { type StreamItem, translator } from "./deliver.js";
+
+export type SessionLine = StoredLine<EveEvent, EveEvent>;
+
+const SOURCE = { channel: "eve" };
+
+export const answerDeliveryId = (callId: string): string => `answer_${callId}`;
+
+export function sessionLineTranslator(sessionId: string, turns = 0): (item: StreamItem) => SessionLine | undefined {
+  const tables = emptySessionView();
+  let number = turns;
+  let turn: { id: string; lines: ReturnType<typeof translator>["lines"]; open: string[] } | undefined;
+  const answeredByMessage = new Set<string>();
+  const clearing = new Set<string>();
+  let cleared = false;
+
+  const settle = (outcome: "handled" | "awaiting-input" | "failed"): EveEvent[] => {
+    if (turn === undefined) return [];
+    const { id: turnId } = turn;
+    return turn.open.splice(0).map((deliveryId): EveEvent => ({ type: "delivery.settled", data: { deliveryId, outcome, turnId } }));
+  };
+
+  const translate = (item: StreamItem): SessionLine | undefined => {
+    if (item.topic === MODEL_TOPIC) return turn?.lines(item).lines[0];
+    if (item.topic !== EVENTS_TOPIC) return undefined;
+
+    const event = item.data as TeveEvent;
+    const facts: EveEvent[] = [];
+    if (event.type === "cancel.ignored") {
+      facts.push(
+        { type: "delivery.admitted", data: { deliveryId: event.id, source: SOURCE } },
+        { type: "delivery.settled", data: { deliveryId: event.id, outcome: "ignored" } }
+      );
+    } else if (event.type === "message.user") {
+      const deliveryId = event.id ?? `message_${item.offset}`;
+      if (event.answers !== undefined) answeredByMessage.add(event.answers);
+      facts.push({ type: "delivery.admitted", data: { deliveryId, source: SOURCE } });
+      if (turn === undefined) {
+        const turnId = turnIdOf(number);
+        const follows = number > 0 && !cleared ? turnIdOf(number - 1) : null;
+        cleared = false;
+        number += 1;
+        turn = { id: turnId, lines: translator({ sessionId, turnId, channel: { name: SOURCE.channel, offset: 0 } }, tables).lines, open: [] };
+        facts.push({ type: "turn.started", scope: { turnId }, data: { turnId, cause: { deliveryId }, follows } });
+      }
+      const turnId = turn.id;
+      facts.push({ type: "delivery.consumed", scope: { turnId }, data: { deliveryId, turnId, parts: [{ kind: "text", text: event.text }] } });
+      turn.open.push(deliveryId);
+    } else if ((event.type === "context.started" || event.type === "context.settled") && event.kind === "clear") {
+      const { changeId } = event;
+      if (event.type === "context.started") {
+        if (!clearing.has(changeId)) facts.push({ type: "delivery.admitted", data: { deliveryId: changeId, source: SOURCE } });
+        clearing.add(changeId);
+        facts.push({ type: "context.started", data: { changeId, kind: "clear", cause: { deliveryId: changeId } } });
+      } else {
+        clearing.delete(changeId);
+        cleared = true;
+        facts.push(
+          { type: "context.settled", data: { changeId, kind: "clear", outcome: "completed", selects: null } },
+          { type: "delivery.settled", data: { deliveryId: changeId, outcome: "applied" } }
+        );
+      }
+    } else if (turn !== undefined) {
+      if (
+        event.type === "tool.result" &&
+        tables.interactions[event.callId]?.status === "open" &&
+        (event.output as { status?: string } | null)?.status === "answered" &&
+        !answeredByMessage.has(event.callId)
+      ) {
+        const deliveryId = answerDeliveryId(event.callId);
+        facts.push({ type: "delivery.admitted", data: { deliveryId, source: SOURCE } });
+        turn.open.push(deliveryId);
+      }
+      if (event.type === "response.submitted" && tables.deliveries[event.deliveryId] === undefined) {
+        const { deliveryId } = event;
+        const turnId = turn.id;
+        facts.push(
+          { type: "delivery.admitted", data: { deliveryId, source: SOURCE } },
+          { type: "delivery.consumed", scope: { turnId }, data: { deliveryId, turnId, parts: [] } }
+        );
+      }
+      const cancel = event.type === "turn.cancelled" ? event.id : undefined;
+      if (cancel !== undefined) facts.push({ type: "delivery.admitted", data: { deliveryId: cancel, source: SOURCE } });
+      facts.push(...turn.lines(item).lines.flatMap((line) => ("facts" in line ? line.facts : [])));
+      if (event.type === "response.settled") {
+        const deliveryId = tables.responses[event.responseId]?.deliveryId;
+        if (deliveryId !== undefined && !Object.values(tables.responses).some((response) =>
+          response.deliveryId === deliveryId && response.responseId !== event.responseId && response.status !== "settled")) {
+          facts.push({ type: "delivery.settled", data: { deliveryId, outcome: "applied", turnId: turn.id } });
+        }
+      }
+      if (event.type === "question.asked" || event.type === "turn.paused") facts.push(...settle("awaiting-input"));
+      if (event.type === "turn.end" || event.type === "turn.error" || event.type === "turn.cancelled") {
+        facts.push(...settle(event.type === "turn.error" ? "failed" : "handled"));
+        if (cancel !== undefined && event.type === "turn.cancelled" && event.clear) clearing.add(cancel);
+        else if (cancel !== undefined) {
+          facts.push({ type: "delivery.settled", data: { deliveryId: cancel, outcome: "applied", turnId: turn.id } });
+        }
+        turn = undefined;
+      }
+    } else if (event.type === "task.ended") {
+      const fact = taskFact(event);
+      if (fact !== undefined) facts.push(fact);
+    }
+    // An event from an earlier version of teve has no time, so its line has the time of the read.
+    return facts.length > 0 ? { at: new Date(event.at ?? Date.now()).toISOString(), facts } : undefined;
+  };
+
+  return (item) => {
+    const line = translate(item);
+    if (line !== undefined) foldLine(tables, line as StoredLine, tables.position);
+    return line;
+  };
+}

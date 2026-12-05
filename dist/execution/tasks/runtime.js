@@ -1,0 +1,496 @@
+import * as wf from "@temporalio/workflow";
+import { PROGRAM_LIMITS } from "../code-mode/limits.js";
+import { ProgramTasks } from "../dynamic-workflow/program-tasks.js";
+import { utf8Length } from "../../shared.js";
+import { sessionNameOfWorkflowId, taskWorkflowId } from "../../types.js";
+import { childStreamPath } from "./path.js";
+import { TASK_RESULTS_MAX_BYTES, TASK_RESULTS_MAX_LINES, renderStoppedTask, renderTaskResult, renderTasksNote, renderTooManyTasksError, renderUnknownCancelTaskError, taskReceipt, truncateTaskResult, } from "./render.js";
+import { MAX_WORKING_TASKS, sameChild, TaskTable, taskOwner } from "./table.js";
+import { CHILD_SETTLE, TASK_CALL_MS, TASK_IDLE_MS, } from "./types.js";
+const { admitChild, closeChild } = wf.proxyActivities({
+    startToCloseTimeout: "5 seconds",
+    scheduleToCloseTimeout: "20 seconds",
+    retry: { maximumAttempts: 3 },
+});
+const MAX_CALLS_PER_TURN = 48;
+const MAX_MANAGED_HISTORY_BYTES = 32 * 1024 * 1024;
+function childAuth(auth) {
+    if (auth === null)
+        return null;
+    const { authenticator, principalId, principalType, issuer, subject, attributes } = auth;
+    return { authenticator, principalId, principalType, issuer, subject, attributes };
+}
+export function boundedOutcome(outcome, oneShot) {
+    if (outcome.type === "reply" && oneShot) {
+        const value = outcome.data === undefined ? outcome.text : outcome.data;
+        if (utf8Length(JSON.stringify(value)) > PROGRAM_LIMITS.hostValue) {
+            return { type: "error", message: "Host output exceeds 16 KiB." };
+        }
+        return outcome.data === undefined ? outcome : { type: "reply", text: "", data: outcome.data };
+    }
+    if (outcome.type === "reply" && outcome.data === undefined) {
+        return { type: "reply", text: truncateTaskResult(outcome.text) };
+    }
+    if (outcome.type === "error")
+        return { type: "error", message: truncateTaskResult(outcome.message) };
+    if (utf8Length(JSON.stringify(outcome)) <= TASK_RESULTS_MAX_BYTES)
+        return outcome;
+    return { type: "error", message: "The delegated turn exceeded the 50 KiB structured result limit." };
+}
+export async function reportChildOutcome(admitted, outcome, outputOf) {
+    const { binding, callId, sequence } = admitted;
+    const result = { binding, callId, sequence, outcome: boundedOutcome(outcome, admitted.oneShot), ...(outputOf && { outputOf }) };
+    try {
+        await wf.getExternalWorkflowHandle(binding.parent.sessionId).signal(CHILD_SETTLE, result);
+    }
+    catch (error) {
+        if (wf.isCancellation(error))
+            throw error;
+        wf.log.warn("teve could not report a delegated turn", { taskId: binding.taskId });
+    }
+}
+export class TaskRuntime {
+    info;
+    table;
+    results = [];
+    offeredResults = [];
+    retainUnread = false;
+    publish;
+    hasStarted;
+    pending = new Map();
+    cleanup = new Set();
+    timers = new Map();
+    pauses = new Map();
+    oneShot = new Map();
+    programs;
+    programHistory = 0;
+    callsThisTurn = 0;
+    historyAtTurnStart = 0;
+    constructor(carried, info, publish) {
+        this.info = info;
+        this.table = new TaskTable(carried);
+        this.hasStarted = carried?.started === true || (carried !== undefined && carried.idle.length + carried.terminal.length > 0);
+        this.publish = (event) => {
+            if (event.type === "task.started")
+                this.hasStarted = true;
+            publish(event);
+        };
+        this.programs = new ProgramTasks(this.publish, (task, status, output, cancelled) => {
+            if (!cancelled || this.retainUnread)
+                this.recordResult(task.id, task.name, task, status, output);
+        });
+    }
+    beginTurn(recordedHistoryBytes = 0, retainUnread = false) {
+        this.retainUnread = retainUnread;
+        this.callsThisTurn = 0;
+        this.programHistory = 0;
+        this.historyAtTurnStart = recordedHistoryBytes;
+        for (const task of this.table.idle()) {
+            if (this.idleExpired(task))
+                this.end(task, "cancelled", "idle expiry");
+        }
+    }
+    reserveProgramHistory(bytes) {
+        if (this.historyAtTurnStart + this.programHistory + bytes + this.callsThisTurn * 128 * 1024 >= MAX_MANAGED_HISTORY_BYTES) {
+            throw new Error("This turn has insufficient history space for the program.");
+        }
+        this.programHistory += bytes;
+    }
+    checkProgramCapacity() {
+        if (this.programs.size + this.table.working().length >= MAX_WORKING_TASKS) {
+            throw new Error(`TOO_MANY_TASKS: ${renderTooManyTasksError(MAX_WORKING_TASKS, this.listedWorking().map(({ id }) => id))}`);
+        }
+    }
+    working = () => this.table.working().length > 0 || this.programs.size > 0;
+    ready = (identity) => this.results.some((result) => this.visible(result, identity));
+    visible(result, identity) {
+        return !this.retainUnread || identity === undefined ||
+            (result.owner === taskOwner(identity.current) && result.initiator === taskOwner(identity.initiator));
+    }
+    takeResults(identity) {
+        let remainingBytes = TASK_RESULTS_MAX_BYTES;
+        let remainingLines = TASK_RESULTS_MAX_LINES;
+        const taken = [];
+        for (let i = 0; i < this.results.length;) {
+            const result = this.results[i];
+            if (!this.visible(result, identity)) {
+                i++;
+                continue;
+            }
+            if (result.bytes > remainingBytes || result.lines > remainingLines)
+                break;
+            remainingBytes -= result.bytes;
+            remainingLines -= result.lines;
+            taken.push(result);
+            this.results.splice(i, 1);
+        }
+        if (this.retainUnread)
+            this.offeredResults.push(...taken);
+        return taken.map(({ message }) => message);
+    }
+    commitResults(messages) {
+        if (this.offeredResults.length === 0)
+            return;
+        const delivered = new Set(messages);
+        for (let i = this.offeredResults.length - 1; i >= 0; i--) {
+            if (delivered.has(this.offeredResults[i].message))
+                this.offeredResults.splice(i, 1);
+        }
+    }
+    restoreUnreadResults() {
+        this.results.unshift(...this.offeredResults.splice(0));
+    }
+    hasQueuedResult(taskId) {
+        return this.retainUnread && this.results.some(({ id }) => id === taskId);
+    }
+    idleExpired(task) {
+        return task.calls.length === 0 && Date.now() - task.touched >= TASK_IDLE_MS;
+    }
+    expired(binding) {
+        const task = this.table.get(binding?.taskId);
+        if (task !== undefined && sameChild(task.binding, binding)) {
+            this.end(task, task.calls.length === 0 ? "cancelled" : "failed", "The delegated session expired.", false);
+        }
+    }
+    list(tasks, identity) {
+        return tasks.filter((task) => !task.oneShot && !this.idleExpired(task) &&
+            (identity === undefined || this.owned(task.binding.taskId, identity) !== undefined))
+            .map(({ binding, target }) => ({ id: binding.taskId, tool: target.name }));
+    }
+    listedWorking(identity) {
+        return [...this.list(this.table.working(), identity), ...this.programs.listed(identity)];
+    }
+    note(identity) {
+        const working = this.listedWorking(identity);
+        const idle = this.list(this.table.idle().filter(({ binding }) => !this.hasQueuedResult(binding.taskId)), identity);
+        if (working.length + idle.length > 0)
+            return { role: "user", content: renderTasksNote({ idle, working }) };
+    }
+    waitResult(identity, status) {
+        const working = this.listedWorking(identity).map(({ id }) => id);
+        return status === "settled"
+            ? { status, working, settled: this.results.filter((result) => this.visible(result, identity)).map(({ id, status }) => ({ id, status })) }
+            : { status, working };
+    }
+    owned(id, identity, target) {
+        return this.table.owned(id, taskOwner(identity.current), taskOwner(identity.initiator), target);
+    }
+    binding(input) {
+        const task = input.taskId === undefined
+            ? [...this.table.working(), ...this.table.idle()].find(({ binding }) => binding.childId === input.childId && binding.parent.callId === input.callId)
+            : this.table.get(input.taskId);
+        if (task?.opened && !this.idleExpired(task) && task.owner === input.owner &&
+            (input.initiator === undefined || task.initiator === input.initiator)) {
+            return { binding: task.binding, status: task.calls.length > 0 ? "working" : "idle" };
+        }
+    }
+    async callProgramChild(target, callId, input, identity, request, schedule, startTask, live, turnAuth) {
+        const task = this.create(target, callId, taskOwner(identity.current), taskOwner(identity.initiator), request.agent);
+        task.oneShot = true;
+        const state = {};
+        this.oneShot.set(task.binding.taskId, state);
+        try {
+            await this.admit(target, callId, input, identity, request, schedule, task, startTask, live, turnAuth);
+            await wf.condition(() => state.outcome !== undefined);
+            const outcome = state.outcome;
+            if (outcome.type !== "reply") {
+                throw new Error(outcome.type === "error" ? outcome.message : "The delegated turn was cancelled.");
+            }
+            if (input.outputSchema !== undefined && outcome.data === undefined) {
+                throw new Error("The delegated turn returned no structured result.");
+            }
+            return (outcome.data === undefined ? outcome.text : outcome.data);
+        }
+        finally {
+            this.oneShot.delete(task.binding.taskId);
+            if (this.table.get(task.binding.taskId) === task) {
+                if (task.calls.length > 0)
+                    this.end(task, "cancelled", "program ended");
+                else {
+                    this.table.end(task, "completed");
+                    this.publish({ type: "task.ended", taskId: task.binding.taskId, outcome: "completed" });
+                    this.close(task.binding);
+                }
+            }
+        }
+    }
+    async admit(target, callId, input, identity, request, schedule, oneShot, startTask, live, turnAuth) {
+        if (this.callsThisTurn >= MAX_CALLS_PER_TURN ||
+            this.historyAtTurnStart + this.programHistory + (this.callsThisTurn + 1) * 128 * 1024 >= MAX_MANAGED_HISTORY_BYTES) {
+            throw new Error("This turn has reached its delegation budget.");
+        }
+        const owner = taskOwner(identity.current);
+        const initiator = taskOwner(identity.initiator);
+        if (utf8Length(owner) + utf8Length(initiator) > 4096 || utf8Length(JSON.stringify(oneShot === undefined ? [input.message, identity.current, schedule] : [input, identity.current, schedule])) > 16 * 1024) {
+            throw new Error("The delegated request exceeds its input limit.");
+        }
+        if (input.message.trim() === "")
+            throw new Error("A delegated request needs a message.");
+        const started = input.taskId === undefined;
+        const task = started ? oneShot ?? this.create(target, callId, owner, initiator, request.agent) : this.owned(input.taskId, identity, target.name);
+        if (task === undefined || task.target.agent !== target.agent || (!started && task.oneShot))
+            throw new Error("UNKNOWN_TASK: no matching task is available.");
+        if (!started && this.hasQueuedResult(task.binding.taskId))
+            throw new Error("The task has an unread result. Wait for it before resuming.");
+        if (!started && this.idleExpired(task)) {
+            this.end(task, "cancelled", "idle expiry");
+            throw new Error("UNKNOWN_TASK: the delegated session expired.");
+        }
+        if (task.calls.length === 0)
+            this.checkProgramCapacity();
+        const call = this.table.admit(task, callId, Date.now() + TASK_CALL_MS);
+        this.callsThisTurn++;
+        const { binding } = task;
+        if (started)
+            this.publish({ type: "task.started", taskId: binding.taskId, name: target.name, kind: "agent", startedBy: { callId } });
+        if (startTask === undefined)
+            this.publish({ type: "call.started", taskId: binding.taskId, callId });
+        else
+            startTask(binding.taskId);
+        const preceding = this.pending.get(binding.taskId);
+        const admit = wf.CancellationScope.nonCancellable(async () => {
+            await preceding?.catch(() => undefined);
+            if (this.table.get(binding.taskId) !== task)
+                throw new Error("The delegated task was cancelled.");
+            const provenance = turnAuth?.();
+            if (provenance !== undefined && utf8Length(JSON.stringify(provenance)) > 16 * 1024) {
+                throw new Error("The delegated turn's identity exceeds its input limit.");
+            }
+            await admitChild(target.agent, {
+                binding, sequence: call.sequence, callId, message: input.message, auth: childAuth(identity.current),
+                ...(provenance !== undefined && { turnAuth: provenance }),
+                ...(schedule !== undefined && { schedule }),
+                ...(input.files !== undefined && { files: [...input.files] }),
+                ...(input.outputSchema !== undefined && { outputSchema: input.outputSchema }),
+                ...(task.oneShot && { oneShot: true }),
+                ...(live && { live }),
+            }, request);
+            if (this.table.get(binding.taskId) === task)
+                this.open(task);
+        });
+        this.pending.set(binding.taskId, admit);
+        const pause = this.pauses.get(binding.taskId);
+        if (pause === undefined)
+            this.startCallTimer(task, call);
+        else
+            pause.remaining.set(call.sequence, TASK_CALL_MS);
+        try {
+            await admit;
+            if (!task.opened)
+                throw new Error("The delegated task has ended.");
+            return taskReceipt(task, started);
+        }
+        catch (error) {
+            this.end(task, "failed", "The delegated session could not accept the request.");
+            throw error;
+        }
+        finally {
+            if (this.pending.get(binding.taskId) === admit)
+                this.pending.delete(binding.taskId);
+        }
+    }
+    create(target, callId, owner, initiator, parentAgent) {
+        const taskId = wf.uuid4();
+        const childId = wf.uuid4();
+        const parent = this.info.workflowId;
+        return {
+            binding: {
+                version: 1, taskId, childId,
+                parent: { sessionId: this.info.workflowId, callId },
+                parentRunId: this.info.firstExecutionRunId,
+                workflowId: taskWorkflowId(this.info.firstExecutionRunId, childId),
+            },
+            target: { name: target.name, agent: target.agent },
+            streamParent: sessionNameOfWorkflowId(parent, parentAgent),
+            owner, initiator, sequence: 0, touched: Date.now(), opened: false, calls: [],
+        };
+    }
+    open(task) {
+        if (task.opened)
+            return;
+        task.opened = true;
+        const { binding } = task;
+        this.publish({
+            type: "child.opened", name: task.target.name, sessionId: binding.childId,
+            owner: { callId: binding.parent.callId },
+            stream: childStreamPath(task.streamParent ?? binding.parent.sessionId, binding.parent.callId, binding.childId),
+        });
+    }
+    activeCall(call) {
+        const task = this.table.get(call?.binding?.taskId);
+        if (!task || !sameChild(task.binding, call.binding))
+            return undefined;
+        const active = task.calls.find(({ sequence, callId }) => sequence === call.sequence && callId === call.callId);
+        if (active !== undefined)
+            return { task, active };
+    }
+    startCallTimer(task, call) {
+        const key = `${task.binding.taskId}:${call.sequence}`;
+        const timer = new wf.CancellationScope();
+        this.timers.set(key, timer);
+        void timer.run(async () => {
+            await wf.sleep(Math.max(1, call.deadline - Date.now()));
+            if (!this.pauses.has(task.binding.taskId) && this.timers.get(key) === timer) {
+                this.end(task, "failed", "The delegated turn timed out.");
+            }
+        }).catch(() => undefined).finally(() => {
+            if (this.timers.get(key) === timer)
+                this.timers.delete(key);
+        });
+    }
+    pauseDeadline(call, requestId) {
+        const match = this.activeCall(call);
+        if (match === undefined)
+            return;
+        const { task } = match;
+        const id = task.binding.taskId;
+        const existing = this.pauses.get(id);
+        if (existing !== undefined) {
+            existing.requests.add(requestId);
+            return;
+        }
+        const now = Date.now();
+        const remaining = new Map(task.calls.map(({ sequence, deadline }) => [sequence, deadline - now]));
+        this.pauses.set(id, { requests: new Set([requestId]), remaining });
+        for (const sequence of remaining.keys())
+            this.timers.get(`${id}:${sequence}`)?.cancel();
+    }
+    resumeDeadline(call, requestId) {
+        const id = call.binding.taskId;
+        const pause = this.pauses.get(id);
+        if (pause === undefined || !pause.requests.delete(requestId) || pause.requests.size !== 0)
+            return;
+        this.pauses.delete(id);
+        const task = this.table.get(id);
+        if (task === undefined)
+            return;
+        for (const active of task.calls) {
+            active.deadline = Date.now() + (pause.remaining.get(active.sequence) ?? TASK_CALL_MS);
+            this.startCallTimer(task, active);
+        }
+    }
+    hasLiveCall(call) {
+        return this.activeCall(call) !== undefined;
+    }
+    liveCall(call) {
+        const match = this.activeCall(call);
+        if (match === undefined)
+            return undefined;
+        const { task, active } = match;
+        this.open(task);
+        return { name: task.target.name, owner: task.owner, deadline: active.deadline };
+    }
+    settle(result) {
+        const outcomeType = result?.outcome?.type;
+        if (result?.binding == null || !(outcomeType === "cancelled" ||
+            (outcomeType === "reply" && typeof result.outcome.text === "string") ||
+            (outcomeType === "error" && typeof result.outcome.message === "string")))
+            return;
+        const task = this.table.settle(result, Date.now());
+        if (task === undefined)
+            return;
+        this.timers.get(`${task.binding.taskId}:${result.sequence}`)?.cancel();
+        this.open(task);
+        const outcome = boundedOutcome(result.outcome, task.oneShot);
+        if (result.outputOf && outcome.type === "reply") {
+            this.publish({ type: "call.settled", taskId: task.binding.taskId, callId: result.callId,
+                outcome: "completed", outputOf: result.outputOf });
+        }
+        else
+            this.callResult(task, result.callId, outcome);
+        if (outcome.type !== "reply") {
+            this.end(task, "failed", outcome.type === "error" ? outcome.message : "The delegated turn was cancelled.");
+        }
+    }
+    callResult(task, callId, outcome) {
+        const taskId = task.binding.taskId;
+        const base = { type: "call.settled", taskId, callId };
+        const oneShot = this.oneShot.get(taskId);
+        if (oneShot !== undefined)
+            oneShot.outcome = outcome;
+        if (outcome.type === "cancelled") {
+            this.publish({ ...base, outcome: "interrupted" });
+            if (this.retainUnread && !task.oneShot) {
+                this.recordResult(taskId, task.target.name, task, "failed", "The delegated turn was cancelled.");
+            }
+            return;
+        }
+        const output = outcome.type === "reply" ? outcome.data === undefined ? outcome.text : outcome.data : outcome.message;
+        const status = outcome.type === "reply" ? "completed" : "failed";
+        this.publish(outcome.type === "reply" ? { ...base, outcome: "completed", output } :
+            { ...base, outcome: "failed", error: outcome.message });
+        if (!task.oneShot)
+            this.recordResult(taskId, task.target.name, task, status, output);
+    }
+    recordResult(taskId, name, { owner, initiator }, status, output) {
+        const { bytes, lines, content } = renderTaskResult(taskId, name, status, output);
+        this.results.push({ id: taskId, owner, initiator, status, bytes, lines, message: { role: "user", content } });
+    }
+    end(task, outcome, reason, close = true) {
+        this.pauses.delete(task.binding.taskId);
+        const { binding } = task;
+        if (this.table.get(binding.taskId) !== task)
+            return;
+        for (const call of this.table.end(task, outcome)) {
+            this.timers.get(`${binding.taskId}:${call.sequence}`)?.cancel();
+            this.callResult(task, call.callId, outcome === "failed" ? { type: "error", message: reason } : { type: "cancelled" });
+        }
+        this.publish(outcome === "failed"
+            ? { type: "task.ended", taskId: binding.taskId, outcome, error: reason }
+            : { type: "task.ended", taskId: binding.taskId, outcome, reason });
+        if (close)
+            this.close(binding);
+    }
+    close(binding) {
+        const pending = this.pending.get(binding.taskId);
+        const closed = wf.CancellationScope.nonCancellable(async () => {
+            await pending?.catch(() => undefined);
+            await closeChild(binding);
+        }).catch(() => wf.log.warn("teve could not close a delegated session", { taskId: binding.taskId }));
+        this.cleanup.add(closed);
+        void closed.finally(() => this.cleanup.delete(closed));
+    }
+    cancel(id, identity) {
+        if (this.programs.cancel(id, identity))
+            return renderStoppedTask(id);
+        const task = this.owned(id, identity);
+        if (task === undefined || this.idleExpired(task) || task.oneShot)
+            throw new Error(`UNKNOWN_TASK: ${renderUnknownCancelTaskError(id)}`);
+        if (task.calls.length === 0)
+            return `${id} had no work to stop.`;
+        this.end(task, "cancelled", "cancelled by the parent model");
+        return renderStoppedTask(id);
+    }
+    stopWorking(reason) {
+        this.programs.stopAll(reason);
+        for (const task of this.table.working())
+            this.end(task, "cancelled", reason);
+        if (!this.retainUnread)
+            this.results.length = 0;
+    }
+    clear(reason) {
+        this.retainUnread = false;
+        this.stopWorking(reason);
+        this.offeredResults.length = 0;
+        for (const task of this.table.idle())
+            this.end(task, "cancelled", reason);
+        this.table.clearHistory();
+        this.hasStarted = false;
+    }
+    async finish() {
+        if (this.programs.size > 0)
+            await this.programs.finish();
+        for (const task of this.table.evictionCandidates())
+            this.end(task, "cancelled", "idle retention limit");
+        if (this.cleanup.size > 0)
+            await Promise.all(this.cleanup);
+    }
+    canCarry(trim = false) {
+        // Results waiting for a model step are live work and are absent from the task carry.
+        return !this.ready() && this.programs.size === 0 && this.pending.size === 0 &&
+            this.cleanup.size === 0 && this.timers.size === 0 && this.table.canCarry(trim);
+    }
+    carry(trim = false) {
+        return { ...this.table.carry(trim), ...(this.hasStarted && { started: true }) };
+    }
+}

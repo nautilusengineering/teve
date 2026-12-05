@@ -1,0 +1,87 @@
+// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/public/channels/chat-sdk/input-actions.ts.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
+import { resolvedPromptLabel, responderName } from "../../../channel/resolved-prompt.js";
+import { optionStyle } from "../../../channel/interaction-prompts.js";
+import { Actions, Button, Card, CardText } from "chat";
+const FREEFORM_HINT = "Reply with your answer.";
+export function renderInteractions(requests, inputActionPrefix, resolved = {}, names) {
+    const outcome = (request) => {
+        const resolution = resolved[request.interactionId];
+        return resolution === undefined
+            ? undefined
+            : resolvedPromptLabel(resolution, request.request.options, responderName(names, resolution));
+    };
+    return {
+        card: Card({
+            children: requests.flatMap((request) => {
+                const label = outcome(request);
+                return label === undefined
+                    ? renderInteraction(request, inputActionPrefix)
+                    : [CardText(request.request.prompt), CardText(label)];
+            }),
+        }),
+        fallbackText: requests
+            .map((request) => {
+            const label = outcome(request);
+            return label === undefined
+                ? renderInteractionText(request)
+                : `${request.request.prompt}\n\n${label}`;
+        })
+            .join("\n\n"),
+    };
+}
+export function renderRetiredInputRequest(label) {
+    return { card: Card({ children: [CardText(label)] }), fallbackText: label };
+}
+function renderInteractionText(request) {
+    const options = request.request.options ?? [];
+    if (options.length === 0)
+        return `${request.request.prompt}\n\n${FREEFORM_HINT}`;
+    return [
+        request.request.prompt,
+        "",
+        ...options.map((option, index) => {
+            const description = option.description ? ` - ${option.description}` : "";
+            return `${index + 1}. ${option.label}${description}`;
+        }),
+        "",
+        request.request.allowFreeform === true
+            ? "Reply with a number, or with your own answer."
+            : "Reply with a number to choose.",
+    ].join("\n");
+}
+function renderInteraction(request, inputActionPrefix) {
+    const children = [CardText(request.request.prompt)];
+    if (request.request.options && request.request.options.length > 0) {
+        children.push(Actions(request.request.options.map((option) => Button({
+            id: encodeInputAction(inputActionPrefix, request.interactionId, option.id),
+            label: option.label,
+            style: optionStyle(option),
+            value: option.id,
+        }))));
+        if (request.request.allowFreeform === true)
+            children.push(CardText("Or reply with your own answer."));
+        return children;
+    }
+    children.push(CardText(FREEFORM_HINT));
+    return children;
+}
+function encodeInputAction(prefix, requestId, optionId) {
+    return `${prefix}${encodeURIComponent(requestId)}:${encodeURIComponent(optionId)}`;
+}
+export function decodeInputAction(actionId, prefix, value) {
+    if (!actionId.startsWith(prefix))
+        return null;
+    const encoded = actionId.slice(prefix.length);
+    const separator = encoded.indexOf(":");
+    if (separator <= 0)
+        return null;
+    try {
+        const requestId = decodeURIComponent(encoded.slice(0, separator));
+        const optionId = value ?? decodeURIComponent(encoded.slice(separator + 1));
+        return { interactionId: requestId, optionId };
+    }
+    catch {
+        return null;
+    }
+}

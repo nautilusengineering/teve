@@ -1,0 +1,3 @@
+dist/** linguist-generated=true
+src/vendor/eve/** linguist-generated=true
+test/fixtures/histories/** linguist-generated=true

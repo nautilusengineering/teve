@@ -1,0 +1,132 @@
+diff --git a/lib/activities.js b/lib/activities.js
+index fa14e206c723a0d7d4d3607c223233de79d29aaf..fd7ad4517a6eb06d34bfd60685aef4d6f31de909 100644
+--- a/lib/activities.js
++++ b/lib/activities.js
+@@ -172,7 +172,11 @@ function createActivities(provider, mcpClientFactories, options) {
+     let activities = {
+         async invokeModel(args) {
+             const model = provider.languageModel(args.modelId);
+-            return await model.doGenerate(args.options);
++            // Nautilus patch: forward Temporal cancellation into the provider call.
++            return await model.doGenerate({
++                ...args.options,
++                abortSignal: activity_1.Context.current().cancellationSignal,
++            });
+         },
+         /**
+          * Streaming-aware model activity.
+@@ -186,13 +190,28 @@ function createActivities(provider, mcpClientFactories, options) {
+          */
+         async invokeModelStreaming(args) {
+             const env_1 = { stack: [], error: void 0, hasError: false };
++            // Nautilus patch: heartbeat on a timer, not only per stream part.
++            // Cancellation is delivered on heartbeat responses; without this a
++            // stop requested during prompt processing (before the first part)
++            // is not observed until the first token arrives.
++            const heartbeatTimer = setInterval(() => {
++                try {
++                    activity_1.Context.current().heartbeat();
++                }
++                catch {
++                    // ignore: context torn down during shutdown
++                }
++            }, 2000);
+             try {
+                 const stream = __addDisposableResource(env_1, client_1.WorkflowStreamClient.fromWithinActivity({
+                     batchInterval: args.streamingBatchInterval ?? '100 milliseconds',
+                 }), true);
+                 const events = stream.topic(args.streamingTopic);
+                 const model = provider.languageModel(args.modelId);
+-                const streamResult = await model.doStream(args.options);
++                const streamResult = await model.doStream({
++                    ...args.options,
++                    abortSignal: activity_1.Context.current().cancellationSignal,
++                });
+                 const content = [];
+                 let finishReason = { unified: 'other', raw: undefined };
+                 let usage = {
+@@ -206,6 +225,32 @@ function createActivities(provider, mcpClientFactories, options) {
+                 let streamError;
+                 const textBlocks = new Map();
+                 const reasoningBlocks = new Map();
++                // Nautilus patch: providers can attach reasoning metadata to any part of
++                // a block, not only reasoning-end. Anthropic streams the thinking
++                // `signature` on a reasoning-delta (`signature_delta`, empty delta) and
++                // `redactedData` on reasoning-start; its reasoning-end carries nothing.
++                // Accumulate per block so the assembled result keeps what the
++                // provider needs to replay the block on the next call.
++                const reasoningMetadata = new Map();
++                const mergeProviderMetadata = (existing, incoming) => {
++                    if (incoming === undefined)
++                        return existing;
++                    const merged = { ...existing };
++                    for (const [providerKey, value] of Object.entries(incoming)) {
++                        const previous = merged[providerKey];
++                        merged[providerKey] =
++                            typeof previous === 'object' && previous !== null && !Array.isArray(previous) &&
++                                typeof value === 'object' && value !== null && !Array.isArray(value)
++                                ? { ...previous, ...value }
++                                : value;
++                    }
++                    return merged;
++                };
++                const recordReasoningMetadata = (part) => {
++                    if (part.providerMetadata === undefined)
++                        return;
++                    reasoningMetadata.set(part.id, mergeProviderMetadata(reasoningMetadata.get(part.id), part.providerMetadata));
++                };
+                 const reader = streamResult.stream.getReader();
+                 while (true) {
+                     const { done, value: part } = await reader.read();
+@@ -236,17 +281,20 @@ function createActivities(provider, mcpClientFactories, options) {
+                             break;
+                         case 'reasoning-start':
+                             reasoningBlocks.set(part.id, '');
++                            recordReasoningMetadata(part);
+                             break;
+                         case 'reasoning-delta':
+                             reasoningBlocks.set(part.id, (reasoningBlocks.get(part.id) ?? '') + part.delta);
++                            recordReasoningMetadata(part);
+                             break;
+                         case 'reasoning-end':
+                             content.push({
+                                 type: 'reasoning',
+                                 text: reasoningBlocks.get(part.id) ?? '',
+-                                providerMetadata: part.providerMetadata,
++                                providerMetadata: mergeProviderMetadata(reasoningMetadata.get(part.id), part.providerMetadata),
+                             });
+                             reasoningBlocks.delete(part.id);
++                            reasoningMetadata.delete(part.id);
+                             break;
+                         case 'response-metadata':
+                             responseMetadata = {
+@@ -306,6 +354,7 @@ function createActivities(provider, mcpClientFactories, options) {
+                 env_1.hasError = true;
+             }
+             finally {
++                clearInterval(heartbeatTimer);
+                 const result_1 = __disposeResources(env_1);
+                 if (result_1)
+                     await result_1;
+diff --git a/lib/provider.js b/lib/provider.js
+index aea39d1081dcea902560603149d8db711297cc31..4e99627fd564da9ee867e3f560a1e3b17b59ce7b 100644
+--- a/lib/provider.js
++++ b/lib/provider.js
+@@ -101,7 +101,16 @@ class TemporalLanguageModel {
+                     else if (item.type === 'reasoning') {
+                         controller.enqueue({ type: 'reasoning-start', id });
+                         controller.enqueue({ type: 'reasoning-delta', id, delta: item.text });
+-                        controller.enqueue({ type: 'reasoning-end', id });
++                        // Nautilus patch: replay the block's provider metadata (Anthropic
++                        // thinking signature / redacted data). The AI SDK takes a
++                        // reasoning part's metadata from the last start/delta/end chunk
++                        // that carries one, so attaching it here is enough for it to
++                        // reach the step content and the persisted history.
++                        controller.enqueue({
++                            type: 'reasoning-end',
++                            id,
++                            ...(item.providerMetadata !== undefined ? { providerMetadata: item.providerMetadata } : {}),
++                        });
+                     }
+                     else {
+                         controller.enqueue(item);

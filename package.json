@@ -1,0 +1,248 @@
+{
+  "name": "teve",
+  "version": "0.1.0",
+  "description": "A filesystem-first framework for durable AI agents on Temporal and the AI SDK.",
+  "license": "Apache-2.0",
+  "private": true,
+  "repository": "github:nautilusengineering/teve",
+  "type": "module",
+  "bin": {
+    "teve": "./bin/teve.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./client": {
+      "types": "./dist/client.d.ts",
+      "default": "./dist/client.js"
+    },
+    "./worker": {
+      "types": "./dist/worker.d.ts",
+      "default": "./dist/worker.js"
+    },
+    "./models/chatgpt": {
+      "types": "./dist/models/chatgpt.d.ts",
+      "default": "./dist/models/chatgpt.js"
+    },
+    "./tool-artifacts": {
+      "types": "./dist/tool-artifacts.d.ts",
+      "default": "./dist/tool-artifacts.js"
+    },
+    "./sandbox": {
+      "types": "./dist/vendor/eve/public/sandbox/index.d.ts",
+      "default": "./dist/vendor/eve/public/sandbox/index.js"
+    },
+    "./sandbox/boat": {
+      "types": "./dist/sandbox/boat/index.d.ts",
+      "default": "./dist/sandbox/boat/index.js"
+    },
+    "./sandbox/docker": {
+      "types": "./dist/vendor/eve/public/sandbox/docker.d.ts",
+      "default": "./dist/vendor/eve/public/sandbox/docker.js"
+    },
+    "./sandbox/just-bash": {
+      "types": "./dist/vendor/eve/public/sandbox/just-bash.d.ts",
+      "default": "./dist/vendor/eve/public/sandbox/just-bash.js"
+    },
+    "./sandbox/provider": {
+      "types": "./dist/vendor/eve/public/sandbox/provider.d.ts",
+      "default": "./dist/vendor/eve/public/sandbox/provider.js"
+    },
+    "./sandbox/vercel": {
+      "types": "./dist/vendor/eve/public/sandbox/vercel.d.ts",
+      "default": "./dist/vendor/eve/public/sandbox/vercel.js"
+    },
+    "./skills": {
+      "types": "./dist/skills.d.ts",
+      "default": "./dist/skills.js"
+    },
+    "./instructions": {
+      "types": "./dist/instructions.d.ts",
+      "default": "./dist/instructions.js"
+    },
+    "./tools": {
+      "types": "./dist/tools/index.d.ts",
+      "default": "./dist/tools/index.js"
+    },
+    "./tools/approval": {
+      "types": "./dist/tools/approval/index.d.ts",
+      "default": "./dist/tools/approval/index.js"
+    },
+    "./tools/bash": {
+      "types": "./dist/tools/bash.d.ts",
+      "default": "./dist/tools/bash.js"
+    },
+    "./tools/read_file": {
+      "types": "./dist/tools/read_file.d.ts",
+      "default": "./dist/tools/read_file.js"
+    },
+    "./tools/write_file": {
+      "types": "./dist/tools/write_file.d.ts",
+      "default": "./dist/tools/write_file.js"
+    },
+    "./tools/edit_file": {
+      "types": "./dist/tools/edit_file.d.ts",
+      "default": "./dist/tools/edit_file.js"
+    },
+    "./tools/glob": {
+      "types": "./dist/tools/glob.d.ts",
+      "default": "./dist/tools/glob.js"
+    },
+    "./tools/grep": {
+      "types": "./dist/tools/grep.d.ts",
+      "default": "./dist/tools/grep.js"
+    },
+    "./tools/web_search": {
+      "types": "./dist/tools/web_search.d.ts",
+      "default": "./dist/tools/web_search.js"
+    },
+    "./tools/web_fetch": {
+      "types": "./dist/tools/web_fetch.d.ts",
+      "default": "./dist/tools/web_fetch.js"
+    },
+    "./tools/sleep": {
+      "types": "./dist/tools/sleep.d.ts",
+      "default": "./dist/tools/sleep.js"
+    },
+    "./tools/no_reply": {
+      "types": "./dist/tools/no_reply.d.ts",
+      "default": "./dist/tools/no_reply.js"
+    },
+    "./tools/read_task": {
+      "types": "./dist/tools/read_task.d.ts",
+      "default": "./dist/tools/read_task.js"
+    },
+    "./tools/workflow": {
+      "types": "./dist/tools/workflow.d.ts",
+      "default": "./dist/tools/workflow.js"
+    },
+    "./tools/agent": {
+      "types": "./dist/tools/agent.d.ts",
+      "default": "./dist/tools/agent.js"
+    },
+    "./tools/ask_question": {
+      "types": "./dist/tools/ask_question.d.ts",
+      "default": "./dist/tools/ask_question.js"
+    },
+    "./connections": {
+      "types": "./dist/connections/index.d.ts",
+      "default": "./dist/connections/index.js"
+    },
+    "./schedules": {
+      "types": "./dist/vendor/eve/public/schedules/index.d.ts",
+      "default": "./dist/vendor/eve/public/schedules/index.js"
+    },
+    "./experimental/schedules": {
+      "types": "./dist/vendor/eve/public/experimental/schedules/index.d.ts",
+      "default": "./dist/vendor/eve/public/experimental/schedules/index.js"
+    },
+    "./experimental/schedules/temporal": {
+      "types": "./dist/schedules/temporal.d.ts",
+      "default": "./dist/schedules/temporal.js"
+    },
+    "./experimental/schedules/testing": {
+      "types": "./dist/vendor/eve/public/experimental/schedules/testing.d.ts",
+      "default": "./dist/vendor/eve/public/experimental/schedules/testing.js"
+    },
+    "./channels": {
+      "types": "./dist/channels/public.d.ts",
+      "default": "./dist/channels/public.js"
+    },
+    "./channels/chat-sdk": {
+      "types": "./dist/vendor/eve/public/channels/chat-sdk/index.d.ts",
+      "default": "./dist/vendor/eve/public/channels/chat-sdk/index.js"
+    },
+    "./channels/eve": {
+      "types": "./dist/channels/eve.d.ts",
+      "default": "./dist/channels/eve.js"
+    },
+    "./channels/auth": {
+      "types": "./dist/vendor/eve/public/channels/auth.d.ts",
+      "default": "./dist/vendor/eve/public/channels/auth.js"
+    },
+    "./channels/a2a": {
+      "types": "./dist/vendor/eve/public/channels/a2a.d.ts",
+      "default": "./dist/vendor/eve/public/channels/a2a.js"
+    },
+    "./http-client": {
+      "types": "./dist/http-client.d.ts",
+      "default": "./dist/http-client.js"
+    },
+    "./react": {
+      "types": "./dist/react.d.ts",
+      "default": "./dist/react.js"
+    }
+  },
+  "files": [
+    "LICENSE",
+    "NOTICE",
+    "bin",
+    "dist",
+    "patches",
+    "skills"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && cp src/vendor/eve/LICENSE src/vendor/eve/NOTICE dist/vendor/eve/ && mkdir -p dist/vendor/durable-harness && cp src/vendor/durable-harness/LICENSE dist/vendor/durable-harness/ && pnpm --dir ui build",
+    "typecheck": "tsc --noEmit",
+    "guard:invariants": "node scripts/guard-invariants.mjs",
+    "test": "pnpm build && vitest run",
+    "example": "pnpm build && cd examples/weather && node ../../bin/teve.js dev",
+    "example:claude-code": "pnpm build && cd examples/claude-code && node ../../bin/teve.js dev"
+  },
+  "dependencies": {
+    "@ai-sdk/anthropic": "4.0.105",
+    "@ai-sdk/google": "^4.0.128",
+    "@ai-sdk/mcp": "^2.0.99",
+    "@ai-sdk/openai": "^4.0.125",
+    "@standard-schema/spec": "1.1.0",
+    "@temporalio/activity": "1.24.0",
+    "@temporalio/ai-sdk": "1.24.0",
+    "@temporalio/client": "1.24.0",
+    "@temporalio/common": "1.24.0",
+    "@temporalio/envconfig": "1.24.0",
+    "@temporalio/testing": "1.24.0",
+    "@temporalio/worker": "1.24.0",
+    "@temporalio/workflow": "1.24.0",
+    "@temporalio/workflow-streams": "1.24.0",
+    "@vercel/oidc": "4.0.9",
+    "@vercel/sandbox": "4.0.0",
+    "ai": "^7.0.173",
+    "esbuild": "^0.28.2",
+    "jose": "6.2.17",
+    "just-bash": "^3.6.1",
+    "run": "2.1.12",
+    "undici": "8.12.4",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.328",
+    "@chat-adapter/state-memory": "4.44.0",
+    "@types/node": "^26.6.6",
+    "@types/react": "^19.3.0",
+    "chat": "4.44.0",
+    "react": "^19.3.1",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.0"
+  },
+  "peerDependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.328",
+    "chat": "^4.44.0",
+    "react": "^18.0.0 || ^19.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@anthropic-ai/claude-agent-sdk": {
+      "optional": true
+    },
+    "chat": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    }
+  }
+}
