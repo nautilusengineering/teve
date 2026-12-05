@@ -8,6 +8,8 @@ export type { FileMemoryOptions };
  * maintained by the model through `<slot>__save_memory` and `<slot>__remove_memory`.
  *
  * Pass a `backend` that every worker shares. Without one, `teve dev` keeps the documents in the
- * worker's memory, and any other worker throws on the first read or write.
+ * worker's memory, and anywhere else this call throws, so a worker without a backend fails to start.
+ *
+ * Two agents whose slots have the same name and scope share a document unless the slot sets a `namespace`.
  */
 export declare function fileMemory(options?: FileMemoryOptions): MemoryProvider;

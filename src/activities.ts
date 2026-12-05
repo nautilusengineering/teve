@@ -51,6 +51,8 @@ import {
   type MemoryScopeContext,
   memoryOperationId,
   qualifyMemoryTools,
+  type MemoryCaptureHandler,
+  type MemoryOperationContext,
   type RecalledMessage,
   readRecall,
   recalledMessage,
@@ -1354,7 +1356,8 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       const slots = await scopedSlots(agent, name, sessionId, turn);
       await Promise.all(
         slots.map(async ({ slot, definition, scope }) => {
-          const capture = definition.provider.capture?.[phase];
+          // The workflow sends a turn with "turn.completed" and a compaction with "compaction.requested".
+          const capture = definition.provider.capture?.[phase] as MemoryCaptureHandler<MemoryOperationContext> | undefined;
           if (capture === undefined) return;
           await capture({
             memory: { scope, slot },

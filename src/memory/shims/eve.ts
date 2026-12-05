@@ -4,6 +4,8 @@ import type { ToolDefinition } from "../../sandbox/shims/tools.js";
 import type { MemoryDocumentBackend } from "../../vendor/eve/public/memory/file/backend.js";
 import { inMemory } from "../../vendor/eve/public/memory/file/backends/in-memory.js";
 
+export const NO_BACKEND = "fileMemory() requires an explicit backend outside teve dev. Pass fileMemory({ backend }).";
+
 export type { MemoryOperationContext, MemoryRecallResult };
 
 /** The provider that eve's `fileMemory` builds. Its tools are eve tools, which `teve/memory/file` adapts. */
@@ -25,7 +27,7 @@ const DEVELOPMENT_BACKEND = inMemory();
 export function defaultFileMemoryBackend(): MemoryDocumentBackend {
   const backend = (): MemoryDocumentBackend => {
     if (isEveDevEnvironment()) return DEVELOPMENT_BACKEND;
-    throw new Error("fileMemory() requires an explicit backend outside teve dev. Pass fileMemory({ backend }).");
+    throw new Error(NO_BACKEND);
   };
   return { read: (input) => backend().read(input), write: (input) => backend().write(input) };
 }

@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { expect, test } from "vitest";
 import type { MemoryToolsContext } from "../src/memory.js";
 import { fileMemory, inMemory, MemoryDocumentConflictError } from "../src/memory/file.js";
@@ -10,15 +9,12 @@ import { EveError, SessionNotActiveError, type Delivery, type Session } from "..
 const signal = new AbortController().signal;
 const at = "2026-10-09T00:00:00.000Z";
 
-test("package.json maps each eve subpath to a built file", () => {
-  const { exports } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
-    exports: Record<string, { types: string; default: string }>;
-  };
-  expect(exports["./events"]?.default).toBe("./dist/vendor/eve/public/events/index.js");
-  expect(exports["./sessions"]?.default).toBe("./dist/vendor/eve/public/sessions/index.js");
-  expect(exports["./memory"]?.default).toBe("./dist/memory/index.js");
-  expect(exports["./memory/scope"]?.default).toBe("./dist/memory/scope.js");
-  expect(exports["./memory/file"]?.default).toBe("./dist/memory/file.js");
+test("the built package resolves each new subpath by name", async () => {
+  expect(Object.keys(await import("teve/events"))).toEqual(expect.arrayContaining(["createStreamChecker", "isTerminal", "isCompleted", "foldEvents"]));
+  expect(Object.keys(await import("teve/sessions")).sort()).toEqual(["EveError", "SessionNotActiveError"]);
+  expect(Object.keys(await import("teve/memory")).sort()).toEqual(["defineMemory", "defineMemoryProvider"]);
+  expect(Object.keys(await import("teve/memory/scope"))).toEqual(["byPrincipal"]);
+  expect(Object.keys(await import("teve/memory/file")).sort()).toEqual(["MemoryDocumentConflictError", "fileMemory", "inMemory"]);
 });
 
 test("teve/events: isTerminal and isCompleted read a fact's type and outcome", () => {
@@ -51,7 +47,12 @@ test("teve/sessions: EveError and SessionNotActiveError narrow with is()", () =>
   expect(error).toMatchObject({ name: "EveError", code: "boom", message: "It broke." });
   expect(EveError.is(error)).toBe(true);
   expect(EveError.is(new Error("plain"))).toBe(false);
-  expect(SessionNotActiveError.is(new SessionNotActiveError({ retryable: true }))).toBe(true);
+  const inactive = new SessionNotActiveError({ retryable: true });
+  expect(inactive).toMatchObject({ name: "SessionNotActiveError", code: "session_not_ready", retryable: true });
+  expect(SessionNotActiveError.is(inactive)).toBe(true);
+  expect(EveError.is(inactive)).toBe(true);
+  expect(SessionNotActiveError.is(Object.assign(new Error("gone"), { name: "SessionNotActiveError" }))).toBe(true);
+  expect(SessionNotActiveError.is(error)).toBe(false);
 
   // Session and Delivery are types only. This fails the typecheck when either stops resolving.
   const read = (session: Session, delivery: Delivery) => [session.id, delivery.deliveryId];
@@ -94,7 +95,7 @@ const scoped = (key: string): MemoryToolsContext => ({
   abortSignal: signal,
 });
 const recall = (provider: ReturnType<typeof fileMemory>, key: string) =>
-  provider.recall["turn.started"]({ ...scoped(key), messages: [], operationId: "op", turn: null });
+  provider.recall["turn.started"]({ ...scoped(key), messages: [], operationId: "op", turn: { id: "t1", sequence: 0, input: [] } });
 
 test("teve/memory/file: fileMemory gives teve tools that edit one document for each scope key", async () => {
   const provider = defineMemory({ scope: byPrincipal, provider: defineMemoryProvider(fileMemory({ backend: inMemory() })) }).provider;
@@ -128,12 +129,12 @@ test("teve/memory/file: fileMemory limits the recalled text and needs a backend 
   await expect(small.save_memory!.execute({ text: "x".repeat(80) }, { abortSignal: signal } as never)).rejects.toThrow(
     /60-character limit/
   );
-  expect(() => fileMemory({ maxCharacters: 0 })).toThrow(/positive safe integer/);
+  expect(() => fileMemory({ backend: inMemory(), maxCharacters: 0 })).toThrow(/positive safe integer/);
 
   const before = process.env.TEVE_DEV;
   try {
     delete process.env.TEVE_DEV;
-    await expect(recall(fileMemory(), "a")).rejects.toThrow(/requires an explicit backend outside teve dev/);
+    expect(() => fileMemory()).toThrow(/requires an explicit backend outside teve dev/);
     process.env.TEVE_DEV = "1";
     expect(await recall(fileMemory(), "a")).toBeNull();
   } finally {

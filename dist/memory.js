@@ -1,7 +1,9 @@
 // Adapted from the vercel/eve memory contract at 7ccd5b4 (docs/memory/ and packages/eve/src/memory/).
 // Copyright 2026 Vercel, Inc., Apache-2.0; see src/vendor/eve/LICENSE.
 import { createHash } from "node:crypto";
+/** Defines a memory slot. Default-export it from `memory.ts` or `memory/<slot>.ts`. The file's name is the slot's name. */
 export const defineMemory = (definition) => definition;
+/** Defines a memory provider and checks its handlers against `MemoryProvider`. */
 export const defineMemoryProvider = (provider) => provider;
 const COMPONENT_BYTES = 1_024;
 const COMPONENTS = 16;

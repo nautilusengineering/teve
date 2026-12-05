@@ -7,6 +7,7 @@ import type { CommitLine, FactPosition } from "../../vendor/eve/protocol/session
 import type { SessionView } from "../../vendor/eve/protocol/session-projection/session-view.js";
 import type { ChannelDelivery, ChannelDeliveryReplacement } from "../../vendor/eve/shared/channel-delivery.js";
 import type { Delivery } from "../../vendor/eve/shared/delivery.js";
+import { EveError } from "../../vendor/eve/shared/eve-error.js";
 import type { Answer, StrictAnswers } from "../../vendor/eve/shared/input.js";
 import type { JsonObject } from "../../vendor/eve/shared/json.js";
 import type { SessionHistoryMessage } from "../../vendor/eve/shared/session-history.js";
@@ -144,6 +145,7 @@ export interface SessionReceipt {
   readonly deliveryId: string;
 }
 
+/** Options for `Session.send`. */
 export interface SessionSendOptions {
   readonly clientTools?: MessageInput["clientTools"];
   readonly clientToolsAllowedByChannel?: true;
@@ -165,8 +167,13 @@ export interface SessionSendOptions {
   readonly session?: "new" | "thread";
 }
 
+/** Options for `Session.respond`. */
 export type SessionRespondOptions = Pick<SessionSendOptions, "auth" | "deliveryId" | "idempotencyKey" | "interactionTransport">;
 
+/**
+ * A handle on one session, as a channel gets it. `send`, `respond`, `cancel`, and `clear` resolve to a
+ * receipt with the session's ID and the delivery's ID once the session accepted the command.
+ */
 export interface Session {
   readonly id: string;
   send(message: MessageContent, options?: SessionSendOptions): Promise<SessionReceipt>;
@@ -363,14 +370,15 @@ export const channelDefinition = (value: unknown): ChannelDefinition<any, any> |
  * A session could not accept a command. eve's client builds one from a 409
  * response and asks `is()` about an error, so this has eve's constructor too.
  */
-export class SessionNotActiveError extends Error {
-  override readonly name = "SessionNotActiveError";
-  readonly code: "session_not_active" | "session_not_ready";
+export class SessionNotActiveError extends EveError {
+  static override readonly errorName = "SessionNotActiveError";
+  declare readonly code: "session_not_active" | "session_not_ready";
   readonly retryable: boolean;
 
   constructor(input: string | { readonly retryable?: boolean } = {}) {
     const retryable = typeof input === "object" && input.retryable === true;
     super(
+      retryable ? "session_not_ready" : "session_not_active",
       typeof input === "string"
         ? input
         : retryable
@@ -378,11 +386,14 @@ export class SessionNotActiveError extends Error {
           : "The session is no longer active. Start a new session."
     );
     this.retryable = retryable;
-    this.code = retryable ? "session_not_ready" : "session_not_active";
   }
 
-  static is(error: unknown): error is SessionNotActiveError {
-    return error instanceof SessionNotActiveError || (error instanceof Error && error.name === "SessionNotActiveError");
+  /** Also true for an error that crossed an activity or HTTP boundary and kept only its name. */
+  static override is<T extends EveError>(
+    this: { readonly errorName: string; readonly prototype: T },
+    error: unknown
+  ): error is T {
+    return EveError.is.call(this, error) || (error instanceof Error && error.name === "SessionNotActiveError");
   }
 }
 
