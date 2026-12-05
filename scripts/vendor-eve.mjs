@@ -75,6 +75,10 @@ const ENTRIES = [
   "shared/schedule-definition.ts",
   "harness/prompt-cache.ts",
   "harness/model-profile.ts",
+  "public/events/index.ts",
+  "public/sessions/index.ts",
+  "public/memory/file/provider.ts",
+  "public/memory/file/backends/in-memory.ts",
 ];
 
 if (add && !ENTRIES.includes(add)) throw new Error(`Unknown eve entry "${add}".`);
@@ -136,6 +140,8 @@ const SHIMS = {
   "runtime/schedules/dispatch-occurrence.ts": "schedules/shims/eve.ts",
   "runtime/sessions/runtime-context-keys.ts": "schedules/shims/eve.ts",
   "shared/agent-definition.ts": "schedules/shims/eve.ts",
+  "public/memory/index.ts": "memory/shims/eve.ts",
+  "public/memory/file/backends/default.ts": "memory/shims/eve.ts",
 };
 
 const PACKAGES = {

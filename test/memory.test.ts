@@ -100,6 +100,24 @@ test("the model calls a slot's tool as <slot>__<tool>, bound to the turn's scope
   expect(tools).toContain("Notes from earlier sessions.\\n\\nSearch the notes.");
 });
 
+test("fileMemory keeps one document for each principal, which the model edits and a later session recalls", async () => {
+  const saved = await send("file-1", 'call memory__save_memory {"text":"  Likes   oolong tea. "}', alice, "filer");
+  expect(saved.some((output) => output.type === "tool.result" && output.tool === "memory__save_memory")).toBe(true);
+
+  await send("file-2", "what do I like?", alice, "filer");
+  expect(lastPrompt()).toContain("0: Likes oolong tea.");
+  await send("file-3", "what do I like?", bob, "filer");
+  expect(lastPrompt()).not.toContain("oolong");
+
+  await send("file-4", 'call memory__save_memory {"text":""}', alice, "filer");
+  await send("file-5", 'call memory__remove_memory {"index":0}', alice, "filer");
+  await send("file-6", "what do I like?", alice, "filer");
+  expect(lastPrompt()).toContain("No memories are saved.");
+
+  await send("file-7", "hello", null, "filer");
+  expect(JSON.stringify(mock.model.doStreamCalls.at(-1)?.tools ?? [])).not.toContain("memory__save_memory");
+});
+
 test("a slot captures the conversation before a compaction rewrites it", async () => {
   const long = (label: string) => `${label} ${"word ".repeat(240)}`.trim();
   for (const label of ["one", "two", "three", "four", "five", "six", "seven"]) await send("long", long(label));

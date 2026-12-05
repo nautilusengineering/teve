@@ -1513,7 +1513,7 @@ A slot cannot have the name of a connection, and a slot's tool cannot have the n
 - eve recalls again when another caller sends a message during a turn. teve recalls once a turn.
 - The scope context has teve's `agent`, the agent's name, because one agent folder can serve many agents. It has no `conversation`.
 - An agent on the Claude Code harness gets no `compaction.requested`: Claude Code writes the summary of its own conversation.
-- eve has `eve/memory/file` and provider packages. teve has neither.
+- `teve/memory/file` exports eve's `fileMemory` and `inMemory`, and `teve/memory/scope` exports `byPrincipal`. teve has no `vercelBlob` backend and no provider packages. Outside `teve dev`, pass `fileMemory({ backend })` a backend that every worker shares.
 
 ## Dynamic definitions
 
