@@ -1,5 +1,5 @@
-import { defineSandbox } from "teve/sandbox";
-import { JustBashSandbox } from "teve/sandbox/just-bash";
+import { defineSandbox } from "@nautilusengineering/teve/sandbox";
+import { JustBashSandbox } from "@nautilusengineering/teve/sandbox/just-bash";
 
 export const environment = JustBashSandbox.environment({
   prepare: async (sandbox) => {

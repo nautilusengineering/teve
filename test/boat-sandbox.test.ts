@@ -2447,20 +2447,20 @@ describe("BoatSandbox end-to-end Temporal session integration", () => {
     mkdirSync(path.join(agentDir, "instructions"), { recursive: true });
     writeFileSync(
       path.join(agentDir, "agent.ts"),
-      'import { defineAgent } from "teve";\nexport default defineAgent({ model: "anthropic/claude-sonnet-5" });\n',
+      'import { defineAgent } from "@nautilusengineering/teve";\nexport default defineAgent({ model: "anthropic/claude-sonnet-5" });\n',
     );
     writeFileSync(path.join(agentDir, "instructions.md"), "You operate web dashboards on a persistent desktop.\n");
     writeFileSync(
       path.join(agentDir, "instructions", "boat.ts"),
-      `import { defineInstructions } from "teve/instructions";
-import { BOAT_CUA_INSTRUCTIONS } from "teve/sandbox/boat";
+      `import { defineInstructions } from "@nautilusengineering/teve/instructions";
+import { BOAT_CUA_INSTRUCTIONS } from "@nautilusengineering/teve/sandbox/boat";
 export default defineInstructions({ content: BOAT_CUA_INSTRUCTIONS });
 `,
     );
     writeFileSync(
       path.join(agentDir, "sandbox.ts"),
-      `import { defineSandbox } from "teve/sandbox";
-import { BoatSandbox } from "teve/sandbox/boat";
+      `import { defineSandbox } from "@nautilusengineering/teve/sandbox";
+import { BoatSandbox } from "@nautilusengineering/teve/sandbox/boat";
 
 export const environment = BoatSandbox.environment({
   apiKey: "boat_e2e_key",
@@ -2479,28 +2479,28 @@ export default defineSandbox(() =>
     );
     writeFileSync(
       path.join(agentDir, "tools", "computer_screenshot.ts"),
-      'export { computerScreenshot as default } from "teve/sandbox/boat";\n',
+      'export { computerScreenshot as default } from "@nautilusengineering/teve/sandbox/boat";\n',
     );
     writeFileSync(
       path.join(agentDir, "tools", "computer_open_url.ts"),
-      'export { computerOpenUrl as default } from "teve/sandbox/boat";\n',
+      'export { computerOpenUrl as default } from "@nautilusengineering/teve/sandbox/boat";\n',
     );
     writeFileSync(
       path.join(agentDir, "tools", "computer_click.ts"),
-      'export { computerClick as default } from "teve/sandbox/boat";\n',
+      'export { computerClick as default } from "@nautilusengineering/teve/sandbox/boat";\n',
     );
     writeFileSync(
       path.join(agentDir, "tools", "cua_get_window_state.ts"),
-      'export { cuaGetWindowState as default } from "teve/sandbox/boat";\n',
+      'export { cuaGetWindowState as default } from "@nautilusengineering/teve/sandbox/boat";\n',
     );
     writeFileSync(
       path.join(agentDir, "tools", "cua_click.ts"),
-      'export { cuaClick as default } from "teve/sandbox/boat";\n',
+      'export { cuaClick as default } from "@nautilusengineering/teve/sandbox/boat";\n',
     );
     writeFileSync(
       path.join(agentDir, "tools", "desktop_url.ts"),
-      `import { defineTool } from "teve";
-import { isBoatSandboxSession } from "teve/sandbox/boat";
+      `import { defineTool } from "@nautilusengineering/teve";
+import { isBoatSandboxSession } from "@nautilusengineering/teve/sandbox/boat";
 import { z } from "zod";
 
 export default defineTool({

@@ -1,4 +1,4 @@
-import { defineTool } from "teve";
+import { defineTool } from "@nautilusengineering/teve";
 
 export default defineTool({
   description: "Write a note in the sandbox, or read the note.",

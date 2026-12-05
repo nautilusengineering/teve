@@ -1,1 +1,1 @@
-export { default } from "teve/tools/web_fetch";
+export { default } from "@nautilusengineering/teve/tools/web_fetch";

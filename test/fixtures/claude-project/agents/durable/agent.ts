@@ -1,4 +1,4 @@
-import { defineAgent, defineDynamic } from "teve";
+import { defineAgent, defineDynamic } from "@nautilusengineering/teve";
 
 export default defineAgent({
   harness: "claude-code",

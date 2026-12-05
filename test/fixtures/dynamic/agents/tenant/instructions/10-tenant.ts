@@ -1,4 +1,4 @@
-import { defineDynamic, defineInstructions } from "teve/instructions";
+import { defineDynamic, defineInstructions } from "@nautilusengineering/teve/instructions";
 
 export default defineDynamic(async (ctx) => {
   if (ctx.session.name === "quiet") return null;

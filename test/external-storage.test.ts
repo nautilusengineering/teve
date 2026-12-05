@@ -47,7 +47,7 @@ beforeAll(async () => {
   root = copyFixture();
   writeFileSync(
     path.join(root, "agents", "echo", "agent.ts"),
-    'import { defineAgent } from "teve";\n\nexport default defineAgent({ model: "mock", maxSteps: 3, compaction: false });\n'
+    'import { defineAgent } from "@nautilusengineering/teve";\n\nexport default defineAgent({ model: "mock", maxSteps: 3, compaction: false });\n'
   );
   const registry = new AgentRegistry(root);
   expect(await registry.load()).toEqual([]);

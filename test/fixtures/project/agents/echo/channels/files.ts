@@ -1,4 +1,4 @@
-import { defineChannel } from "teve/channels";
+import { defineChannel } from "@nautilusengineering/teve/channels";
 
 const FILES = Symbol.for("teve.test.platform-files");
 const files: Map<string, Uint8Array> = ((globalThis as typeof globalThis & { [FILES]?: Map<string, Uint8Array> })[

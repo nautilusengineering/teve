@@ -5,6 +5,7 @@ export const TEVE_DEV_ENV_FLAG = "TEVE_DEV";
 export const isEveDevEnvironment = () => process.env[TEVE_DEV_ENV_FLAG] === "1";
 export const isLocalDevelopmentServer = () => isEveDevEnvironment();
 export const EVE_PACKAGE_NAME = "teve";
+const PACKAGE_NAME = "@nautilusengineering/teve";
 let installed;
 export function resolveInstalledPackageInfo() {
     if (installed !== undefined)
@@ -12,7 +13,7 @@ export function resolveInstalledPackageInfo() {
     for (let directory = path.dirname(fileURLToPath(import.meta.url));; directory = path.dirname(directory)) {
         const file = path.join(directory, "package.json");
         const found = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
-        if (found.name === EVE_PACKAGE_NAME && found.version !== undefined) {
+        if (found.name === PACKAGE_NAME && found.version !== undefined) {
             installed = { name: found.name, version: found.version };
             return installed;
         }

@@ -1,5 +1,5 @@
 import { appendFileSync } from "node:fs";
-import { defineMemory, defineTool } from "teve";
+import { defineMemory, defineTool } from "@nautilusengineering/teve";
 import { z } from "zod";
 
 export default defineMemory({

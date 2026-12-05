@@ -1,5 +1,5 @@
-import { defineTool } from "teve";
-import { schedules } from "teve/experimental/schedules";
+import { defineTool } from "@nautilusengineering/teve";
+import { schedules } from "@nautilusengineering/teve/experimental/schedules";
 import reminders from "../schedules/reminders.js";
 
 export default defineTool({

@@ -579,7 +579,7 @@ test("a schedule file that teve cannot run does not load", async () => {
     return errors.join("\n");
   };
   const definition = (extra: string) => `
-    import { defineDynamicSchedules } from "teve/experimental/schedules";
+    import { defineDynamicSchedules } from "@nautilusengineering/teve/experimental/schedules";
     import { z } from "zod";
     export default defineDynamicSchedules({ inputSchema: z.object({}), auth: () => null, run() {}, ${extra} } as never);`;
 
@@ -617,7 +617,7 @@ test("a tool file with the name of a definition's tools replaces them, and `disa
     (operation) => `schedule__team-notes__${operation}`
   );
 
-  expect(await toolsWith('import { disableTool } from "teve/tools";\nexport default disableTool();')).toEqual(others);
+  expect(await toolsWith('import { disableTool } from "@nautilusengineering/teve/tools";\nexport default disableTool();')).toEqual(others);
   expect(
     await toolsWith('export default { description: "Manage reminders.", inputSchema: { type: "object" }, execute() {} };')
   ).toEqual(["schedule__reminders", ...others]);

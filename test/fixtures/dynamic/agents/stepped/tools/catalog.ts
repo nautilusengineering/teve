@@ -1,4 +1,4 @@
-import { defineDynamic, defineTool } from "teve/tools";
+import { defineDynamic, defineTool } from "@nautilusengineering/teve/tools";
 import { z } from "zod";
 
 export default defineDynamic((ctx) => {

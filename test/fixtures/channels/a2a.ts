@@ -1,5 +1,5 @@
-import { a2aChannel } from "teve/channels/a2a";
-import { withAuthChallenges } from "teve/channels/auth";
+import { a2aChannel } from "@nautilusengineering/teve/channels/a2a";
+import { withAuthChallenges } from "@nautilusengineering/teve/channels/auth";
 
 export default a2aChannel({
   auth: withAuthChallenges(

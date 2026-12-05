@@ -1,4 +1,4 @@
-import { defineDynamic, defineInstructions } from "teve/instructions";
+import { defineDynamic, defineInstructions } from "@nautilusengineering/teve/instructions";
 
 export default defineDynamic((ctx) => {
   if (ctx.session.name === "unknown") throw new Error("No tenant has this name.");

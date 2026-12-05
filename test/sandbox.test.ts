@@ -3,7 +3,7 @@ import path from "node:path";
 import type { Client } from "@temporalio/client";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
-import { getSandboxState } from "teve/client";
+import { getSandboxState } from "@nautilusengineering/teve/client";
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { cancelTurn, endSession, getMessages, type SessionOutput, sendMessage, sessionWorkflowId } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";

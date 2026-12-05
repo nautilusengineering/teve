@@ -1300,15 +1300,15 @@ test("Claude Code exposes readOnlyHint only on readOnly tools and caps parallel 
   writeFileSync(path.join(dir, "agent.ts"), MOVER_ON_CLAUDE_CODE);
   writeFileSync(path.join(dir, "instructions.md"), "You run tools in parallel.");
   writeFileSync(path.join(dir, "skills", "demo.md"), "# Demo skill\nRead-only instructions.");
-  writeFileSync(path.join(dir, "tools", "glob.ts"), 'export { default } from "teve/tools/glob";\n');
-  writeFileSync(path.join(dir, "tools", "grep.ts"), 'export { default } from "teve/tools/grep";\n');
-  writeFileSync(path.join(dir, "tools", "web_fetch.ts"), 'export { default } from "teve/tools/web_fetch";\n');
-  writeFileSync(path.join(dir, "tools", "read_task.ts"), 'export { default } from "teve/tools/read_task";\n');
-  writeFileSync(path.join(dir, "tools", "ask_question.ts"), 'export { default } from "teve/tools/ask_question";\n');
-  writeFileSync(path.join(dir, "tools", "no_reply.ts"), 'export { default } from "teve/tools/no_reply";\n');
+  writeFileSync(path.join(dir, "tools", "glob.ts"), 'export { default } from "@nautilusengineering/teve/tools/glob";\n');
+  writeFileSync(path.join(dir, "tools", "grep.ts"), 'export { default } from "@nautilusengineering/teve/tools/grep";\n');
+  writeFileSync(path.join(dir, "tools", "web_fetch.ts"), 'export { default } from "@nautilusengineering/teve/tools/web_fetch";\n');
+  writeFileSync(path.join(dir, "tools", "read_task.ts"), 'export { default } from "@nautilusengineering/teve/tools/read_task";\n');
+  writeFileSync(path.join(dir, "tools", "ask_question.ts"), 'export { default } from "@nautilusengineering/teve/tools/ask_question";\n');
+  writeFileSync(path.join(dir, "tools", "no_reply.ts"), 'export { default } from "@nautilusengineering/teve/tools/no_reply";\n');
   const probeSource = (statsFile: string, readOnly: boolean) => `import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { setTimeout } from "node:timers/promises";
-import { defineTool } from "teve";
+import { defineTool } from "@nautilusengineering/teve";
 import { z } from "zod";
 const statsFile = ${JSON.stringify(statsFile)};
 const readStats = () =>

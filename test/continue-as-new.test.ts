@@ -40,7 +40,7 @@ beforeAll(async () => {
     cpSync(path.join(root, "agents", "echo"), path.join(root, "agents", name), { recursive: true });
     writeFileSync(
       path.join(root, "agents", name, "agent.ts"),
-      `import { defineAgent } from "teve";\n\nexport default defineAgent({ model: "mock", maxSteps: 3, eventHistoryBytes: ${bytes} });\n`
+      `import { defineAgent } from "@nautilusengineering/teve";\n\nexport default defineAgent({ model: "mock", maxSteps: 3, eventHistoryBytes: ${bytes} });\n`
     );
   }
   const registry = new AgentRegistry(root);

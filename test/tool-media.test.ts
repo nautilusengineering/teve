@@ -371,8 +371,8 @@ test("binary read_file stays out of Temporal, hydrates after compaction and cont
   Runtime.install({ logger: new DefaultLogger("ERROR") });
   const root = copyFixture("sandbox");
   const dir = path.join(root, "agents/coder/agent");
-  writeFileSync(path.join(dir, "agent.ts"), 'import { defineAgent } from "teve"; export default defineAgent({ model: "claude-sonnet-4-6", compaction: { contextWindow: 12000, threshold: 0.5 } });');
-  writeFileSync(path.join(dir, "tools/read_file.ts"), 'export { readFile as default } from "teve/tools/read_file";');
+  writeFileSync(path.join(dir, "agent.ts"), 'import { defineAgent } from "@nautilusengineering/teve"; export default defineAgent({ model: "claude-sonnet-4-6", compaction: { contextWindow: 12000, threshold: 0.5 } });');
+  writeFileSync(path.join(dir, "tools/read_file.ts"), 'export { readFile as default } from "@nautilusengineering/teve/tools/read_file";');
   writeFileSync(path.join(dir, "sandbox/workspace/a.png"), bytes);
   const photos = Array.from({ length: 20 }, (_, index) => `photo-${index}.png`);
   for (const photo of photos) writeFileSync(path.join(dir, "sandbox/workspace", photo), bytes);
@@ -387,11 +387,11 @@ test("binary read_file stays out of Temporal, hydrates after compaction and cont
     };
   `);
   writeFileSync(path.join(dynamic, "tools", "web_search.ts"), `
-    import { webSearch } from "teve/tools/web_search";
+    import { webSearch } from "@nautilusengineering/teve/tools/web_search";
     export default webSearch({ provider: "native" });
   `);
   writeFileSync(path.join(dynamic, "tools", "followup.ts"), `
-    import { defineDynamic, defineTool } from "teve";
+    import { defineDynamic, defineTool } from "@nautilusengineering/teve";
     export default defineDynamic(({ stepNumber }) => stepNumber === 0 ? null : defineTool({
       description: "Only available on the second step.", inputSchema: { type: "object" }, execute: () => "follow-up",
     }));

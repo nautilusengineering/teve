@@ -1,1 +1,1 @@
-export { default } from "teve/tools/grep";
+export { default } from "@nautilusengineering/teve/tools/grep";

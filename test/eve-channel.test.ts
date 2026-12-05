@@ -46,7 +46,7 @@ beforeAll(async () => {
   writeFileSync(path.join(dynamic, "instructions.md"), "Use the tool requested by the test.");
   writeFileSync(path.join(dynamic, "agent.ts"), 'export default { model: "mock-vip", dynamicDefinitions: "step", allowClientTools: true };');
   writeFileSync(path.join(dynamic, "tools/resolved.ts"), `
-    import { defineDynamic } from "teve";
+    import { defineDynamic } from "@nautilusengineering/teve";
     export default defineDynamic(() => ({
       local_answer: { description: "An authored tool", inputSchema: { type: "object" }, execute: () => "authored" },
     }));

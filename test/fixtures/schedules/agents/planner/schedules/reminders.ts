@@ -1,4 +1,4 @@
-import { defineDynamicSchedules, schedules } from "teve/experimental/schedules";
+import { defineDynamicSchedules, schedules } from "@nautilusengineering/teve/experimental/schedules";
 import { z } from "zod";
 import chat from "../channels/chat.js";
 

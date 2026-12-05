@@ -1,6 +1,6 @@
 import { writeFileSync } from "node:fs";
 import { setTimeout } from "node:timers/promises";
-import { defineTool } from "teve";
+import { defineTool } from "@nautilusengineering/teve";
 import { z } from "zod";
 
 export default defineTool({

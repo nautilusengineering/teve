@@ -37,7 +37,7 @@ beforeAll(async () => {
   );
   Object.assign(globalThis, { [Symbol.for("teve.test.uninterruptible")]: uninterruptible });
   writeFileSync(path.join(root, "agents/waiter/tools/uninterruptible.ts"), `
-    import { defineTool } from "teve";
+    import { defineTool } from "@nautilusengineering/teve";
     export default defineTool({
       description: "Hold the activity until the test releases it.",
       inputSchema: {},

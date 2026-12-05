@@ -1,4 +1,4 @@
-import { defineSchedule } from "teve/schedules";
+import { defineSchedule } from "@nautilusengineering/teve/schedules";
 import chat from "../../channels/chat.js";
 
 export default defineSchedule({

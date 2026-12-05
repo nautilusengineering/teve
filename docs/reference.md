@@ -71,7 +71,7 @@ teve validates the input before `execute` runs, except for a plain JSON Schema o
 ### Project a tool result
 
 ```ts
-import { defineTool, toolOutput } from "teve/tools";
+import { defineTool, toolOutput } from "@nautilusengineering/teve/tools";
 import { z } from "zod";
 
 export default defineTool({
@@ -97,7 +97,7 @@ export default defineTool({
 `toolOutput.content` takes an ordered list of parts. A tool can return text and a file in the same projection.
 
 ```ts
-import { defineTool, toolOutput, toolOutputPart } from "teve/tools";
+import { defineTool, toolOutput, toolOutputPart } from "@nautilusengineering/teve/tools";
 import { screenshot } from "./screenshot.js";
 
 export default defineTool({
@@ -113,7 +113,7 @@ export default defineTool({
 
 `toolOutputPart.fileUrl(url, options)` takes a public HTTPS URL. The worker validates the address and each redirect, then saves a snapshot. A result can declare up to four files. The worker verifies each file's signature and accepts images up to 3 MiB and PDFs up to 20 MiB. The session can keep up to 16 referenced media objects or 24 MiB, whichever limit it reaches first. When compaction drops messages, it carries forward the eight newest media references from those messages. Clear and compaction free quota when they drop an object's last reference.
 
-If the worker has no artifact store, an explicit file projection gives the model an error. Importing `readFile` from `teve/tools/read_file` or setting `defaultTools: true` enables binary reads. Binary reads return metadata when a worker has no store. Claude Code returns a tool error for the model and keeps client descriptors when the worker has a store.
+If the worker has no artifact store, an explicit file projection gives the model an error. Importing `readFile` from `@nautilusengineering/teve/tools/read_file` or setting `defaultTools: true` enables binary reads. Binary reads return metadata when a worker has no store. Claude Code returns a tool error for the model and keeps client descriptors when the worker has a store.
 
 Supported Anthropic Messages and OpenAI Responses models receive media in the tool output. A supported [ChatGPT subscription model](#chatgpt-subscription-models) receives a PNG or JPEG image in the tool output, and a text note for any other file. OpenAI Chat and compatible image routes, Gemini, and supported Gateway routes receive files in a user message after the tool result group. Unsupported routes or file types receive a text note. For supported Anthropic Messages routes, the worker budgets 128 MB of base64-encoded tool media. The budget is 512 MB for OpenAI and 100 MB for Gemini, with a separate 50 MB limit on raw tool PDFs for OpenAI Responses and Gemini. Fixed Gateway routes use the matching provider's budget. Custom Chat-compatible endpoints apply their own input limits. If the budget is exceeded, newer tool media takes precedence and omitted files become text notes. Message attachments follow the normal attachment path and do not count against these budgets. The provider still enforces its own limits on the complete request and context.
 
@@ -157,7 +157,7 @@ Put `getToken` before side effects. If the tool does work before it reaches auth
 
 ```ts
 // tools/write_file.ts
-import { disableTool } from "teve/tools";
+import { disableTool } from "@nautilusengineering/teve/tools";
 
 export default disableTool();
 ```
@@ -184,7 +184,7 @@ export default disableTool();
 
 ```ts
 // tools/my_orders.ts
-import { defineTool } from "teve";
+import { defineTool } from "@nautilusengineering/teve";
 import { z } from "zod";
 
 export default defineTool({
@@ -205,8 +205,8 @@ A tool reads the sender that a connection of the same turn gets a token for. A t
 Set `approval` on a tool to check its validated input before execution. Set a policy function on `defineAgent` to apply it across the agent's tools. If both apply, denial takes precedence over a request for approval, which takes precedence over policy approval. Framework controls and provider-executed tools are exempt.
 
 ```ts
-import { defineTool } from "teve";
-import { always } from "teve/tools/approval";
+import { defineTool } from "@nautilusengineering/teve";
+import { always } from "@nautilusengineering/teve/tools/approval";
 
 export default defineTool({
   description: "Publish a draft.",
@@ -236,7 +236,7 @@ Chat SDK, A2A, and scheduled turns return `APPROVAL_UNAVAILABLE` for calls that 
 A tool with an `outputSchema` and no `execute` waits for the client to supply its result. The native harness validates the input and applies any approval policy before the client can claim the call.
 
 ```ts
-import { defineTool } from "teve";
+import { defineTool } from "@nautilusengineering/teve";
 
 export default defineTool({
 	description: "Read the timezone selected in the app.",
@@ -276,32 +276,32 @@ A file in `tools/` can add or replace an optional tool. The file name is the too
 
 ```ts
 // tools/glob.ts
-export { default } from "teve/tools/glob";
+export { default } from "@nautilusengineering/teve/tools/glob";
 ```
 
 | Tool | Import from | Needs a sandbox | What it does |
 | --- | --- | --- | --- |
-| `bash` | `teve/tools/bash` | Yes | Runs a command in the sandbox. |
-| `read_file` | `teve/tools/read_file` | Yes | Reads a file or lists a directory in the sandbox. |
-| `write_file` | `teve/tools/write_file` | Yes | Writes a text file in the sandbox. |
-| `edit_file` | `teve/tools/edit_file` | Yes | Replaces matching text in a sandbox file. |
-| `glob` | `teve/tools/glob` | Yes | Returns the paths of the files that match a glob pattern, such as `**/*.ts`. It returns 100 paths, or `limit` paths up to 1,000. |
-| `grep` | `teve/tools/grep` | Yes | Searches the content of files with a regular expression. It returns the paths of the files that match. With `outputMode: "content"` it returns the lines that match, and with `outputMode: "count"` the number of matches in each file. It returns 50 rows, or `limit` rows up to 200. |
-| `web_search` | `teve/tools/web_search` | No | Searches the web through AI Gateway or a direct model provider. |
-| `web_fetch` | `teve/tools/web_fetch` | No | Fetches an `https:` URL from the worker and returns the page as Markdown, text, or HTML. It follows up to ten redirects. It refuses a URL that leads to a loopback, private, link-local, or reserved address. It waits 30 seconds, or `timeout` seconds up to 120, and reads at most 5 MB. |
-| `sleep` | `teve/tools/sleep` | No | Waits `seconds` seconds, and then the turn continues. A message that arrives ends the wait. The model then reads `Stopped early because a new message arrived.`, and then the message, in the same turn. |
-| `no_reply` | `teve/tools/no_reply` | No | Ends the turn with no answer. The `turn.end` value then has an empty `text`. The model can give a `reason`, which stays in the conversation. |
-| `ask_question` | `teve/tools/ask_question` | No | Asks the person one question, with two or three options or none, and waits for the answer. The turn stops at a `question.asked` value, and [`answerQuestion`](#client-api) continues it. A message also answers the question when its text is the number, the label, or the ID of an option, or when the question has no options. Any other message withdraws the question. The model then reads `Stopped early because a new message arrived.`, and then the message, in the same turn. |
-| `agent` | `teve/tools/agent` | No | Starts a root copy and returns a [task receipt](#subagents-and-tasks). |
-| `workflow` | `teve/tools/workflow` | No | Runs a model-written JavaScript program in [code mode](#code-mode). |
-| `read_task` | `teve/tools/read_task` | No | Reads up to 40 recent events from a task. |
+| `bash` | `@nautilusengineering/teve/tools/bash` | Yes | Runs a command in the sandbox. |
+| `read_file` | `@nautilusengineering/teve/tools/read_file` | Yes | Reads a file or lists a directory in the sandbox. |
+| `write_file` | `@nautilusengineering/teve/tools/write_file` | Yes | Writes a text file in the sandbox. |
+| `edit_file` | `@nautilusengineering/teve/tools/edit_file` | Yes | Replaces matching text in a sandbox file. |
+| `glob` | `@nautilusengineering/teve/tools/glob` | Yes | Returns the paths of the files that match a glob pattern, such as `**/*.ts`. It returns 100 paths, or `limit` paths up to 1,000. |
+| `grep` | `@nautilusengineering/teve/tools/grep` | Yes | Searches the content of files with a regular expression. It returns the paths of the files that match. With `outputMode: "content"` it returns the lines that match, and with `outputMode: "count"` the number of matches in each file. It returns 50 rows, or `limit` rows up to 200. |
+| `web_search` | `@nautilusengineering/teve/tools/web_search` | No | Searches the web through AI Gateway or a direct model provider. |
+| `web_fetch` | `@nautilusengineering/teve/tools/web_fetch` | No | Fetches an `https:` URL from the worker and returns the page as Markdown, text, or HTML. It follows up to ten redirects. It refuses a URL that leads to a loopback, private, link-local, or reserved address. It waits 30 seconds, or `timeout` seconds up to 120, and reads at most 5 MB. |
+| `sleep` | `@nautilusengineering/teve/tools/sleep` | No | Waits `seconds` seconds, and then the turn continues. A message that arrives ends the wait. The model then reads `Stopped early because a new message arrived.`, and then the message, in the same turn. |
+| `no_reply` | `@nautilusengineering/teve/tools/no_reply` | No | Ends the turn with no answer. The `turn.end` value then has an empty `text`. The model can give a `reason`, which stays in the conversation. |
+| `ask_question` | `@nautilusengineering/teve/tools/ask_question` | No | Asks the person one question, with two or three options or none, and waits for the answer. The turn stops at a `question.asked` value, and [`answerQuestion`](#client-api) continues it. A message also answers the question when its text is the number, the label, or the ID of an option, or when the question has no options. Any other message withdraws the question. The model then reads `Stopped early because a new message arrived.`, and then the message, in the same turn. |
+| `agent` | `@nautilusengineering/teve/tools/agent` | No | Starts a root copy and returns a [task receipt](#subagents-and-tasks). |
+| `workflow` | `@nautilusengineering/teve/tools/workflow` | No | Runs a model-written JavaScript program in [code mode](#code-mode). |
+| `read_task` | `@nautilusengineering/teve/tools/read_task` | No | Reads up to 40 recent events from a task. |
 
 Each module also exports its named definition. Other named exports include `glob`, `grep`, `webFetch`, `sleep`, `noReply`, and `askQuestion`. The four sandbox exports are `bash`, `readFile`, `writeFile`, and `editFile`. When an agent imports one and has no sandbox configuration, it uses `DefaultSandbox`. This works when `defaultTools` is `false`. Explicit sandbox exports publish the raw result and use the built-in projector for the model. These exports use the same result budgets as authored projections. To change a tool, spread it into `defineTool`.
 
 ```ts
 // tools/web_fetch.ts
-import { defineTool } from "teve";
-import { webFetch } from "teve/tools/web_fetch";
+import { defineTool } from "@nautilusengineering/teve";
+import { webFetch } from "@nautilusengineering/teve/tools/web_fetch";
 
 export default defineTool({
 	...webFetch,
@@ -331,7 +331,7 @@ These tools differ from eve's in two ways:
 An agent can select Gateway search from its `tools/web_search.ts` file, independently of `defaultTools`.
 
 ```ts
-import { webSearch } from "teve/tools/web_search";
+import { webSearch } from "@nautilusengineering/teve/tools/web_search";
 
 export default webSearch({ provider: "native", fallback: "exa" });
 ```
@@ -354,10 +354,10 @@ The page is a React app in `ui/`. It uses `useTeveAgent`, which adds client tool
 
 The server takes the port in `PORT`, or 3000. When `PORT` is unset and 3000 is taken, it takes the next free port up to 3020. `teve dev` listens on `127.0.0.1` only. `teve start` does not serve the page.
 
-To build a page of your own, import the hook from `teve/react`. It needs `react` in your project.
+To build a page of your own, import the hook from `@nautilusengineering/teve/react`. It needs `react` in your project.
 
 ```tsx
-import { useEveAgent } from "teve/react";
+import { useEveAgent } from "@nautilusengineering/teve/react";
 
 export function Chat() {
 	const agent = useEveAgent();
@@ -409,15 +409,15 @@ A file part of a message needs a `mediaType`. The part reaches the model when it
 
 ```ts
 // channels/eve.ts
-import { httpBasic, localDev } from "teve/channels/auth";
-import { eveChannel } from "teve/channels/eve";
+import { httpBasic, localDev } from "@nautilusengineering/teve/channels/auth";
+import { eveChannel } from "@nautilusengineering/teve/channels/eve";
 
 export default eveChannel({
 	auth: [httpBasic({ username: "support", password: process.env.SUPPORT_PASSWORD ?? "" }), localDev()],
 });
 ```
 
-`teve/channels/auth` exports eve's policies unchanged:
+`@nautilusengineering/teve/channels/auth` exports eve's policies unchanged:
 
 | Policy | The caller that it accepts |
 | --- | --- |
@@ -431,7 +431,7 @@ export default eveChannel({
 
 [eve's authentication guide](https://eve.dev/docs/guides/auth-and-route-protection) describes each policy and its options.
 
-To refuse a request with a status of your choice, a function of your own throws an error from `teve/channels/auth`: `UnauthenticatedError` for `401`, `ForbiddenError` for `403`, `TooManyRequestsError` for `429`, or `HttpError` with any status from `400` to `599`. teve answers with that status and eve's JSON body. Any other error that the function throws answers `500`, even one that carries a `response`.
+To refuse a request with a status of your choice, a function of your own throws an error from `@nautilusengineering/teve/channels/auth`: `UnauthenticatedError` for `401`, `ForbiddenError` for `403`, `TooManyRequestsError` for `429`, or `HttpError` with any status from `400` to `599`. teve answers with that status and eve's JSON body. Any other error that the function throws answers `500`, even one that carries a `response`.
 
 The policy decides who may call the routes. It ties no session to its caller: a caller that the policy accepts can send a message to any session of the channel whose ID it knows.
 
@@ -447,7 +447,7 @@ The paths of the routes are fixed, so one process serves the channel for one age
 ### Differences from eve
 
 - eve supplies the channel to a deployed agent that has no `channels/eve.ts`. teve supplies it only in `teve dev`.
-- Teve adds the `clientTools` body field and the pending, claim, and result routes above. Use `teve/http-client` or `useTeveAgent` from `teve/react` to call them.
+- Teve adds the `clientTools` body field and the pending, claim, and result routes above. Use `@nautilusengineering/teve/http-client` or `useTeveAgent` from `@nautilusengineering/teve/react` to call them.
 - `eveChannel` takes `auth`, `turnPolicy`, and teve's `allowClientTools`. eve's other options, such as `cors`, `uploadPolicy`, `onMessage`, `events`, and `fetchFile`, are not in teve.
 - The caller that the policy accepts is the sender of each message that the caller sends. A [user-scoped connection](#connections) gets a token for that caller. A tool of your own reads the caller as [`ctx.session.auth.current`](#definetool).
 - eve writes its events to the session's log. teve keeps its own, smaller events and translates them into eve's on each read. A line's index is one more than the offset of its item in the session's stream, so the indexes have gaps, and a `position` record moves a reader past each gap.
@@ -463,8 +463,8 @@ Write `channels/a2a.ts`. The `auth` option is required, and it takes the [polici
 
 ```ts
 // channels/a2a.ts
-import { a2aChannel } from "teve/channels/a2a";
-import { jwtHmac } from "teve/channels/auth";
+import { a2aChannel } from "@nautilusengineering/teve/channels/a2a";
+import { jwtHmac } from "@nautilusengineering/teve/channels/auth";
 
 export default a2aChannel({
 	auth: jwtHmac({
@@ -533,7 +533,7 @@ The channel works with any [Chat SDK](https://chat-sdk.dev) adapter, such as `@c
 	// channels/slack.ts
 	import { createSlackAdapter } from "@chat-adapter/slack";
 	import { createMemoryState } from "@chat-adapter/state-memory";
-	import { chatSdkChannel, messageContentOf } from "teve/channels/chat-sdk";
+	import { chatSdkChannel, messageContentOf } from "@nautilusengineering/teve/channels/chat-sdk";
 
 	export const { bot, channel, send } = chatSdkChannel({
 		userName: "Support Bot",
@@ -608,13 +608,13 @@ await handler.receive({
 
 ### A channel of your own
 
-`defineChannel` from `teve/channels` defines a channel, as eve's `defineChannel` from `eve/channels` does. A channel can have routes, and it can read files with `fetchFile`.
+`defineChannel` from `@nautilusengineering/teve/channels` defines a channel, as eve's `defineChannel` from `eve/channels` does. A channel can have routes, and it can read files with `fetchFile`.
 
-A process that sends messages with `sendMessage` from `teve/client` can use a channel to read the files of those messages. `channelFileUrl` from `teve/client` names a file that the channel reads. The session keeps that name, and the worker calls the channel's `fetchFile` with the name's `url` for each model call. The [files of a message](#files-of-a-message) have the same limits and the same memory of 16 files.
+A process that sends messages with `sendMessage` from `@nautilusengineering/teve/client` can use a channel to read the files of those messages. `channelFileUrl` from `@nautilusengineering/teve/client` names a file that the channel reads. The session keeps that name, and the worker calls the channel's `fetchFile` with the name's `url` for each model call. The [files of a message](#files-of-a-message) have the same limits and the same memory of 16 files.
 
 ```ts
 // channels/files.ts
-import { defineChannel } from "teve/channels";
+import { defineChannel } from "@nautilusengineering/teve/channels";
 
 export default defineChannel({
 	routes: [],
@@ -626,7 +626,7 @@ export default defineChannel({
 ```
 
 ```ts
-import { channelFileUrl, sendMessage } from "teve/client";
+import { channelFileUrl, sendMessage } from "@nautilusengineering/teve/client";
 
 const file = channelFileUrl({ agent: "support", channel: "files", url: "https://files.example.com/123" });
 for await (const event of sendMessage(client, {
@@ -660,7 +660,7 @@ A channel can let the agent watch external events and handle them in the convers
 | --- | --- |
 | `catalog` | Lists event definitions with `name`, `description`, and `inputSchema`. It can be an array or a function that returns one, including an async function. |
 | `onSubscribe({ auth, sessionId, subscription })` | Optionally checks whether the caller may start the watch. Throw to deny it or return `{ input }` to replace the watch's scope. |
-| `onEvent({ auth, sessionId, subscription, event })` | Runs for each matching occurrence with the subscriber's identity. Return a message to start a turn or `null` to skip the occurrence. Throw `SubscriptionRevokedError` from `teve/worker` to retire the watch. |
+| `onEvent({ auth, sessionId, subscription, event })` | Runs for each matching occurrence with the subscriber's identity. Return a message to start a turn or `null` to skip the occurrence. Throw `SubscriptionRevokedError` from `@nautilusengineering/teve/worker` to retire the watch. |
 
 A channel route calls `args.experimental.subscriptions.emit(event, input, { id, data })`. A host can call `handler.emit({ agent, channel, event, input, occurrence })` on the `ChannelHandler` returned by `createChannelHandler`. Give each occurrence a stable `id` and reuse it when retrying. `emit` returns whether the occurrence matched a watch at intake. It returns `false` for a scope with no watch and starts no new workflow. Capacity errors reject the call.
 
@@ -680,7 +680,7 @@ Each delivered event starts its own turn. It waits behind an active turn or a hu
 
 ### GitHub CI webhooks
 
-`createGitHubCiChannel({ webhookSecret, onSubscribe, onEvent?, path?, maxBodyBytes? })` from `teve/channels` serves GitHub's signed `check_suite.completed` and `workflow_run.completed` webhooks at `POST /github/webhooks` by default. `onSubscribe` authorizes a repository watch. The optional `onEvent` callback returns `false` to skip an occurrence. The route uses `X-GitHub-Delivery` to deduplicate redeliveries. It returns `413` before signature verification when the body exceeds `maxBodyBytes`, which defaults to 1 MiB. It returns `401` for missing or invalid signatures, `200` with `{ matched }` after intake, and `503` if emission fails.
+`createGitHubCiChannel({ webhookSecret, onSubscribe, onEvent?, path?, maxBodyBytes? })` from `@nautilusengineering/teve/channels` serves GitHub's signed `check_suite.completed` and `workflow_run.completed` webhooks at `POST /github/webhooks` by default. `onSubscribe` authorizes a repository watch. The optional `onEvent` callback returns `false` to skip an occurrence. The route uses `X-GitHub-Delivery` to deduplicate redeliveries. It returns `413` before signature verification when the body exceeds `maxBodyBytes`, which defaults to 1 MiB. It returns `401` for missing or invalid signatures, `200` with `{ matched }` after intake, and `503` if emission fails.
 
 ### Differences from eve and rollout
 
@@ -695,7 +695,7 @@ A connection gives the agent the tools of an MCP server. A file in `connections/
 ```ts
 // agent/connections/linear.ts
 import { connect } from "@vercel/connect/eve";
-import { defineMcpClientConnection } from "teve/connections";
+import { defineMcpClientConnection } from "@nautilusengineering/teve/connections";
 
 export default defineMcpClientConnection({
 	url: "https://mcp.linear.app/mcp",
@@ -715,7 +715,7 @@ export default defineMcpClientConnection({
 | `tools` | `{ allow: [...] }` or `{ block: [...] }`, to limit the server's tools. |
 | `protocolVersionDiscovery` | Set to `false` for a server that needs the older initialize handshake. |
 
-`teve/connections` also exports `defineInteractiveAuthorization`, `ConnectionAuthorizationRequiredError`, `ConnectionAuthorizationFailedError`, and the types of eve's `eve/connections`.
+`@nautilusengineering/teve/connections` also exports `defineInteractiveAuthorization`, `ConnectionAuthorizationRequiredError`, `ConnectionAuthorizationFailedError`, and the types of eve's `eve/connections`.
 
 ### How the model reaches the tools
 
@@ -778,7 +778,7 @@ bot.onNewMention(async (thread, message) => {
 });
 ```
 
-A message that comes through no channel names its sender in its own `auth`, with the same fields. `sendMessage` in `teve/client` takes it as the `auth` option, and so does the `sendMessage` update:
+A message that comes through no channel names its sender in its own `auth`, with the same fields. `sendMessage` in `@nautilusengineering/teve/client` takes it as the `auth` option, and so does the `sendMessage` update:
 
 ```ts
 sendMessage(client, {
@@ -805,7 +805,7 @@ The callback URL starts with the address in `TEVE_PUBLIC_URL`. Set it to the add
 
 The last part of the URL names the session and carries a random value that the session made. The session accepts only a callback with that value, and it accepts one callback for each sign-in.
 
-`teve start` always serves the callback route so that tools can discover inline providers at runtime. A server of your own can serve the route with `createConnectionCallbackRoutes` from `teve/worker`.
+`teve start` always serves the callback route so that tools can discover inline providers at runtime. A server of your own can serve the route with `createConnectionCallbackRoutes` from `@nautilusengineering/teve/worker`.
 
 ### Differences from eve
 
@@ -841,7 +841,7 @@ A module gives the same schedule with `defineSchedule`:
 
 ```ts
 // agent/schedules/digest.ts
-import { defineSchedule } from "teve/schedules";
+import { defineSchedule } from "@nautilusengineering/teve/schedules";
 
 export default defineSchedule({
 	cron: "0 9 * * 1",
@@ -863,7 +863,7 @@ Each firing starts a new session and sends it the prompt. The agent calls its to
 
 ```ts
 // agent/schedules/alerts.ts
-import { defineSchedule } from "teve/schedules";
+import { defineSchedule } from "@nautilusengineering/teve/schedules";
 import slack from "../channels/slack";
 
 export default defineSchedule({
@@ -891,7 +891,7 @@ export default defineSchedule({
 
 A send goes to the session of its target, so the agent has the thread's conversation and a person's reply continues it. With `session: "new"`, the send starts a session that only the schedule reaches.
 
-`isScheduleAuth(auth)` from `teve/schedules` is true for the app's own identity.
+`isScheduleAuth(auth)` from `@nautilusengineering/teve/schedules` is true for the app's own identity.
 
 ### When a schedule fires
 
@@ -907,7 +907,7 @@ A send goes to the session of its target, so the agent has the thread's conversa
 - Each firing is one workflow of the type `fixedSchedule`, with the ID `teve-cron-run:<agent>:<name>-<time>`. A firing that fails is a failed workflow.
 - A firing runs once. teve does not run a failed firing again, because a handler can send a message that is not safe to send twice.
 - A firing needs a worker. A firing that finds no worker waits on the task queue and runs when a worker starts.
-- A worker of your own registers the schedules with `syncSchedules` from [`teve/worker`](#worker-api).
+- A worker of your own registers the schedules with `syncSchedules` from [`@nautilusengineering/teve/worker`](#worker-api).
 
 `teve dev` registers no schedule, so no schedule fires on its cron there. To run a schedule of the chat's agent once, call the dev route:
 
@@ -932,7 +932,7 @@ A dynamic schedule is a schedule that a person or the agent creates while the ag
 
 ```ts
 // agent/schedules/reminders.ts
-import { defineDynamicSchedules } from "teve/experimental/schedules";
+import { defineDynamicSchedules } from "@nautilusengineering/teve/experimental/schedules";
 import { z } from "zod";
 import slack from "../channels/slack";
 import { findActiveAccount } from "../lib/accounts";
@@ -1126,8 +1126,8 @@ A refused occurrence does not stop the schedule. To stop a schedule whose creato
 
 ```ts
 // agent/tools/snooze.ts
-import { defineTool } from "teve";
-import { schedules } from "teve/experimental/schedules";
+import { defineTool } from "@nautilusengineering/teve";
+import { schedules } from "@nautilusengineering/teve/experimental/schedules";
 import reminders from "../schedules/reminders";
 
 export default defineTool({
@@ -1160,7 +1160,7 @@ The default provider, `temporalScheduleProvider()`, stores each schedule as one 
 - Two occurrences of one schedule can run at the same time. A long occurrence does not delay the next one.
 - A schedule fires under `teve dev` too, while `teve dev` runs.
 
-`teve/experimental/schedules/temporal` exports `temporalScheduleProvider`. `teve/experimental/schedules/testing` exports eve's `inMemoryScheduleProvider`, which keeps schedules in the worker's memory and fires one only on an `invoke`. A provider of your own implements eve's `ScheduleProvider`, and calls `context.target.deliver` to hand an occurrence to teve.
+`@nautilusengineering/teve/experimental/schedules/temporal` exports `temporalScheduleProvider`. `@nautilusengineering/teve/experimental/schedules/testing` exports eve's `inMemoryScheduleProvider`, which keeps schedules in the worker's memory and fires one only on an `invoke`. A provider of your own implements eve's `ScheduleProvider`, and calls `context.target.deliver` to hand an occurrence to teve.
 
 ### Differences from eve
 
@@ -1195,7 +1195,7 @@ description: What to pack for a trip, based on the weather at the destination.
 A skill can also be a module. `skills/<name>.ts` default-exports `defineSkill`, which takes the `description` and the `content`:
 
 ```ts
-import { defineSkill } from "teve/skills";
+import { defineSkill } from "@nautilusengineering/teve/skills";
 
 export default defineSkill({
 	description: "Use for the rules of the house.",
@@ -1406,7 +1406,7 @@ In each of the last two cases the session starts again after its next model call
 
 A session takes the option from the agent when a turn starts. If you remove the option from an agent, a session that already waits goes on with its requests until its next turn or its `maxIdle`. To stop them sooner, end the session with [`endSession`](#client-api).
 
-The stream has a third topic, `cache`, with what the session did. No client and no channel reads it. Each item is a `CacheEvent`, a type that `teve/client` exports, with the time `at` in milliseconds:
+The stream has a third topic, `cache`, with what the session did. No client and no channel reads it. Each item is a `CacheEvent`, a type that `@nautilusengineering/teve/client` exports, with the time `at` in milliseconds:
 
 | `type` | Other fields | Meaning |
 | --- | --- | --- |
@@ -1416,7 +1416,7 @@ The stream has a third topic, `cache`, with what the session did. No client and 
 
 ```ts
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
-import { sessionWorkflowId } from "teve/client";
+import { sessionWorkflowId } from "@nautilusengineering/teve/client";
 
 const stream = WorkflowStreamClient.create(client, sessionWorkflowId({ agent: "router", session: "public" }));
 for await (const item of stream.subscribe(["cache"], 0, { resultType: true })) {
@@ -1443,7 +1443,7 @@ Memory gives an agent context that outlives a session and a summary. Each memory
 
 ```ts
 // agent/memory/notes.ts
-import { defineMemory, defineMemoryProvider, defineTool } from "teve";
+import { defineMemory, defineMemoryProvider, defineTool } from "@nautilusengineering/teve";
 import { z } from "zod";
 
 export default defineMemory({
@@ -1513,15 +1513,15 @@ A slot cannot have the name of a connection, and a slot's tool cannot have the n
 - eve recalls again when another caller sends a message during a turn. teve recalls once a turn.
 - The scope context has teve's `agent`, the agent's name, because one agent folder can serve many agents. It has no `conversation`.
 - An agent on the Claude Code harness gets no `compaction.requested`: Claude Code writes the summary of its own conversation.
-- `teve/memory` exports `defineMemory`, `defineMemoryProvider`, and the memory types under eve's names. It has no `defaultNamespace` and no `supersede`. A `namespace` function gets the scope context, not eve's `{ appRoot, node, slot }`.
+- `@nautilusengineering/teve/memory` exports `defineMemory`, `defineMemoryProvider`, and the memory types under eve's names. It has no `defaultNamespace` and no `supersede`. A `namespace` function gets the scope context, not eve's `{ appRoot, node, slot }`.
 - eve's default namespace has the agent and the deployment in it. teve's is `memory:<slot>`. Two agents whose slots have the same name and scope therefore share memory. To keep them apart, set `namespace: ({ agent }) => agent` or put `agent` in the scope.
-- `teve/memory/file` exports eve's `fileMemory` and `inMemory`, and `teve/memory/scope` exports `byPrincipal`. teve has no `teve/memory/file/vercel` and no provider packages. Outside `teve dev`, `fileMemory()` throws unless you pass `fileMemory({ backend })`. Use a backend that every worker shares.
+- `@nautilusengineering/teve/memory/file` exports eve's `fileMemory` and `inMemory`, and `@nautilusengineering/teve/memory/scope` exports `byPrincipal`. teve has no `@nautilusengineering/teve/memory/file/vercel` and no provider packages. Outside `teve dev`, `fileMemory()` throws unless you pass `fileMemory({ backend })`. Use a backend that every worker shares.
 
 ## Events and sessions
 
-`teve/events` is eve's `eve/events` at the commit that teve copies eve from: the session event types, the `isTerminal` and `isCompleted` guards, `createStreamChecker`, and the session view selectors.
+`@nautilusengineering/teve/events` is eve's `eve/events` at the commit that teve copies eve from: the session event types, the `isTerminal` and `isCompleted` guards, `createStreamChecker`, and the session view selectors.
 
-`teve/sessions` exports eve's `Delivery`, `SessionReader`, `EveError`, and `PrewarmSessionResult`, and teve's `Session` and `SessionNotActiveError`. teve's `Session` differs from eve's. `send`, `respond`, `cancel`, and `clear` resolve to `{ sessionId, deliveryId }`, not to a `Delivery`. It has no `stream`, `prewarm`, or `compact`.
+`@nautilusengineering/teve/sessions` exports eve's `Delivery`, `SessionReader`, `EveError`, and `PrewarmSessionResult`, and teve's `Session` and `SessionNotActiveError`. teve's `Session` differs from eve's. `send`, `respond`, `cancel`, and `clear` resolve to `{ sessionId, deliveryId }`, not to a `Delivery`. It has no `stream`, `prewarm`, or `compact`.
 
 ## Dynamic definitions
 
@@ -1529,7 +1529,7 @@ A slot cannot have the name of a connection, and a slot's tool cannot have the n
 
 ```ts
 // agent/instructions/tenant.ts
-import { defineDynamic, defineInstructions } from "teve/instructions";
+import { defineDynamic, defineInstructions } from "@nautilusengineering/teve/instructions";
 import { loadTenant } from "../lib/tenants";
 
 export default defineDynamic(async (ctx) => {
@@ -1545,7 +1545,7 @@ export default defineDynamic(async (ctx) => {
 | `skills/<name>.ts` | `defineSkill(...)` for a skill named `<name>`, an object of skills by name, or `null`. |
 | `tools/<name>.ts` | `defineTool(...)` for a tool named `<name>`, an object of tools by name, or `null`. |
 
-Import `defineDynamic` from `teve`, or from `teve/instructions`, `teve/skills`, or `teve/tools` together with the definition that the function returns.
+Import `defineDynamic` from `teve`, or from `@nautilusengineering/teve/instructions`, `@nautilusengineering/teve/skills`, or `@nautilusengineering/teve/tools` together with the definition that the function returns.
 
 The function receives `ctx`.
 
@@ -1664,14 +1664,14 @@ Continue-as-new caps the memo bank and its revision at 1.5 MiB, dropping the old
 
 ## ChatGPT subscription models
 
-`chatgptSubscriptionModel` from `teve/models/chatgpt` is an AI SDK language model that a ChatGPT plan pays for. It sends each call to the address that the Codex CLI uses, `https://chatgpt.com/backend-api/codex/responses`. OpenAI does not document that address, so it can change without notice. The agent stays on teve's own loop.
+`chatgptSubscriptionModel` from `@nautilusengineering/teve/models/chatgpt` is an AI SDK language model that a ChatGPT plan pays for. It sends each call to the address that the Codex CLI uses, `https://chatgpt.com/backend-api/codex/responses`. OpenAI does not document that address, so it can change without notice. The agent stays on teve's own loop.
 
 eve has the same model as `chatgpt()` from `eve/models/openai`, for local development only: `eve deploy` refuses an agent on it. teve takes the token from the worker, so a worker can keep each person's sign-in and choose one for each call.
 
 A worker serves the model through `models`:
 
 ```ts
-import { chatgptAccountId, chatgptSubscriptionModel } from "teve/models/chatgpt";
+import { chatgptAccountId, chatgptSubscriptionModel } from "@nautilusengineering/teve/models/chatgpt";
 
 createTeveWorker({
 	root,
@@ -1719,7 +1719,7 @@ A harness is the loop around a model: its prompts, its tools, and how it manages
 
 ```ts
 // agent/agent.ts
-import { defineAgent } from "teve";
+import { defineAgent } from "@nautilusengineering/teve";
 
 export default defineAgent({ model: "claude-opus-5-5", harness: "claude-code" });
 ```
@@ -1792,7 +1792,7 @@ A picked credential replaces every credential of the worker's environment for th
 pick: async () => ({ id: "gateway", api: { authToken: process.env.AI_GATEWAY_API_KEY!, baseUrl: "https://ai-gateway.vercel.sh" } }),
 ```
 
-`checkClaudeCredential(token)` from `teve/worker` sends one short request with a token, on `claude-haiku-5-5`. It returns `{ ok, error?, status?, windows }`. A token from `claude setup-token` cannot read the plan's usage by itself, so a request is the only way to see the limits. Claude Code reports a window only when the plan's servers send it, so a check often has `seven_day` and no `five_hour`.
+`checkClaudeCredential(token)` from `@nautilusengineering/teve/worker` sends one short request with a token, on `claude-haiku-5-5`. It returns `{ ok, error?, status?, windows }`. A token from `claude setup-token` cannot read the plan's usage by itself, so a request is the only way to see the limits. Claude Code reports a window only when the plan's servers send it, so a check often has `seven_day` and no `five_hour`.
 
 ### When a worker stops
 
@@ -1852,7 +1852,7 @@ A sandbox is a shell and a file system that belong to one session. An agent has 
 The sandbox file default-exports `defineSandbox(...)` and exports the `environment` that the function opens:
 
 ```ts
-import { DefaultSandbox, defineSandbox } from "teve/sandbox";
+import { DefaultSandbox, defineSandbox } from "@nautilusengineering/teve/sandbox";
 
 export const environment = DefaultSandbox.environment();
 
@@ -1865,13 +1865,13 @@ An agent with a `sandbox/` directory and no sandbox file uses `DefaultSandbox.en
 
 | Provider | Import from | Where commands run |
 | --- | --- | --- |
-| `DefaultSandbox` | `teve/sandbox` | Vercel Sandbox when the `VERCEL` variable is set. Otherwise Docker when a Docker daemon answers. Otherwise just-bash under `teve dev`. Otherwise the first sandbox call fails. |
-| `DockerSandbox` | `teve/sandbox/docker` | A container on the worker's Docker daemon. The default image is `ghcr.io/vercel/eve`. |
-| `VercelSandbox` | `teve/sandbox/vercel` | A Vercel Sandbox. |
-| `BoatSandbox` | `teve/sandbox/boat` | A persistent Ubuntu VM on [Boat](https://boat.dev) with a live X11 desktop and computer-use tools. |
-| `JustBashSandbox` | `teve/sandbox/just-bash` | A shell and a file system inside the worker process. It has no process isolation. |
+| `DefaultSandbox` | `@nautilusengineering/teve/sandbox` | Vercel Sandbox when the `VERCEL` variable is set. Otherwise Docker when a Docker daemon answers. Otherwise just-bash under `teve dev`. Otherwise the first sandbox call fails. |
+| `DockerSandbox` | `@nautilusengineering/teve/sandbox/docker` | A container on the worker's Docker daemon. The default image is `ghcr.io/vercel/eve`. |
+| `VercelSandbox` | `@nautilusengineering/teve/sandbox/vercel` | A Vercel Sandbox. |
+| `BoatSandbox` | `@nautilusengineering/teve/sandbox/boat` | A persistent Ubuntu VM on [Boat](https://boat.dev) with a live X11 desktop and computer-use tools. |
+| `JustBashSandbox` | `@nautilusengineering/teve/sandbox/just-bash` | A shell and a file system inside the worker process. It has no process isolation. |
 
-`defineSandboxProvider` from `teve/sandbox/provider` defines a provider of your own.
+`defineSandboxProvider` from `@nautilusengineering/teve/sandbox/provider` defines a provider of your own.
 
 The providers and their options are eve's. [eve's sandbox documentation](https://eve.dev/docs/sandbox) describes the options of `environment()` and `open()`, such as `image`, `prepare`, `idleTimeoutMs`, and `networkPolicy`.
 
@@ -1939,7 +1939,7 @@ await registry.get("coder").sandbox?.refreshTemplate(version);
 A build from nothing runs everything that `prepare` installs. To change only what is new, pass `refreshTemplate` an environment that starts from the template in use:
 
 ```ts
-import { VercelSandbox } from "teve/sandbox/vercel";
+import { VercelSandbox } from "@nautilusengineering/teve/sandbox/vercel";
 
 const sandbox = registry.get("coder").sandbox;
 const { snapshotId } = (await sandbox.prepare()) as { snapshotId: string };
@@ -1984,7 +1984,7 @@ export const environment = DockerSandbox.environment({ idleTimeoutMs: 60_000 });
 
 ### Boat persistent machines and computer use
 
-`BoatSandbox` from `teve/sandbox/boat` uses Boat's Public API v1. Set `BOAT_API_KEY` to authenticate. When you create a sandbox without a named Boat `environment`, `noEnv` defaults to `true` and Boat withholds account secrets from the sandbox. The default `workspaceRoot` is `/home/user/workspace`.
+`BoatSandbox` from `@nautilusengineering/teve/sandbox/boat` uses Boat's Public API v1. Set `BOAT_API_KEY` to authenticate. When you create a sandbox without a named Boat `environment`, `noEnv` defaults to `true` and Boat withholds account secrets from the sandbox. The default `workspaceRoot` is `/home/user/workspace`.
 
 The options you pass to `environment.open()` select the sandbox and its lifecycle defaults.
 
@@ -2004,8 +2004,8 @@ Every worker resolves a `machineKey` to the same machine.
 For a session sandbox, `BoatSandbox` uses the same create process with a key derived from the session ID.
 
 ```ts
-import { defineSandbox } from "teve/sandbox";
-import { BoatSandbox } from "teve/sandbox/boat";
+import { defineSandbox } from "@nautilusengineering/teve/sandbox";
+import { BoatSandbox } from "@nautilusengineering/teve/sandbox/boat";
 
 export const environment = BoatSandbox.environment({
   ttlSeconds: 3600,
@@ -2064,7 +2064,7 @@ A live `BoatSandboxSession` exposes `sandboxId`, `machineKey`, and `persistent`.
 
 `cua` talks to Boat's preinstalled `cua-driver` daemon over `/run/ascii-cua/driver.sock`. `computer` exposes high-level desktop actions. With the default `computerBackend: "auto"`, it uses `cua-driver` when the daemon runs and falls back to X11. You can set `computerBackend` to `"cua-driver"` or `"x11"` to select a backend.
 
-`teve/sandbox/boat` exports two sets of tools.
+`@nautilusengineering/teve/sandbox/boat` exports two sets of tools.
 
 - `createBoatCuaTools()` and `boatCuaTools` provide the native Cua Driver tools. `BOAT_CUA_INSTRUCTIONS` provides their system instructions. The tools are `cua_status`, `cua_list_tools`, `cua_describe`, `cua_list_apps`, `cua_list_windows`, `cua_get_window_state`, `cua_get_desktop_state`, `cua_get_browser_state`, `cua_browser_navigate`, `cua_browser_click`, `cua_browser_type`, `cua_click`, `cua_type_text`, `cua_run_steps`, `cua_verify_state`, and `cua_call`.
 - `createBoatComputerTools()` and `boatComputerTools` provide the classic desktop tools. `BOAT_COMPUTER_INSTRUCTIONS` provides their system instructions. The tools are `computer_screenshot`, `computer_get_screen_size`, `computer_click`, `computer_move`, `computer_drag`, `computer_type`, `computer_key`, `computer_scroll`, `computer_open_url`, `computer_list_windows`, `computer_focus_window`, `computer_read_clipboard`, and `computer_write_clipboard`.
@@ -2074,20 +2074,20 @@ The Cua Driver tools pass arguments through `stdin` to avoid shell interpolation
 For an agent with a Boat `sandbox.ts`, add one file per tool in `tools/`. teve uses the filename as the tool name and loads the default export. For example, `tools/cua_click.ts` exposes `cua_click`.
 
 ```ts
-export { cuaClick as default } from "teve/sandbox/boat";
+export { cuaClick as default } from "@nautilusengineering/teve/sandbox/boat";
 ```
 
 `tools/cua_get_window_state.ts` exposes `cua_get_window_state`.
 
 ```ts
-export { cuaGetWindowState as default } from "teve/sandbox/boat";
+export { cuaGetWindowState as default } from "@nautilusengineering/teve/sandbox/boat";
 ```
 
 Add the other Cua tools the same way. Put `BOAT_CUA_INSTRUCTIONS` in `instructions/boat.ts` to add it to the agent's system prompt alongside any existing root instructions.
 
 ```ts
-import { defineInstructions } from "teve/instructions";
-import { BOAT_CUA_INSTRUCTIONS } from "teve/sandbox/boat";
+import { defineInstructions } from "@nautilusengineering/teve/instructions";
+import { BOAT_CUA_INSTRUCTIONS } from "@nautilusengineering/teve/sandbox/boat";
 
 export default defineInstructions({ content: BOAT_CUA_INSTRUCTIONS });
 ```
@@ -2156,7 +2156,7 @@ This config calls Anthropic directly, so `model` is an Anthropic model ID such a
 
 ```ts
 import { anthropic } from "@ai-sdk/anthropic";
-import { defineConfig } from "teve";
+import { defineConfig } from "@nautilusengineering/teve";
 
 export default defineConfig({ provider: anthropic });
 ```
@@ -2164,7 +2164,7 @@ export default defineConfig({ provider: anthropic });
 This config names the Temporal Cloud namespace that the worker serves. The credentials stay in the environment, in `TEMPORAL_API_KEY`, or in the `TEMPORAL_TLS_*` variables for a namespace that uses mTLS:
 
 ```ts
-import { defineConfig } from "teve";
+import { defineConfig } from "@nautilusengineering/teve";
 
 export default defineConfig({ temporal: "my-agents.a1b2c" });
 ```
@@ -2248,7 +2248,7 @@ teve does not read Temporal CLI profile files.
 
 ## Client API
 
-`teve/client` talks to sessions from your own code. Each function takes a `Client` from `@temporalio/client`.
+`@nautilusengineering/teve/client` talks to sessions from your own code. Each function takes a `Client` from `@temporalio/client`.
 
 | Function | What it does |
 | --- | --- |
@@ -2265,10 +2265,10 @@ teve does not read Temporal CLI profile files.
 
 For native client tools, `sendMessage` advertises client fulfillment when you pass `approvals: true` or `clientTools`. Supply the requester's verified `auth`. `pendingInteractions(client, ref)` lists pending calls. To complete one, pass `{ ...ref, auth, interactionId, claim }` to `claimTool`. Generate the claim with `createToolClaim()` and keep it on the instance that will fulfill the call. Pass the same fields plus `output` or `error` to `submitToolResult`. A successful `output` can be `null`.
 
-The `teve/http-client` entry exports `createTeveHttpClient` for the equivalent HTTP operations. Its `sendMessage` takes an optional session ID as its first argument. With `undefined`, the route creates the session and sends the declaration in the same request.
+The `@nautilusengineering/teve/http-client` entry exports `createTeveHttpClient` for the equivalent HTTP operations. Its `sendMessage` takes an optional session ID as its first argument. With `undefined`, the route creates the session and sends the declaration in the same request.
 
 ```ts
-import { createTeveHttpClient, createToolClaim } from "teve/http-client";
+import { createTeveHttpClient, createToolClaim } from "@nautilusengineering/teve/http-client";
 
 const http = createTeveHttpClient({ baseUrl, auth: { bearer: getToken } });
 const [pending] = await http.pendingInteractions(sessionId);
@@ -2324,7 +2324,7 @@ A turn iterator stops on completion, failure, cancellation, a question, or an in
 
 ```ts
 import { Client, Connection } from "@temporalio/client";
-import { answerQuestion, sendMessage } from "teve/client";
+import { answerQuestion, sendMessage } from "@nautilusengineering/teve/client";
 
 const client = new Client({ connection: await Connection.connect() });
 const thread = { agent: "weather", session: "thread-42" };
@@ -2353,7 +2353,7 @@ Both functions throw in two cases. The session refuses a call, such as an answer
 To allow approvals from a trusted backend, pass `approvals: true` and the verified caller's `auth` to `sendMessage` or `submitMessage`. `sendMessage` yields through the first `turn.paused` event. `submitMessage` returns a receipt as soon as the workflow takes the message. Use `pendingInteractions` to recover open requests after reconnecting.
 
 ```ts
-import { pendingInteractions, respond, sessionStreamOffset, streamTurn } from "teve/client";
+import { pendingInteractions, respond, sessionStreamOffset, streamTurn } from "@nautilusengineering/teve/client";
 
 const [request] = await pendingInteractions(client, ref);
 const offset = await sessionStreamOffset(client, ref);
@@ -2399,7 +2399,7 @@ Use `"idle"` for a message that no person wrote, such as the result of work in a
 A message with `replyTo` names a second session. When the turn of the message ends with an answer, the first session sends the answer to the second session as a message. Use it to do work in one session and to tell another session only what the work found. The conversation of the second session gets the answer, and none of the tool calls and messages that led to it.
 
 ```ts
-import { sendMessage } from "teve/client";
+import { sendMessage } from "@nautilusengineering/teve/client";
 
 for await (const output of sendMessage(client, {
 	agent: "weather",
@@ -2481,7 +2481,7 @@ A cancel that stops nothing returns `"no_active_turn"`. A message that waited fo
 `clearSession` removes the conversation of a session and keeps the session. The next message starts a turn with no earlier message. The HTTP channel's clear route, `clear()` of eve's client, and `/clear` in the terminal chat all do the same.
 
 ```ts
-import { clearSession, sendMessage } from "teve/client";
+import { clearSession, sendMessage } from "@nautilusengineering/teve/client";
 
 await clearSession(client, thread);
 for await (const output of sendMessage(client, { ...thread, text: "Start again." })) {
@@ -2573,7 +2573,7 @@ eve stores the whole stream of a session, so its clients read any session from l
 
 ## Worker API
 
-`teve/worker` serves agents from a worker process that you run yourself.
+`@nautilusengineering/teve/worker` serves agents from a worker process that you run yourself.
 
 `createTeveWorker({ root, connection, namespace?, taskQueue?, provider?, registry?, dataConverter?, claudeSdk?, toolArtifacts? })` returns a Temporal `Worker` that serves every agent under `root`. Call `run()` on the worker. `taskQueue` and `provider` override the project config. `claudeSdk` is a function that returns the Claude Agent SDK for the [Claude Code harness](#claude-code-harness). The default loads the installed package, and a test passes a scripted SDK.
 
@@ -2599,7 +2599,7 @@ Without a `registry`, `createTeveWorker` builds the sandbox templates before it 
 
 `createTeveWorker` accepts `toolArtifacts: { project, store }`. All workers that poll the project's tasks share the same stable project identifier and private `ToolArtifactStore`. `localToolArtifactStore(directory)` provides a single-host SQLite store for development.
 
-The store receives a scope that identifies the project, namespace, workflow ID, and first execution run ID. Continue-as-new keeps the same scope. A new session that reuses the workflow ID receives a fresh scope. A delegated child has its own scope. Its files expire when the child closes or its idle lease expires. After authorizing access to a specific execution chain, the host calls `resolveToolArtifact(storage, { namespace, workflowId, firstRunId }, handle)` from `teve/tool-artifacts`. This entry point loads neither the Temporal worker nor SQLite. `teve start` and `teve dev` currently provide no artifact store configuration.
+The store receives a scope that identifies the project, namespace, workflow ID, and first execution run ID. Continue-as-new keeps the same scope. A new session that reuses the workflow ID receives a fresh scope. A delegated child has its own scope. Its files expire when the child closes or its idle lease expires. After authorizing access to a specific execution chain, the host calls `resolveToolArtifact(storage, { namespace, workflowId, firstRunId }, handle)` from `@nautilusengineering/teve/tool-artifacts`. This entry point loads neither the Temporal worker nor SQLite. `teve start` and `teve dev` currently provide no artifact store configuration.
 
 - `put(scope, object, expiresAt, quota)` commits the immutable object, quota reservation, and lease atomically. The quota applies to distinct handles of the same `object.descriptor.kind` in that scope. Media uses 16 objects and 24 MiB. Archived results use a separate limit of 16 objects and 8 MiB. An identical write uses no additional quota while the object counts toward the limit. A write for released media reserves quota again.
 - `releaseMedia(scope, handles, signal)` frees quota for the listed media. The bytes remain readable through their current expiry. Later renewal skips released media.
@@ -2617,7 +2617,7 @@ To let a session pass the limit, pass a `dataConverter` with Temporal's [Externa
 ```ts
 import { Client } from "@temporalio/client";
 import { ExternalStorage } from "@temporalio/common";
-import { createTeveWorker } from "teve/worker";
+import { createTeveWorker } from "@nautilusengineering/teve/worker";
 
 const dataConverter = { externalStorage: new ExternalStorage({ drivers: [driver] }) };
 const worker = await createTeveWorker({ root, connection, dataConverter });
@@ -2638,7 +2638,7 @@ A local specialist lives in `agent/subagents/<name>/agent.ts` and exports
 `defineAgent({ model, description })`. Its directory name becomes its tool name.
 The name `agent` is reserved for the root copy.
 
-To opt in to root copies, re-export the default from `teve/tools/agent` in
+To opt in to root copies, re-export the default from `@nautilusengineering/teve/tools/agent` in
 `agent/tools/agent.ts`. The `agent()` factory returns the same tool.
 A specialist with `tool: false` stays in the catalog for program dispatch.
 A matching `disableTool()` file removes it from the catalog.
@@ -2751,7 +2751,7 @@ Add a static tool file to let the model write a JavaScript program.
 
 ```ts
 // agent/tools/workflow.ts
-import { workflow } from "teve/tools/workflow";
+import { workflow } from "@nautilusengineering/teve/tools/workflow";
 
 export default workflow({ maxSubagents: 4 });
 ```

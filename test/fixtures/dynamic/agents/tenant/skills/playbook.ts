@@ -1,4 +1,4 @@
-import { defineDynamic, defineSkill } from "teve/skills";
+import { defineDynamic, defineSkill } from "@nautilusengineering/teve/skills";
 
 const runs = ((globalThis as { dynamicRuns?: Record<string, number> }).dynamicRuns ??= {});
 const count = (name: string) => {

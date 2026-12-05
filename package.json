@@ -1,5 +1,5 @@
 {
-  "name": "teve",
+  "name": "@nautilusengineering/teve",
   "version": "0.2.0",
   "description": "A filesystem-first framework for durable AI agents on Temporal and the AI SDK.",
   "license": "Apache-2.0",

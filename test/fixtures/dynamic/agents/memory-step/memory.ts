@@ -1,4 +1,4 @@
-import { defineMemory, defineTool } from "teve";
+import { defineMemory, defineTool } from "@nautilusengineering/teve";
 
 export default defineMemory({
   scope: "notes",
