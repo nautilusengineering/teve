@@ -15,7 +15,6 @@ import {
   type InlineAuthPhase, type InlineSignInRequest,
 } from "./tool-auth-ref.js";
 import { retainToolMedia, toolMediaHandles } from "./tool-media-ref.js";
-import { TemporalProvider } from "@temporalio/ai-sdk/workflow";
 import { defineSearchAttributeKey, HandlerUnfinishedPolicy } from "@temporalio/common";
 import { msToNumber } from "@temporalio/common/lib/time.js";
 import * as wf from "@temporalio/workflow";
@@ -56,6 +55,7 @@ import {
 import { rootMessage, utf8Length } from "./shared.js";
 import { clientToolDeclarations, clientToolValue } from "./client-tool-schema.js";
 import { withClientTools } from "./client-tool-turn.js";
+import { activityModels } from "./workflow-model.js";
 import type { CompletedSignIn, ConnectionToolResult } from "./connections/runtime.js";
 import type { ModelStepSummary, StepPreparation } from "./define.js";
 import {
@@ -318,13 +318,11 @@ interface SessionSandbox {
   toolQueue?: Promise<void>;
 }
 
-const provider = new TemporalProvider({
-  languageModel: {
-    streamingTopic: MODEL_TOPIC,
-    startToCloseTimeout: "10 minutes",
-    retry: { maximumAttempts: 3 },
-    cancellationType: wf.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
-  },
+const provider = activityModels({
+  streamingTopic: MODEL_TOPIC,
+  startToCloseTimeout: "10 minutes",
+  retry: { maximumAttempts: 3 },
+  cancellationType: wf.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
 });
 
 /**
@@ -2566,9 +2564,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     const conversation = withoutLastAnswer(messages);
     // An activity that starts late would send the request after the entry is gone, so the activity has the
     // rest of the entry's lifetime and no more.
-    const unstreamed = new TemporalProvider({
-      languageModel: { startToCloseTimeout: "2 minutes", scheduleToCloseTimeout: left, retry: { maximumAttempts: 3 } },
-    });
+    const unstreamed = activityModels({ startToCloseTimeout: "2 minutes", scheduleToCloseTimeout: left, retry: { maximumAttempts: 3 } });
     let settled = false;
     const scope = new wf.CancellationScope();
     const request = scope

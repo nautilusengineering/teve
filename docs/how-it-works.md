@@ -48,7 +48,7 @@ The count needs no tokenizer. Every model call reports its input tokens, and the
 
 An estimate is four bytes of JSON for a token, which is not what a provider counts. The workflow therefore also keeps the ratio of the provider's count to the estimate of the same call, with the instructions and the tools in both. It multiplies every later estimate by that ratio, and it turns the provider's limits into estimates with it when it picks the messages to keep.
 
-The summary is a model call of its own, through `generateText`. Temporal's AI SDK plugin runs that call in an activity that does not stream, so the summary's text is in the workflow's history and not in the session's stream. The code that picks the kept messages and writes the prompt is adapted from eve's, and it is workflow code: it has no clock, no random value, and no I/O, and a replay makes the same compacted messages from the same history.
+The summary is a model call of its own, through `generateText`. The `invokeModel` activity runs that call and does not stream, so the summary's text is in the workflow's history and not in the session's stream. The code that picks the kept messages and writes the prompt is adapted from eve's, and it is workflow code: it has no clock, no random value, and no I/O, and a replay makes the same compacted messages from the same history.
 
 When the turn ends, the workflow replaces its conversation with the compacted messages and what the model answered after them. A turn that fails leaves the conversation as it was, as it does without compaction.
 
@@ -60,14 +60,14 @@ The worker looks up the context window in the `loadAgent` activity, from the AI 
 
 eve decides in its model profile, `harness/model-profile.ts`, whether the calls of a model get Anthropic cache breakpoints. It places them with the functions in `harness/prompt-cache.ts`. teve copies both files from eve unchanged, to `src/vendor/eve/harness/`, and `src/prompt-cache.ts` calls them where eve's session engine does.
 
-The model profile reads the provider's name from a model instance. The workflow has no instance. It has the model's ID, and Temporal's AI SDK plugin resolves the ID to the provider's model in the activity of each call. So the `loadAgent` activity asks the worker's provider for the model, runs eve's profile on it, and returns the result with the agent as `modelProfile`. The profile is in the activity's result, so a replay reads the same profile from the history.
+The model profile reads the provider's name from a model instance. The workflow has no instance. It has the model's ID, and the activity of each call resolves the ID to the provider's model. So the `loadAgent` activity asks the worker's provider for the model, runs eve's profile on it, and returns the result with the agent as `modelProfile`. The profile is in the activity's result, so a replay reads the same profile from the history.
 
 The workflow then marks each model call of a turn:
 
 - The tools and the instructions get their breakpoints once, when the turn calls `streamText`.
 - `prepareStep` marks the conversation before each model call, with eve's `applyConversationCacheControl`.
 
-The breakpoints reach Anthropic through the plugin with no change to it. The plugin sends the AI SDK's call options to its activity as the activity's input. A breakpoint is a `providerOptions` field on a tool or on a message of those options, and it is plain JSON, so Temporal's payload converter keeps it. A run against Anthropic's API on 2026-11-23 saw `cache_control` on the last tool, on the system block, and on the two marked messages of every request.
+The breakpoints reach Anthropic with no code of their own in the model activity. The workflow sends the AI SDK's call options to the activity as the activity's input. A breakpoint is a `providerOptions` field on a tool or on a message of those options, and it is plain JSON, so Temporal's payload converter keeps it. A run against Anthropic's API on 2026-11-23 saw `cache_control` on the last tool, on the system block, and on the two marked messages of every request.
 
 The AI SDK gives `prepareStep` the messages of the model call before, with that call's breakpoints. Each call would then add two more, and Anthropic refuses a request with more than four. So `prepareStep` maps each message that it marked back to the message that it was, and marks only the messages of the call that it prepares. The session's conversation holds the messages without breakpoints.
 
@@ -81,11 +81,11 @@ Anthropic drops a cache entry 5 minutes or 1 hour after the last request that wr
 
 The session's workflow sends it. The workflow has what the request needs: the conversation, the agent that the last turn loaded, and a timer. It builds the request with the code that builds a turn's model calls. One function in `src/workflow.ts`, `modelCall`, returns the instructions, the tools, the provider options, and the request for a structured answer, each with its cache breakpoint. A turn passes them to `streamText`, and a keep-warm request passes them to `generateText`. The conversation gets its two breakpoints from the same `applyConversationCacheControl`.
 
-From there the request takes the path of a turn's model call. The AI SDK turns it into call options inside the workflow, Temporal's AI SDK plugin sends the options to its activity, and the worker's middleware and `@ai-sdk/anthropic` write the request body. A request that another piece of code built in the worker would have to copy all of that, and one byte of difference before a breakpoint reads nothing from the cache.
+From there the request takes the path of a turn's model call. The AI SDK turns it into call options inside the workflow, the workflow sends the options to the model activity, and the worker's middleware and `@ai-sdk/anthropic` write the request body. A request that another piece of code built in the worker would have to copy all of that, and one byte of difference before a breakpoint reads nothing from the cache.
 
 A keep-warm request differs from the model call before it in four places:
 
-- **It has no stream.** Anthropic refuses `max_tokens: 0` with `stream: true`. `generateText` runs in the plugin's `invokeModel` activity, which publishes nothing, so the stream's `model` topic gets no part of the request.
+- **It has no stream.** Anthropic refuses `max_tokens: 0` with `stream: true`. `generateText` runs in the `invokeModel` activity, which publishes nothing, so the stream's `model` topic gets no part of the request.
 - **Its conversation ends with the last message of a user or of a tool.** Anthropic refuses a request whose last message is the assistant's, also with `max_tokens: 0`. The assistant's last answer was in no request yet, so the cache has no entry for it. The session's next model call writes it.
 - **Its `max_tokens` is `0`.** The AI SDK takes no output limit below 1. The workflow asks for a limit of 1 and marks the call with a provider option of teve's own, `teve: { keepWarm: true }`. The middleware in `src/request-body.ts` reads the mark, takes it out of the options, and sets `max_tokens` in the request body with the provider's `transformRequestBody` hook, as it does for the key order of a schema.
 - **Its tools have no `eager_input_streaming`.** `@ai-sdk/anthropic` gives each tool of a streamed request that field. On 2026-11-23, a request without the field read the whole entry of a streamed request at Anthropic's API, so the field is no part of what Anthropic caches.
@@ -136,7 +136,7 @@ An approval policy runs in a worker activity. The manifest records the approval 
 A client tool shares the pending interaction map with approvals. The message Update validates tool declarations before accepting them into history, and the opening compaction estimate includes their schemas. After input validation and approval, the workflow opens the client interaction and starts a 15-minute wait. A claim Update stores a digest of the client's secret. The pending Query reports whether the call has a claim to the requester. The dev chat keeps its secret in session storage for its tab. A result Update checks the requester, the claim, and the declared output schema before settling the interaction. The workflow publishes the client view and gives the model its own view of the result. A cancelled or expired interaction releases the wait, and the workflow can continue as new after the turn ends.
 
 
-teve passes `provider` from `teve.config.ts` to Temporal's AI SDK plugin, `@temporalio/ai-sdk`. Inside the workflow, the AI SDK calls a model object from that plugin. The model object runs the provider call in an activity, so the workflow stays deterministic and the API key stays in the worker.
+The worker resolves each model ID with `provider` from `teve.config.ts`. Inside the workflow, the AI SDK calls a model object from `src/workflow-model.ts`. The model object runs the provider call in one of [the model activities](#the-model-activities), so the workflow stays deterministic and the API key stays in the worker.
 
 A model call retries up to three times. After the third failure the turn ends with a `turn.error` event and the session stays open.
 
@@ -319,7 +319,7 @@ The session can also be cancelled as a whole, which is how `endSession` ends it.
 
 Some of the session's work must outlive a cancelled turn, so it runs in the session's scope. The Update handlers that take messages and answers run there. So does the activity that delivers a turn to its channel, because it has to tell the channel that the turn was cancelled. A turn that waits on a question or on a sign-in has no such activity when the cancel arrives. The session starts one, and the channel reads that the question or the sign-in was interrupted. The Chat SDK channel then takes the buttons off the question's card.
 
-The turn waits for a model call to stop before it ends. The plugin's activity publishes the model's text to the session's stream. If the turn ended first, the text that the call still wrote would land in the next turn's stream. So the activity has the cancellation type `WAIT_CANCELLATION_COMPLETED`.
+The turn waits for a model call to stop before it ends. The model activity publishes the model's text to the session's stream. If the turn ended first, the text that the call still wrote would land in the next turn's stream. So the activity has the cancellation type `WAIT_CANCELLATION_COMPLETED`.
 
 Temporal tells an activity of a cancel in the reply to a heartbeat. A worker sends at most one heartbeat in each throttle interval, which is 30 seconds by default for an activity with no heartbeat timeout. `createTeveWorker` sets the interval to 2 seconds. The model and tool activities send heartbeats. When a heartbeat delivers cancellation, `ctx.abortSignal` fires in the tool on either harness. Teve waits for the activity to settle. Tool code must observe the signal to stop early. Tool activities have a 15-second heartbeat timeout. If a tool blocks the event loop long enough to lose its heartbeat, Temporal can retry it under the tool's retry policy. `endSession` waits 30 seconds on cancellation before it terminates a session, which can prevent workflow cleanup.
 
@@ -351,7 +351,7 @@ The model call is an activity in the worker. `createTeveWorker` wraps the projec
 
 ## How output reaches the chat
 
-The workflow owns an event stream from `@temporalio/workflow-streams`. The stream has two topics. `events` carries the session events: user messages, tool calls, tool results, and the end of each turn. `model` carries the raw stream parts of each model call, which the plugin's streaming activity publishes while the provider responds.
+The workflow owns an event stream from `@temporalio/workflow-streams`. The stream has two topics. `events` carries the session events: user messages, tool calls, tool results, and the end of each turn. `model` carries the raw stream parts of each model call, which the `invokeModelStreaming` activity publishes while the provider responds.
 
 `sendMessage` and `answerQuestion` in `teve/client` read both topics and yield them in order. The terminal chat prints what they yield. When a turn stops at a question, the chat prints the question and its options, and sends the next line as the answer. A web route would do the same.
 
@@ -579,29 +579,21 @@ The importer applies `scripts/eve-subscription-search.patch` to eve's catalog so
 
 Some of those files import parts of eve that teve does not have: eve's session context, its tool definitions, its package installer, its logger, and its channel contract. The script points those imports at the small replacements in `src/sandbox/shims/` and `src/channels/shims/`. `src/sandbox/runtime.ts` does the work of eve's session code. It builds templates, and it starts, resumes, stops, and ends a sandbox with the record from the workflow.
 
-## The patch to Temporal's AI SDK plugin
+## The model activities
 
-`patches/@temporalio__ai-sdk@1.24.0.patch` changes three things in version 1.24.0 of `@temporalio/ai-sdk`.
+Two activities run a session's model calls. `invokeModelStreaming` runs a streamed call. `invokeModel` runs a call that does not stream, such as a compaction summary or a keep-warm request. Both are in `src/model-activity.ts`. The model object that the AI SDK calls inside the workflow is in `src/workflow-model.ts`.
 
-- **It gives the provider's call a real abort signal.** The AI SDK puts an `abortSignal` into the options of a model call. The plugin sends the options to its activity as JSON, and the signal arrives there as `{}`. The unpatched activity passes that object to the provider, and the provider's `fetch` fails with `TypeError: RequestInit: Expected signal ("{}") to be an instance of AbortSignal`. The patched activity passes the activity's own cancellation signal, which also stops the provider's call when a turn is cancelled.
-- **It keeps reasoning metadata.** The unpatched streaming activity loses it. Anthropic attaches a signature to each thinking block, and the provider needs that signature to send the block back on the next call. Without it, the provider drops the block and warns `unsupported reasoning metadata`.
-- **It sends a heartbeat every two seconds.** The unpatched activity sends one only when the model sends a part of its answer.
+Earlier versions of teve took both from version 1.24.0 of `@temporalio/ai-sdk`, Temporal's AI SDK plugin, and patched it. teve now has its own code, and it keeps the plugin's activity names, argument shapes, and result shape. A session that started on the plugin therefore replays on this version.
 
-A worker does not start without the patch. `createTeveWorker` reads `lib/activities.js` and `lib/provider.js` of the plugin that teve loads, and looks for the code that each of the three changes adds. When a piece is missing, it throws an error that has the steps below, and `teve dev` and `teve start` print the error before they connect to Temporal. The unpatched files of version 1.24.0 have none of that code, and the check is in `src/plugin-patch.ts`.
+A project that installs teve patches no dependency. A project that upgrades from an earlier version removes the `@temporalio/ai-sdk` entry from `patchedDependencies` in its `pnpm-workspace.yaml` and deletes the patch file. pnpm otherwise stops the install with `The following patches were not used: @temporalio/ai-sdk@1.24.0`.
 
-An earlier version of this page said that teve works without the patch. It does not. On 2026-11-23, a session on the commit before this check, in a project with the unpatched plugin, ended its first turn with `turn.error` and the `TypeError` above, and the provider's `fetch` had received `{}` as its signal.
+A session depends on three things that these activities do and the unpatched plugin's activities did not:
 
-pnpm applies the patch in this repo. pnpm does not apply a dependency's patches, so a project that installs teve applies the patch itself:
+- **They give the provider's call a real abort signal.** The AI SDK puts an `abortSignal` into the options of a model call. The options reach the activity as JSON, and the signal arrives as `{}`. A provider's `fetch` refuses that object with `TypeError: RequestInit: Expected signal ("{}") to be an instance of AbortSignal`. Each activity passes its own cancellation signal in that place, so a cancelled turn also stops the provider's call.
+- **The streaming activity keeps reasoning metadata.** Anthropic attaches a signature to each thinking block, and the provider needs that signature to send the block back on the next call. Without the signature, the provider drops the block and warns `unsupported reasoning metadata`. The signature arrives on a part in the middle of the block. The activity therefore collects the metadata of every part of a block, and the model object in the workflow gives it to the AI SDK with the block's last part.
+- **The streaming activity sends a heartbeat every two seconds.** Temporal delivers a cancellation with the reply to a heartbeat. A heartbeat for each part of the answer alone would not see a cancel while the provider still reads the prompt.
 
-1. Copy `node_modules/teve/patches/@temporalio__ai-sdk@1.24.0.patch` to `patches/` in the project.
-2. Add the patch to the project's `pnpm-workspace.yaml`.
-
-	```yaml
-	patchedDependencies:
-	  '@temporalio/ai-sdk@1.24.0': patches/@temporalio__ai-sdk@1.24.0.patch
-	```
-
-3. Run `pnpm install`.
+The AI SDK needs Web APIs that the workflow sandbox lacks: `Headers`, `structuredClone`, and the stream classes such as `TransformStream`. `src/polyfills-workflow.ts` adds them. `createTeveWorker` makes that file the first module of the workflow bundle, because `ai` reads `TransformStream` as soon as the bundle loads it.
 
 ## Limits of this version
 
@@ -653,7 +645,6 @@ pnpm applies the patch in this repo. pnpm does not apply a dependency's patches,
 - **The HTTP channel's auth has run with two policies.** Eight more tests in `test/eve-channel.test.ts` cover a file part, a file part with no media type, a session of another channel, the signed address of a caller, the default policy, a `channels/eve.ts` with `httpBasic`, a cancel through eve's client, and a second cancel of one turn. Three more cover a clear through eve's client at rest and during a turn, and the 501 of the compact route. The default policy accepts a caller on the machine of `teve dev`, refuses a request with the `Origin` of another site, and refuses every caller without the flag that `teve dev` sets. One manual run on 2026-11-19 called `teve dev` and `teve start` with `curl` and saw the same answers, and a `401` for a request with another `Host`. No test covers `jwtHmac`, `jwtEcdsa`, `oidc`, or `vercelOidc`. Those policies are eve's code, unchanged. No test has a caller on another machine. Nothing has served the channel behind a proxy or from a deployed worker.
 - **No A2A client has called the A2A channel.** Seventeen tests in `test/a2a.test.ts` call it with JSON-RPC over `fetch`, against the built package: the Agent Card, a refused caller, a task and its reply, a file part, a second task and `ListTasks` with pages, a message sent twice, a caller that does not own a context, a question and its answer, a stream, a refused `SubscribeToTask`, reads that use no Update, a message that joins a task, `CancelTask` in three states of a task, a context that ended, and a request with no version. Two manual runs on 2026-11-19 sent messages with `curl` to `teve start` with a real model. A blocking `SendMessage` with no tool call completed within one request, and a `SendStreamingMessage` in the same context sent the working task, the reply, and the completed status. In the first run, a task whose tool could not reach its weather service came back as `TASK_STATE_WORKING` after `maxBlockingMs`, and a later read showed it completed. That run was before the reads that wait became Queries. No A2A SDK and no other agent framework has called the channel. Nothing has run it behind a proxy with `plainHttp: "forwarded-https"`, with `none()` as its policy, or with two messages for one context at the same moment.
 - **A cancel has stopped one real model.** Tests in `test/cancel.test.ts` cancel a turn during `sleep`, during a model call that never ends, after a message joined the turn, while a question waits, and in a chat thread. One test in `test/sandbox.test.ts` cancels a command in a just-bash sandbox. Manual runs on 2026-11-19 used a real model. A cancel over the HTTP channel ended a turn 1.4 seconds after the request, and the next turn streamed only its own text. Ctrl+C in the terminal chat and the stop button of the chat page in a browser each stopped an answer that the model was writing, and the next message got its reply. Nothing has tested a cancel and an answer that arrive in one workflow task, or a sandbox provider other than just-bash.
-- **A project that installs teve applies the plugin patch itself.** A worker does not start without it. On 2026-11-23, a project installed this version from a tarball with no patch. `createTeveWorker`, `teve start`, and `teve dev` each stopped with the message and its three steps, and after the three steps `createTeveWorker` returned a worker. The check looks for the patch's code in two files of version 1.24.0 of the plugin. A later version of the plugin needs a new patch and a new check.
 - **A cancel waits for a model call whose worker died.** The call cannot confirm the cancel, so the turn stays open until the call's timeout of 10 minutes. `endSession` waits 30 seconds in that case and then terminates the session, which skips the delete of its sandbox.
 - **A model call that a cancel stopped leaves a warning in the worker's log.** The provider's call fails with its own error when it is aborted, and the worker logs `Activity failed` for it. The session treats the turn as cancelled all the same.
 - **A cancelled model call keeps none of its text.** The model's answer so far is in the stream and not in the conversation, so the model does not know what it had written.
@@ -676,7 +667,7 @@ pnpm applies the patch in this repo. pnpm does not apply a dependency's patches,
 - **Each connection call opens the server again.** A call connects to the MCP server, lists its tools, and closes. A server with many tools pays for the list on every call.
 - **No test runs the Docker provider or the Vercel provider.** The tests run real sessions on just-bash and on a test provider that records its calls. One manual run on 2026-11-18 used `DefaultSandbox` with Docker: the container started, stopped after the idle time, resumed with its files, and was gone after `endSession`. The Vercel code is eve's and passes the type check, and nothing here has started a Vercel Sandbox with it.
 - **Sandbox media reads use the worker's artifact store.** The media-aware `read_file` can return an image or PDF to a supported model on the native harness. The legacy tool and workers without an artifact store return file metadata. [Tool media reference](reference.md#return-an-image-or-pdf-from-a-tool)
-- **The AI Gateway path is tested only up to the gateway's key check.** The example and the tests set a provider. Without one, teve passes the AI SDK's `gateway` provider to the plugin, and no run here had a gateway key.
+- **The AI Gateway path is tested only up to the gateway's key check.** The example and the tests set a provider. Without one, teve resolves each model ID with the AI SDK's `gateway` provider, and no run here had a gateway key.
 
 ## How teve loads subagents
 

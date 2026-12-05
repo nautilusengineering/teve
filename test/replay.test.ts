@@ -1,10 +1,9 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
-import { AiSdkPlugin } from "@temporalio/ai-sdk";
 import { DefaultLogger, Runtime, Worker } from "@temporalio/worker";
 import { beforeAll, expect, test } from "vitest";
-import { createMockProvider } from "./mock-model.js";
+import { workflowBundlerOptions } from "../src/model-activity.js";
 
 beforeAll(() => {
   Runtime.install({ logger: new DefaultLogger("ERROR") });
@@ -120,7 +119,7 @@ test.each([
     Worker.runReplayHistory(
       {
         workflowsPath: fileURLToPath(new URL("../src/workflow.ts", import.meta.url)),
-        plugins: [new AiSdkPlugin({ modelProvider: createMockProvider().provider })],
+        bundlerOptions: workflowBundlerOptions,
       },
       history,
       workflowId

@@ -46,7 +46,8 @@ Always style the framework name as `teve`, lowercase, in user-facing copy, docs,
 - `src/vendor/eve/` & `src/vendor/durable-harness/` — vendored Apache-2.0 upstream code (**do not edit by hand**).
 - `ui/` — browser chat UI served by `teve dev` (compiled into `dist/ui/`).
 - `test/replay.test.ts` & `test/fixtures/` — recorded Temporal histories replayed against the current workflow bundle.
-- `patches/` — required `@temporalio/ai-sdk` patch verified at worker startup by `src/plugin-patch.ts`.
+- `src/model-activity.ts` & `src/workflow-model.ts` — the `invokeModel` and `invokeModelStreaming` activities, and the workflow-side model that calls them. Open sessions replay against the activity names and shapes.
+- `src/polyfills-workflow.ts` — Web APIs that the AI SDK needs in the workflow sandbox; first module of the workflow bundle.
 
 ## Commands
 

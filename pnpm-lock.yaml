@@ -4,9 +4,6 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
-patchedDependencies:
-  '@temporalio/ai-sdk@1.24.0': 8073eb2144eb74ecfefb1531d0c401cba9157138885e03cfc80e8f75435a6276
-
 importers:
 
   .:
@@ -29,9 +26,6 @@ importers:
       '@temporalio/activity':
         specifier: 1.24.0
         version: 1.24.0
-      '@temporalio/ai-sdk':
-        specifier: 1.24.0
-        version: 1.24.0(patch_hash=8073eb2144eb74ecfefb1531d0c401cba9157138885e03cfc80e8f75435a6276)(@ai-sdk/mcp@2.0.99(zod@4.6.7))(@ai-sdk/provider@4.0.39)(ai@7.0.173(zod@4.6.7))
       '@temporalio/client':
         specifier: 1.24.0
         version: 1.24.0
@@ -53,6 +47,9 @@ importers:
       '@temporalio/workflow-streams':
         specifier: 1.24.0
         version: 1.24.0
+      '@ungap/structured-clone':
+        specifier: 1.4.0
+        version: 1.4.0
       '@vercel/oidc':
         specifier: 4.0.9
         version: 4.0.9
@@ -65,6 +62,9 @@ importers:
       esbuild:
         specifier: ^0.28.2
         version: 0.28.2
+      headers-polyfill:
+        specifier: 4.0.3
+        version: 4.0.3
       jose:
         specifier: 6.2.17
         version: 6.2.17
@@ -77,6 +77,9 @@ importers:
       undici:
         specifier: 8.12.4
         version: 8.12.4
+      web-streams-polyfill:
+        specifier: 4.5.1
+        version: 4.5.1
       zod:
         specifier: ^4.6.7
         version: 4.6.7
@@ -972,15 +975,6 @@ packages:
     resolution: {integrity: sha512-eBBho/r9XHe2KczYGzmaSp6e9+6c9ta/GGOBldIBr00D/cV34kJ76iAY3Ue1pQTaP7YaX3phMuOz07uUg/IKyA==}
     engines: {node: '>= 20.3.0'}
 
-  '@temporalio/ai-sdk@1.24.0':
-    resolution: {integrity: sha512-ZbnBQJnlWy+ee4qIRTbjyOWY7tF3z+Q62oaLFolSZsrijqh41edbPvweOoExUqmHzQP16s652yKrg7Kk/CudeA==}
-    engines: {node: '>= 22.12.0'}
-    deprecated: This package has been renamed to @temporalio/vercel-ai-sdk. Update your dependencies and imports to use the new name.
-    peerDependencies:
-      '@ai-sdk/mcp': ^2.0.0
-      '@ai-sdk/provider': ^4.0.0
-      ai: ^7.0.59
-
   '@temporalio/client@1.24.0':
     resolution: {integrity: sha512-/GGg6ZYl+pN/bQEvq414CyjDvyM+MM1WsMzi/7SCYb3UlivVXx9nOmH/6BGx8OfYFayp11fkmfSh6rt7vW/ePQ==}
     engines: {node: '>= 20.3.0'}
@@ -999,10 +993,6 @@ packages:
 
   '@temporalio/nexus@1.24.0':
     resolution: {integrity: sha512-SQOQia98KFowgpgH6Cn+7rcpWVEjmJbV5FlqQVQoDH82Q7yl5gT81GO9vN7YRYj5RE2P+DVzEsCc8ohT7Hy57g==}
-    engines: {node: '>= 20.3.0'}
-
-  '@temporalio/plugin@1.24.0':
-    resolution: {integrity: sha512-D5fXbD5jKpWtJUrmbTmXqe9XCYoBxs892B1bDjULgNS1nDEuMDkE8D2O6zB/bIGI7dJHqKZirlBQ4srMXPxDGQ==}
     engines: {node: '>= 20.3.0'}
 
   '@temporalio/proto@1.24.0':
@@ -3669,21 +3659,6 @@ snapshots:
       '@temporalio/client': 1.24.0
       '@temporalio/common': 1.24.0
 
-  '@temporalio/ai-sdk@1.24.0(patch_hash=8073eb2144eb74ecfefb1531d0c401cba9157138885e03cfc80e8f75435a6276)(@ai-sdk/mcp@2.0.99(zod@4.6.7))(@ai-sdk/provider@4.0.39)(ai@7.0.173(zod@4.6.7))':
-    dependencies:
-      '@ai-sdk/mcp': 2.0.99(zod@4.6.7)
-      '@ai-sdk/provider': 4.0.39
-      '@temporalio/activity': 1.24.0
-      '@temporalio/client': 1.24.0
-      '@temporalio/common': 1.24.0
-      '@temporalio/plugin': 1.24.0
-      '@temporalio/workflow': 1.24.0
-      '@temporalio/workflow-streams': 1.24.0
-      '@ungap/structured-clone': 1.4.0
-      ai: 7.0.173(zod@4.6.7)
-      headers-polyfill: 4.0.3
-      web-streams-polyfill: 4.5.1
-
   '@temporalio/client@1.24.0':
     dependencies:
       '@grpc/grpc-js': 1.14.7
@@ -3719,8 +3694,6 @@ snapshots:
       '@temporalio/proto': 1.24.0
       long: 5.3.2
       nexus-rpc: 0.0.3
-
-  '@temporalio/plugin@1.24.0': {}
 
   '@temporalio/proto@1.24.0':
     dependencies:

@@ -13,7 +13,6 @@ import { connectFromEnv, connectLocal } from "./connect.js";
 import { DAEMON_NAME, prepareDeploy, runVercelDeploy } from "./deploy.js";
 import { AgentRegistry, loadConfig } from "./loader.js";
 import { TEVE_DEV_ENV_FLAG } from "./sandbox/shims/environment.js";
-import { pluginPatchProblem } from "./plugin-patch.js";
 import { findProject } from "./project.js";
 import { createDevScheduleRoutes } from "./schedules/dev-route.js";
 import { syncSchedules } from "./schedules/sync.js";
@@ -251,9 +250,6 @@ async function main() {
         .forEach((file) => process.loadEnvFile(file));
     const command = values.help ? undefined : positionals[0];
     Runtime.install({ logger: new DefaultLogger(command === "start" ? "INFO" : "ERROR") });
-    const unpatched = command === "dev" || command === "start" ? pluginPatchProblem() : undefined;
-    if (unpatched !== undefined)
-        throw new Error(unpatched);
     if (command === "dev")
         return dev(root, values);
     if (command === "start")
