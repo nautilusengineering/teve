@@ -42,7 +42,7 @@ You need Node 24 or later.
 
 The starter agent is in `agent/`. `agent.ts` sets the model, `instructions.md` holds the system prompt, and `tools/get_weather.ts` is a tool named `get_weather` that returns made-up weather. The file name is the tool name that the model sees.
 
-To add teve to a project that you already have, install the package from npm:
+To add teve to a project that you already have, install the package from npm, then write `agent/agent.ts` and `agent/instructions.md` yourself:
 
 ```bash
 npm install @nautilusengineering/teve zod
