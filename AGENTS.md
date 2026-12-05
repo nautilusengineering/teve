@@ -15,6 +15,7 @@ Always style the framework name as `teve`, lowercase, in user-facing copy, docs,
   - [`temporal-developer`](./.agents/skills/temporal-developer/SKILL.md) covers Temporal workflows, activities, workers, and SDK integrations. Begin with its [TypeScript guide](./.agents/skills/temporal-developer/references/typescript/typescript.md) for teve. [Upstream revision](https://github.com/temporalio/skill-temporal-developer/tree/db4cbca5e5d278b99631d522ad7f93c14f20ec8f)
   - [`replay-safety`](./.agents/skills/replay-safety/SKILL.md) — Temporal determinism, `wf.patched()`, Continue-As-New, and replay fixture checks before touching workflow code.
   - [`pr-simplify`](./.agents/skills/pr-simplify/SKILL.md) — fresh-eyes line-reduction and invariant pass when asked to simplify a branch or PR.
+  - [`visual-pr`](./.agents/skills/visual-pr/SKILL.md) — writes or updates a PR description in the format that [CONTRIBUTING.md](./CONTRIBUTING.md) describes, when asked for by name.
   - Codex discovers `.agents/skills/` automatically. For Claude Code, run this from the repository root to link any missing skills into the gitignored `.claude/skills/` directory.
 
     ```sh
@@ -97,6 +98,6 @@ Never hand-edit generated or vendored artifacts to silence a failure. Update the
 
 ## Git and PR conventions
 
-- Keep PR descriptions short and reviewer-oriented: lead with the problem and design decision, followed by a concise list of key changes (public API first) and any rollout/compatibility notes (e.g., deploy workers before enabling new workflow callers).
+- Keep PR descriptions short and reviewer-oriented. Follow "Write the PR description" in [CONTRIBUTING.md](./CONTRIBUTING.md): one sentence on why, one to three notes for the reviewer (including rollout and compatibility, such as deploying workers before enabling new workflow callers), then an outline of the change with the public API first.
 - Do not modify `scripts/doc-size-baseline.json` upward — baselines may only shrink.
 - If `pnpm guard:invariants` fails, fix the violation rather than bypassing the check.

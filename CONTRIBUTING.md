@@ -41,8 +41,45 @@ pnpm test
 ## Pull requests
 
 - Keep PRs focused and small where possible.
-- Fill out the checklist in `.github/pull_request_template.md`.
 - Ensure `pnpm typecheck`, `pnpm build`, `pnpm guard:invariants`, `pnpm vitest run test/replay.test.ts`, and affected tests pass before requesting review.
+
+### Write the PR description
+
+A reviewer should understand the change in under a minute. `.github/pull_request_template.md` gives every PR the same three sections.
+
+1. **Why the change.** Write exactly one sentence. Name the problem and what becomes possible after the PR ships.
+2. **Special things to note.** Write one to three bullets that a reviewer must know before they read the diff. Always list a new `wf.patched(...)` marker, a new replay fixture, a change to vendored eve code, and any rollout order, such as deploying workers before the callers of a new workflow. Write `- None.` if there are none.
+3. **Change outline.** Show the shape of the change. Do not write a changelog that lists every file. Use only the views that explain this PR, in the order that is easiest to follow:
+   - a `diff` block of the `package.json` exports, a type, or an endpoint contract
+   - a shallow file tree with a comment on each changed responsibility
+   - pseudocode or a call tree for changed behavior
+
+Use a `diff` block when the PR changes a shape that already exists. Show the whole block when most of the shape is new.
+
+````markdown
+## Why the change
+
+An eve agent that imports `eve/events` fails to load in teve, so this PR adds the `teve/events` export.
+
+## Special things to note
+
+- `teve/events` is eve's module, copied by `scripts/vendor-eve.mjs`. Review the script change, not the copied files.
+
+## Change outline
+
+One new subpath export.
+
+```diff
+ "exports": {
+   "./channels": { ... },
++  "./events": {
++    "types": "./dist/vendor/eve/public/events/index.d.ts",
++    "default": "./dist/vendor/eve/public/events/index.js"
++  },
+```
+````
+
+If you use a coding agent, ask it to run the `visual-pr` skill in `.agents/skills/visual-pr/`. The skill reads the diff, writes the description in this format, and updates the PR with `gh pr edit`.
 
 ## License
 
