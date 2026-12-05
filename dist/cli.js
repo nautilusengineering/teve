@@ -11,6 +11,7 @@ import { createChat } from "./chat.js";
 import { createConnectionCallbackRoutes } from "./connections/callback-route.js";
 import { connectFromEnv, connectLocal } from "./connect.js";
 import { DAEMON_NAME, prepareDeploy, runVercelDeploy } from "./deploy.js";
+import { installTeve, packageManager, scaffold, STARTER_AGENT } from "./init.js";
 import { AgentRegistry, loadConfig } from "./loader.js";
 import { TEVE_DEV_ENV_FLAG } from "./sandbox/shims/environment.js";
 import { findProject } from "./project.js";
@@ -22,6 +23,8 @@ import { createTeveWorker } from "./worker.js";
 const USAGE = `teve <command> [options]
 
 Commands
+  init    Create a project with an agent in a directory, or add teve to the
+          project there: teve init my-agent, or teve init .
   dev     Serve the agents in this directory on a local Temporal server,
           reload them when a file changes, and open a chat
   start   Serve the agents on the Temporal server in TEMPORAL_ADDRESS, or on
@@ -232,6 +235,24 @@ async function info(root) {
     if (errors.length > 0)
         throw new Error(errors.join("\n"));
 }
+function init(target) {
+    if (target === undefined)
+        throw new Error("Name the directory: `teve init my-agent`, or `teve init .` for this directory.");
+    const root = path.resolve(target);
+    const manager = packageManager(root);
+    const written = scaffold(root, manager);
+    if (written.length > 0)
+        console.log(dim(`Wrote ${written.join(", ")}`));
+    installTeve(root, manager);
+    const cd = path.relative(process.cwd(), root);
+    console.log([
+        "",
+        "Next:",
+        ...(cd === "" ? [] : [`  cd ${cd}`]),
+        ...(written.includes(STARTER_AGENT) ? ["  Put your AI Gateway key in .env.local: AI_GATEWAY_API_KEY=..."] : []),
+        `  ${{ npm: "npx", pnpm: "pnpm", yarn: "yarn", bun: "bunx" }[manager]} teve dev`,
+    ].join("\n"));
+}
 async function main() {
     const { values, positionals } = parseArgs({
         allowPositionals: true,
@@ -250,6 +271,8 @@ async function main() {
         .forEach((file) => process.loadEnvFile(file));
     const command = values.help ? undefined : positionals[0];
     Runtime.install({ logger: new DefaultLogger(command === "start" ? "INFO" : "ERROR") });
+    if (command === "init")
+        return init(positionals[1]);
     if (command === "dev")
         return dev(root, values);
     if (command === "start")
