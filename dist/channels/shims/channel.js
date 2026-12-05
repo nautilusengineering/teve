@@ -1,3 +1,4 @@
+import { EveError } from "../../vendor/eve/shared/eve-error.js";
 // eve keeps the function that creates a session off the public route arguments. teve does the same.
 // An agent's files import teve from the built package while tests run teve from source, so the key is global.
 const SESSION_CREATOR = Symbol.for("teve.route-session-creator");
@@ -29,22 +30,21 @@ export const channelDefinition = (value) => typeof value === "object" && value !
  * A session could not accept a command. eve's client builds one from a 409
  * response and asks `is()` about an error, so this has eve's constructor too.
  */
-export class SessionNotActiveError extends Error {
-    name = "SessionNotActiveError";
-    code;
+export class SessionNotActiveError extends EveError {
+    static errorName = "SessionNotActiveError";
     retryable;
     constructor(input = {}) {
         const retryable = typeof input === "object" && input.retryable === true;
-        super(typeof input === "string"
+        super(retryable ? "session_not_ready" : "session_not_active", typeof input === "string"
             ? input
             : retryable
                 ? "The session is not ready to accept commands. Retry shortly."
                 : "The session is no longer active. Start a new session.");
         this.retryable = retryable;
-        this.code = retryable ? "session_not_ready" : "session_not_active";
     }
+    /** Also true for an error that crossed an activity or HTTP boundary and kept only its name. */
     static is(error) {
-        return error instanceof SessionNotActiveError || (error instanceof Error && error.name === "SessionNotActiveError");
+        return EveError.is.call(this, error) || (error instanceof Error && error.name === "SessionNotActiveError");
     }
 }
 export const isUnanswerableResponseError = (error) => SessionNotActiveError.is(error);

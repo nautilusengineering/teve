@@ -126,6 +126,26 @@
       "types": "./dist/tools/ask_question.d.ts",
       "default": "./dist/tools/ask_question.js"
     },
+    "./events": {
+      "types": "./dist/vendor/eve/public/events/index.d.ts",
+      "default": "./dist/vendor/eve/public/events/index.js"
+    },
+    "./memory": {
+      "types": "./dist/memory/index.d.ts",
+      "default": "./dist/memory/index.js"
+    },
+    "./memory/scope": {
+      "types": "./dist/memory/scope.d.ts",
+      "default": "./dist/memory/scope.js"
+    },
+    "./memory/file": {
+      "types": "./dist/memory/file.d.ts",
+      "default": "./dist/memory/file.js"
+    },
+    "./sessions": {
+      "types": "./dist/vendor/eve/public/sessions/index.d.ts",
+      "default": "./dist/vendor/eve/public/sessions/index.js"
+    },
     "./connections": {
       "types": "./dist/connections/index.d.ts",
       "default": "./dist/connections/index.js"

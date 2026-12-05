@@ -24,6 +24,13 @@ export interface MemoryScope {
     namespace: string;
     value: string | readonly string[];
 }
+/** The turn that a memory handler runs for: its ID, its sequence number, and its new input messages. */
+export interface MemoryTurnContext {
+    id: string;
+    sequence: number;
+    input: ModelMessage[];
+}
+/** What every recall and capture handler gets: the slot's resolved scope, the phase's messages, and an `operationId`. */
 export interface MemoryOperationContext {
     memory: {
         scope: MemoryScope;
@@ -44,16 +51,26 @@ export interface MemoryOperationContext {
         };
     };
     /** The turn of the operation. Null for a compaction between turns. */
-    turn: {
-        id: string;
-        sequence: number;
-        input: ModelMessage[];
-    } | null;
+    turn: MemoryTurnContext | null;
     compaction?: {
         modelId: string;
         usageInputTokens: number | null;
     };
 }
+/** The context of `recall["turn.started"]`, which runs before a turn's first model call. */
+export interface MemoryTurnStartedContext extends MemoryOperationContext {
+    turn: MemoryTurnContext;
+}
+/** The context of `capture["turn.completed"]`, which runs after a turn that ended with an answer. */
+export type MemoryTurnCompletedContext = MemoryTurnStartedContext;
+/** The context of `capture["compaction.requested"]`, which runs before a compaction rewrites the conversation. */
+export interface MemoryCompactionRequestedContext extends MemoryOperationContext {
+    compaction: {
+        modelId: string;
+        usageInputTokens: number | null;
+    };
+}
+/** What a provider's `tools()` gets: the slot's resolved scope, the session, and the channel. */
 export interface MemoryToolsContext {
     memory: {
         scope: MemoryScope;
@@ -75,20 +92,29 @@ export interface RecalledMessage {
     id?: string;
     content: string;
 }
+/** What a recall returns: messages for the model's context, or `null` or `undefined` for none. */
 export type MemoryRecallResult = {
     messages: RecalledMessage[];
 } | null | undefined;
+/** A handler that returns the messages to recall into the model's context. */
+export type MemoryRecallHandler<TContext extends MemoryOperationContext> = (ctx: TContext) => MemoryRecallResult | Promise<MemoryRecallResult>;
+/** A handler that reads the conversation and writes what it keeps to the provider's store. */
+export type MemoryCaptureHandler<TContext extends MemoryOperationContext> = (ctx: TContext) => void | Promise<void>;
+/** The tools of a memory provider, each made with `defineTool`, by tool name. */
+export type MemoryToolSet = Record<string, ToolDefinition>;
+/** The storage behind a memory slot: a required recall handler, optional capture handlers, and optional tools. */
 export interface MemoryProvider {
     recall: {
-        "turn.started"(ctx: MemoryOperationContext): MemoryRecallResult | Promise<MemoryRecallResult>;
+        "turn.started"(ctx: MemoryTurnStartedContext): MemoryRecallResult | Promise<MemoryRecallResult>;
     };
     capture?: {
-        "turn.completed"?(ctx: MemoryOperationContext): void | Promise<void>;
-        "compaction.requested"?(ctx: MemoryOperationContext): void | Promise<void>;
+        "turn.completed"?(ctx: MemoryTurnCompletedContext): void | Promise<void>;
+        "compaction.requested"?(ctx: MemoryCompactionRequestedContext): void | Promise<void>;
     };
     /** The model sees each tool as `<slot>__<key>`. A tool keeps the scope that it was made with. */
     tools?(ctx: MemoryToolsContext): Record<string, ToolDefinition> | null | Promise<Record<string, ToolDefinition> | null>;
 }
+/** The fields of a memory slot, which binds a provider to a scope. */
 export interface MemoryDefinition {
     description?: string;
     provider: MemoryProvider;
@@ -96,7 +122,9 @@ export interface MemoryDefinition {
     /** The domain that the scope lives in. Defaults to the slot's name, so two slots never share memory. */
     namespace?: Resolver<string | null>;
 }
+/** Defines a memory slot. Default-export it from `memory.ts` or `memory/<slot>.ts`. The file's name is the slot's name. */
 export declare const defineMemory: (definition: MemoryDefinition) => MemoryDefinition;
+/** Defines a memory provider and checks its handlers against `MemoryProvider`. */
 export declare const defineMemoryProvider: (provider: MemoryProvider) => MemoryProvider;
 export type MemoryCapturePhase = "turn.completed" | "compaction.requested";
 export interface MemorySlotManifest {

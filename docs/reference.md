@@ -1513,7 +1513,15 @@ A slot cannot have the name of a connection, and a slot's tool cannot have the n
 - eve recalls again when another caller sends a message during a turn. teve recalls once a turn.
 - The scope context has teve's `agent`, the agent's name, because one agent folder can serve many agents. It has no `conversation`.
 - An agent on the Claude Code harness gets no `compaction.requested`: Claude Code writes the summary of its own conversation.
-- eve has `eve/memory/file` and provider packages. teve has neither.
+- `teve/memory` exports `defineMemory`, `defineMemoryProvider`, and the memory types under eve's names. It has no `defaultNamespace` and no `supersede`. A `namespace` function gets the scope context, not eve's `{ appRoot, node, slot }`.
+- eve's default namespace has the agent and the deployment in it. teve's is `memory:<slot>`. Two agents whose slots have the same name and scope therefore share memory. To keep them apart, set `namespace: ({ agent }) => agent` or put `agent` in the scope.
+- `teve/memory/file` exports eve's `fileMemory` and `inMemory`, and `teve/memory/scope` exports `byPrincipal`. teve has no `teve/memory/file/vercel` and no provider packages. Outside `teve dev`, `fileMemory()` throws unless you pass `fileMemory({ backend })`. Use a backend that every worker shares.
+
+## Events and sessions
+
+`teve/events` is eve's `eve/events` at the commit that teve copies eve from: the session event types, the `isTerminal` and `isCompleted` guards, `createStreamChecker`, and the session view selectors.
+
+`teve/sessions` exports eve's `Delivery`, `SessionReader`, `EveError`, and `PrewarmSessionResult`, and teve's `Session` and `SessionNotActiveError`. teve's `Session` differs from eve's. `send`, `respond`, `cancel`, and `clear` resolve to `{ sessionId, deliveryId }`, not to a `Delivery`. It has no `stream`, `prewarm`, or `compact`.
 
 ## Dynamic definitions
 

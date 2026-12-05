@@ -1079,6 +1079,7 @@ export function createActivities(registry, options = {}) {
             const agent = fixed.dynamic ? fixed : await agentFor(name, turn ?? undefined, undefined, fixed);
             const slots = await scopedSlots(agent, name, sessionId, turn);
             await Promise.all(slots.map(async ({ slot, definition, scope }) => {
+                // The workflow sends a turn with "turn.completed" and a compaction with "compaction.requested".
                 const capture = definition.provider.capture?.[phase];
                 if (capture === undefined)
                     return;
