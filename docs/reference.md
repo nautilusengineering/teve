@@ -2175,6 +2175,7 @@ A change to `teve.config.ts` applies after you restart teve.
 
 | Command | What it does |
 | --- | --- |
+| `teve init <directory>` | Creates a project with a starter agent in the directory, or adds teve to the project there. See [`teve init`](#teve-init). |
 | `teve dev` | Serves the agents, their channel routes, the [HTTP channel](#which-agent-has-the-channel) of the chat's agent, a [chat page](#browser-chat), and the [route that runs a schedule once](#when-a-schedule-fires). Reloads the agents when a file changes, and opens a chat. |
 | `teve start` | Serves the agents and the routes of their channel files on the server in `TEMPORAL_ADDRESS`, or on the namespace in `temporal`. Registers the [schedules](#schedules) with Temporal. Stops on SIGINT or SIGTERM. |
 | `teve deploy` | Deploys the worker to Vercel production. See [Deploy](#deploy). |
@@ -2196,6 +2197,21 @@ A change to `teve.config.ts` applies after you restart teve.
 | `--yes`, `-y` | `deploy` | Passes `--yes` to the Vercel CLI, which then asks no questions. |
 
 In a chat, `/new` ends the conversation and starts a new one under the same session name. `/clear` [clears the conversation](#clear-a-conversation) and keeps the session. `/exit` quits. Ctrl+C during a turn [cancels the turn](#cancel-a-turn). Ctrl+C at the prompt, or a second Ctrl+C during the turn, quits.
+
+### `teve init`
+
+`teve init <directory>` creates the directory when it does not exist. It writes each file below that the directory lacks, and it never overwrites a file.
+
+| File | Content |
+| --- | --- |
+| `package.json` | A private ES module package named after the directory, with the scripts `dev` (`teve dev`) and `start` (`teve start`). |
+| `pnpm-workspace.yaml` | Only with pnpm. `allowBuilds` for five packages that ship prebuilt binaries, because pnpm 12 fails an install that has unapproved install scripts. |
+| `.gitignore` | `node_modules`, `.teve`, and the `.env` files except `.env.example`. |
+| `.env.example`, `agent/agent.ts`, `agent/instructions.md`, `agent/tools/get_weather.ts` | A starter agent on `anthropic/claude-opus-5.5` through the AI Gateway, with a tool that returns made-up weather. `teve init` writes these files only when the directory has no `agent/` or `agents/` directory. |
+
+Then it adds teve, at the version that runs `teve init`, and Zod, when `package.json` lacks them. When `package.json` lists both, it installs the project's packages.
+
+`teve init` uses the package manager of the directory's lockfile: `pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`, or `bun.lock`. Without a lockfile, it uses the package manager that ran it, such as pnpm for `pnpm dlx teve init`, and npm otherwise.
 
 `teve dev` and `teve chat` choose the Temporal server in this order:
 

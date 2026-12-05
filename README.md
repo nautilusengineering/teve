@@ -61,39 +61,32 @@ You need Node 24 or later, pnpm, and an Anthropic API key. teve starts its own l
 
 ## Create an agent
 
-1. In a project of your own, install teve and Zod.
+You need Node 24 or later.
+
+1. Create a project with a starter agent.
 
 	```bash
-	pnpm add github:nautilusengineering/teve zod
+	npx teve@latest init my-agent
 	```
 
-2. Write `agent/agent.ts`.
+	`teve init` writes the project files and installs teve and Zod with npm. To use pnpm, run `pnpm dlx teve@latest init my-agent`.
 
-	```ts
-	import { defineAgent } from "teve";
+2. Put your AI Gateway key in `my-agent/.env.local`.
 
-	export default defineAgent({ model: "anthropic/claude-opus-5.5" });
+	```bash
+	AI_GATEWAY_API_KEY=...
 	```
 
-3. Write the system prompt in `agent/instructions.md`.
+3. Start the agent.
 
-4. Add a tool in `agent/tools/`. The file name is the tool name that the model sees.
-
-	```ts
-	// agent/tools/get_weather.ts
-	import { defineTool } from "teve";
-	import { z } from "zod";
-
-	export default defineTool({
-		description: "Get the current weather for a city.",
-		inputSchema: z.object({ city: z.string() }),
-		async execute(input) {
-			return { city: input.city, temperatureC: 21 };
-		},
-	});
+	```bash
+	cd my-agent
+	npx teve dev
 	```
 
-5. Run `pnpm teve dev`.
+The starter agent is in `agent/`. `agent.ts` sets the model, `instructions.md` holds the system prompt, and `tools/get_weather.ts` is a tool named `get_weather` that returns made-up weather. The file name is the tool name that the model sees.
+
+To add teve to a project that you already have, run `npx teve@latest init .` in it. `teve init` writes only the files that the project lacks, and it writes the starter agent only when the project has no `agent/` or `agents/` directory. It installs with the package manager of the project's lockfile.
 
 A model ID such as `anthropic/claude-opus-5.5` goes to the AI Gateway, which reads `AI_GATEWAY_API_KEY`. To call a provider directly, set `provider` in `teve.config.ts`. The [reference](docs/reference.md#project-config) shows how.
 

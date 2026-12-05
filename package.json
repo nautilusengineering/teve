@@ -1,9 +1,8 @@
 {
   "name": "teve",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A filesystem-first framework for durable AI agents on Temporal and the AI SDK.",
   "license": "Apache-2.0",
-  "private": true,
   "repository": "github:nautilusengineering/teve",
   "type": "module",
   "bin": {
@@ -215,9 +214,9 @@
   },
   "dependencies": {
     "@ai-sdk/anthropic": "4.0.105",
-    "@ai-sdk/google": "^4.0.128",
-    "@ai-sdk/mcp": "^2.0.99",
-    "@ai-sdk/openai": "^4.0.125",
+    "@ai-sdk/google": "4.0.128",
+    "@ai-sdk/mcp": "2.0.99",
+    "@ai-sdk/openai": "4.0.125",
     "@standard-schema/spec": "1.1.0",
     "@temporalio/activity": "1.24.0",
     "@temporalio/client": "1.24.0",
@@ -230,7 +229,7 @@
     "@ungap/structured-clone": "1.4.0",
     "@vercel/oidc": "4.0.9",
     "@vercel/sandbox": "4.0.0",
-    "ai": "^7.0.173",
+    "ai": "7.0.173",
     "esbuild": "^0.28.2",
     "headers-polyfill": "4.0.3",
     "jose": "6.2.17",

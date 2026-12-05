@@ -29,6 +29,7 @@ Names are derived from filenames — do not duplicate `name` fields inside defin
 
 ## Local development & production
 
+- `teve init <directory>` — creates a project with a starter agent, or adds teve and Zod to the project in the directory (`teve init .`).
 - `teve dev` — starts a local Temporal dev server (if needed), live-reloading worker, channel server, and browser chat UI.
 - `teve start` — runs the worker and channel server against the configured Temporal cluster (`TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`).
 - `teve chat` — terminal chat client against a running session.
