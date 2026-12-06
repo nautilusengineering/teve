@@ -67,6 +67,11 @@ export interface TeveWorkerOptions {
    * transcripts.
    */
   dataConverter?: WorkerOptions["dataConverter"];
+  /**
+   * How long a shutting-down worker lets running model and tool calls finish before it cancels them.
+   * Default 0: they are cancelled at once. Match the time your host waits after asking the process to stop.
+   */
+  shutdownGraceTime?: WorkerOptions["shutdownGraceTime"];
   claudeSdk?: ActivityOptions["claudeSdk"];
   /**
    * Chooses the Claude credential of each turn on the Claude Code harness,
@@ -114,6 +119,7 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
     namespace: options.namespace ?? "default",
     taskQueue: options.taskQueue ?? config.taskQueue ?? DEFAULT_TASK_QUEUE,
     ...(options.dataConverter !== undefined ? { dataConverter: options.dataConverter } : {}),
+    ...(options.shutdownGraceTime !== undefined ? { shutdownGraceTime: options.shutdownGraceTime } : {}),
     workflowsPath: fileURLToPath(new URL(`./workflow.${extension}`, import.meta.url)),
     // Temporal delivers cancellation on heartbeat responses. Short throttle intervals keep model and tool
     // cancellation responsive.

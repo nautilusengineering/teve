@@ -60,6 +60,7 @@ export async function createTeveWorker(options) {
         namespace: options.namespace ?? "default",
         taskQueue: options.taskQueue ?? config.taskQueue ?? DEFAULT_TASK_QUEUE,
         ...(options.dataConverter !== undefined ? { dataConverter: options.dataConverter } : {}),
+        ...(options.shutdownGraceTime !== undefined ? { shutdownGraceTime: options.shutdownGraceTime } : {}),
         workflowsPath: fileURLToPath(new URL(`./workflow.${extension}`, import.meta.url)),
         // Temporal delivers cancellation on heartbeat responses. Short throttle intervals keep model and tool
         // cancellation responsive.
