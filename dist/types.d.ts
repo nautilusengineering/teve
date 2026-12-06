@@ -46,6 +46,7 @@ export declare const SANDBOX_STATE_QUERY = "sandboxState";
 export declare const OPEN_QUESTION_QUERY = "openQuestion";
 export declare const READ_FROM_QUERY = "readFrom";
 export declare const EVENTS_QUERY = "events";
+export declare const STREAM_ITEMS_QUERY = "streamItems";
 export declare const CLAUDE_TRANSCRIPT_SIGNAL = "claudeTranscript";
 export declare const CLAUDE_TOOL_UPDATE = "claudeTool";
 export declare const CLAUDE_SESSION_QUERY = "claudeSession";

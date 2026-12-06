@@ -5,6 +5,7 @@ import { WithStartWorkflowOperation, WorkflowNotFoundError, WorkflowUpdateFailed
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import { identified, principalTuple, responseSignature, } from "./interactions.js";
 import { clientJson, clientToolDeclarations } from "./client-tool-schema.js";
+import { readSessionStream } from "./session-stream.js";
 import { CLIENT_TOOL_CLAIM_HEX, clientToolResultKind, createToolClaim } from "./shared.js";
 import { ANSWER_UPDATE, CANCEL_UPDATE, CLEAR_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, DEFAULT_TASK_QUEUE, EVENTS_TOPIC, MESSAGE_UPDATE, MESSAGES_QUERY, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, MODEL_TOPIC, SANDBOX_STATE_QUERY, SESSION_WORKFLOW, workflowIdOfSession, } from "./types.js";
 export { channelFileUrl } from "./file-ref.js";
@@ -22,10 +23,10 @@ const ignoreNotFound = (error) => {
     throw error;
 };
 const refusal = (error) => error instanceof WorkflowUpdateFailedError && error.cause ? new Error(error.cause.message, { cause: error }) : error;
-async function* readTurn(stream, offset, begins, includeSources = false) {
+async function* readTurn(client, workflowId, offset, begins, includeSources = false, signal) {
     const decoder = new TextDecoder();
     let begun = begins === undefined;
-    for await (const item of stream.subscribe([EVENTS_TOPIC, MODEL_TOPIC], offset, { resultType: true })) {
+    for await (const item of readSessionStream(client, workflowId, [EVENTS_TOPIC, MODEL_TOPIC], offset, signal)) {
         if (item.topic === MODEL_TOPIC) {
             if (!begun)
                 continue;
@@ -51,7 +52,10 @@ async function* readTurn(stream, offset, begins, includeSources = false) {
         }
     }
 }
-async function* turnOutputs(update, outputs) {
+/** Yields the turn that `read` reads, and stops the reader when the send fails or the caller leaves. */
+async function* turnOutputs(update, read) {
+    const reading = new AbortController();
+    const outputs = read(reading.signal);
     const failed = update.result().then(() => undefined, (error) => ({ error: refusal(error) }));
     try {
         while (true) {
@@ -70,6 +74,7 @@ async function* turnOutputs(update, outputs) {
         }
     }
     finally {
+        reading.abort();
         void outputs.return(undefined).catch(() => undefined);
     }
 }
@@ -110,7 +115,7 @@ export async function* sendMessage(client, options) {
     const update = await startMessage(client, workflowId, options, message);
     const mine = (event) => (event.type === "message.user" && event.id === message.id) ||
         (event.type === "response.submitted" && event.deliveryId === message.id);
-    yield* turnOutputs(update, readTurn(stream, offset, mine, options.includeSources));
+    yield* turnOutputs(update, (signal) => readTurn(client, workflowId, offset, mine, options.includeSources, signal));
 }
 /** Durably admits a message and releases its Update slot before the turn completes. */
 export async function submitMessage(client, options) {
@@ -122,7 +127,7 @@ export async function submitMessage(client, options) {
 export function streamTurn(client, ref, offset, deliveryId, options = {}) {
     const begins = deliveryId === undefined ? undefined : (event) => (event.type === "message.user" && event.id === deliveryId) ||
         (event.type === "response.submitted" && event.deliveryId === deliveryId);
-    return readTurn(WorkflowStreamClient.create(client, sessionWorkflowId(ref)), offset, begins, options.includeSources);
+    return readTurn(client, sessionWorkflowId(ref), offset, begins, options.includeSources);
 }
 /** Returns the current durable stream offset. Capture it before submitting a response. */
 export function sessionStreamOffset(client, ref) {
@@ -186,7 +191,7 @@ export async function* answerQuestion(client, options) {
             }],
         waitForStage: "ACCEPTED",
     });
-    yield* turnOutputs(update, readTurn(stream, offset, undefined, options.includeSources));
+    yield* turnOutputs(update, (signal) => readTurn(client, workflowId, offset, undefined, options.includeSources, signal));
 }
 /**
  * Acknowledges cancellation of the targeted turn immediately. Follow the stream for the terminal
@@ -247,9 +252,8 @@ export async function* followTask(client, options) {
     const { binding } = await boundTask(client, sessionWorkflowId(options), {
         callId: child.owner.callId, childId: child.sessionId, owner: taskOwner(options.auth ?? null),
     });
-    const stream = WorkflowStreamClient.create(client, binding.workflowId);
     const decoder = new TextDecoder();
-    for await (const item of stream.subscribe([EVENTS_TOPIC, MODEL_TOPIC], offset, { resultType: true })) {
+    for await (const item of readSessionStream(client, binding.workflowId, [EVENTS_TOPIC, MODEL_TOPIC], offset)) {
         const event = item.topic === MODEL_TOPIC ? modelOutput(item.data, decoder) : item.data;
         if (event !== undefined)
             yield { offset: item.offset, event };

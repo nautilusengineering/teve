@@ -12,7 +12,7 @@ import { retainToolMedia, toolMediaHandles } from "./tool-media-ref.js";
 import { defineSearchAttributeKey, HandlerUnfinishedPolicy } from "@temporalio/common";
 import { msToNumber } from "@temporalio/common/lib/time.js";
 import * as wf from "@temporalio/workflow";
-import { decodePayloadWire, WorkflowStream } from "@temporalio/workflow-streams/workflow";
+import { decodePayloadWire, encodePayloadWire, WorkflowStream, } from "@temporalio/workflow-streams/workflow";
 import { experimental_createSteering, generateText, jsonSchema, Output, stepCountIs, streamText, tool, } from "ai";
 import { afterCompaction, CHECKPOINT_MARKER, compactionLimits, compactMessages, estimateTokens, HANDOFF_REQUEST, inputTokenCount, shouldCompact, withMeasurement, } from "./compaction.js";
 import { rootMessage, utf8Length } from "./shared.js";
@@ -24,7 +24,7 @@ import { APPROVAL_ID_PREFIX, APPROVAL_OPTIONS, APPROVAL_TIMEOUT_MS, RELAY_ID_PRE
 import { KEEP_WARM_MAX_OUTPUT_TOKENS, keepWarmOptions, withoutLastAnswer } from "./keep-warm.js";
 import { promptCaching } from "./prompt-cache.js";
 import { invalidInput, schemaProblem } from "./json-schema.js";
-import { ANSWER_UPDATE, CACHE_TOPIC, CANCEL_UPDATE, CLEAR_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, CLAUDE_CALL_QUERY, CLAUDE_SESSION_QUERY, CLAUDE_TOOL_UPDATE, CLAUDE_TRANSCRIPT_LIMIT_BYTES, CLAUDE_TRANSCRIPT_SIGNAL, DYNAMIC_FRAME_QUERY, EVENTS_QUERY, EVENTS_TOPIC, MAX_TOOL_RESULT_CHARS, MESSAGE_SIGNAL, MESSAGE_UPDATE, MESSAGES_QUERY, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, OPEN_QUESTION_QUERY, MODEL_TOPIC, READ_FROM_QUERY, REPLY_TEXT_PLACEHOLDER, replyMessageId, SANDBOX_STATE_QUERY, SIGN_IN_UPDATE, turnIdOf, workflowIdOfSession, } from "./types.js";
+import { ANSWER_UPDATE, CACHE_TOPIC, CANCEL_UPDATE, CLEAR_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, CLAUDE_CALL_QUERY, CLAUDE_SESSION_QUERY, CLAUDE_TOOL_UPDATE, CLAUDE_TRANSCRIPT_LIMIT_BYTES, CLAUDE_TRANSCRIPT_SIGNAL, DYNAMIC_FRAME_QUERY, EVENTS_QUERY, EVENTS_TOPIC, MAX_TOOL_RESULT_CHARS, MESSAGE_SIGNAL, MESSAGE_UPDATE, MESSAGES_QUERY, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, OPEN_QUESTION_QUERY, MODEL_TOPIC, READ_FROM_QUERY, REPLY_TEXT_PLACEHOLDER, replyMessageId, SANDBOX_STATE_QUERY, SIGN_IN_UPDATE, STREAM_ITEMS_QUERY, turnIdOf, workflowIdOfSession, } from "./types.js";
 import { catalogCallName, CALL_TOOL_NAME } from "./connections/catalog-tools.js";
 import { WEB_SEARCH_TOOL_ID } from "./tools/provider-tool-id.js";
 import { defaultToolModelOutput } from "./vendor/eve/tools/model-output.js";
@@ -992,6 +992,25 @@ export async function agentSession(input) {
                 add(next, event);
         }
         return { events: page, next, end };
+    });
+    // Readers poll this Query instead of the stream's poll Update, since each Update counts toward the run's limit.
+    wf.setHandler(wf.defineQuery(STREAM_ITEMS_QUERY), ({ topics, from_offset: from }) => {
+        const base = stream["baseOffset"];
+        const log = stream["log"];
+        const start = Math.max(from, base);
+        const wanted = new Set(topics);
+        const items = [];
+        let bytes = 0;
+        for (const [index, { topic, payload }] of log.slice(start - base).entries()) {
+            if (wanted.size > 0 && !wanted.has(topic))
+                continue;
+            const data = encodePayloadWire(payload);
+            bytes += data.length + topic.length;
+            if (bytes > EVENTS_PAGE_BYTES && items.length > 0)
+                return { items, next_offset: start + index, more_ready: true };
+            items.push({ topic, data, offset: start + index });
+        }
+        return { items, next_offset: Math.max(from, base + log.length), more_ready: false };
     });
     /**
      * A replacement Claude Code attempt needs outstanding steering messages that the failed process had not

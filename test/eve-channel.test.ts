@@ -2,17 +2,18 @@ import type { AddressInfo } from "node:net";
 import { cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import type { Server } from "node:http";
 import path from "node:path";
-import type { Client as TemporalClient } from "@temporalio/client";
-import { defaultPayloadConverter } from "@temporalio/common";
+import { setTimeout } from "node:timers/promises";
+import { Client as TemporalClient } from "@temporalio/client";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
+import type { PollInput } from "@temporalio/workflow-streams/workflow";
 import { afterAll, beforeAll, expect, test, vi } from "vitest";
 import { createChannelHandler } from "../src/channels/host.js";
 import { serveChannels } from "../src/channels/server.js";
 import { claimTool, getMessages, pendingInteractions, sendMessage, sessionStreamOffset, sessionWorkflowId, submitMessage, submitToolResult } from "../src/client.js";
 import { createTeveHttpClient, createToolClaim, type ClientToolDeclaration } from "../src/http-client.js";
 import { temporalCliPath } from "../src/connect.js";
-import { CLEAR_UPDATE, MESSAGE_UPDATE } from "../src/types.js";
+import { CLEAR_UPDATE, MESSAGE_UPDATE, STREAM_ITEMS_QUERY } from "../src/types.js";
 import { Client as EveClient, transcriptOf } from "../src/vendor/eve/client/index.js";
 import { DEVELOPMENT_WORKFLOW_SECRET_ENV } from "../src/vendor/eve/internal/application/dev-transport.js";
 import { stampDevelopmentClientAddress } from "../src/vendor/eve/internal/nitro/dev-client-address.js";
@@ -33,6 +34,10 @@ let waiterServer: Server;
 let eve: EveClient;
 let waiter: EveClient;
 let baseUrl: string;
+
+// The offsets from which the main server's routes read each session's stream, and the sessions they describe.
+const streamReads: [workflowId: string, from: number][] = [];
+const describes: string[] = [];
 
 const urlOf = (listening: Server) => `http://127.0.0.1:${(listening.address() as AddressInfo).port}`;
 
@@ -68,7 +73,24 @@ beforeAll(async () => {
   worker = await createTeveWorker({ root, registry, connection: environment.nativeConnection, provider: mock.provider });
   running = worker.run();
   const { client } = environment;
-  server = await serveChannels(createChannelHandler({ registry, client, devAgent: "weather" }), 0, "127.0.0.1");
+  const recording = new TemporalClient({
+    connection: environment.connection,
+    namespace: environment.namespace,
+    interceptors: { workflow: [{
+      query(input, next) {
+        if (input.queryType === STREAM_ITEMS_QUERY) {
+          const [{ from_offset }] = input.args as [PollInput];
+          streamReads.push([input.workflowExecution.workflowId, from_offset]);
+        }
+        return next(input);
+      },
+      describe(input, next) {
+        describes.push(input.workflowExecution.workflowId);
+        return next(input);
+      },
+    }] },
+  });
+  server = await serveChannels(createChannelHandler({ registry, client: recording, devAgent: "weather" }), 0, "127.0.0.1");
   baseUrl = urlOf(server);
   eve = new EveClient({ baseUrl });
   waiterServer = await serveChannels(createChannelHandler({ registry, client, devAgent: "waiter" }), 0, "127.0.0.1");
@@ -163,25 +185,37 @@ test("a reader that connects in the second turn reads the stream from that turn,
   const [secondTurn] = all.lines.filter(([, said]) => said.includes('"turn.started"')).map(([index]) => index - 1).slice(1);
   expect(secondTurn).toBeGreaterThan(0);
 
-  const handle = environment.client.workflow.getHandle(sessionWorkflowId({ agent: "weather", session: sessionId }));
-  const readsFrom = async () =>
-    ((await handle.fetchHistory()).events ?? []).flatMap((event) => {
-      const input = event.workflowExecutionUpdateAcceptedEventAttributes?.acceptedRequest?.input;
-      if (input?.name !== "__temporal_workflow_stream_poll") return [];
-      return (input.args?.payloads ?? []).map((payload) => defaultPayloadConverter.fromPayload<{ from_offset: number }>(payload).from_offset);
-    });
-  await expect.poll(async () => (await readsFrom()).includes(all.tail)).toBe(true);
-  const before = (await readsFrom()).length;
+  const workflowId = sessionWorkflowId({ agent: "weather", session: sessionId });
+  const readsFrom = () => streamReads.flatMap(([id, from]) => (id === workflowId ? [from] : []));
+  const before = readsFrom().length;
 
   const from = all.lines.find(([index]) => index > (secondTurn as number) + 1)?.[0] as number;
   const later = await read(sessionId, from);
 
   expect(later.lines).toEqual(all.lines.filter(([at]) => at >= from));
-  expect((await readsFrom()).slice(before)).toEqual([secondTurn]);
+  expect(readsFrom().slice(before)).toEqual([secondTurn]);
 
   const atEnd = await read(sessionId, all.tail + 1);
   expect(atEnd.lines).toEqual([]);
-  expect((await readsFrom()).slice(before + 1)).toEqual([]);
+  expect(readsFrom().slice(before + 1)).toEqual([]);
+});
+
+test("a stream whose client leaves stops reading the session", async () => {
+  const { session, delivery } = await eve.sessions.create({ message: "idle" });
+  await delivery.result();
+  const workflowId = sessionWorkflowId({ agent: "weather", session: session.id });
+  const described = () => describes.filter((id) => id === workflowId).length;
+  const leave = new AbortController();
+  const response = await fetch(`${baseUrl}/eve/v1/session/${session.id}/stream`, { signal: leave.signal });
+  expect(response.ok).toBe(true);
+  await expect.poll(described).toBeGreaterThan(0);
+
+  leave.abort();
+  await setTimeout(500);
+  const afterLeaving = described();
+  await setTimeout(2_000);
+
+  expect(described()).toBe(afterLeaving);
 });
 
 test("legacy HTTP create, send and clear return at Update acceptance", async () => {

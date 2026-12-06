@@ -3,6 +3,7 @@ import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import { claimTool, pendingInteractions, submitToolResult } from "../client.js";
 import { clientJson, clientToolDeclarations, CLIENT_TOOL_BYTES } from "../client-tool-schema.js";
 import { identified, usesRespondUpdate } from "../interactions.js";
+import { readSessionStream } from "../session-stream.js";
 import { taskOwner } from "../execution/tasks/table.js";
 import { CLIENT_TOOL_CLAIM_HEX, clientToolResultKind } from "../shared.js";
 import { boundTask } from "../subagents/read.js";
@@ -85,7 +86,8 @@ async function stream(sessionId, url, childWorkflowId) {
     const { start, turns, end } = await host.client.workflow
         .getHandle(workflowId)
         .query(READ_FROM_QUERY, Math.max(0, from - 1));
-    const items = reader.subscribe(undefined, start, { resultType: true });
+    const abandoned = new AbortController();
+    const items = readSessionStream(host.client, workflowId, [], start, abandoned.signal);
     const lineOf = sessionLineTranslator(childWorkflowId === undefined ? workflowId : sessionId, turns);
     const follow = url.searchParams.get("follow") !== "false";
     const encoder = new TextEncoder();
@@ -152,6 +154,7 @@ async function stream(sessionId, url, childWorkflowId) {
         },
         async cancel() {
             clearInterval(heartbeat);
+            abandoned.abort();
             await items.return(undefined);
         },
     });
