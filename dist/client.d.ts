@@ -51,6 +51,19 @@ export interface SendMessageOptions<IncludeSources extends boolean = false> exte
     /** Who sent the message. A user-scoped connection gets a token for this person. */
     auth?: MessageInput["auth"];
     /**
+     * Earlier conversation that the session does not have, such as a chat that an app kept after its
+     * session ended. Each `{ role, text }` entry becomes a turn of its own, before the message. A
+     * message with `history` does not join a turn that runs. It starts the next one. The message and its
+     * history travel in one Temporal Update, whose input the server limits (2 MB by default).
+     */
+    history?: MessageInput["history"];
+    /**
+     * The message's ID, and the ID of its Update. A repeat in the same workflow run, or after continue-as-new for the
+     * session's last 32 messages, starts no second turn: `sendMessage` yields the first send's outcome as its one
+     * event, such as `turn.end`. Default: a new random ID.
+     */
+    deliveryId?: string;
+    /**
      * A JSON Schema for the answer. The turn's `turn.end` value then has the
      * answer as `data`, and an empty `text`. A turn that ends with no such
      * answer fails. A message with `outputSchema` does not join a turn that
@@ -74,9 +87,7 @@ export declare const sessionWorkflowId: (ref: SessionRef) => string;
 export declare function sendMessage<IncludeSources extends boolean = false>(client: Client, options: SendMessageOptions<IncludeSources>): AsyncGenerator<SessionOutput<IncludeSources>>;
 export declare function sendMessage(client: Client, options: SendMessageOptions): AsyncGenerator<SessionOutput>;
 /** Durably admits a message and releases its Update slot before the turn completes. */
-export declare function submitMessage(client: Client, options: SendMessageOptions & {
-    deliveryId?: string;
-}): Promise<{
+export declare function submitMessage(client: Client, options: SendMessageOptions): Promise<{
     deliveryId: string;
 }>;
 /** Reads a turn through its next pause or terminal event, starting at a durable stream offset. */
