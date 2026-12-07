@@ -135,6 +135,11 @@ test("a rewind reaches an entry of a message's history, and a rewind to the mess
   await rewindSession(client, { ...ref("resumed"), messageId: "old-3" });
   expect((await getMessages(client, ref("resumed"))).map(({ content }) => content)).toEqual(["first", "You said: first"]);
   expect(await send("new-2", "second, edited")).toEqual({ type: "reply", text: "You said: second, edited" });
+
+  // History that repeats an ID of the conversation does not move that ID's place.
+  await send("new-3", "third", [{ id: "old-1", role: "user", text: "first, again" }]);
+  await rewindSession(client, { ...ref("resumed"), messageId: "old-1" });
+  expect(await getMessages(client, ref("resumed"))).toEqual([]);
 });
 
 test("the client names the read Queries and the turn IDs that a direct caller depends on", () => {

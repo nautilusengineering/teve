@@ -684,6 +684,10 @@ export async function agentSession(input) {
     const mark = (id, message) => {
         if (typeof id !== "string" || id === "" || id.length > MARK_ID_LENGTH || message === undefined)
             return;
+        // An ID that the conversation already holds keeps its first place, so a rewind removes every copy.
+        const earlier = marks.get(id);
+        if (earlier !== undefined && messages.includes(earlier))
+            return;
         marks.delete(id);
         marks.set(id, message);
         if (marks.size > MARKS_KEPT)
