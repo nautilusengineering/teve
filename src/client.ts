@@ -51,6 +51,13 @@ import {
   workflowIdOfSession,
 } from "./types.js";
 
+/**
+ * The session's read Queries and the ID of its nth turn, for callers that use Temporal directly.
+ * `events` takes `(from, before?)` and returns an `EventsPage`. `readFrom` takes an offset and returns
+ * the `ReadFrom` of the turn at that offset: `turnIdOf(turns)` is the turn that runs.
+ */
+export { EVENTS_QUERY, READ_FROM_QUERY, turnIdOf } from "./types.js";
+
 export type {
   AnswerInput,
   AskedQuestion,
@@ -58,8 +65,10 @@ export type {
   CacheEvent,
   CancelInput,
   CancelResult,
+  EventsPage,
   FileRef,
   MessageInput,
+  ReadFrom,
   ReplyTo,
   RewindInput,
   SessionEvent,

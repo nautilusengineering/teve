@@ -90,7 +90,8 @@ export interface MessageInput {
     /**
      * Earlier conversation that the session does not have. Each entry becomes a
      * turn of its own, before the message and its context. A message with
-     * `history` does not join a turn that runs. It starts the next one.
+     * `history` does not join a turn that runs. It starts the next one. A rewind
+     * can name an entry by its `id`.
      */
     history?: readonly SessionHistoryMessage[];
     /** Requests a separate turn with a schema-validated result in data. */
@@ -177,11 +178,13 @@ export interface RewindInput {
 export interface CancelResult {
     status: "accepted" | "no_active_turn";
 }
+/** Where the turn at an offset starts in the stream, how many turns ended at or before the offset, and the stream's end. */
 export interface ReadFrom {
     start: number;
     turns: number;
     end: number;
 }
+/** One page of the `events` Query: events with their offsets, the offset to ask for next, and the stream's end. */
 export interface EventsPage {
     events: [offset: number, event: PublishedEvent][];
     next: number;

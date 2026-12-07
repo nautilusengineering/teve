@@ -897,7 +897,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
   const turnEnds: number[] = input.carried?.turnEnds ?? [];
   const history: [number, PublishedEvent][] = input.carried?.history ?? [];
   const messages: ModelMessage[] = input.carried?.messages ?? [];
-  // Where a rewind can cut the conversation: the first conversation message of each sent message, by its ID.
+  // Where a rewind can cut the conversation, by the ID of a sent message or of a `history` entry.
   // The map holds the message objects, so a compaction that replaces one makes its ID unavailable.
   const marks = new Map<string, ModelMessage>();
   for (const [id, index] of input.carried?.marks ?? []) {
@@ -905,7 +905,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     if (marked !== undefined) marks.set(id, marked);
   }
   const mark = (id: string | undefined, message: ModelMessage | undefined) => {
-    if (id === undefined || id.length > MARK_ID_LENGTH || message === undefined) return;
+    if (typeof id !== "string" || id === "" || id.length > MARK_ID_LENGTH || message === undefined) return;
     marks.delete(id);
     marks.set(id, message);
     if (marks.size > MARKS_KEPT) marks.delete(marks.keys().next().value!);
@@ -3541,8 +3541,13 @@ export async function agentSession(input: SessionInput): Promise<void> {
         const text = subscriptionEvent === undefined ? await accept(message) : message.text;
         if (initiator === undefined) initiator = admission?.turnAuth === undefined ? currentTurnAuth() : admission.turnAuth.initiator;
         if (batch.length > 1) batchCallers.push(messageCaller(message));
+        for (const { id, role, text: content } of message.history ?? []) {
+          const earlier = { role, content };
+          messages.push(earlier);
+          mark(id, earlier);
+        }
+        // A rewind to the message keeps the history that it brought.
         const first = messages.length;
-        messages.push(...(message.history ?? []).map(({ role, text: content }) => ({ role, content })));
         messages.push(...(message.context ?? []).map((content) => ({ role: "user" as const, content })));
         messages.push({ role: "user", content: userContent([text], message.files) });
         mark(message.id, messages[first]);

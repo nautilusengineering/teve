@@ -4,9 +4,14 @@ import { defaultPayloadConverter } from "@temporalio/common";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { afterAll, beforeAll, expect, test } from "vitest";
-import { cancelTurn, getMessages, rewindSession, type SessionOutput, sendMessage, sessionWorkflowId } from "../src/client.js";
+import {
+  cancelTurn, EVENTS_QUERY, getMessages, READ_FROM_QUERY, rewindSession, type SessionOutput, sendMessage, sessionWorkflowId,
+  turnIdOf,
+} from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
-import { EVENTS_QUERY, type EventsPage, type SessionInput } from "../src/types.js";
+import {
+  DEFAULT_TASK_QUEUE, type EventsPage, MESSAGE_UPDATE, type MessageInput, SESSION_WORKFLOW, type SessionInput, type TurnOutcome,
+} from "../src/types.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
 import { copyFixture } from "./helpers.js";
 import { createMockProvider } from "./mock-model.js";
@@ -105,6 +110,35 @@ test("a rewind stops the turn that runs and removes its message", async () => {
   ]);
   expect((await contextEvents("running"))[0]).toMatchObject({ kind: "rewind", changeId: (outputs.at(-1) as { id: string }).id });
   expect((await turn("running", "after")).at(-1)).toEqual({ type: "turn.end", text: "You said: after" });
+});
+
+test("a rewind reaches an entry of a message's history, and a rewind to the message keeps the history", async () => {
+  const send = (id: string, text: string, history?: MessageInput["history"]) =>
+    handleOf("resumed").executeUpdate<TurnOutcome, [MessageInput]>(MESSAGE_UPDATE, {
+      updateId: id, args: [{ id, text, ...(history !== undefined && { history }) }],
+    });
+  await client.workflow.start(SESSION_WORKFLOW, {
+    workflowId: sessionWorkflowId(ref("resumed")), taskQueue: DEFAULT_TASK_QUEUE, args: [{ agent: "waiter" }],
+  });
+  await send("new-1", "third", [
+    { id: "old-1", role: "user", text: "first" },
+    { id: "old-2", role: "assistant", text: "You said: first" },
+    { id: "old-3", role: "user", text: "second" },
+    { id: "old-4", role: "assistant", text: "You said: second" },
+  ]);
+
+  await rewindSession(client, { ...ref("resumed"), messageId: "new-1" });
+  expect((await getMessages(client, ref("resumed"))).map(({ content }) => content)).toEqual([
+    "first", "You said: first", "second", "You said: second",
+  ]);
+
+  await rewindSession(client, { ...ref("resumed"), messageId: "old-3" });
+  expect((await getMessages(client, ref("resumed"))).map(({ content }) => content)).toEqual(["first", "You said: first"]);
+  expect(await send("new-2", "second, edited")).toEqual({ type: "reply", text: "You said: second, edited" });
+});
+
+test("the client names the read Queries and the turn IDs that a direct caller depends on", () => {
+  expect([EVENTS_QUERY, READ_FROM_QUERY, turnIdOf(3)]).toEqual(["events", "readFrom", "turn_3"]);
 });
 
 test("a rewind that the session refuses leaves the running turn alone", async () => {

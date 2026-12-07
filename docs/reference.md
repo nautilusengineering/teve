@@ -2551,21 +2551,20 @@ The instructions and the tools stay in the [prompt cache](#prompt-caching). Whil
 
 ### Rewind to a message
 
-`rewindSession` removes one message and everything after it, for an edit of an earlier message or a new answer to the last one. Name the message by its `id`: the `deliveryId` that you gave `sendMessage` or `submitMessage`, or the `id` of its `message.user` event. Then send the replacement under a new `deliveryId`, because a session answers each ID once.
+`rewindSession` removes one message and everything after it, to edit an earlier message or answer the last one again. Name the message by its `id`: the `deliveryId` of `sendMessage` or `submitMessage`, or the `id` of an entry of `history`. Send the replacement under a new `deliveryId`, because a session answers each ID once.
 
 ```ts
 import { rewindSession, sendMessage } from "@nautilusengineering/teve/client";
 
-for await (const output of sendMessage(client, { ...thread, text: "Draft the email.", deliveryId: "m7" })) { /* ... */ }
 await rewindSession(client, { ...thread, messageId: "m7" });
-for await (const output of sendMessage(client, { ...thread, text: "Draft a shorter email.", deliveryId: "m7-edit" })) { /* ... */ }
+for await (const output of sendMessage(client, { ...thread, text: "Draft a shorter email.", deliveryId: "m7-edit" })) {}
 ```
 
-- A rewind stops a turn that runs, as a clear does, and then removes the messages. That turn ends with `turn.cancelled`. A message that waits for a turn of its own stays.
+- A rewind stops a turn that runs, as a clear does, and that turn ends with `turn.cancelled`. A message that waits for a turn of its own stays, and so does the `history` that the named message brought.
 - It keeps what a clear keeps. The sandbox, memory, and other systems keep what the removed turns did, and working tasks end.
 - The stream gets `context.started` with `kind: "rewind"` and the `messageId`, then `context.settled`.
-- It fails with `RewindUnavailable` when the message is no longer in the conversation: a clear, an earlier rewind, or a [compaction](#compaction) removed it. The session keeps the places of its last 256 messages, for IDs of at most 256 characters.
-- It requires the native harness. It takes `auth` as `clearSession` does.
+- It fails with an error of the type `RewindUnavailable` when the message is not in the conversation: a clear, an earlier rewind, or a [compaction](#compaction) removed it. The session keeps its last 256 IDs, of at most 256 characters each.
+- It requires the native harness and takes `auth` as `clearSession` does.
 
 ### The updates behind the functions
 
@@ -2584,6 +2583,8 @@ for await (const output of sendMessage(client, { ...thread, text: "Draft a short
 The callback route sends a fourth update, `completeSignIn`, with `{ attemptId, nonce, callback }`. The session refuses it when no sign-in waits for that attempt. The `id` of a message is any string that you choose. A session answers each `id` once, so a message that you send again with the same `id` returns the first result and starts no turn.
 
 An answer with an `id` appears in the session's stream as a `message.user` event with that `id`, as an answer that a person typed does. The A2A channel finds its answers in the stream this way.
+
+The client exports the Query names `EVENTS_QUERY` and `READ_FROM_QUERY`, and `turnIdOf`. `readFrom` takes an offset and returns `{ start, turns, end }`: `turnIdOf(turns)` is the turn at that offset.
 
 A session also answers the `events` Query. It takes a stream offset and returns `{ events, next, end }`: the session's events from that offset with the offset of each, the offset to ask for next, and the offset after the stream's last item. One answer holds about 256 KB of events. An event that this version published has an `at` field with the time of its publication in milliseconds. A read of the stream is a Temporal Update, and Temporal limits the Updates of one workflow. The A2A channel therefore reads the events with this Query. The Query also returns a `cancel.ignored` event, with the `id` of the cancel, for each cancel that stopped nothing. `sendMessage` and `answerQuestion` leave that event out.
 
