@@ -3043,9 +3043,15 @@ export async function agentSession(input: SessionInput): Promise<void> {
           if (waits && [...inbox, ...deferred].filter((entry) => entry.id !== undefined && !entry.admissionOnly).length >= 4) {
             throw wf.ApplicationFailure.nonRetryable("Use an admission-only send while approval is pending.", "InteractionConflict");
           }
+          // Exempt only what the handler consumes as an answer. Any other message queues behind the request.
           const first = open[0];
-          const answers = asked !== undefined || (first?.request.kind === "approval" &&
-            answerFromText(message.text, { interactionId: first.interactionId, request: { options: APPROVAL_OPTIONS } })?.optionId !== undefined);
+          const ownTurn = message.history !== undefined || message.outputSchema !== undefined ||
+            message.replyTo !== undefined || message.clientTools !== undefined;
+          const answers =
+            (message.clientTools === undefined && asked !== undefined && asked.answer === undefined &&
+              answerFromText(message.text, { interactionId: asked.callId, request: asked.question }) !== undefined) ||
+            (first?.request.kind === "approval" && message.interactionTransport !== undefined && !ownTurn &&
+              answerFromText(message.text, { interactionId: first.interactionId, request: { options: APPROVAL_OPTIONS } })?.optionId !== undefined);
           if (waits && !answers && running?.interactions?.keepOnMessage === true && !interactions.hasRelays() &&
               !message.schedule && message.turnPolicy !== "idle" && samePrincipal(from, held.identity.current)) {
             throw wf.ApplicationFailure.nonRetryable(

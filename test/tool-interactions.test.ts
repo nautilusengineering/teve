@@ -1008,11 +1008,17 @@ describe("durable approvals", () => {
     await collect(sendMessage(client, { ...gate, auth, approvals: true, text: 'call gate {"count":132}' }));
     const [approval] = await pendingInteractions(client, gate);
     expect(approval!.expiresAt - Date.now()).toBeGreaterThan(2 * APPROVAL_TIMEOUT_MS);
-    // A send that would wait is refused before it takes an Update slot, so the answer still gets one.
-    for (let attempt = 0; attempt < 8; attempt++) {
+    // A send that would wait is refused before it takes an Update slot or starts a stream read, so more
+    // refusals than a workflow has Update slots still leave one for the answer.
+    for (let attempt = 0; attempt < 14; attempt++) {
       await expect(collect(sendMessage(client, { ...gate, auth, approvals: true, text: "What is next?" })))
         .rejects.toThrow("submitMessage");
     }
+    // Text that names an option answers only on a send that can answer approvals and asks for no turn of its own.
+    await expect(collect(sendMessage(client, { ...gate, auth, text: "approve" }))).rejects.toThrow("submitMessage");
+    await expect(collect(sendMessage(client, { ...gate, auth, approvals: true, text: "approve", outputSchema: { type: "object" } })))
+      .rejects.toThrow("submitMessage");
+    expect((await pendingInteractions(client, gate)).map(({ interactionId }) => interactionId)).toEqual([approval!.interactionId]);
     const later = await submitMessage(client, { ...gate, auth, approvals: true, text: "What is next?" });
     expect((await pendingInteractions(client, gate)).map(({ interactionId }) => interactionId)).toEqual([approval!.interactionId]);
     expect(await stream("approval-kept")).not.toContainEqual(expect.objectContaining({ type: "message.user", id: later.deliveryId }));

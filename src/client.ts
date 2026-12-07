@@ -202,6 +202,10 @@ async function* turnOutputs(
     () => undefined,
     (error: unknown) => ({ error: refusal(error) })
   );
+  // An Update that the session refused at admission already has its outcome. Throw before the first stream
+  // read: a read holds one of the workflow's Update slots until the stream's next event.
+  const refused = await Promise.race([failed, new Promise<undefined>((resolve) => setImmediate(() => resolve(undefined)))]);
+  if (refused !== undefined) throw refused.error;
   try {
     while (true) {
       const next = outputs.next();
