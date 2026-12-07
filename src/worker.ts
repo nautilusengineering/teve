@@ -12,6 +12,7 @@ import { gatewayContextWindow } from "./model-catalog.js";
 import { modelCacheProfile } from "./prompt-cache.js";
 import { refusalMiddleware } from "./refusal.js";
 import { requestBodyMiddleware, takesKeepWarm } from "./request-body.js";
+import { thinkingBindingMiddleware } from "./thinking-binding.js";
 import { providerToolMiddleware } from "./tools/provider-tools.js";
 import { CLAUDE_TRANSCRIPT_STORED_LIMIT_BYTES, DEFAULT_TASK_QUEUE } from "./types.js";
 
@@ -157,6 +158,7 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
             toolMediaMiddleware(options.toolArtifacts),
             providerToolMiddleware(),
             refusalMiddleware(),
+            thinkingBindingMiddleware(),
             requestBodyMiddleware(),
           ],
         })

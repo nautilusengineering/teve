@@ -272,4 +272,60 @@ describe("a compaction", () => {
     expect(fitted.prompt.length).toBeLessThan(whole.prompt.length / 2);
     expect(fitted.prompt).toContain("### user\nthe end");
   });
+
+  test("strips prior reasoning blocks from kept tail messages while keeping text and tool calls intact", async () => {
+    const messages: ModelMessage[] = [
+      ...conversation().slice(0, 12),
+      user("check the weather"),
+      {
+        role: "assistant",
+        content: [
+          { type: "reasoning", text: "stale thought", providerOptions: { anthropic: { signature: "sig-1" } } },
+          { type: "tool-call", toolCallId: "call-w", toolName: "weather", input: { city: "Paris" } },
+        ],
+      },
+      {
+        role: "tool",
+        content: [{ type: "tool-result", toolCallId: "call-w", toolName: "weather", output: { type: "text", value: "sunny" } }],
+      },
+      {
+        role: "assistant",
+        content: [{ type: "reasoning", text: "only reasoning", providerOptions: { anthropic: { signature: "sig-2" } } }],
+      },
+      {
+        role: "assistant",
+        content: [
+          { type: "reasoning", text: "second thought", providerOptions: { anthropic: { signature: "sig-3" } } },
+          { type: "text", text: "It is sunny in Paris." },
+        ],
+      },
+      user("thanks"),
+    ];
+    const result = await compactMessages(messages, { estimateRatio: 1 }, limits, summarize);
+
+    expect(result.stage).toBe("tail");
+    const kept = result.messages.slice(2);
+    expect(
+      kept.some(
+        (message) =>
+          message.role === "assistant" && Array.isArray(message.content) && message.content.some((part) => part.type === "reasoning")
+      )
+    ).toBe(false);
+    expect(kept.slice(-5)).toEqual([
+      user("check the weather"),
+      {
+        role: "assistant",
+        content: [{ type: "tool-call", toolCallId: "call-w", toolName: "weather", input: { city: "Paris" } }],
+      },
+      {
+        role: "tool",
+        content: [{ type: "tool-result", toolCallId: "call-w", toolName: "weather", output: { type: "text", value: "sunny" } }],
+      },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "It is sunny in Paris." }],
+      },
+      user("thanks"),
+    ]);
+  });
 });

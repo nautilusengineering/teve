@@ -213,7 +213,7 @@ export async function compactMessages(
     state.lastStage === undefined ? "tail" : state.lastStage === "tail" ? "text-tail" : "summary-only";
 
   if (start === "tail") {
-    const verbatim = resumeAfter([...checkpointHead(summary), ...recent], replay, room);
+    const verbatim = resumeAfter([...checkpointHead(summary), ...withoutReasoning(recent)], replay, room);
     if (reachesTarget(verbatim)) return { messages: verbatim, stage: "tail" };
   }
   if (start !== "summary-only") {
@@ -307,6 +307,23 @@ function opensWithEarlierResult(message: ModelMessage): boolean {
   if (message.role !== "assistant" || typeof message.content === "string") return false;
   const calls = new Set(message.content.flatMap((part) => (part.type === "tool-call" ? [part.toolCallId] : [])));
   return message.content.some((part) => part.type === "tool-result" && !calls.has(part.toolCallId));
+}
+
+function withoutReasoning(messages: readonly ModelMessage[]): ModelMessage[] {
+  const result: ModelMessage[] = [];
+  for (const message of messages) {
+    if (message.role !== "assistant" || typeof message.content === "string") {
+      result.push(message);
+      continue;
+    }
+    if (!message.content.some((part) => part.type === "reasoning")) {
+      result.push(message);
+      continue;
+    }
+    const content = message.content.filter((part) => part.type !== "reasoning");
+    if (content.length > 0) result.push({ ...message, content });
+  }
+  return result;
 }
 
 function withoutToolMessages(messages: readonly ModelMessage[]): ModelMessage[] {
