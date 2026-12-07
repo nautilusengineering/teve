@@ -12,6 +12,7 @@ export const CLAIM_TOOL_UPDATE = "claimTool";
 export const SUBMIT_TOOL_RESULT_UPDATE = "submitToolResult";
 export const CANCEL_UPDATE = "cancelTurn";
 export const CLEAR_UPDATE = "clearSession";
+export const REWIND_UPDATE = "rewindSession";
 export const SIGN_IN_UPDATE = "completeSignIn";
 export const MESSAGES_QUERY = "messages";
 export const SANDBOX_STATE_QUERY = "sandboxState";

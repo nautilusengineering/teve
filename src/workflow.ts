@@ -82,11 +82,13 @@ import {
   type AskedSignIn,
   CANCEL_UPDATE,
   CLEAR_UPDATE,
+  REWIND_UPDATE,
   CLAIM_TOOL_UPDATE,
   SUBMIT_TOOL_RESULT_UPDATE,
   type CancelIgnoredEvent,
   type CancelInput,
   type ClearInput,
+  type RewindInput,
   type CancelResult,
   type FixedScheduleInput,
   CLAUDE_CALL_QUERY,
@@ -305,6 +307,11 @@ function userContent(texts: readonly string[], files: MessageInput["files"] = []
 }
 
 const SETTLED_KEPT = 32;
+const MARKS_KEPT = 256;
+const REWIND_UNAVAILABLE = "RewindUnavailable";
+const rewindUnavailable = () => wf.ApplicationFailure.nonRetryable(
+  "The session cannot rewind to this message. A rewind needs the `id` of a message that is still in the conversation: " +
+  "a clear, an earlier rewind, or a compaction may have removed it.", REWIND_UNAVAILABLE);
 
 const EVENTS_PAGE_BYTES = 256 * 1024;
 
@@ -889,6 +896,19 @@ export async function agentSession(input: SessionInput): Promise<void> {
   const turnEnds: number[] = input.carried?.turnEnds ?? [];
   const history: [number, PublishedEvent][] = input.carried?.history ?? [];
   const messages: ModelMessage[] = input.carried?.messages ?? [];
+  // Where a rewind can cut the conversation: the first conversation message of each sent message, by its ID.
+  // The map holds the message objects, so a compaction that replaces one makes its ID unavailable.
+  const marks = new Map<string, ModelMessage>();
+  for (const [id, index] of input.carried?.marks ?? []) {
+    const marked = messages[index];
+    if (marked !== undefined) marks.set(id, marked);
+  }
+  const mark = (id: string | undefined, message: ModelMessage | undefined) => {
+    if (id === undefined || id.length > 256 || message === undefined) return;
+    marks.delete(id);
+    marks.set(id, message);
+    if (marks.size > MARKS_KEPT) marks.delete(marks.keys().next().value!);
+  };
   type Queued = Partial<MessageInput> & { text: string; received?: boolean; deferredBySubscription?: true };
   const inbox: Queued[] = (input.carried?.inbox ?? []).map((text) => ({ text }));
   // The messages with the `idle` policy. Each waits here until no turn runs and `inbox` is empty, and
@@ -1068,6 +1088,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
         cancelledBy?: string;
         joined: { step: number; message: ModelMessage }[];
         clears: string[];
+        rewinds: { id: string; messageId: string; found?: boolean }[];
+        interactions?: AgentManifest["interactions"];
         approval?: TurnApproval;
         prospectiveApproval?: TurnApproval;
         subscriptionEvent?: SessionSubscriptionDelivery;
@@ -2179,16 +2201,17 @@ export async function agentSession(input: SessionInput): Promise<void> {
       if (held.messageEpoch !== messageEpoch) throw approvalError("Tool approval was withdrawn by a newer message.");
       if (turn.cancelledBy !== undefined) throw new Error(CANCELLED_CALL_RESULT);
       const interactionId = `${APPROVAL_ID_PREFIX}${info.runId}_${wf.uuid4()}`;
+      const timeout = turn.interactions?.approvalTimeoutMs ?? APPROVAL_TIMEOUT_MS;
       const row = interactions.open({
         id: interactionId, call, evaluation: result, requester,
         generation: held.unreadSteering?.size ? -1 : generation, turnId: turn.id,
-        expiresAt: Date.now() + APPROVAL_TIMEOUT_MS,
+        expiresAt: Date.now() + timeout,
       });
       pauseForInteractions();
       try {
         if (child !== undefined) await openChildInteraction(row.pending);
         const limit = child !== undefined && wf.patched("bound-child-interaction-deadline")
-          ? Math.max(1, row.pending.expiresAt - Date.now()) : APPROVAL_TIMEOUT_MS;
+          ? Math.max(1, row.pending.expiresAt - Date.now()) : timeout;
         if (!(await wf.condition(() => row.resolution !== undefined, limit))) {
           interactions.settle(row, "expired");
         }
@@ -2230,11 +2253,12 @@ export async function agentSession(input: SessionInput): Promise<void> {
       }
       if (turn.cancelledBy !== undefined) throw new Error(CANCELLED_CALL_RESULT);
       const interactionId = `client_tool_${info.runId}_${wf.uuid4()}`;
-      const expiresAt = Date.now() + CLIENT_TOOL_TIMEOUT_MS;
+      const timeout = turn.interactions?.clientToolTimeoutMs ?? CLIENT_TOOL_TIMEOUT_MS;
+      const expiresAt = Date.now() + timeout;
       const row = interactions.openClient({ interactionId, turnId: turn.id, call, input, outputSchema, requester, expiresAt }, started);
       pauseForInteractions();
       try {
-        if (!(await wf.condition(() => row.resolution !== undefined, CLIENT_TOOL_TIMEOUT_MS))) interactions.settle(row, "expired");
+        if (!(await wf.condition(() => row.resolution !== undefined, timeout))) interactions.settle(row, "expired");
       } catch (error) {
         interactions.settle(row, "interrupted");
         throw error;
@@ -2705,7 +2729,15 @@ export async function agentSession(input: SessionInput): Promise<void> {
     const trimMemos = usesDynamicCarry && pagedDynamicBudgets();
     const trim = (tasks !== undefined || usesDynamicCarry) && boundAddedCarry();
     const memos = trimMemos || trim ? carriedDynamicMemos(dynamicMemos) : dynamicMemos;
-    await stream.continueAsNew<typeof agentSession>((state) => [carry(state, true, memos, trim)]);
+    // The marks stay out of `carry`, whose size decides Continue-As-New on histories that have none.
+    const kept = [...marks].flatMap(([id, message]): [string, number][] => {
+      const index = messages.indexOf(message);
+      return index < 0 ? [] : [[id, index]];
+    });
+    await stream.continueAsNew<typeof agentSession>((state) => {
+      const next = carry(state, true, memos, trim);
+      return [kept.length === 0 ? next : { ...next, carried: { ...next.carried!, marks: kept } }];
+    });
   };
 
   // Register handlers after their state is initialized. Update-With-Start can invoke a handler
@@ -2879,7 +2911,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
           }
           return await wait();
         }
-        if (requester && !message.schedule && (message.interactionTransport !== undefined ||
+        // With `interactions.onMessage: "keep"`, the requester's message queues as another sender's does, and
+        // the open requests stay. A request that a delegated session forwarded still closes.
+        const keeps = held !== undefined && !forwarded && running?.interactions?.keepOnMessage === true;
+        if (requester && !keeps && !message.schedule && (message.interactionTransport !== undefined ||
             (forwarded && message.channel === undefined && matchesTaskCaller(message)))) {
           if (held !== undefined) held.messageEpoch += 1;
           forceSteer = !explicitTurn;
@@ -2908,6 +2943,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
           tasks?.programs.stopForeground();
           if (forceSteer) withdrawInteractions();
           const steeredMessage = { role: "user" as const, content: userContent([...(message.context ?? []), text], message.files) };
+          mark(id, steeredMessage);
           if (waitingTurn !== undefined && waitingTurn.subscriptionSteeredBy === undefined) waitingTurn.subscriptionSteeredBy = auth ?? null;
           recordSteering(waitingTurn?.approval ?? waitingTurn?.prospectiveApproval, auth, steeredMessage);
           joinHeldTurn(steeredMessage);
@@ -2946,6 +2982,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       try {
         const content = userContent([...(message.context ?? []), text], message.files);
         const steeredMessage = { role: "user" as const, content };
+        mark(id, steeredMessage);
         if (running === acceptedTurn) {
           if (acceptedTurn !== undefined && acceptedTurn.subscriptionSteeredBy === undefined) acceptedTurn.subscriptionSteeredBy = auth ?? null;
           recordSteering(acceptedTurn?.approval ?? acceptedTurn?.prospectiveApproval, auth, steeredMessage);
@@ -3340,11 +3377,72 @@ export async function agentSession(input: SessionInput): Promise<void> {
     tasks?.clear("parent conversation cleared");
     if (tracksMediaReferences()) releaseMedia([...toolMediaHandles(messages)]);
     messages.splice(0);
+    marks.clear();
     compaction = {};
     claude = undefined;
     warm = undefined;
     events.publish({ type: "context.settled", changeId: id, kind: "clear", outcome: "completed" });
   };
+
+  // Removes the marked message and everything after it. The sandbox, memory, and the stream keep what the
+  // removed turns did.
+  const rewindConversation = (id: string, messageId: string): boolean => {
+    const target = marks.get(messageId);
+    const index = target === undefined ? -1 : messages.indexOf(target);
+    if (index < 0) return false;
+    events.publish({ type: "context.started", changeId: id, kind: "rewind", messageId });
+    tasks?.clear("parent conversation rewound");
+    const removed = new Set(messages.splice(index));
+    if (tracksMediaReferences()) {
+      const referenced = toolMediaHandles(messages);
+      releaseMedia([...toolMediaHandles([...removed])].filter((handle) => !referenced.has(handle)));
+    }
+    for (const [marked, message] of marks) if (removed.has(message)) marks.delete(marked);
+    compaction = compaction.estimateRatio === undefined ? {} : { estimateRatio: compaction.estimateRatio };
+    warm = undefined;
+    events.publish({ type: "context.settled", changeId: id, kind: "rewind", outcome: "completed" });
+    return true;
+  };
+
+  // Rewind cancels the running turn as a clear does, then cuts the conversation. Queued messages stay.
+  wf.setHandler(
+    wf.defineUpdate<void, [RewindInput]>(REWIND_UPDATE),
+    async (rewind) => {
+      const id = wf.currentUpdateInfo()?.id ?? wf.uuid4();
+      const turn = running;
+      if (turn === undefined) {
+        if (!rewindConversation(id, rewind.messageId)) throw rewindUnavailable();
+        if (releasingMedia !== undefined) await releasingMedia;
+        if (tasks !== undefined) await tasks.finish();
+        return;
+      }
+      authorizeTurnStop(rewind.auth);
+      interactions.closeAll("interrupted");
+      const entry: (typeof turn.rewinds)[number] = { id, messageId: rewind.messageId };
+      turn.rewinds.push(entry);
+      if (turn.cancelledBy === undefined) {
+        turn.cancelledBy = id;
+        tasks?.stopWorking("parent conversation rewound");
+        turn.scope.cancel();
+      }
+      await wf.condition(() => entry.found !== undefined);
+      if (!entry.found) throw rewindUnavailable();
+    },
+    {
+      unfinishedPolicy,
+      validator: (rewind: RewindInput) => {
+        if (child !== undefined) throw new Error("Rewind a delegated session through its parent session.");
+        if (typeof rewind?.messageId !== "string" || rewind.messageId === "") {
+          throw new Error("A rewind needs the `messageId` of the message to rewind to.");
+        }
+        if (harness === "claude-code") throw new Error("A rewind requires the native harness.");
+        authorizeTurnStop(rewind.auth);
+        const target = marks.get(rewind.messageId);
+        // A message that joined the running turn enters the conversation when the turn stops.
+        if (target === undefined || (running === undefined && !messages.includes(target))) throw rewindUnavailable();
+      },
+    }
+  );
 
   // Clear cancels the running turn. Already queued messages start against the cleared conversation.
   wf.setHandler(
@@ -3423,6 +3521,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         scope: new wf.CancellationScope(),
         joined: [],
         clears: [],
+        rewinds: [],
         ...(subscriptionEvent !== undefined && { subscriptionEvent }),
         ...(batch[0]?.deferredBySubscription && { deferredCaller: { auth: messageCaller(batch[0]) } }),
       };
@@ -3436,9 +3535,11 @@ export async function agentSession(input: SessionInput): Promise<void> {
         const text = subscriptionEvent === undefined ? await accept(message) : message.text;
         if (initiator === undefined) initiator = admission?.turnAuth === undefined ? currentTurnAuth() : admission.turnAuth.initiator;
         if (batch.length > 1) batchCallers.push(messageCaller(message));
+        const first = messages.length;
         messages.push(...(message.history ?? []).map(({ role, text: content }) => ({ role, content })));
         messages.push(...(message.context ?? []).map((content) => ({ role: "user" as const, content })));
         messages.push({ role: "user", content: userContent([text], message.files) });
+        mark(message.id, messages[first]);
         openingParts.push(
           { type: "text", text },
           ...(message.files ?? []).map(({ url, mediaType, filename }) => ({
@@ -3488,6 +3589,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
           const agent = child === undefined && clientDeclarations === undefined
             ? await loadAgent(input.agent, ref, openingId, historySize)
             : await loadAgent(input.agent, ref, openingId, historySize, child ?? true);
+          if (agent.interactions !== undefined) turn.interactions = agent.interactions;
           const hasProgram = agent.tools.some(({ workflow, program }) => workflow === "program" && program?.version === 1);
           if (hasProgram && (harness === "claude-code" || agent.harness === "claude-code")) {
             throw new Error("workflow() requires the native harness.");
@@ -4070,13 +4172,15 @@ export async function agentSession(input: SessionInput): Promise<void> {
         segmentStepBase = 0;
         heldSteers.length = 0;
       }
-      if (turn.cancelledBy !== undefined && !stopped && !turn.clears.includes(turn.cancelledBy)) {
+      if (turn.cancelledBy !== undefined && !stopped && !turn.clears.includes(turn.cancelledBy) &&
+          !turn.rewinds.some(({ id }) => id === turn.cancelledBy)) {
         events.publish({ type: "cancel.ignored", id: turn.cancelledBy });
       }
       running = undefined;
       turnEnds.push(streamEnd());
       if (warm !== undefined) warm.since = Date.now();
       for (const id of turn.clears.splice(0)) clearConversation(id);
+      for (const entry of turn.rewinds.splice(0)) entry.found = rewindConversation(entry.id, entry.messageId);
       if (releasingMedia !== undefined) await releasingMedia;
       if (tasks !== undefined) await tasks.finish();
       await finishDelivery();

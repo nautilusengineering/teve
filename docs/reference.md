@@ -49,6 +49,7 @@ A file in `tools/`, `skills/`, or `instructions/`, and `instructions.ts`, can de
 | `defaultTools` | Omitted | `true` enables optional built-ins and uses the default sandbox when the agent has no sandbox configuration. `false` suppresses automatic optional tools. Omitting the field retains the four automatic sandbox tools for agents that have a sandbox. |
 | `maxSteps` | `20` | The most model calls that one turn makes. |
 | `sessionTimeout` | `"30 days"` | How long a session waits for its next message before it ends. |
+| `interactions` | None | [How approval requests and client tools wait](#waits-and-new-messages). |
 | `eventHistoryBytes` | `0` | How many bytes of the events of earlier turns a session keeps when it continues as a new workflow run. See [The events of earlier turns](#the-events-of-earlier-turns). |
 | `compaction` | On | When the session replaces older messages with a summary. `false` turns it off. See [Compaction](#compaction). |
 | `modelOptions` | None | `providerOptions` goes to the model's provider with every model call. See [Provider options](#provider-options). `promptCache` sets the cache breakpoints of the model calls. See [Prompt caching](#prompt-caching). `promptCacheKeepWarm` keeps the cache of a session that waits from expiring. See [Keep the cache of an idle session warm](#keep-the-cache-of-an-idle-session-warm). |
@@ -224,6 +225,25 @@ A policy can return `true` or `"user-approval"` to ask, `false`, `undefined` or 
 The native harness runs approval policies. Claude Code rejects them when loading the agent or resolving a dynamic tool. Approval callbacks have a cancellation signal and session and tool context. Response authorizers receive requester and responder identities. Credential and sandbox access are unavailable to policies.
 
 An approval that asks a person stays open for 24 hours. An expired, denied, or withdrawn request produces an error for that call. Sibling calls can continue while the person decides. `once()` remembers decisions by tool kind, source, and name across turns and clears. Approving a tool declared for one message never clears an authored tool. The session keeps up to 128 decisions and carries at most 64 KiB of decisions and 128 KiB of response receipts, evicting the oldest entries first.
+
+#### Waits and new messages
+
+`interactions` in `defineAgent` changes how the agent's own approval requests and client tools wait:
+
+```ts
+export default defineAgent({
+	model: "anthropic/claude-sonnet-4.5",
+	interactions: { approvalTimeout: "7 days", clientToolTimeout: "7 days", onMessage: "keep" },
+});
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `approvalTimeout` | `"24 hours"` | How long an approval request stays open. |
+| `clientToolTimeout` | `"15 minutes"` | How long a client tool waits for its result. |
+| `onMessage` | `"withdraw"` | `"keep"` leaves the requests open when the requester sends other text. The message then waits, as another sender's does, and starts the next turn after every request has settled. |
+
+A turn cannot continue past a tool call that waits, so with `"keep"` the session answers the message only after the person decides or the request expires. Send such a message with `submitMessage`: its Update returns at admission. A typed option still answers an approval. A request that a subagent forwarded still closes on a message. The settings apply from the next turn and require the native harness.
 
 A direct stream keeps the usual `tool.call` and `tool.result` or `tool.error` for covered calls. `tool.call` carries the model's input. `call.requested` carries the validated input when available. Denied and expired calls publish `tool.error`. Use the interaction events to show approval state.
 
@@ -2256,6 +2276,7 @@ teve does not read Temporal CLI profile files.
 | `answerQuestion(client, { agent, session, callId, answer })` | Answers the question that the session waits on, and returns an async iterator of what the session does next until the turn stops again. `answer` is the label of an option or the person's own words. |
 | `cancelTurn(client, { agent, session, turnId? })` | [Cancels the turn](#cancel-a-turn) that the session runs. Returns `{ status }` at once: `"accepted"`, or `"no_active_turn"` when the cancel stops nothing. |
 | `clearSession(client, { agent, session })` | [Clears the conversation](#clear-a-conversation) and keeps the session. Returns when the conversation is gone. |
+| `rewindSession(client, { agent, session, messageId })` | [Rewinds the conversation](#rewind-to-a-message) to a message. Returns when the message and what followed it are gone. |
 | `getMessages(client, { agent, session })` | Returns the conversation as AI SDK messages. After a [compaction](#compaction), it starts with the summary. After a clear, it is empty. |
 | `getSandboxState(client, { agent, session })` | Returns the recorded sandbox state, or `null` if the session has no sandbox record. Reads the `sandboxState` Temporal Query without opening the sandbox or starting a turn. |
 | `endSession(client, { agent, session })` | Ends the session. A session with a sandbox stops the command that is running and deletes the sandbox first. The next message starts a new conversation. |
@@ -2528,6 +2549,24 @@ The instructions and the tools stay in the [prompt cache](#prompt-caching). Whil
 - eve gives a context change an ID of its own. In teve, the `changeId` of a clear is the `deliveryId` of the clear.
 - eve withdraws tool approvals and ends working tasks on a clear. teve has neither.
 
+### Rewind to a message
+
+`rewindSession` removes one message and everything after it, for an edit of an earlier message or a new answer to the last one. Name the message by its `id`: the `deliveryId` that you gave `sendMessage` or `submitMessage`, or the `id` of its `message.user` event. Then send the replacement under a new `deliveryId`, because a session answers each ID once.
+
+```ts
+import { rewindSession, sendMessage } from "@nautilusengineering/teve/client";
+
+for await (const output of sendMessage(client, { ...thread, text: "Draft the email.", deliveryId: "m7" })) { /* ... */ }
+await rewindSession(client, { ...thread, messageId: "m7" });
+for await (const output of sendMessage(client, { ...thread, text: "Draft a shorter email.", deliveryId: "m7-edit" })) { /* ... */ }
+```
+
+- A rewind stops a turn that runs, as a clear does, and then removes the messages. That turn ends with `turn.cancelled`. A message that waits for a turn of its own stays.
+- It keeps what a clear keeps. The sandbox, memory, and other systems keep what the removed turns did, and working tasks end.
+- The stream gets `context.started` with `kind: "rewind"` and the `messageId`, then `context.settled`.
+- It fails with `RewindUnavailable` when the message is no longer in the conversation: a clear, an earlier rewind, or a [compaction](#compaction) removed it. The session keeps the places of its last 256 messages.
+- It requires the native harness. It takes `auth` as `clearSession` does.
+
 ### The updates behind the functions
 
 `sendMessage`, `answerQuestion`, `cancelTurn`, and `clearSession` each send a Temporal Update with the same name. Code that calls Temporal directly can send them too, and wait for the result with no stream:
@@ -2538,6 +2577,7 @@ The instructions and the tools stay in the [prompt cache](#prompt-caching). Whil
 | `answerQuestion` | `{ callId, answer, id? }` | Where the turn stopped next. |
 | `cancelTurn` | `{ turnId? }` | `{ status }`, at once. |
 | `clearSession` | None | Nothing, when the conversation is gone. |
+| `rewindSession` | `{ messageId }` | Nothing, when the messages are gone. |
 
 `history` and `outputSchema` are those of [a schedule's `send`](#what-a-firing-does). The result of the first two is `{ type: "reply", text, data? }`, `{ type: "error", message }`, `{ type: "cancelled" }`, `{ type: "question", callId, tool, question }`, or `{ type: "sign-in", ... }` with the fields of `signin.asked`. An update that returned for a sign-in does not return again when the turn ends, so read the stream for the rest of that turn.
 

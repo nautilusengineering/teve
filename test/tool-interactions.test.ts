@@ -333,6 +333,14 @@ describe("durable approvals", () => {
     writeFileSync(path.join(delegatedSteering, "tools/work.ts"),
       'import { workflow } from "@nautilusengineering/teve/tools/workflow"; export default workflow();');
     writeFileSync(path.join(delegatedSteering, "tools/sleep.ts"), 'export { default } from "@nautilusengineering/teve/tools/sleep";');
+    const patient = path.join(root, "agents/patient");
+    mkdirSync(path.join(patient, "tools"), { recursive: true });
+    writeFileSync(path.join(patient, "agent.ts"), `export default {
+      model: "mock", interactions: { approvalTimeout: "3 days", clientToolTimeout: "2 hours", onMessage: "keep" },
+    };`);
+    writeFileSync(path.join(patient, "instructions.md"), "Run the requested test action.");
+    writeFileSync(path.join(patient, "tools/gate.ts"), gateSource());
+    writeFileSync(path.join(patient, "tools/browser_tool.ts"), browserTool);
     registry = new AgentRegistry(root);
     expect(await registry.load()).toEqual([]);
     const cli = temporalCliPath();
@@ -958,6 +966,72 @@ describe("durable approvals", () => {
       await clock.teardown();
     }
   }, 45_000);
+
+  test("configured waits replace the defaults for approvals and client tools", async () => {
+    const clock = await TestWorkflowEnvironment.createTimeSkipping();
+    try {
+      const timerWorker = await createTeveWorker({ root, registry, connection: clock.nativeConnection, provider: mock.provider });
+      await timerWorker.runUntil(async () => {
+        const client = clock.client;
+        const gate = { agent: "patient", session: "approval-long-wait" };
+        await collect(sendMessage(client, { ...gate, auth, approvals: true, text: 'call gate {"count":131}' }));
+        const [approval] = await pendingInteractions(client, gate);
+        const offset = await sessionStreamOffset(client, gate);
+        await clock.sleep(APPROVAL_TIMEOUT_MS + 60_000);
+        expect(await pendingInteractions(client, gate)).toHaveLength(1);
+        await clock.sleep(2 * APPROVAL_TIMEOUT_MS);
+        expect(await collect(streamTurn(client, gate, offset))).toContainEqual(expect.objectContaining({
+          type: "interaction.settled", interactionId: approval!.interactionId, outcome: "expired",
+        }));
+
+        const local = { agent: "patient", session: "client-long-wait" };
+        await collect(sendMessage(client, { ...local, auth, approvals: true, text: 'call browser_tool {"count":1}' }));
+        const [pending] = await pendingInteractions(client, local);
+        const claim = { ...local, auth, interactionId: pending!.interactionId, claim: createToolClaim() };
+        await claimTool(client, claim);
+        await clock.sleep(CLIENT_TOOL_TIMEOUT_MS + 60_000);
+        await submitToolResult(client, { ...claim, output: null });
+      });
+    } finally {
+      await clock.teardown();
+    }
+  }, 45_000);
+
+  test("with onMessage keep, the requester's message leaves requests open and starts the next turn", async () => {
+    const client = environment.client;
+    const patient = (session: string) => ({ agent: "patient", session });
+    const stream = async (session: string) => (await environment.client.workflow.getHandle(sessionWorkflowId(patient(session)))
+      .query<EventsPage, [number]>(EVENTS_QUERY, 0)).events.map(([, event]) => event);
+    const before = executions();
+
+    const gate = patient("approval-kept");
+    await collect(sendMessage(client, { ...gate, auth, approvals: true, text: 'call gate {"count":132}' }));
+    const [approval] = await pendingInteractions(client, gate);
+    expect(approval!.expiresAt - Date.now()).toBeGreaterThan(2 * APPROVAL_TIMEOUT_MS);
+    const later = await submitMessage(client, { ...gate, auth, approvals: true, text: "What is next?" });
+    expect((await pendingInteractions(client, gate)).map(({ interactionId }) => interactionId)).toEqual([approval!.interactionId]);
+    expect(await stream("approval-kept")).not.toContainEqual(expect.objectContaining({ type: "message.user", id: later.deliveryId }));
+    await respond(client, { ...gate, auth, answers: [{ interactionId: approval!.interactionId, optionId: "approve" }] });
+    await expect.poll(() => stream("approval-kept"), { timeout: 10_000 }).toContainEqual({
+      type: "turn.end", text: "You said: What is next?", at: expect.any(Number),
+    });
+    const order = (await stream("approval-kept")).flatMap((event) =>
+      event.type === "interaction.settled" ? [event.outcome] : event.type === "message.user" ? [event.text] : []);
+    expect(order).toEqual(['call gate {"count":132}', "accepted", "What is next?"]);
+    expect(executions()).toBe(before + 1);
+
+    const local = patient("client-kept");
+    await collect(sendMessage(client, { ...local, auth, approvals: true, text: 'call browser_tool {"count":1}' }));
+    const [pending] = await pendingInteractions(client, local);
+    const claim = { ...local, auth, interactionId: pending!.interactionId, claim: createToolClaim() };
+    await claimTool(client, claim);
+    await submitMessage(client, { ...local, auth, approvals: true, text: "Keep waiting." });
+    await submitToolResult(client, { ...claim, output: null });
+    await expect.poll(() => stream("client-kept"), { timeout: 10_000 }).toContainEqual({
+      type: "turn.end", text: "You said: Keep waiting.", at: expect.any(Number),
+    });
+    expect(await stream("client-kept")).not.toContainEqual(expect.objectContaining({ type: "interaction.settled", outcome: "withdrawn" }));
+  });
 
   test("invalid direct declarations are rejected before the Update is accepted into history", async () => {
     const session = ref("invalid-raw-declarations");

@@ -6,7 +6,7 @@ import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import { identified, principalTuple, responseSignature, } from "./interactions.js";
 import { clientJson, clientToolDeclarations } from "./client-tool-schema.js";
 import { CLIENT_TOOL_CLAIM_HEX, clientToolResultKind, createToolClaim } from "./shared.js";
-import { ANSWER_UPDATE, CANCEL_UPDATE, CLEAR_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, DEFAULT_TASK_QUEUE, EVENTS_TOPIC, MESSAGE_UPDATE, MESSAGES_QUERY, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, MODEL_TOPIC, SANDBOX_STATE_QUERY, SESSION_WORKFLOW, workflowIdOfSession, } from "./types.js";
+import { ANSWER_UPDATE, CANCEL_UPDATE, CLEAR_UPDATE, REWIND_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, DEFAULT_TASK_QUEUE, EVENTS_TOPIC, MESSAGE_UPDATE, MESSAGES_QUERY, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, MODEL_TOPIC, SANDBOX_STATE_QUERY, SESSION_WORKFLOW, workflowIdOfSession, } from "./types.js";
 export { channelFileUrl } from "./file-ref.js";
 function modelOutput(data, decoder) {
     const part = JSON.parse(decoder.decode(data));
@@ -76,7 +76,7 @@ async function* turnOutputs(update, outputs) {
 function messageInput(options) {
     const clientTools = options.clientTools === undefined ? undefined : clientToolDeclarations(options.clientTools);
     return {
-        id: randomUUID(),
+        id: options.deliveryId ?? randomUUID(),
         text: options.text,
         ...((options.approvals || clientTools !== undefined) && { interactionTransport: "direct" }),
         ...(clientTools !== undefined && { clientTools }),
@@ -114,7 +114,7 @@ export async function* sendMessage(client, options) {
 }
 /** Durably admits a message and releases its Update slot before the turn completes. */
 export async function submitMessage(client, options) {
-    const message = { ...messageInput(options), id: options.deliveryId ?? randomUUID(), admissionOnly: true };
+    const message = { ...messageInput(options), admissionOnly: true };
     const update = await startMessage(client, sessionWorkflowId(options), options, message);
     await update.result().catch((error) => { throw refusal(error); });
     return { deliveryId: message.id };
@@ -209,6 +209,16 @@ export async function clearSession(client, ref) {
         await handle.executeUpdate(CLEAR_UPDATE);
     else
         await handle.executeUpdate(CLEAR_UPDATE, { args: [{ auth: ref.auth }] });
+}
+/**
+ * Removes the message with the given `id` and everything after it from the conversation, after cancelling
+ * any active turn. Send the replacement under a new `id`. Rejects with `RewindUnavailable` when the message is
+ * no longer in the conversation.
+ */
+export async function rewindSession(client, options) {
+    await client.workflow.getHandle(sessionWorkflowId(options)).executeUpdate(REWIND_UPDATE, {
+        args: [{ messageId: options.messageId, ...(options.auth !== undefined && { auth: options.auth }) }],
+    });
 }
 /** The session's conversation so far, as AI SDK messages. */
 export const getMessages = (client, ref) => client.workflow.getHandle(sessionWorkflowId(ref)).query(MESSAGES_QUERY);

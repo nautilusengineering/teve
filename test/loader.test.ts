@@ -326,6 +326,44 @@ describe("reloading", () => {
     expect(await registry.load()).toEqual(['echo: agents/echo/agent.ts: In "modelOptions": Unknown key "effort".']);
   });
 
+  test("`interactions` is checked, and the manifest has its waits in milliseconds", async () => {
+    const root = fixture();
+    const agentFile = path.join(root, "agents", "echo", "agent.ts");
+    const agent = (settings: string) =>
+      writeFileSync(agentFile, `import { defineAgent } from "@nautilusengineering/teve";\nexport default defineAgent({ model: "mock", ${settings} } as never);`);
+    const registry = new AgentRegistry(root);
+
+    expect(await registry.load()).toEqual([]);
+    expect(registry.get("echo").manifest).not.toHaveProperty("interactions");
+
+    agent('interactions: { approvalTimeout: "7 days", clientToolTimeout: "2 hours", onMessage: "keep" }');
+    expect(await registry.load()).toEqual([]);
+    expect(registry.get("echo").manifest.interactions).toEqual({
+      approvalTimeoutMs: 7 * 24 * 3_600_000, clientToolTimeoutMs: 2 * 3_600_000, keepOnMessage: true,
+    });
+
+    agent('interactions: { onMessage: "withdraw" }');
+    expect(await registry.load()).toEqual([]);
+    expect(registry.get("echo").manifest).not.toHaveProperty("interactions");
+
+    agent('interactions: { approvalTimeout: "soon" }');
+    expect(await registry.load()).toEqual([
+      'echo: agents/echo/agent.ts: "interactions.approvalTimeout" must be a duration of at least one second, such as "7 days"; received "soon".',
+    ]);
+    agent("interactions: { clientToolTimeout: 10 }");
+    expect(await registry.load()).toEqual([
+      'echo: agents/echo/agent.ts: "interactions.clientToolTimeout" must be a duration of at least one second, such as "7 days"; received 10.',
+    ]);
+    agent('interactions: { onMessage: "queue" }');
+    expect(await registry.load()).toEqual([
+      'echo: agents/echo/agent.ts: "interactions.onMessage" must be "withdraw" or "keep"; received "queue".',
+    ]);
+    agent('interactions: { wait: "1 day" }');
+    expect(await registry.load()).toEqual(['echo: agents/echo/agent.ts: In "interactions": Unknown key "wait".']);
+    agent('harness: "claude-code", interactions: { onMessage: "keep" }');
+    expect(await registry.load()).toEqual(['echo: agents/echo/agent.ts: "interactions" requires the native harness.']);
+  });
+
   test("instructions and skills can be modules, and what teve does not support is reported by path", async () => {
     const root = fixture();
     const dir = path.join(root, "agents", "echo");

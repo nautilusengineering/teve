@@ -6,6 +6,7 @@ export type {
   DynamicChannel,
   DynamicContext,
   DynamicModelSelection,
+  InteractionsConfig,
   ModelReasoning,
   ModelStepSummary,
   StepPreparation,

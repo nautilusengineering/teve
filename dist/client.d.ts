@@ -7,8 +7,8 @@ import { type PendingInteraction, type RespondInput, type RespondReceipt, type C
 import { type ClientToolDeclaration } from "./client-tool-schema.js";
 import { createToolClaim } from "./shared.js";
 import type { Answer } from "./vendor/eve/protocol/session-events/families/response.js";
-import { type AnswerInput, type CancelInput, type CancelResult, type FileRef, type MessageInput, type PublishedEvent, type SessionEvent, type SessionSandboxState, type TurnPolicy } from "./types.js";
-export type { AnswerInput, AskedQuestion, AskedSignIn, CacheEvent, CancelInput, CancelResult, FileRef, MessageInput, ReplyTo, SessionEvent, SessionSandboxState, TurnOutcome, TurnPolicy, } from "./types.js";
+import { type AnswerInput, type RewindInput, type CancelInput, type CancelResult, type FileRef, type MessageInput, type PublishedEvent, type SessionEvent, type SessionSandboxState, type TurnPolicy } from "./types.js";
+export type { AnswerInput, AskedQuestion, AskedSignIn, CacheEvent, CancelInput, CancelResult, FileRef, MessageInput, ReplyTo, RewindInput, SessionEvent, SessionSandboxState, TurnOutcome, TurnPolicy, } from "./types.js";
 export type { PendingInteraction, RespondInput, RespondReceipt, Answer, ClientToolReceipt, ClientToolResult };
 export { type ChannelFile, channelFileUrl } from "./file-ref.js";
 export type ModelSource = Extract<LanguageModelStreamPart, {
@@ -32,6 +32,8 @@ export type { ClientToolDeclaration };
 export interface SendMessageOptions<IncludeSources extends boolean = false> extends SessionRef, SourceOptions<IncludeSources> {
     clientTools?: readonly ClientToolDeclaration[];
     text: string;
+    /** The message's `id`. The session answers each ID once, and `rewindSession` takes it. Default: a random UUID. */
+    deliveryId?: string;
     taskQueue?: string;
     /** Advertise this backend's ability to answer approvals and complete client tools. */
     approvals?: boolean;
@@ -74,9 +76,7 @@ export declare const sessionWorkflowId: (ref: SessionRef) => string;
 export declare function sendMessage<IncludeSources extends boolean = false>(client: Client, options: SendMessageOptions<IncludeSources>): AsyncGenerator<SessionOutput<IncludeSources>>;
 export declare function sendMessage(client: Client, options: SendMessageOptions): AsyncGenerator<SessionOutput>;
 /** Durably admits a message and releases its Update slot before the turn completes. */
-export declare function submitMessage(client: Client, options: SendMessageOptions & {
-    deliveryId?: string;
-}): Promise<{
+export declare function submitMessage(client: Client, options: SendMessageOptions): Promise<{
     deliveryId: string;
 }>;
 /** Reads a turn through its next pause or terminal event, starting at a durable stream offset. */
@@ -116,6 +116,12 @@ export declare function cancelTurn(client: Client, options: SessionRef & CancelI
  * sandbox.
  */
 export declare function clearSession(client: Client, ref: SessionRef & Pick<CancelInput, "auth">): Promise<void>;
+/**
+ * Removes the message with the given `id` and everything after it from the conversation, after cancelling
+ * any active turn. Send the replacement under a new `id`. Rejects with `RewindUnavailable` when the message is
+ * no longer in the conversation.
+ */
+export declare function rewindSession(client: Client, options: SessionRef & RewindInput): Promise<void>;
 /** The session's conversation so far, as AI SDK messages. */
 export declare const getMessages: (client: Client, ref: SessionRef) => Promise<ModelMessage[]>;
 /** Reads the recorded sandbox state without opening it. */

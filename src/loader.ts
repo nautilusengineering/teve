@@ -458,6 +458,39 @@ function readKeepWarm(value: unknown, ttl: AnthropicPromptCacheTtl, message: str
   return { intervalMs, maxIdleMs: milliseconds("maxIdle", KEEP_WARM_MAX_IDLE_MS[ttl]), ttlMs };
 }
 
+function readInteractions(logicalPath: string, config: AgentConfig): AgentManifest["interactions"] {
+  if (config.interactions === undefined) return undefined;
+  const message = `${logicalPath}:`;
+  const record = expectObjectRecord(config.interactions, `${message} "interactions" must be an object.`);
+  expectOnlyKnownKeys(record, ["approvalTimeout", "clientToolTimeout", "onMessage"], `${message} In "interactions":`);
+  if (config.harness === "claude-code") throw new Error(`${message} "interactions" requires the native harness.`);
+  const milliseconds = (key: "approvalTimeout" | "clientToolTimeout"): number | undefined => {
+    if (record[key] === undefined) return undefined;
+    let ms = Number.NaN;
+    try {
+      ms = msToNumber(record[key] as Parameters<typeof msToNumber>[0]);
+    } catch {
+    }
+    if (!(ms >= 1000) || !Number.isSafeInteger(ms)) {
+      throw new Error(
+        `${message} "interactions.${key}" must be a duration of at least one second, such as "7 days"; received ${JSON.stringify(record[key])}.`
+      );
+    }
+    return ms;
+  };
+  if (record.onMessage !== undefined && record.onMessage !== "withdraw" && record.onMessage !== "keep") {
+    throw new Error(`${message} "interactions.onMessage" must be "withdraw" or "keep"; received ${JSON.stringify(record.onMessage)}.`);
+  }
+  const approvalTimeoutMs = milliseconds("approvalTimeout");
+  const clientToolTimeoutMs = milliseconds("clientToolTimeout");
+  const interactions = {
+    ...(approvalTimeoutMs !== undefined && { approvalTimeoutMs }),
+    ...(clientToolTimeoutMs !== undefined && { clientToolTimeoutMs }),
+    ...(record.onMessage === "keep" && { keepOnMessage: true as const }),
+  };
+  return Object.keys(interactions).length === 0 ? undefined : interactions;
+}
+
 function readModelOptions(
   logicalPath: string,
   config: AgentConfig
@@ -577,6 +610,7 @@ async function loadAgent(
   const { promptCache, providerOptions, keepWarm: configuredKeepWarm } = readModelOptions(`${relative}/${agentFile}`, config);
   const keepWarm = child === "copy" ? undefined : configuredKeepWarm;
   const structuredOutput = readStructuredOutput(`${relative}/${agentFile}`, config);
+  const interactions = readInteractions(`${relative}/${agentFile}`, config);
   const { approval, defaultTools, harness, dynamicDefinitions, prepareStep, stopWhen } = config;
   if (config.allowClientTools !== undefined && typeof config.allowClientTools !== "boolean") {
     throw new Error(`${relative}/${agentFile}: allowClientTools must be a boolean.`);
@@ -947,6 +981,7 @@ async function loadAgent(
         name: location.name,
         ...(child === undefined && config.allowClientTools && { allowClientTools: true as const }),
         ...((approval !== undefined || parentPolicy !== undefined) && { approval: true as const }),
+        ...(interactions !== undefined && { interactions }),
         ...((approval !== undefined || parentPolicy !== undefined) && connections.length > 0 && {
           approvalExemptSignIns: connections.map(({ connectionName }) => connectionName),
         }),

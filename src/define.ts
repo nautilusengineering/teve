@@ -16,6 +16,8 @@ export interface AgentConfig {
   allowClientTools?: boolean;
   /** Applies an approval policy across the native agent’s tools. */
   approval?: ApprovalPolicy<unknown>;
+  /** How approval requests and client tools wait for a person. Requires the native harness. */
+  interactions?: InteractionsConfig;
   /** Required on a declared subagent. */
   description?: string;
   tool?: false | "deferred";
@@ -56,6 +58,19 @@ export interface AgentConfig {
    * harness.
    */
   harness?: Harness;
+}
+
+export interface InteractionsConfig {
+  /** How long an approval request stays open. Default 24 hours. */
+  approvalTimeout?: Duration;
+  /** How long a client tool waits for its result. Default 15 minutes. */
+  clientToolTimeout?: Duration;
+  /**
+   * What the requester's new message does to the session's open approval requests and client tools.
+   * "withdraw" is the default: it closes them and the message joins the turn. "keep" leaves them open, and
+   * the message starts the next turn after they settle.
+   */
+  onMessage?: "withdraw" | "keep";
 }
 
 export const MODEL_REASONING_LEVELS = ["provider-default", "none", "minimal", "low", "medium", "high", "xhigh"] as const;

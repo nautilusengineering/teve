@@ -44,6 +44,7 @@ export const CLAIM_TOOL_UPDATE = "claimTool";
 export const SUBMIT_TOOL_RESULT_UPDATE = "submitToolResult";
 export const CANCEL_UPDATE = "cancelTurn";
 export const CLEAR_UPDATE = "clearSession";
+export const REWIND_UPDATE = "rewindSession";
 export const SIGN_IN_UPDATE = "completeSignIn";
 export const MESSAGES_QUERY = "messages";
 export const SANDBOX_STATE_QUERY = "sandboxState";
@@ -186,6 +187,12 @@ export interface CancelInput {
 export interface ClearInput {
   auth?: SessionAuthContext | null;
   admissionOnly?: true;
+}
+
+export interface RewindInput {
+  /** The `id` of the message to rewind to. The session removes that message and everything after it. */
+  messageId: string;
+  auth?: SessionAuthContext | null;
 }
 
 /** `accepted` when the session stops the turn that runs. `no_active_turn` when the cancel does nothing. */
@@ -449,6 +456,8 @@ export interface AgentManifest {
   clientToolCatalog?: { deferred: string[]; connectionPrefixes: string[]; policyRevision?: string };
   approval?: true;
   approvalExemptSignIns?: string[];
+  /** Older loadAgent results omit this field, and the session then uses its default waits and withdraws on a message. */
+  interactions?: { approvalTimeoutMs?: number; clientToolTimeoutMs?: number; keepOnMessage?: true };
   name: string;
   model: string;
   reasoning?: ModelReasoning;
@@ -585,6 +594,7 @@ export type SessionEvent =
   | { type: "turn.cancelled"; id?: string; clear?: true }
   | { type: "context.started"; changeId: string; kind: "compaction"; inputTokens: number }
   | { type: "context.started"; changeId: string; kind: "clear" }
+  | { type: "context.started"; changeId: string; kind: "rewind"; messageId: string }
   | {
       type: "context.settled";
       changeId: string;
@@ -594,6 +604,7 @@ export type SessionEvent =
       message?: string;
     }
   | { type: "context.settled"; changeId: string; kind: "clear"; outcome: "completed" }
+  | { type: "context.settled"; changeId: string; kind: "rewind"; outcome: "completed" }
   | TaskEvent;
 
 export interface CancelIgnoredEvent {
@@ -640,6 +651,8 @@ export interface SessionInput {
 
 export interface CarriedState {
   messages: ModelMessage[];
+  /** Where each message that a rewind can target starts in `messages`, by the message's ID. */
+  marks?: [id: string, index: number][];
   inbox: string[];
   stream: WorkflowStreamState;
   sandbox?: SandboxRecord;
