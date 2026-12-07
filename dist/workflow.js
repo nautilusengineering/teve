@@ -2869,6 +2869,30 @@ export async function agentSession(input) {
                 if (!settled.has(message.id))
                     checkDeclarationQueue();
             }
+            // Refuse a send that would wait behind an open request here, before the Update is accepted. A caller
+            // that is refused later has started its stream read, and that read holds an Update slot until the
+            // stream's next event. Enough of them leave no slot for the answer to the request.
+            const held = running?.approval;
+            const from = message.channel === undefined ? message.auth : message.channel.auth;
+            const open = held === undefined ? [] : interactions.pending();
+            if (held !== undefined && (open.length > 0 || held.evaluating > 0) && !settled.has(message.id) &&
+                (running?.subscriptionEvent === undefined || sameSubscriptionCaller(from ?? null, running.subscriptionEvent.auth))) {
+                if (inbox.length + deferred.length >= 32) {
+                    throw wf.ApplicationFailure.nonRetryable("The approval turn has too many queued messages.", "InteractionConflict");
+                }
+                const waits = !message.admissionOnly;
+                if (waits && [...inbox, ...deferred].filter((entry) => entry.id !== undefined && !entry.admissionOnly).length >= 4) {
+                    throw wf.ApplicationFailure.nonRetryable("Use an admission-only send while approval is pending.", "InteractionConflict");
+                }
+                const first = open[0];
+                const answers = asked !== undefined || (first?.request.kind === "approval" &&
+                    answerFromText(message.text, { interactionId: first.interactionId, request: { options: APPROVAL_OPTIONS } })?.optionId !== undefined);
+                if (waits && !answers && running?.interactions?.keepOnMessage === true && !interactions.hasRelays() &&
+                    !message.schedule && message.turnPolicy !== "idle" && samePrincipal(from, held.identity.current)) {
+                    throw wf.ApplicationFailure.nonRetryable("A request waits for an answer, and `interactions.messagePolicy` is \"keep\". Send this message with " +
+                        "`submitMessage`: it starts the next turn after the request settles.", "InteractionConflict");
+                }
+            }
             const { replyTo } = message;
             if (replyTo === undefined)
                 return;

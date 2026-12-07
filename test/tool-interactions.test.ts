@@ -1008,6 +1008,11 @@ describe("durable approvals", () => {
     await collect(sendMessage(client, { ...gate, auth, approvals: true, text: 'call gate {"count":132}' }));
     const [approval] = await pendingInteractions(client, gate);
     expect(approval!.expiresAt - Date.now()).toBeGreaterThan(2 * APPROVAL_TIMEOUT_MS);
+    // A send that would wait is refused before it takes an Update slot, so the answer still gets one.
+    for (let attempt = 0; attempt < 8; attempt++) {
+      await expect(collect(sendMessage(client, { ...gate, auth, approvals: true, text: "What is next?" })))
+        .rejects.toThrow("submitMessage");
+    }
     const later = await submitMessage(client, { ...gate, auth, approvals: true, text: "What is next?" });
     expect((await pendingInteractions(client, gate)).map(({ interactionId }) => interactionId)).toEqual([approval!.interactionId]);
     expect(await stream("approval-kept")).not.toContainEqual(expect.objectContaining({ type: "message.user", id: later.deliveryId }));

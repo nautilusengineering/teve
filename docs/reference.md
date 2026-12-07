@@ -243,7 +243,7 @@ export default defineAgent({
 | `clientToolTimeout` | `"15 minutes"` | How long a client tool waits for a result. |
 | `messagePolicy` | `"withdraw"` | `"keep"` leaves the requests open when the requester sends other text. The message waits and starts the next turn after every request settles. |
 
-A turn cannot continue past a tool call that waits, so with `"keep"` the session answers the message only after the request settles. Send such a message with `submitMessage`. A typed option still answers an approval. A request that a subagent forwarded still closes on a message. The settings apply from the next turn and require the native harness.
+A turn cannot continue past a tool call that waits, so with `"keep"` the message is answered only after the request settles. Send such a message with `submitMessage`; `sendMessage` is refused. A typed option still answers an approval. A subagent's forwarded request still closes on a message. They apply from the next turn and require the native harness.
 
 A direct stream keeps the usual `tool.call` and `tool.result` or `tool.error` for covered calls. `tool.call` carries the model's input. `call.requested` carries the validated input when available. Denied and expired calls publish `tool.error`. Use the interaction events to show approval state.
 
