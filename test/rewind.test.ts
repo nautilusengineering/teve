@@ -4,7 +4,7 @@ import { defaultPayloadConverter } from "@temporalio/common";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { afterAll, beforeAll, expect, test } from "vitest";
-import { getMessages, rewindSession, type SessionOutput, sendMessage, sessionWorkflowId } from "../src/client.js";
+import { cancelTurn, getMessages, rewindSession, type SessionOutput, sendMessage, sessionWorkflowId } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
 import { EVENTS_QUERY, type EventsPage, type SessionInput } from "../src/types.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
@@ -105,6 +105,20 @@ test("a rewind stops the turn that runs and removes its message", async () => {
   ]);
   expect((await contextEvents("running"))[0]).toMatchObject({ kind: "rewind", changeId: (outputs.at(-1) as { id: string }).id });
   expect((await turn("running", "after")).at(-1)).toEqual({ type: "turn.end", text: "You said: after" });
+});
+
+test("a rewind that the session refuses leaves the running turn alone", async () => {
+  const outputs = await turn("refused", 'call sleep {"seconds":600}', "sleeping", async () => {
+    await expect(rewindSession(client, { ...ref("refused"), messageId: "never-sent" })).rejects.toMatchObject(unavailable);
+    await expect(rewindSession(client, { ...ref("refused"), messageId: "x".repeat(257) })).rejects.toMatchObject({
+      cause: { message: expect.stringContaining("at most 256 characters") },
+    });
+    expect((await handleOf("refused").describe()).status.name).toBe("RUNNING");
+    expect(await contextEvents("refused")).toEqual([]);
+    await cancelTurn(client, ref("refused"));
+  });
+  expect(outputs.at(-1)).toEqual({ type: "turn.cancelled", id: expect.any(String) });
+  expect(JSON.stringify(await getMessages(client, ref("refused")))).toContain("sleep");
 });
 
 test("a rewind reaches a message from before a Continue-As-New", async () => {

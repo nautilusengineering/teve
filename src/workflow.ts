@@ -308,6 +308,7 @@ function userContent(texts: readonly string[], files: MessageInput["files"] = []
 
 const SETTLED_KEPT = 32;
 const MARKS_KEPT = 256;
+const MARK_ID_LENGTH = 256;
 const REWIND_UNAVAILABLE = "RewindUnavailable";
 const rewindUnavailable = () => wf.ApplicationFailure.nonRetryable(
   "The session cannot rewind to this message. A rewind needs the `id` of a message that is still in the conversation: " +
@@ -904,7 +905,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     if (marked !== undefined) marks.set(id, marked);
   }
   const mark = (id: string | undefined, message: ModelMessage | undefined) => {
-    if (id === undefined || id.length > 256 || message === undefined) return;
+    if (id === undefined || id.length > MARK_ID_LENGTH || message === undefined) return;
     marks.delete(id);
     marks.set(id, message);
     if (marks.size > MARKS_KEPT) marks.delete(marks.keys().next().value!);
@@ -3435,11 +3436,16 @@ export async function agentSession(input: SessionInput): Promise<void> {
         if (typeof rewind?.messageId !== "string" || rewind.messageId === "") {
           throw new Error("A rewind needs the `messageId` of the message to rewind to.");
         }
+        if (rewind.messageId.length > MARK_ID_LENGTH) {
+          throw new Error(`A rewind takes a message \`id\` of at most ${MARK_ID_LENGTH} characters. Send a message that you may rewind to with a shorter \`deliveryId\`.`);
+        }
         if (harness === "claude-code") throw new Error("A rewind requires the native harness.");
         authorizeTurnStop(rewind.auth);
         const target = marks.get(rewind.messageId);
-        // A message that joined the running turn enters the conversation when the turn stops.
-        if (target === undefined || (running === undefined && !messages.includes(target))) throw rewindUnavailable();
+        // Refuse before the handler stops a turn. A message that joined the running turn enters the
+        // conversation when the turn stops.
+        if (target === undefined || (!messages.includes(target) &&
+            running?.joined.some(({ message }) => message === target) !== true)) throw rewindUnavailable();
       },
     }
   );

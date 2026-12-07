@@ -2564,7 +2564,7 @@ for await (const output of sendMessage(client, { ...thread, text: "Draft a short
 - A rewind stops a turn that runs, as a clear does, and then removes the messages. That turn ends with `turn.cancelled`. A message that waits for a turn of its own stays.
 - It keeps what a clear keeps. The sandbox, memory, and other systems keep what the removed turns did, and working tasks end.
 - The stream gets `context.started` with `kind: "rewind"` and the `messageId`, then `context.settled`.
-- It fails with `RewindUnavailable` when the message is no longer in the conversation: a clear, an earlier rewind, or a [compaction](#compaction) removed it. The session keeps the places of its last 256 messages.
+- It fails with `RewindUnavailable` when the message is no longer in the conversation: a clear, an earlier rewind, or a [compaction](#compaction) removed it. The session keeps the places of its last 256 messages, for IDs of at most 256 characters.
 - It requires the native harness. It takes `auth` as `clearSession` does.
 
 ### The updates behind the functions
