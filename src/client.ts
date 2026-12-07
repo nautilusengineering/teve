@@ -25,8 +25,6 @@ import {
   type AnswerInput,
   CANCEL_UPDATE,
   CLEAR_UPDATE,
-  REWIND_UPDATE,
-  type RewindInput,
   CLAIM_TOOL_UPDATE,
   SUBMIT_TOOL_RESULT_UPDATE,
   type CancelInput,
@@ -70,7 +68,6 @@ export type {
   MessageInput,
   ReadFrom,
   ReplyTo,
-  RewindInput,
   SessionEvent,
   SessionSandboxState,
   TurnOutcome,
@@ -111,7 +108,7 @@ export interface SendMessageOptions<IncludeSources extends boolean = false>
   extends SessionRef, SourceOptions<IncludeSources> {
   clientTools?: readonly ClientToolDeclaration[];
   text: string;
-  /** The message's `id`. The session answers each ID once, and `rewindSession` takes it. Default: a random UUID. */
+  /** The message's `id`. The session answers each ID once. Default: a random UUID. */
   deliveryId?: string;
   taskQueue?: string;
   /** Advertise this backend's ability to answer approvals and complete client tools. */
@@ -396,17 +393,6 @@ export async function clearSession(client: Client, ref: SessionRef & Pick<Cancel
   const handle = client.workflow.getHandle(sessionWorkflowId(ref));
   if (ref.auth === undefined) await handle.executeUpdate<void, []>(CLEAR_UPDATE);
   else await handle.executeUpdate<void, [Pick<CancelInput, "auth">]>(CLEAR_UPDATE, { args: [{ auth: ref.auth }] });
-}
-
-/**
- * Removes the message with the given `id` and everything after it from the conversation, after cancelling
- * any active turn. Send the replacement under a new `id`. Rejects with `RewindUnavailable` when the message is
- * no longer in the conversation.
- */
-export async function rewindSession(client: Client, options: SessionRef & RewindInput): Promise<void> {
-  await client.workflow.getHandle(sessionWorkflowId(options)).executeUpdate<void, [RewindInput]>(REWIND_UPDATE, {
-    args: [{ messageId: options.messageId, ...(options.auth !== undefined && { auth: options.auth }) }],
-  });
 }
 
 /** The session's conversation so far, as AI SDK messages. */

@@ -2277,7 +2277,6 @@ teve does not read Temporal CLI profile files.
 | `answerQuestion(client, { agent, session, callId, answer })` | Answers the question that the session waits on, and returns an async iterator of what the session does next until the turn stops again. `answer` is the label of an option or the person's own words. |
 | `cancelTurn(client, { agent, session, turnId? })` | [Cancels the turn](#cancel-a-turn) that the session runs. Returns `{ status }` at once: `"accepted"`, or `"no_active_turn"` when the cancel stops nothing. |
 | `clearSession(client, { agent, session })` | [Clears the conversation](#clear-a-conversation) and keeps the session. Returns when the conversation is gone. |
-| `rewindSession(client, { agent, session, messageId })` | [Rewinds the conversation](#rewind-to-a-message) to a message. Returns when the message and what followed it are gone. |
 | `getMessages(client, { agent, session })` | Returns the conversation as AI SDK messages. After a [compaction](#compaction), it starts with the summary. After a clear, it is empty. |
 | `getSandboxState(client, { agent, session })` | Returns the recorded sandbox state, or `null` if the session has no sandbox record. Reads the `sandboxState` Temporal Query without opening the sandbox or starting a turn. |
 | `endSession(client, { agent, session })` | Ends the session. A session with a sandbox stops the command that is running and deletes the sandbox first. The next message starts a new conversation. |
@@ -2549,24 +2548,6 @@ The instructions and the tools stay in the [prompt cache](#prompt-caching). Whil
 - eve ends a clear of a session that has not had its first message as `ignored`. teve clears the empty conversation and ends the clear as `applied`.
 - eve gives a context change an ID of its own. In teve, the `changeId` of a clear is the `deliveryId` of the clear.
 - eve withdraws tool approvals and ends working tasks on a clear. teve has neither.
-- `rewindSession` is a teve addition.
-
-### Rewind to a message
-
-`rewindSession` removes one message and everything after it, to edit an earlier message or answer the last one again. Name the message by its `id`: the `deliveryId` of `sendMessage` or `submitMessage`, or the `id` of an entry of `history`. Send the replacement under a new `deliveryId`, because a session answers each ID once.
-
-```ts
-import { rewindSession, sendMessage } from "@nautilusengineering/teve/client";
-
-await rewindSession(client, { ...thread, messageId: "m7" });
-for await (const output of sendMessage(client, { ...thread, text: "Draft a shorter email.", deliveryId: "m7-edit" })) {}
-```
-
-- A rewind stops a turn that runs, as a clear does, and that turn ends with `turn.cancelled`. A message that waits for a turn of its own stays, and so does the `history` that the named message brought.
-- It keeps what a clear keeps. The sandbox, memory, and other systems keep what the removed turns did, and working tasks end.
-- The stream gets `context.started` with `kind: "rewind"` and the `messageId`, then `context.settled`.
-- It fails with an error of the type `RewindUnavailable` when the message is not in the conversation: a clear, an earlier rewind, or a [compaction](#compaction) removed it. The session keeps its last 256 IDs, of at most 256 characters each.
-- It requires the native harness and takes `auth` as `clearSession` does.
 
 ### The updates behind the functions
 
@@ -2578,7 +2559,6 @@ for await (const output of sendMessage(client, { ...thread, text: "Draft a short
 | `answerQuestion` | `{ callId, answer, id? }` | Where the turn stopped next. |
 | `cancelTurn` | `{ turnId? }` | `{ status }`, at once. |
 | `clearSession` | None | Nothing, when the conversation is gone. |
-| `rewindSession` | `{ messageId }` | Nothing, when the messages are gone. |
 
 `history` and `outputSchema` are those of [a schedule's `send`](#what-a-firing-does). The result of the first two is `{ type: "reply", text, data? }`, `{ type: "error", message }`, `{ type: "cancelled" }`, `{ type: "question", callId, tool, question }`, or `{ type: "sign-in", ... }` with the fields of `signin.asked`. An update that returned for a sign-in does not return again when the turn ends, so read the stream for the rest of that turn.
 

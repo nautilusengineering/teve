@@ -7,6 +7,9 @@ import {
   answerQuestion,
   cancelTurn,
   clearSession,
+  EVENTS_QUERY as CLIENT_EVENTS_QUERY,
+  READ_FROM_QUERY,
+  turnIdOf,
   getMessages,
   type SessionOutput,
   sendMessage,
@@ -187,4 +190,8 @@ test("a cancel that arrives while a clear stops the turn does nothing, and the c
 
 test("a clear of a session that does not run fails", async () => {
   await expect(clearSession(client, ref("never-started"))).rejects.toThrow();
+});
+
+test("the client names the read Queries and the turn IDs that a direct caller depends on", () => {
+  expect([CLIENT_EVENTS_QUERY, READ_FROM_QUERY, turnIdOf(3)]).toEqual(["events", "readFrom", "turn_3"]);
 });
