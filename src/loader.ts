@@ -462,7 +462,7 @@ function readInteractions(logicalPath: string, config: AgentConfig): AgentManife
   if (config.interactions === undefined) return undefined;
   const message = `${logicalPath}:`;
   const record = expectObjectRecord(config.interactions, `${message} "interactions" must be an object.`);
-  expectOnlyKnownKeys(record, ["approvalTimeout", "clientToolTimeout", "onMessage"], `${message} In "interactions":`);
+  expectOnlyKnownKeys(record, ["approvalTimeout", "clientToolTimeout", "messagePolicy"], `${message} In "interactions":`);
   if (config.harness === "claude-code") throw new Error(`${message} "interactions" requires the native harness.`);
   const milliseconds = (key: "approvalTimeout" | "clientToolTimeout"): number | undefined => {
     if (record[key] === undefined) return undefined;
@@ -478,15 +478,15 @@ function readInteractions(logicalPath: string, config: AgentConfig): AgentManife
     }
     return ms;
   };
-  if (record.onMessage !== undefined && record.onMessage !== "withdraw" && record.onMessage !== "keep") {
-    throw new Error(`${message} "interactions.onMessage" must be "withdraw" or "keep"; received ${JSON.stringify(record.onMessage)}.`);
+  if (record.messagePolicy !== undefined && record.messagePolicy !== "withdraw" && record.messagePolicy !== "keep") {
+    throw new Error(`${message} "interactions.messagePolicy" must be "withdraw" or "keep"; received ${JSON.stringify(record.messagePolicy)}.`);
   }
   const approvalTimeoutMs = milliseconds("approvalTimeout");
   const clientToolTimeoutMs = milliseconds("clientToolTimeout");
   const interactions = {
     ...(approvalTimeoutMs !== undefined && { approvalTimeoutMs }),
     ...(clientToolTimeoutMs !== undefined && { clientToolTimeoutMs }),
-    ...(record.onMessage === "keep" && { keepOnMessage: true as const }),
+    ...(record.messagePolicy === "keep" && { keepOnMessage: true as const }),
   };
   return Object.keys(interactions).length === 0 ? undefined : interactions;
 }

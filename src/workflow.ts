@@ -2915,7 +2915,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
           }
           return await wait();
         }
-        // With `interactions.onMessage: "keep"`, the requester's message queues as another sender's does, and
+        // With `interactions.messagePolicy: "keep"`, the requester's message queues as another sender's does, and
         // the open requests stay. A request that a delegated session forwarded still closes.
         const keeps = held !== undefined && !forwarded && running?.interactions?.keepOnMessage === true;
         if (requester && !keeps && !message.schedule && (message.interactionTransport !== undefined ||

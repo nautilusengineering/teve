@@ -68,7 +68,7 @@ export interface InteractionsConfig {
      * "withdraw" is the default: it closes them and the message joins the turn. "keep" leaves them open, and
      * the message starts the next turn after they settle.
      */
-    onMessage?: "withdraw" | "keep";
+    messagePolicy?: "withdraw" | "keep";
 }
 export declare const MODEL_REASONING_LEVELS: readonly ["provider-default", "none", "minimal", "low", "medium", "high", "xhigh"];
 export type ModelReasoning = (typeof MODEL_REASONING_LEVELS)[number];

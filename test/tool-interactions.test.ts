@@ -336,7 +336,7 @@ describe("durable approvals", () => {
     const patient = path.join(root, "agents/patient");
     mkdirSync(path.join(patient, "tools"), { recursive: true });
     writeFileSync(path.join(patient, "agent.ts"), `export default {
-      model: "mock", interactions: { approvalTimeout: "3 days", clientToolTimeout: "2 hours", onMessage: "keep" },
+      model: "mock", interactions: { approvalTimeout: "3 days", clientToolTimeout: "2 hours", messagePolicy: "keep" },
     };`);
     writeFileSync(path.join(patient, "instructions.md"), "Run the requested test action.");
     writeFileSync(path.join(patient, "tools/gate.ts"), gateSource());
@@ -997,7 +997,7 @@ describe("durable approvals", () => {
     }
   }, 45_000);
 
-  test("with onMessage keep, the requester's message leaves requests open and starts the next turn", async () => {
+  test("with messagePolicy keep, the requester's message leaves requests open and starts the next turn", async () => {
     const client = environment.client;
     const patient = (session: string) => ({ agent: "patient", session });
     const stream = async (session: string) => (await environment.client.workflow.getHandle(sessionWorkflowId(patient(session)))

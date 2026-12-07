@@ -228,22 +228,22 @@ An approval that asks a person stays open for 24 hours. An expired, denied, or w
 
 #### Waits and new messages
 
-`interactions` in `defineAgent` changes how the agent's own approval requests and client tools wait:
+`interactions` in `defineAgent` sets how the agent's approval requests and client tools wait:
 
 ```ts
 export default defineAgent({
 	model: "anthropic/claude-sonnet-4.5",
-	interactions: { approvalTimeout: "7 days", clientToolTimeout: "7 days", onMessage: "keep" },
+	interactions: { approvalTimeout: "7 days", clientToolTimeout: "7 days", messagePolicy: "keep" },
 });
 ```
 
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `approvalTimeout` | `"24 hours"` | How long an approval request stays open. |
-| `clientToolTimeout` | `"15 minutes"` | How long a client tool waits for its result. |
-| `onMessage` | `"withdraw"` | `"keep"` leaves the requests open when the requester sends other text. The message then waits, as another sender's does, and starts the next turn after every request has settled. |
+| `clientToolTimeout` | `"15 minutes"` | How long a client tool waits for a result. |
+| `messagePolicy` | `"withdraw"` | `"keep"` leaves the requests open when the requester sends other text. The message waits and starts the next turn after every request settles. |
 
-A turn cannot continue past a tool call that waits, so with `"keep"` the session answers the message only after the person decides or the request expires. Send such a message with `submitMessage`: its Update returns at admission. A typed option still answers an approval. A request that a subagent forwarded still closes on a message. The settings apply from the next turn and require the native harness.
+A turn cannot continue past a tool call that waits, so with `"keep"` the session answers the message only after the request settles. Send such a message with `submitMessage`. A typed option still answers an approval. A request that a subagent forwarded still closes on a message. The settings apply from the next turn and require the native harness.
 
 A direct stream keeps the usual `tool.call` and `tool.result` or `tool.error` for covered calls. `tool.call` carries the model's input. `call.requested` carries the validated input when available. Denied and expired calls publish `tool.error`. Use the interaction events to show approval state.
 
@@ -271,6 +271,7 @@ The input and output schemas accept objects, arrays, strings, numbers, integers,
 
 ### Differences from eve
 
+- `interactions` in `defineAgent` is a teve addition.
 - Client tools and their `client-tool` interaction kind are teve additions. They require an identified requester on HTTP or an opted-in direct client. Chat SDK, A2A, and unattended turns return `CLIENT_TOOL_UNAVAILABLE` when a call reaches client execution. Claude Code refuses client tool definitions.
 - Local subagents apply their root agent's approval policy and any policy on their own definition or tool. On Eve HTTP and opted-in direct sessions, the parent forwards approval requests to the identified task requester. Other channels and calls without an identified requester return an unsupported-interaction error. Client tools are available only in the root session.
 - The agent policy applies to delegation, including `ctx.agent()`. For the `workflow` tool itself, only an explicit denial from the agent policy prevents execution. `eve__task_wait`, `eve__task_cancel`, and the provided `read_task` tool stay available for task management.
@@ -2548,6 +2549,7 @@ The instructions and the tools stay in the [prompt cache](#prompt-caching). Whil
 - eve ends a clear of a session that has not had its first message as `ignored`. teve clears the empty conversation and ends the clear as `applied`.
 - eve gives a context change an ID of its own. In teve, the `changeId` of a clear is the `deliveryId` of the clear.
 - eve withdraws tool approvals and ends working tasks on a clear. teve has neither.
+- `rewindSession` is a teve addition.
 
 ### Rewind to a message
 

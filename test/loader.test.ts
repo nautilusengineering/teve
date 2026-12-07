@@ -336,13 +336,13 @@ describe("reloading", () => {
     expect(await registry.load()).toEqual([]);
     expect(registry.get("echo").manifest).not.toHaveProperty("interactions");
 
-    agent('interactions: { approvalTimeout: "7 days", clientToolTimeout: "2 hours", onMessage: "keep" }');
+    agent('interactions: { approvalTimeout: "7 days", clientToolTimeout: "2 hours", messagePolicy: "keep" }');
     expect(await registry.load()).toEqual([]);
     expect(registry.get("echo").manifest.interactions).toEqual({
       approvalTimeoutMs: 7 * 24 * 3_600_000, clientToolTimeoutMs: 2 * 3_600_000, keepOnMessage: true,
     });
 
-    agent('interactions: { onMessage: "withdraw" }');
+    agent('interactions: { messagePolicy: "withdraw" }');
     expect(await registry.load()).toEqual([]);
     expect(registry.get("echo").manifest).not.toHaveProperty("interactions");
 
@@ -354,13 +354,13 @@ describe("reloading", () => {
     expect(await registry.load()).toEqual([
       'echo: agents/echo/agent.ts: "interactions.clientToolTimeout" must be a duration of at least one second, such as "7 days"; received 10.',
     ]);
-    agent('interactions: { onMessage: "queue" }');
+    agent('interactions: { messagePolicy: "queue" }');
     expect(await registry.load()).toEqual([
-      'echo: agents/echo/agent.ts: "interactions.onMessage" must be "withdraw" or "keep"; received "queue".',
+      'echo: agents/echo/agent.ts: "interactions.messagePolicy" must be "withdraw" or "keep"; received "queue".',
     ]);
     agent('interactions: { wait: "1 day" }');
     expect(await registry.load()).toEqual(['echo: agents/echo/agent.ts: In "interactions": Unknown key "wait".']);
-    agent('harness: "claude-code", interactions: { onMessage: "keep" }');
+    agent('harness: "claude-code", interactions: { messagePolicy: "keep" }');
     expect(await registry.load()).toEqual(['echo: agents/echo/agent.ts: "interactions" requires the native harness.']);
   });
 
