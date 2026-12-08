@@ -32,6 +32,7 @@ const context = { callId: "call", toolName: "screenshot", getSandbox: async () =
 const signal = new AbortController().signal;
 const descriptor = { kind: "media", mediaType: "image/png" } as const;
 const bytes = Buffer.from(png, "base64");
+const large = new Uint8Array(2 * 1024 * 1024);
 const tool = defineTool({
   description: "Provides a file.",
   inputSchema: {},
@@ -96,9 +97,10 @@ test("stages file snapshots and redacts client media, including when storage is 
     try {
       expect(await resolveToolArtifact({ ...storage, store: anotherWorker }, scoped, ref.handle)).toBeDefined();
       const attempts = await Promise.allSettled(Array.from({ length: 16 }, (_, index) => storeToolArtifact(
-        index % 2 ? store : anotherWorker, target.scope, bytes, { ...descriptor, filename: `${index}.png` }, target.expiresAt
+        index % 2 ? store : anotherWorker, target.scope, large, { ...descriptor, filename: `${index}.png` }, target.expiresAt
       )));
-      expect(attempts.filter(({ status }) => status === "fulfilled")).toHaveLength(15);
+      // 24 MiB holds the first file and 11 of these.
+      expect(attempts.filter(({ status }) => status === "fulfilled")).toHaveLength(11);
       expect(await storeToolArtifact(store, target.scope, bytes, descriptor, target.expiresAt)).toEqual(ref);
       const restarted = { ...scoped, firstRunId: "next-session-run" };
       const restartedScope = artifactScope(storage.project, restarted.namespace, restarted.workflowId, restarted.firstRunId);
@@ -158,7 +160,7 @@ test("passes the session quota to adapters and bounds an unresponsive lease", as
   const scope = "scope";
   const expiresAt = Date.now() + 60_000;
   await storeToolArtifact(store, scope, bytes, descriptor, expiresAt);
-  expect(put).toHaveBeenCalledWith(scope, expect.anything(), expiresAt, { maxObjects: 16, maxBytes: 24 * 1024 * 1024 });
+  expect(put).toHaveBeenCalledWith(scope, expect.anything(), expiresAt, { maxObjects: Infinity, maxBytes: 24 * 1024 * 1024 });
   await storeToolArtifact(store, scope, bytes, { ...descriptor, kind: "result" }, expiresAt);
   expect(put).toHaveBeenLastCalledWith(scope, expect.anything(), expiresAt, { maxObjects: 16, maxBytes: 8 * 1024 * 1024 });
 
@@ -179,14 +181,14 @@ test("released media remains readable until its own expiry and reserves quota if
   const clock = vi.spyOn(Date, "now").mockReturnValue(10_000);
   try {
     const scope = "project/session";
-    const first = await storeToolArtifact(store, scope, bytes, { ...descriptor, filename: "first.png" }, 20_000);
+    const first = await storeToolArtifact(store, scope, large, { ...descriptor, filename: "first.png" }, 20_000);
     await store.releaseMedia(scope, [first.handle], signal);
     await store.lease(scope, 40_000, "extend", signal);
     expect(await store.read(scope, first.handle)).toBeDefined();
-    for (let i = 0; i < 16; i++) {
-      await storeToolArtifact(store, scope, bytes, { ...descriptor, filename: `new-${i}.png` }, 40_000);
+    for (let i = 0; i < 12; i++) {
+      await storeToolArtifact(store, scope, large, { ...descriptor, filename: `new-${i}.png` }, 40_000);
     }
-    await expect(storeToolArtifact(store, scope, bytes, { ...descriptor, filename: "first.png" }, 40_000))
+    await expect(storeToolArtifact(store, scope, large, { ...descriptor, filename: "first.png" }, 40_000))
       .rejects.toThrow("reached its artifact quota");
     clock.mockReturnValue(20_001);
     expect(await store.read(scope, first.handle)).toBeUndefined();
@@ -541,3 +543,83 @@ test("binary read_file stays out of Temporal, hydrates after compaction and cont
     rmSync(root, { recursive: true, force: true });
   }
 }, 180_000);
+
+test("a session keeps more than 16 tool files in the model's view under the byte cap, and compaction frees them", async () => {
+  Runtime.install({ logger: new DefaultLogger("ERROR") });
+  const root = copyFixture("sandbox");
+  const dir = path.join(root, "agents/coder/agent");
+  writeFileSync(path.join(dir, "agent.ts"), 'import { defineAgent } from "@nautilusengineering/teve"; export default defineAgent({ model: "claude-sonnet-4-6", compaction: { contextWindow: 100000, threshold: 0.5 } });');
+  writeFileSync(path.join(dir, "tools/read_file.ts"), 'export { readFile as default } from "@nautilusengineering/teve/tools/read_file";');
+  const photos = Array.from({ length: 20 }, (_, index) => `photo-${index}.png`);
+  for (const photo of photos) writeFileSync(path.join(dir, "sandbox/workspace", photo), bytes);
+  const store = localToolArtifactStore(path.join(root, "artifacts"));
+  const releases = vi.spyOn(store, "releaseMedia");
+  const usage = (prompt: unknown) => {
+    const total = Math.ceil(JSON.stringify(prompt).length / 4);
+    return { inputTokens: { total, noCache: total, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } };
+  };
+  const model = new MockLanguageModelV4({
+    provider: "anthropic.messages",
+    modelId: "claude-sonnet-4-6",
+    doGenerate: async ({ prompt }) =>
+      ({ content: [{ type: "text", text: "checkpoint" }], finishReason: { unified: "stop", raw: undefined }, usage: usage(prompt), warnings: [] }),
+    async doStream({ prompt }) {
+      const last = prompt.at(-1);
+      const reads = last?.role === "user" && last.content.some((part) => part.type === "text" && part.text === "read the photos");
+      const body: Part[] = reads
+        ? photos.map((filePath, index) => ({ type: "tool-call", toolName: "read_file", toolCallId: `read-${index}`, input: JSON.stringify({ filePath }) }))
+        : [{ type: "text-start", id: "answer" }, { type: "text-delta", id: "answer", delta: "done" }, { type: "text-end", id: "answer" }];
+      return { stream: convertArrayToReadableStream<Part>([
+        { type: "stream-start", warnings: [] }, ...body,
+        { type: "finish", finishReason: { unified: reads ? "tool-calls" : "stop", raw: undefined }, usage: usage(prompt) },
+      ]) };
+    },
+  });
+  const environment = await TestWorkflowEnvironment.createLocal({ server: { executable: { type: "existing-path", path: temporalCliPath()! } } });
+  try {
+    const registry = new AgentRegistry(root);
+    expect(await registry.load()).toEqual([]);
+    const worker = await createTeveWorker({
+      root, registry, connection: environment.nativeConnection, toolArtifacts: { store, project: "media" },
+      provider: new MockProviderV4({ languageModels: { [model.modelId]: model } }),
+    });
+    const { client } = environment;
+    await worker.runUntil(async () => {
+      const ref = { agent: "coder", session: "more-than-sixteen" };
+      const turn = async (text: string) => {
+        const events = [];
+        for await (const event of sendMessage(client, { ...ref, text })) events.push(event);
+        return events;
+      };
+      const filesIn = (value: unknown): number =>
+        Array.isArray(value) ? value.reduce((sum: number, item) => sum + filesIn(item), 0)
+          : value !== null && typeof value === "object" && !(value instanceof Uint8Array)
+            ? ((value as { type?: unknown }).type === "file" ? 1 : 0) + filesIn(Object.values(value))
+            : 0;
+
+      const read = await turn("read the photos");
+      const stored = read.flatMap((event) => (event.type === "tool.result" ? [event.output] : []));
+      expect(stored).toHaveLength(20);
+      for (const output of stored) expect(output).toMatchObject({ type: "tool-artifact-result", attachments: [{ mediaType: "image/png" }] });
+      expect(JSON.stringify(read)).not.toContain("could not be stored");
+      expect(read.some((event) => event.type === "context.started")).toBe(false);
+      expect(filesIn(model.doStreamCalls.at(-1)?.prompt)).toBe(20);
+
+      let compacted = false;
+      for (let i = 0; i < 8 && !compacted; i++) {
+        const events = await turn(`extra ${i} ${"a".repeat(50_000)}`);
+        compacted = events.some((event) => event.type === "context.settled" && event.outcome === "completed");
+      }
+      expect(compacted).toBe(true);
+      await expect.poll(() => releases.mock.calls.length).toBeGreaterThan(0);
+      const freed = releases.mock.calls.flatMap(([, handles]) => handles);
+      expect(freed.length).toBeGreaterThanOrEqual(12);
+      const conversation = JSON.stringify(await getMessages(client, ref));
+      for (const handle of freed) expect(conversation).not.toContain(handle);
+    });
+  } finally {
+    await environment.teardown();
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 120_000);

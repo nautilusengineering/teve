@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 export const ARTIFACT_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
+// Media has no object limit, as in eve; compaction and clear free it.
 const QUOTAS = {
-    media: Object.freeze({ maxObjects: 16, maxBytes: 24 * 1024 * 1024 }),
+    media: Object.freeze({ maxObjects: Number.POSITIVE_INFINITY, maxBytes: 24 * 1024 * 1024 }),
     result: Object.freeze({ maxObjects: 16, maxBytes: 8 * 1024 * 1024 }),
 };
 export const artifactScope = (project, namespace, workflowId, firstRunId) => JSON.stringify([project, namespace, workflowId, firstRunId]);
