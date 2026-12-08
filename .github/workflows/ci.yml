@@ -20,6 +20,8 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
 
       - uses: pnpm/action-setup@v6
         with:
@@ -52,6 +54,15 @@ jobs:
 
       - name: Invariant guards
         run: pnpm guard:invariants
+
+      - name: Comment lint
+        run: |
+          node --test scripts/lint-comments.test.mjs
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            pnpm lint:comments --base HEAD^1
+          else
+            pnpm lint:comments
+          fi
 
       - name: Temporal replay tests
         run: pnpm vitest run test/replay.test.ts

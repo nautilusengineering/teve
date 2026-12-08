@@ -218,6 +218,7 @@
     "build": "rm -rf dist && tsc -p tsconfig.build.json && cp src/vendor/eve/LICENSE src/vendor/eve/NOTICE dist/vendor/eve/ && mkdir -p dist/vendor/durable-harness && cp src/vendor/durable-harness/LICENSE dist/vendor/durable-harness/ && pnpm --dir ui build",
     "typecheck": "tsc --noEmit",
     "guard:invariants": "node scripts/guard-invariants.mjs",
+    "lint:comments": "node scripts/lint-comments.mjs",
     "test": "pnpm build && vitest run",
     "example": "pnpm build && cd examples/weather && node ../../bin/teve.js dev",
     "example:claude-code": "pnpm build && cd examples/claude-code && node ../../bin/teve.js dev"
@@ -255,6 +256,7 @@
     "@types/node": "^26.6.6",
     "@types/react": "^19.3.0",
     "chat": "4.44.0",
+    "oxc-parser": "^0.162.0",
     "react": "^19.3.1",
     "typescript": "^7.0.2",
     "vitest": "^5.1.0"

@@ -57,12 +57,13 @@ Run from the repository root:
 pnpm typecheck                  # TypeScript check across src/ and test/
 pnpm build                      # Compile dist/ and ui/ (must stay in sync when dist/ is tracked)
 pnpm guard:invariants           # Mechanical checks: workflow sandbox, exports, doc budgets, hygiene
+pnpm lint:comments              # No-comments ratchet: fail on comments in ui/ or new comments in changed files
 pnpm vitest run <file> -t <re>  # Run one targeted test file or test name locally
 pnpm vitest run test/replay.test.ts  # Replay every recorded Temporal session history
 pnpm test                       # Full build + full 50+ file suite (heavy; reserve for CI or core changes)
 ```
 
-Prefer fast local iteration: run `pnpm typecheck`, `pnpm guard:invariants`, and the narrowest relevant `vitest run <file>` while iterating. Always run `pnpm vitest run test/replay.test.ts` after any edit to `src/workflow.ts` or any workflow-bundled module. Leave the full `pnpm test` sweep to CI unless changing shared session/workflow plumbing or explicitly requested. For docs-only changes, run `pnpm guard:invariants` and `git diff --check`.
+Prefer fast local iteration: run `pnpm typecheck`, `pnpm guard:invariants`, `pnpm lint:comments`, and the narrowest relevant `vitest run <file>` while iterating. Always run `pnpm vitest run test/replay.test.ts` after any edit to `src/workflow.ts` or any workflow-bundled module. Leave the full `pnpm test` sweep to CI unless changing shared session/workflow plumbing or explicitly requested. For docs-only changes, run `pnpm guard:invariants` and `git diff --check`.
 
 ## Regenerate derived and vendored files
 
@@ -86,8 +87,8 @@ Never hand-edit generated or vendored artifacts to silence a failure. Update the
 ## Coding, API, and security principles
 
 1. **Keep the core lean and obvious.** Express invariants as types, assertions that fail loudly with actionable error messages, or rules in `scripts/guard-invariants.mjs`. Error messages are agent documentation: state what failed and how to fix it.
-   Reserve comments for constraints a maintainer could easily break, such as replay, retries, authorization, or provider compatibility. Keep required API documentation, tooling directives, and attribution.
-2. **Wrap third-party types.** Do not leak third-party library internals into `teve`'s public TypeScript exports. Every exported function, class, and interface in `package.json` entry points should have concise JSDoc.
+   Do not write code comments. `pnpm lint:comments` fails on any comment in `ui/` and on any changed or new file elsewhere that gains a comment relative to `origin/main` (vendored files under `src/vendor/` and compiled `dist/` are excluded). Tool directives (such as `@ts-expect-error`, `biome-ignore`, `eslint-`, `v8 ignore`, `@__PURE__`, `@deprecated`, triple-slash references, and JS JSDoc type tags) are allowed. Record non-obvious decisions in `docs/` instead of inline comments.
+2. **Wrap third-party types.** Do not leak third-party library internals into `teve`'s public TypeScript exports.
 3. **Derive names from file paths.** Tools, skills, channels, connections, and subagents take their identifiers from their filenames on disk; do not add redundant `name` fields to definitions.
 4. **Non-interactive CLI by default.** CLI commands (`teve dev`, `teve start`, `teve deploy`, `teve chat`) must never require interactive prompts when flags or environment variables supply the answer.
 5. **Security baseline:**

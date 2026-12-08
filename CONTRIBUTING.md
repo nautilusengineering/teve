@@ -15,6 +15,7 @@ pnpm install
 pnpm typecheck
 pnpm build
 pnpm guard:invariants
+pnpm lint:comments
 ```
 
 Run targeted Vitest suites while iterating:
@@ -41,7 +42,7 @@ pnpm test
 ## Pull requests
 
 - Keep PRs focused and small where possible.
-- Ensure `pnpm typecheck`, `pnpm build`, `pnpm guard:invariants`, `pnpm vitest run test/replay.test.ts`, and affected tests pass before requesting review.
+- Ensure `pnpm typecheck`, `pnpm build`, `pnpm guard:invariants`, `pnpm lint:comments`, `pnpm vitest run test/replay.test.ts`, and affected tests pass before requesting review.
 
 ### Write the PR description
 
