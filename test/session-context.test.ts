@@ -4,9 +4,10 @@ import { Client } from "@temporalio/client";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { afterAll, beforeAll, expect, test } from "vitest";
-import { getMessages, type SessionOutput, sendMessage, sessionWorkflowId } from "../src/client.js";
+import { getMessages, type SessionOutput, sendMessage, sessionWorkflowId, submitMessage } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
 import type { ToolSession } from "../src/define.js";
+import { EVENTS_QUERY } from "../src/types.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
 import { copyFixture } from "./helpers.js";
 import { createMockProvider } from "./mock-model.js";
@@ -200,6 +201,37 @@ test("repeats of a message leave no reader behind, and the session still takes t
 
   expect(described()).toBe(afterRepeats);
   expect((await send(ref.agent, ref.session, { text: "and then" })).at(-1)).toMatchObject({ type: "turn.end", text: "You said: and then" });
+});
+
+test("a repeat whose events Query fails still ends with the first send's outcome", async () => {
+  const ref = { agent: "caller", session: "delivery-query-fails" };
+  const message = { text: "hello", deliveryId: "delivery-query-fails" };
+  const first = await send(ref.agent, ref.session, message);
+  const failing = new Client({
+    connection: environment.connection,
+    namespace: environment.namespace,
+    interceptors: { workflow: [{
+      async query(input, next) {
+        if (input.queryType === EVENTS_QUERY) throw new Error("The worker did not answer the events Query.");
+        return await next(input);
+      },
+    }] },
+  });
+
+  expect(await send(ref.agent, ref.session, message, failing)).toEqual([first.at(-1)]);
+});
+
+test("a repeat of a message that submitMessage admitted yields that message's turn, while it waits and after it ends", async () => {
+  const ref = { agent: "caller", session: "delivery-admitted" };
+  const message = { text: "hello", deliveryId: "delivery-admitted" };
+  await submitMessage(client, { ...ref, text: 'call sleep {"seconds":2}' });
+  await submitMessage(client, { ...ref, ...message, turnPolicy: "queue" });
+
+  const turn = await send(ref.agent, ref.session, message);
+  expect(turn[0]).toMatchObject({ type: "message.user", id: "delivery-admitted" });
+  expect(turn.at(-1)).toMatchObject({ type: "turn.end", text: "You said: hello" });
+  expect(await send(ref.agent, ref.session, message)).toEqual(turn);
+  expect((await getMessages(client, ref)).filter((entry) => entry.role === "user")).toHaveLength(2);
 });
 
 test("a repeat that arrives while the first send's turn still runs ends with that turn's outcome", async () => {

@@ -60,7 +60,8 @@ export interface SendMessageOptions<IncludeSources extends boolean = false> exte
     /**
      * The message's ID, and the ID of its Update. A repeat in the same workflow run, or after continue-as-new for the
      * session's last 32 messages, starts no second turn: `sendMessage` yields the first send's outcome as its one
-     * event, such as `turn.end`. Default: a new random ID.
+     * event, such as `turn.end`. A repeat of a message that `submitMessage` admitted yields that message's turn, as
+     * `streamTurn` does. Default: a new random ID.
      */
     deliveryId?: string;
     /**
