@@ -1,10 +1,12 @@
 import { rmSync } from "node:fs";
 import { setTimeout } from "node:timers/promises";
 import { Client, isGrpcCancelledError, isGrpcDeadlineError, QueryNotRegisteredError } from "@temporalio/client";
+import { CancelledFailure } from "@temporalio/common";
 import type { PollInput, PollResult } from "@temporalio/workflow-streams/workflow";
-import { TestWorkflowEnvironment } from "@temporalio/testing";
+import { MockActivityEnvironment, TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { afterAll, beforeAll, expect, test, vi } from "vitest";
+import { createActivities } from "../src/activities.js";
 import {
   cancelTurn, endSession, type SendMessageOptions, type SessionOutput, sendMessage, sessionStreamOffset, sessionWorkflowId,
 } from "../src/client.js";
@@ -225,5 +227,69 @@ test("a send that the session refuses stops its reader", async () => {
   await setTimeout(2_000);
 
   expect(described()).toBe(afterRefusal);
+  await endSession(client, ref);
+});
+
+test("a reader reads what lands after the worker answered its Query, also when the session ends then", async () => {
+  const ref = { agent: "echo", session: "landed" };
+  const workflowId = sessionWorkflowId(ref);
+  await turn(ref, "first");
+  // The worker answers the reader's second Query, which follows a description, with an empty page. Before the
+  // reader has that page, a turn runs and the session ends, so the next description counts history the page missed.
+  let queries = 0;
+  const late = new Client({
+    connection: environment.connection,
+    namespace: environment.namespace,
+    interceptors: { workflow: [{
+      async query(input, next) {
+        const page = await next(input);
+        if (input.queryType === STREAM_ITEMS_QUERY && ++queries === 2) {
+          expect((page as PollResult).items).toEqual([]);
+          await turn(ref, "second");
+          await endSession(client, ref);
+        }
+        return page;
+      },
+    }] },
+  });
+
+  const read = await readAll(readSessionStream(late, workflowId, [EVENTS_TOPIC], await sessionStreamOffset(client, ref)));
+  expect(read.map(({ data }) => data)).toMatchObject([
+    { type: "message.user", text: "second" },
+    { type: "turn.end", text: "You said: second" },
+  ]);
+});
+
+test("a cancelled channel delivery stops reading its session", async () => {
+  const ref = { agent: "echo", session: "delivery-cancelled" };
+  const workflowId = sessionWorkflowId(ref);
+  await turn(ref, "hello");
+  const reads: string[] = [];
+  const recording = new Client({
+    connection: environment.connection,
+    namespace: environment.namespace,
+    interceptors: { workflow: [{
+      describe(input, next) {
+        reads.push("describe");
+        return next(input);
+      },
+      query(input, next) {
+        reads.push(input.queryType);
+        return next(input);
+      },
+    }] },
+  });
+  const delivery = new MockActivityEnvironment({}, { logger: new DefaultLogger("ERROR"), client: recording });
+  const delivering = delivery.run(createActivities(registry).deliverToChannel, {
+    agent: "echo", sessionId: workflowId, turnId: "quiet", channel: { name: "files", offset: await sessionStreamOffset(client, ref) },
+  });
+  await expect.poll(() => reads.filter((read) => read === "describe").length).toBeGreaterThanOrEqual(2);
+
+  delivery.cancel();
+  await expect(delivering).rejects.toThrow(CancelledFailure);
+  const afterCancel = reads.length;
+  await setTimeout(2_000);
+
+  expect(reads.length).toBe(afterCancel);
   await endSession(client, ref);
 });

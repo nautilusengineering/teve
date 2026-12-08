@@ -22,7 +22,7 @@ const paused = (ms, signal) => sleep(ms, true, { signal }).catch(() => false);
  * history grew. It follows Continue-As-New to the latest run, and ends after it reads the rest of a closed run.
  * An empty `topics` reads every topic. While no worker answers the Query, it waits and reads again, as after an
  * empty read. A worker from before the Query gets the library's poll Updates instead. `signal` ends the read
- * during a wait or a Query, which `return()` cannot do until the next item.
+ * during a wait or a Query, which `return()` cannot do until the next item, and the read gives no item after it.
  */
 export async function* readSessionStream(client, workflowId, topics, from, signal) {
     const { payloadConverter } = client.options.loadedDataConverter;
@@ -30,12 +30,13 @@ export async function* readSessionStream(client, workflowId, topics, from, signa
     let handle = latest;
     let offset = from;
     let lastItemAt = Date.now();
-    // Every read after this description saw at least its history.
+    // A Query sees all the history from before it reached the server, so a read after this description saw at least
+    // the history it counts. A description taken after the read can count events that the read missed.
     let seen;
     let quiet = false;
     let closed = false;
     let answered = false;
-    while (!signal?.aborted) {
+    while (true) {
         if (quiet) {
             if (!(await paused(Math.min(1_000, Math.max(100, (Date.now() - lastItemAt) / 10)), signal)))
                 return;
@@ -50,6 +51,8 @@ export async function* readSessionStream(client, workflowId, topics, from, signa
             if (closed)
                 handle = client.workflow.getHandle(workflowId, runId);
         }
+        if (signal?.aborted)
+            return;
         let page;
         try {
             const ask = () => handle.query(STREAM_ITEMS_QUERY, { topics, from_offset: offset });
@@ -73,6 +76,8 @@ export async function* readSessionStream(client, workflowId, topics, from, signa
         }
         answered = true;
         for (const item of page.items) {
+            if (signal?.aborted)
+                return;
             yield { topic: item.topic, data: payloadConverter.fromPayload(decodePayloadWire(item.data)), offset: item.offset };
         }
         offset = page.next_offset;
