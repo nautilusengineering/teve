@@ -76,21 +76,33 @@ export { type ChannelFile, channelFileUrl } from "./file-ref.js";
 export type ModelSource = Extract<LanguageModelStreamPart, { type: "source" }>;
 
 type TextDelta = { type: "text.delta"; text: string };
-/** A model call started over. Drop the text since the last `tool.result` or `tool.error`, or since the turn began. */
+/** The model's reasoning as it streams, when the reader asks for it with `includeReasoning`. */
+type ReasoningDelta = { type: "reasoning.delta"; text: string };
+/** A model call started over. Drop text and reasoning since the last `tool.result` or `tool.error`, or since the turn began. */
 type TextReset = { type: "text.reset" };
-type ModelOutput = TextDelta | TextReset | ModelSource;
+type ModelOutput = TextDelta | ReasoningDelta | TextReset | ModelSource;
 
-/** A session event or streamed text. Includes provider sources when requested. */
+/** A session event or streamed text. Includes provider sources and reasoning when requested. */
 export type SessionOutput<IncludeSources extends boolean = false> =
-  SessionEvent | TextDelta | TextReset | (true extends IncludeSources ? ModelSource : never);
+  SessionEvent | TextDelta | ReasoningDelta | TextReset | (true extends IncludeSources ? ModelSource : never);
 
 interface SourceOptions<IncludeSources extends boolean> {
   includeSources?: IncludeSources;
+  /**
+   * Also yield the model's reasoning as `reasoning.delta`, for providers that stream it. Claude Opus 4.7 and later,
+   * Sonnet 5 and later, Haiku 5.5 and Fable stream empty thinking text unless the agent sets
+   * `modelOptions.providerOptions.anthropic.thinking` to `{ type: "adaptive", display: "summarized" }`.
+   */
+  includeReasoning?: boolean;
 }
 
-function modelOutput(data: unknown, decoder: TextDecoder): ModelOutput | undefined {
-  const part = JSON.parse(decoder.decode(data as Uint8Array)) as ModelSource | { type: "text-delta"; delta?: string } | { type: typeof MODEL_RESTART };
+function modelOutput(data: unknown, decoder: TextDecoder, reasoning = false): ModelOutput | undefined {
+  const part = JSON.parse(decoder.decode(data as Uint8Array)) as
+    | ModelSource
+    | { type: "text-delta" | "reasoning-delta"; delta?: string }
+    | { type: typeof MODEL_RESTART };
   if (part.type === "text-delta" && part.delta) return { type: "text.delta", text: part.delta };
+  if (part.type === "reasoning-delta" && part.delta && reasoning) return { type: "reasoning.delta", text: part.delta };
   if (part.type === MODEL_RESTART) return { type: "text.reset" };
   if (part.type === "source") return part;
 }
@@ -175,7 +187,7 @@ async function* readTurn(
   workflowId: string,
   offset: number,
   begins?: (event: SessionEvent) => boolean,
-  includeSources = false,
+  options: SourceOptions<boolean> = {},
   signal?: AbortSignal,
 ): AsyncGenerator<SessionOutput<boolean>> {
   const decoder = new TextDecoder();
@@ -183,8 +195,8 @@ async function* readTurn(
   for await (const item of readSessionStream(client, workflowId, [EVENTS_TOPIC, MODEL_TOPIC], offset, signal)) {
     if (item.topic === MODEL_TOPIC) {
       if (!begun) continue;
-      const output = modelOutput(item.data, decoder);
-      if (output !== undefined && (output.type !== "source" || includeSources)) yield output;
+      const output = modelOutput(item.data, decoder, options.includeReasoning);
+      if (output !== undefined && (output.type !== "source" || options.includeSources)) yield output;
       continue;
     }
     const published = item.data as PublishedEvent;
@@ -344,7 +356,7 @@ export async function* sendMessage(client: Client, options: SendMessageOptions<b
     (event.type === "message.user" && event.id === message.id) ||
     (event.type === "response.submitted" && event.deliveryId === message.id);
   const begins = (event: SessionEvent) => (begun ||= mine(event));
-  const readFrom = (from: number): TurnReader => (signal) => readTurn(client, workflowId, from, begins, options.includeSources, signal);
+  const readFrom = (from: number): TurnReader => (signal) => readTurn(client, workflowId, from, begins, options, signal);
   // A repeated ID gets the first send's outcome while its message is before `offset` or gone with an earlier run.
   // A new message is in the stream before its outcome, so a reader that lags behind still reads its turn. A failed
   // Query counts as no message, so the outcome is never lost. A message that submitMessage admitted has no outcome:
@@ -383,7 +395,7 @@ export function streamTurn(
   const begins = deliveryId === undefined ? undefined : (event: SessionEvent) =>
     (event.type === "message.user" && event.id === deliveryId) ||
     (event.type === "response.submitted" && event.deliveryId === deliveryId);
-  return readTurn(client, sessionWorkflowId(ref), offset, begins, options.includeSources);
+  return readTurn(client, sessionWorkflowId(ref), offset, begins, options);
 }
 
 /** Returns the current durable stream offset. Capture it before submitting a response. */
@@ -461,7 +473,7 @@ export async function* answerQuestion(client: Client, options: AnswerQuestionOpt
       }],
       waitForStage: "ACCEPTED",
     });
-  yield* turnOutputs(update, (signal) => readTurn(client, workflowId, offset, undefined, options.includeSources, signal));
+  yield* turnOutputs(update, (signal) => readTurn(client, workflowId, offset, undefined, options, signal));
 }
 
 /**

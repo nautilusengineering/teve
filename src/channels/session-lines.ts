@@ -11,7 +11,16 @@ const SOURCE = { channel: "eve" };
 
 export const answerDeliveryId = (callId: string): string => `answer_${callId}`;
 
-export function sessionLineTranslator(sessionId: string, turns = 0): (item: StreamItem) => SessionLine | undefined {
+export interface SessionLineOptions {
+  /** Emit model run lifecycle, reasoning, usage, structured results, and interrupted partial content. */
+  readonly modelEvents?: true;
+}
+
+export function sessionLineTranslator(
+  sessionId: string,
+  turns = 0,
+  options?: SessionLineOptions,
+): (item: StreamItem) => SessionLine | undefined {
   const tables = emptySessionView();
   let number = turns;
   let turn: { id: string; lines: ReturnType<typeof translator>["lines"]; open: string[] } | undefined;
@@ -26,7 +35,16 @@ export function sessionLineTranslator(sessionId: string, turns = 0): (item: Stre
   };
 
   const translate = (item: StreamItem): SessionLine | undefined => {
-    if (item.topic === MODEL_TOPIC) return turn?.lines(item).lines[0];
+    if (item.topic === MODEL_TOPIC) {
+      if (turn === undefined) return undefined;
+      const emitted = turn.lines(item).lines;
+      const modelFacts = emitted.flatMap((line) => ("facts" in line ? line.facts : []));
+      if (modelFacts.length > 0) {
+        const at = emitted.find((line): line is Extract<SessionLine, { facts: unknown }> => "facts" in line)!.at;
+        return { at, facts: modelFacts };
+      }
+      return emitted.find((line) => "progress" in line);
+    }
     if (item.topic !== EVENTS_TOPIC) return undefined;
 
     const event = item.data as TeveEvent;
@@ -45,7 +63,15 @@ export function sessionLineTranslator(sessionId: string, turns = 0): (item: Stre
         const follows = number > 0 && !cleared ? turnIdOf(number - 1) : null;
         cleared = false;
         number += 1;
-        turn = { id: turnId, lines: translator({ sessionId, turnId, channel: { name: SOURCE.channel, offset: 0 } }, tables).lines, open: [] };
+        turn = {
+          id: turnId,
+          lines: translator(
+            { sessionId, turnId, channel: { name: SOURCE.channel, offset: 0 } },
+            tables,
+            options?.modelEvents ? { modelEvents: true } : undefined,
+          ).lines,
+          open: [],
+        };
         facts.push({ type: "turn.started", scope: { turnId }, data: { turnId, cause: { deliveryId }, follows } });
       }
       const turnId = turn.id;

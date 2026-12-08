@@ -175,6 +175,39 @@ test("a model call that fails after streaming starts over, and a reader that dro
   expect(streamedText(finished)).toBe("You said: start over after finishYou said: start over after finish");
   expect(shown(finished)).toBe("You said: start over after finish");
   expect(finished.at(-1)).toEqual({ type: "turn.end", text: "You said: start over after finish" });
+
+  const outputs: SessionOutput[] = [];
+  for await (const output of sendMessage(client, { agent: "weather", session: "reasoning-reset", text: "think again", includeReasoning: true })) {
+    outputs.push(output);
+  }
+  const kept = outputs.reduce(
+    (acc, output) =>
+      output.type === "text.reset"
+        ? { reasoning: "", text: "" }
+        : output.type === "reasoning.delta"
+          ? { ...acc, reasoning: acc.reasoning + output.text }
+          : output.type === "text.delta"
+            ? { ...acc, text: acc.text + output.text }
+            : acc,
+    { reasoning: "", text: "" },
+  );
+  expect(outputs.some((output) => output.type === "text.reset")).toBe(true);
+  expect(kept).toEqual({ reasoning: "Second thought.", text: "Done thinking." });
+  expect(outputs.at(-1)).toEqual({ type: "turn.end", text: "Done thinking." });
+});
+
+test("a reader gets the model's reasoning as it streams when it asks for it", async () => {
+  const think = async (includeReasoning: boolean) => {
+    const outputs: SessionOutput[] = [];
+    for await (const output of sendMessage(client, { agent: "weather", session: "reasoning", text: "think", includeReasoning })) {
+      outputs.push(output);
+    }
+    expect(outputs.at(-1)).toEqual({ type: "turn.end", text: "Done thinking." });
+    return outputs.flatMap((output) => (output.type === "reasoning.delta" ? [output.text] : []));
+  };
+
+  expect(await think(false)).toEqual([]);
+  expect(await think(true)).toEqual(["The ", "user ", "wants ", "a ", "short ", "answer."]);
 });
 
 test("a warning about a model call goes to the worker's log and the turn ends normally", async () => {

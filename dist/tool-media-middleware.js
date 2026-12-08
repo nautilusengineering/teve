@@ -8,6 +8,7 @@ function mediaPolicy({ model, params }) {
     const gateway = route.startsWith("gateway");
     const tail = id.split("/").at(-1) ?? "";
     const claude = /^claude-(?:3(?:[.-]|$)|(?:sonnet|opus|haiku|fable)-[45](?:[.-]|$))/.test(tail);
+    const claude1M = /^claude-(?:(?:sonnet|opus)-4[.-](?:[6-9]|[1-9]\d)|(?:sonnet|opus|fable)-5)(?:[.-]|$)/.test(tail);
     const openAI = /^(?:gpt-4o|gpt-4\.1|gpt-[56]|o[134])(?:[.-]|$)/.test(tail) && !/(?:audio|realtime|embedding|codex)/.test(tail);
     const gemini = /^gemini-(?:2\.5|3(?:\.\d+)?)-(?:flash|pro)(?:[.-]|$)/.test(tail);
     const anthropic = route === "anthropic.messages" && claude;
@@ -37,6 +38,7 @@ function mediaPolicy({ model, params }) {
         nested: anthropic || responses || chatgpt,
         encodedLimit: (anthropicRoute ? 128 : openAIRoute ? 512 : googleRoute ? 100 : Infinity) * 1_000_000,
         pdfLimit: (responses || googleRoute ? 50 : Infinity) * 1_000_000,
+        imageLimit: anthropicRoute ? (claude1M ? 600 : 100) : Infinity,
     };
 }
 function hasReferences(message) {
@@ -78,29 +80,42 @@ export function toolMediaMiddleware(storage) {
             const target = storage && await toolArtifactTarget(storage, Context.current(), 0);
             const policy = mediaPolicy(input);
             const files = [];
+            let existingImages = 0;
             for (const message of params.prompt) {
                 if (message.role === "system")
                     continue;
                 for (const part of message.content) {
-                    if (part.type === "file" && toolMediaHandle(part) !== undefined)
-                        files.push(part);
+                    if (part.type === "file") {
+                        if (toolMediaHandle(part) !== undefined)
+                            files.push(part);
+                        else if (message.role === "user" && part.mediaType.toLowerCase().startsWith("image/"))
+                            existingImages += 1;
+                    }
                     if (part.type !== "tool-result" || part.output.type !== "content")
                         continue;
                     for (const entry of part.output.value) {
-                        if (entry.type === "file" && toolMediaHandle(entry) !== undefined)
+                        if (entry.type !== "file")
+                            continue;
+                        if (toolMediaHandle(entry) !== undefined)
                             files.push(entry);
+                        else if (entry.mediaType.toLowerCase().startsWith("image/"))
+                            existingImages += 1;
                     }
                 }
             }
             const resolved = new Map();
             let encodedBytes = 0;
             let pdfBytes = 0;
+            let images = existingImages;
             let limitReached = false;
             const hydrate = async (part) => {
                 if (!policy.supports(part.mediaType))
                     return note(part, "is unavailable on this model route.");
                 const overBudget = () => note(part, "exceeded the model's media budget.");
                 if (limitReached)
+                    return overBudget();
+                const isImage = part.mediaType.toLowerCase().startsWith("image/");
+                if (isImage && images + 1 > policy.imageLimit)
                     return overBudget();
                 try {
                     const object = target && await readToolArtifact(target.store, target.scope, toolMediaHandle(part));
@@ -116,6 +131,8 @@ export function toolMediaMiddleware(storage) {
                     }
                     encodedBytes += encoded;
                     pdfBytes += pdf;
+                    if (isImage)
+                        images += 1;
                     return { ...part, data: { type: "data", data: object.bytes } };
                 }
                 catch {

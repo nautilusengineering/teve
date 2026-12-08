@@ -181,10 +181,10 @@ export function translator(input: SegmentInput, tables: Tables, options?: Transl
   // The attempt of the next run: 0, or one more than the run that a restart abandoned.
   let attempt = 0;
   let currentModelId = options?.model ?? "unknown";
-  let parts = new Map<string, { partId: string; text: string }>();
-  let reasoningParts = new Map<string, { partId: string; text: string }>();
+  let parts = new Map<string, { partId: string; text: string; announced?: boolean }>();
+  let reasoningParts = new Map<string, { partId: string; text: string; announced?: boolean }>();
   // The parts of attempts that started over. The retry's text parts take their part IDs in order.
-  let restarted: { partId: string; text: string }[] = [];
+  let restarted: { partId: string; text: string; announced?: boolean }[] = [];
   // Readers show a dead attempt's text in these parts until a fact completes them.
   const retired = new Set<string>();
   // A model call finished. A retry can still replace it, so what its finish completes waits for what comes next.
@@ -366,7 +366,7 @@ export function translator(input: SegmentInput, tables: Tables, options?: Transl
       step += 1;
       return [commit({ type: "model.settled", scope: { turnId, runId: id }, data: { runId: id, outcome: "abandoned" } })];
     }
-    restarted = [...parts.values(), ...restarted].map(({ partId }) => ({ partId, text: "" }));
+    restarted = [...parts.values(), ...restarted].map(({ partId }) => ({ partId, text: "", announced: true }));
     for (const { partId } of restarted) retired.add(partId);
     parts = new Map();
     return [];
@@ -392,21 +392,26 @@ export function translator(input: SegmentInput, tables: Tables, options?: Transl
       currentModelId = part.modelId;
       return { lines: [], ends: false };
     }
+    if (modelEvents && (part.type === "text-start" || part.type === "reasoning-start")) {
+      const intro = ensureRunFacts();
+      return { lines: intro.length > 0 ? [commit(...intro)] : [], ends: false };
+    }
     if ((part.type === "text-delta" || (modelEvents && part.type === "reasoning-delta")) && part.id !== undefined && part.delta) {
       const isReasoning = part.type === "reasoning-delta";
-      const out: StoredLine<EveEvent, EveEvent>[] = [];
       const intro = ensureRunFacts();
-      if (intro.length > 0) out.push(commit(...intro));
       const map = isReasoning ? reasoningParts : parts;
       const known = map.get(part.id) ?? (isReasoning ? undefined : restarted.shift());
-      const entry = known ?? { partId: `${turnId}:${step}:${isReasoning ? "r:" : ""}${part.id}`, text: "" };
+      const entry = known ?? { partId: `${turnId}:${step}:${isReasoning ? "r:" : ""}${part.id}`, text: "", announced: false };
       entry.text += part.delta;
       map.set(part.id, entry);
+      if (intro.length > 0) return { lines: [commit(...intro)], ends: false };
       const deltaScope = modelEvents ? { turnId, runId: runId() } : scope;
       const kind = isReasoning ? "reasoning" : "text";
-      const data = { partId: entry.partId, delta: part.delta, ...(known === undefined && { kind }) };
-      out.push({ progress: { type: "content.delta", scope: deltaScope, data } });
-      return { lines: out, ends: false };
+      const first = !entry.announced;
+      const delta = first ? entry.text : part.delta;
+      entry.announced = true;
+      const data = { partId: entry.partId, delta, ...(first && { kind }) };
+      return { lines: [{ progress: { type: "content.delta", scope: deltaScope, data } }], ends: false };
     }
     if (part.type === "finish") finished = part;
     return { lines: [], ends: false };

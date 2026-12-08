@@ -19,6 +19,8 @@ import { DEVELOPMENT_WORKFLOW_SECRET_ENV } from "../src/vendor/eve/internal/appl
 import { stampDevelopmentClientAddress } from "../src/vendor/eve/internal/nitro/dev-client-address.js";
 import { localDev } from "../src/vendor/eve/public/channels/auth.js";
 import type { SessionStreamEvent } from "../src/vendor/eve/protocol/session-event.js";
+import { createStreamChecker } from "../src/vendor/eve/protocol/session-events/checker.js";
+import type { StoredLine } from "../src/vendor/eve/protocol/session-events/envelope.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
 import { copyFixture, waitForSessionEvent } from "./helpers.js";
 import { createMockProvider } from "./mock-model.js";
@@ -120,9 +122,17 @@ test("eve's client starts a session, and reads the tool call and the reply of it
     "delivery.admitted",
     "turn.started",
     "delivery.consumed",
+    "model.requested",
+    "model.started",
+    "model.settled",
+    "usage.recorded",
     "call.requested",
     "call.started",
     "call.settled",
+    "model.requested",
+    "model.started",
+    "model.settled",
+    "usage.recorded",
     "content.completed",
     "turn.settled",
     "delivery.settled",
@@ -407,6 +417,42 @@ test("eve's client clears a session, and the conversation starts over from the n
     { role: "user", text: "second" },
     { role: "assistant", text: "You said: second" },
   ]);
+
+  const all = await read(session.id, 0);
+  for (let index = 1; index <= all.tail + 1; index++) {
+    expect((await read(session.id, index)).lines, `from index ${index}`).toEqual(all.lines.filter(([at]) => at >= index));
+  }
+});
+
+test("eve's HTTP stream carries model runs, reasoning, and abandoned retries cleanly and resumes from any index", async () => {
+  const { session, delivery } = await eve.sessions.create({ message: "think and check again" });
+  const events: SessionStreamEvent[] = [];
+  for await (const event of delivery.stream()) events.push(event);
+
+  expect(events.filter((e) => e.type === "model.settled").map((e) => e.data)).toEqual([
+    { runId: "turn_0:run_0", outcome: "abandoned" },
+    { runId: "turn_0:run_1", outcome: "completed", finishReason: "tool-calls" },
+    { runId: "turn_0:run_2", outcome: "completed", finishReason: "stop" },
+  ]);
+  expect(events.filter((e) => e.type === "content.delta" && e.data.kind === "reasoning").length).toBeGreaterThanOrEqual(2);
+  expect(events.filter((e) => e.type === "content.completed").map((e) => [e.data.kind, e.data.phase, e.data.value])).toEqual([
+    ["reasoning", "narration", "Checking Paris weather."],
+    ["text", "narration", "Let me check."],
+    ["text", "reply", expect.stringContaining('"city":"Paris"')],
+  ]);
+
+  const raw = await (await fetch(`${baseUrl}/eve/v1/session/${session.id}/stream?follow=false&startIndex=0`)).text();
+  const checker = createStreamChecker();
+  let position = 0;
+  for (const text of raw.split("\n").filter((line) => line !== "")) {
+    const record = JSON.parse(text) as { $eve?: string; next?: number } & StoredLine;
+    if (record.$eve === "position") {
+      position = Math.max(position, record.next as number);
+      continue;
+    }
+    if (record.$eve !== undefined) continue;
+    expect(checker.check(record, position++)).toEqual([]);
+  }
 
   const all = await read(session.id, 0);
   for (let index = 1; index <= all.tail + 1; index++) {

@@ -18,15 +18,26 @@ type TextDelta = {
     type: "text.delta";
     text: string;
 };
-/** A model call started over. Drop the text since the last `tool.result` or `tool.error`, or since the turn began. */
+/** The model's reasoning as it streams, when the reader asks for it with `includeReasoning`. */
+type ReasoningDelta = {
+    type: "reasoning.delta";
+    text: string;
+};
+/** A model call started over. Drop text and reasoning since the last `tool.result` or `tool.error`, or since the turn began. */
 type TextReset = {
     type: "text.reset";
 };
-type ModelOutput = TextDelta | TextReset | ModelSource;
-/** A session event or streamed text. Includes provider sources when requested. */
-export type SessionOutput<IncludeSources extends boolean = false> = SessionEvent | TextDelta | TextReset | (true extends IncludeSources ? ModelSource : never);
+type ModelOutput = TextDelta | ReasoningDelta | TextReset | ModelSource;
+/** A session event or streamed text. Includes provider sources and reasoning when requested. */
+export type SessionOutput<IncludeSources extends boolean = false> = SessionEvent | TextDelta | ReasoningDelta | TextReset | (true extends IncludeSources ? ModelSource : never);
 interface SourceOptions<IncludeSources extends boolean> {
     includeSources?: IncludeSources;
+    /**
+     * Also yield the model's reasoning as `reasoning.delta`, for providers that stream it. Claude Opus 4.7 and later,
+     * Sonnet 5 and later, Haiku 5.5 and Fable stream empty thinking text unless the agent sets
+     * `modelOptions.providerOptions.anthropic.thinking` to `{ type: "adaptive", display: "summarized" }`.
+     */
+    includeReasoning?: boolean;
 }
 export interface SessionRef {
     agent: string;

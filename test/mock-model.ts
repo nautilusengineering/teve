@@ -62,13 +62,30 @@ export function createMockProvider(named: Record<string, { provider: string }> =
     if (scripted) return callTool(scripted[1] as string, JSON.parse(scripted[2] as string));
     const said = /^say (.+)$/s.exec(text);
     if (said) return say(said[1] as string);
+    const thought = (reasoning: string, reply: string, id?: string): Part[] => [
+      { type: "reasoning-start", id: id ? `r-${id}` : "thought" },
+      ...reasoning.split(/(?<= )/).map((delta): Part => ({ type: "reasoning-delta", id: id ? `r-${id}` : "thought", delta })),
+      { type: "reasoning-end", id: id ? `r-${id}` : "thought" },
+      ...say(reply, id),
+    ];
+    if (text === "think") return thought("The user wants a short answer.", "Done thinking.");
     // The first call of each of these streams part or all of its answer and then fails, as a dropped connection or
     // a lost worker does. The retry answers in full. The "anew" ones give the retry new part IDs, as a provider that
     // gives each response new item IDs does.
     const checking = (id?: string) => [...say("Let me check.", id).slice(0, -1), ...callTool("echo_value", { checked: true })];
+    const thinkCheck = (id?: string): Part[] => [
+      { type: "reasoning-start", id: id ? `r-${id}` : "thought" },
+      { type: "reasoning-delta", id: id ? `r-${id}` : "thought", delta: "Checking " },
+      { type: "reasoning-delta", id: id ? `r-${id}` : "thought", delta: "Paris weather." },
+      { type: "reasoning-end", id: id ? `r-${id}` : "thought" },
+      ...say("Let me check.", id).slice(0, -1),
+      ...callTool("get_weather", { city: "Paris" }),
+    ];
     const retries: Record<string, [answer: (retried: boolean) => Part[], streamed: (parts: Part[]) => Part[]]> = {
       "start over": [() => say("You said: start over"), (parts) => parts.slice(0, 3)],
       "start over after finish": [() => say("You said: start over after finish"), (parts) => parts],
+      "think again": [(retried) => thought(retried ? "Second thought." : "First thought.", "Done thinking."), (parts) => parts.slice(0, 6)],
+      "think and check again": [() => thinkCheck(), (parts) => parts.slice(0, 6)],
       "check again": [() => checking(), (parts) => parts.slice(0, 2)],
       "check twice": [() => checking(), (parts) => parts],
       "start over anew": [(retried) => say("You said: start over anew", retried ? "item-2" : "item-1"), (parts) => parts.slice(0, 3)],

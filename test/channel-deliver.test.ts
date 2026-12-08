@@ -10,6 +10,8 @@ import {
 import { sessionLineTranslator } from "../src/channels/session-lines.js";
 import { channelDefinition } from "../src/channels/shims/channel.js";
 import { EVENTS_TOPIC, MODEL_RESTART, MODEL_TOPIC } from "../src/types.js";
+import { createStreamChecker } from "../src/vendor/eve/protocol/session-events/checker.js";
+import type { StoredLine } from "../src/vendor/eve/protocol/session-events/envelope.js";
 import { chatSdkChannel } from "../src/vendor/eve/public/channels/chat-sdk/index.js";
 import { createTestAdapter, platformCalls } from "./fixtures/project/lib/chat-adapter.js";
 
@@ -370,4 +372,62 @@ test("dynamic definitions see the channel's metadata projection and the delivery
   expect(projectDynamicChannel(undefined, { name: "eve" }, false)).toEqual({ name: "eve", kind: "http", metadata: {} });
   expect(projectDynamicChannel(undefined, undefined, true)).toEqual({ name: null, kind: "schedule", metadata: {} });
   expect(projectDynamicChannel(undefined, undefined, false)).toEqual({ name: null, kind: "unknown", metadata: {} });
+});
+
+test("sessionLineTranslator with modelEvents emits at most one line per item and passes eve's StreamChecker", () => {
+  const { event, model, finish } = stream();
+  const lineOf = sessionLineTranslator("s", 0, { modelEvents: true });
+  const checker = createStreamChecker();
+  const lines: StoredLine[] = [];
+  const check = (line: StoredLine) => {
+    expect(checker.check(line, lines.length)).toEqual([]);
+    lines.push(line);
+  };
+  check({ at: new Date(1000).toISOString(), facts: [{ type: "session.started", data: {} }] });
+
+  const items: StreamItem[] = [
+    event({ type: "message.user", id: "m-1", text: "hi", at: 1000 }),
+    model({ type: "reasoning-start", id: "r0" }),
+    model({ type: "reasoning-delta", id: "r0", delta: "First " }),
+    model({ type: "text-start", id: "t0" }),
+    model({ type: "text-delta", id: "t0", delta: "Dead " }),
+    model({ type: MODEL_RESTART }),
+    // Fallback without *-start: first delta opens the run and is held onto the second delta with kind.
+    model({ type: "reasoning-delta", id: "r1", delta: "Second " }),
+    model({ type: "reasoning-delta", id: "r1", delta: "thought." }),
+    model({ type: "text-delta", id: "t1", delta: "Let me " }),
+    model({ type: "text-delta", id: "t1", delta: "check." }),
+    finish("tool-calls"),
+    event({ type: "tool.call", callId: "c-1", tool: "get_weather", input: { city: "Paris" }, at: 1100 }),
+    event({ type: "tool.result", callId: "c-1", output: { temp: 18 }, at: 1200 }),
+    // Fallback with only a single delta and no *-start: content.completed still holds the text.
+    model({ type: "text-delta", id: "t2", delta: "It is 18C." }),
+    finish("stop"),
+    event({ type: "turn.end", text: "It is 18C.", at: 1300 }),
+  ];
+
+  for (const item of items) {
+    const line = lineOf(item);
+    if (line !== undefined) check(line as StoredLine);
+  }
+
+  const progress = lines.flatMap((line) => ("progress" in line ? [line.progress] : []));
+  expect(progress).toEqual([
+    expect.objectContaining({ type: "content.delta", data: { partId: "turn_0:0:r:r0", delta: "First ", kind: "reasoning" } }),
+    expect.objectContaining({ type: "content.delta", data: { partId: "turn_0:0:t0", delta: "Dead ", kind: "text" } }),
+    expect.objectContaining({ type: "content.delta", data: { partId: "turn_0:1:r:r1", delta: "Second thought.", kind: "reasoning" } }),
+    expect.objectContaining({ type: "content.delta", data: { partId: "turn_0:1:t1", delta: "Let me ", kind: "text" } }),
+    expect.objectContaining({ type: "content.delta", data: { partId: "turn_0:1:t1", delta: "check." } }),
+  ]);
+  const facts = lines.flatMap((line) => ("facts" in line ? line.facts : [])) as { type: string; data: unknown }[];
+  expect(facts.filter((f) => f.type === "model.settled").map((f) => f.data)).toEqual([
+    { runId: "turn_0:run_0", outcome: "abandoned" },
+    { runId: "turn_0:run_1", outcome: "completed", finishReason: "tool-calls" },
+    { runId: "turn_0:run_2", outcome: "completed", finishReason: "stop" },
+  ]);
+  expect(facts.filter((f) => f.type === "content.completed").map((f) => f.data)).toEqual([
+    expect.objectContaining({ kind: "reasoning", value: "Second thought.", phase: "narration" }),
+    expect.objectContaining({ kind: "text", value: "Let me check.", phase: "narration" }),
+    expect.objectContaining({ kind: "text", value: "It is 18C.", phase: "reply" }),
+  ]);
 });
