@@ -1,5 +1,5 @@
 import readline from "node:readline";
-import { styleText } from "node:util";
+import { stripVTControlCharacters, styleText } from "node:util";
 import type { Client } from "@temporalio/client";
 import {
   type AskedQuestion,
@@ -27,26 +27,41 @@ const preview = (value: unknown) => {
   return text.length > 160 ? `${text.slice(0, 160)}…` : text;
 };
 
+/**
+ * What to write to take a step's text off a terminal `width` columns wide. `shown` is the output since that text began
+ * at the start of a line, and `lines` are the lines among it that are not the step's text, which are printed again.
+ */
+export function eraseStep(shown: string, lines: readonly string[], width: number): string {
+  const rows = shown
+    .split("\n")
+    .reduce((sum, row) => sum + Math.max(1, Math.ceil(stripVTControlCharacters(row).length / width)), 0);
+  return `${rows > 1 ? `\x1b[${rows - 1}A` : ""}\r\x1b[J${lines.map((line) => `${line}\n`).join("")}`;
+}
+
 export function createChat(client: Client, options: ChatOptions) {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout, prompt: "› " });
   const waiting: string[] = [];
   let busy = false;
   let midLine = false;
+  // The output since the text of the turn's current step began, and the lines among it that are not that text.
+  let step: { shown: string; lines: string[] } | undefined;
 
   const write = (text: string) => {
     process.stdout.write(text);
     midLine = !text.endsWith("\n");
+    if (step !== undefined) step.shown += text;
   };
-  const line = (text: string) => write(`${midLine ? "\n" : ""}${text}\n`);
-  // Removes text that started at the beginning of a line, or notes the restart when the output is not a terminal.
-  const erase = (text: string) => {
-    if (text === "") return;
+  const line = (text: string) => {
+    step?.lines.push(text);
+    write(`${midLine ? "\n" : ""}${text}\n`);
+  };
+  // Takes the step's text off the terminal, or notes the restart when the output is not a terminal.
+  const erase = () => {
+    const erased = step;
+    step = undefined;
+    if (erased === undefined) return;
     if (!process.stdout.isTTY) return line(dim("(the model started over)"));
-    const width = process.stdout.columns || 80;
-    const rows = text.split("\n").reduce((sum, part) => sum + Math.max(1, Math.ceil(part.length / width)), 0);
-    readline.moveCursor(process.stdout, 0, 1 - rows);
-    readline.cursorTo(process.stdout, 0);
-    readline.clearScreenDown(process.stdout);
+    process.stdout.write(eraseStep(erased.shown, erased.lines, process.stdout.columns || 80));
     midLine = false;
   };
 
@@ -70,27 +85,26 @@ export function createChat(client: Client, options: ChatOptions) {
 
   const play = async (outputs: AsyncIterable<SessionOutput>) => {
     let streamed = false;
-    let step = "";
+    step = undefined;
     for await (const output of outputs) {
       switch (output.type) {
         case "text.delta":
           streamed = true;
-          step += output.text;
+          step ??= { shown: "", lines: [] };
           write(output.text);
           break;
         case "text.reset":
-          erase(step);
-          step = "";
+          erase();
           break;
         case "tool.call":
           line(dim(`⚙ ${output.tool} ${preview(output.input)}`));
           break;
         case "tool.result":
-          step = "";
+          step = undefined;
           line(dim(`  ↳ ${preview(output.output)}`));
           break;
         case "tool.error":
-          step = "";
+          step = undefined;
           line(red(`  ✗ ${output.message}`));
           break;
         case "call.settled":

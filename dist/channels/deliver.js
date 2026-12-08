@@ -67,7 +67,9 @@ export function translator(input, tables) {
     let parts = new Map();
     // The parts of attempts that started over. The retry's text parts take their part IDs in order.
     let restarted = [];
-    // A model call ended with tool calls. A retry can still replace it, so its narration waits for the next event.
+    // Readers show a dead attempt's text in these parts until a fact completes them.
+    const retired = new Set();
+    // A model call ended with tool calls. A retry can still replace it, so its narration waits for what comes next.
     let finished = false;
     let begun = input.begins === undefined;
     const startedTasks = new Map();
@@ -103,6 +105,8 @@ export function translator(input, tables) {
             return [];
         finished = false;
         const facts = narration();
+        for (const { partId } of parts.values())
+            retired.delete(partId);
         parts = new Map();
         restarted = [];
         step += 1;
@@ -111,39 +115,40 @@ export function translator(input, tables) {
     const modelDecoder = new TextDecoder();
     const lines = (item) => {
         published = item.topic === MODEL_TOPIC ? undefined : item.data.at;
-        if (item.topic === MODEL_TOPIC) {
-            if (!begun)
-                return { lines: [], ends: false };
-            const part = JSON.parse(modelDecoder.decode(item.data));
-            if (part.type === MODEL_RESTART) {
-                // The retry keeps the dead attempt's part IDs, also from a provider that gives each attempt new ones, such
-                // as OpenAI's Responses API. A chat thread then edits its message to the retry's text instead of keeping two.
-                finished = false;
-                restarted = [...parts.values(), ...restarted].map(({ partId }) => ({ partId, text: "" }));
-                parts = new Map();
-                return { lines: [], ends: false };
-            }
-            if (part.type === "stream-start")
-                return { lines: endStep(), ends: false };
-            if (part.type === "text-delta" && part.id !== undefined && part.delta) {
-                const known = parts.get(part.id) ?? restarted.shift();
-                const text = known ?? { partId: `${turnId}:${step}:${part.id}`, text: "" };
-                text.text += part.delta;
-                parts.set(part.id, text);
-                const data = { partId: text.partId, delta: part.delta, ...(known === undefined && { kind: "text" }) };
-                return { lines: [{ progress: { type: "content.delta", scope, data } }], ends: false };
-            }
-            if (part.type === "finish") {
-                const reason = typeof part.finishReason === "string" ? part.finishReason : part.finishReason?.unified;
-                finished = reason === "tool-calls";
-            }
+        if (item.topic === MODEL_TOPIC && !begun)
+            return { lines: [], ends: false };
+        const part = item.topic === MODEL_TOPIC ? JSON.parse(modelDecoder.decode(item.data)) : undefined;
+        if (part?.type === MODEL_RESTART) {
+            // The retry keeps the dead attempt's part IDs, also from a provider that gives each attempt new ones, such
+            // as OpenAI's Responses API. A chat thread then edits its message to the retry's text instead of keeping two.
+            finished = false;
+            restarted = [...parts.values(), ...restarted].map(({ partId }) => ({ partId, text: "" }));
+            for (const { partId } of restarted)
+                retired.add(partId);
+            parts = new Map();
             return { lines: [], ends: false };
         }
-        const ended = endStep();
-        if (ended.length === 0)
-            return eventLines(item.data);
-        const next = eventLines(item.data);
-        return { lines: [...ended, ...next.lines], ends: next.ends };
+        // A failed attempt can stream an error after its finish, and its retry publishes its restart before its other
+        // parts, so any other part or event keeps a finished call. A Claude Code turn can stream several model messages
+        // with no stream-start or event between them.
+        const ended = part?.type === "error" ? [] : endStep();
+        const next = part === undefined ? eventLines(item.data) : modelLines(part);
+        return ended.length === 0 ? next : { lines: [...ended, ...next.lines], ends: next.ends };
+    };
+    const modelLines = (part) => {
+        if (part.type === "text-delta" && part.id !== undefined && part.delta) {
+            const known = parts.get(part.id) ?? restarted.shift();
+            const text = known ?? { partId: `${turnId}:${step}:${part.id}`, text: "" };
+            text.text += part.delta;
+            parts.set(part.id, text);
+            const data = { partId: text.partId, delta: part.delta, ...(known === undefined && { kind: "text" }) };
+            return { lines: [{ progress: { type: "content.delta", scope, data } }], ends: false };
+        }
+        if (part.type === "finish") {
+            const reason = typeof part.finishReason === "string" ? part.finishReason : part.finishReason?.unified;
+            finished = reason === "tool-calls";
+        }
+        return { lines: [], ends: false };
     };
     const eventLines = (event) => {
         if (!begun) {
@@ -286,6 +291,12 @@ export function translator(input, tables) {
                         scope,
                         data: { partId, kind: "text", value: event.text, phase: "reply" },
                     });
+                }
+                // The reply holds the step's whole text, so the other parts that a restart took end empty.
+                for (const partId of retired) {
+                    if (reply.includes(partId))
+                        continue;
+                    facts.push({ type: "content.completed", scope, data: { partId, kind: "text", value: "", phase: "narration" } });
                 }
                 facts.push({ type: "turn.settled", scope, data: { turnId, outcome: "completed", reply } });
                 return { lines: [commit(...facts)], ends: true };
