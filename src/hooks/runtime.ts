@@ -804,6 +804,15 @@ export async function runTurnHooksSegment(
     if (ended) break;
   }
 
+  if (options.abortSignal.aborted) {
+    throw options.abortSignal.reason instanceof Error
+      ? options.abortSignal.reason
+      : new Error("Hook stream aborted.");
+  }
+  if (!ended) {
+    throw new Error("Hook stream ended before the turn settled.");
+  }
+
   return {
     cursor: snapshotCursor(offset, false),
     continuations: runner.end !== undefined ? [] : runner.continuations,

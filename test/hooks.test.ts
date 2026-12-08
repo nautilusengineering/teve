@@ -327,9 +327,74 @@ describe("hooks unit", () => {
       yield { topic: EVENTS_TOPIC, offset: 0, data: { type: "message.user", id: "m1", text: "hi", at: 1000 } };
       yield { topic: EVENTS_TOPIC, offset: 1, data: { type: "turn.end", text: "bye", at: 1010 } };
     }
-    await runTurnHooksSegment(
-      [abortHook],
-      "teve:weather:abort",
+    await expect(
+      runTurnHooksSegment(
+        [abortHook],
+        "teve:weather:abort",
+        null,
+        {
+          agent: "weather",
+          turnId: "turn_0",
+          sequence: 0,
+          cursor: { offset: 0, line: 0, turns: 0, events: ["*"] },
+          auth: { current: ALICE, initiator: ALICE },
+          model: "mock",
+        },
+        twoItems(),
+        { abortSignal: abortController.signal, onAction: (action) => void actions.push(action) },
+      ),
+    ).rejects.toThrow(/aborted/i);
+    expect(seenAfterAbort).toEqual(["session.started", "delivery.admitted", "turn.started"]);
+    expect(actions).toEqual([]);
+
+    const resumedEvents: string[] = [];
+    const resumeHook = readHook(
+      "agent/hooks/resume.ts",
+      "resume",
+      defineHook({
+        events: {
+          "*": (event) => {
+            resumedEvents.push(event.type);
+          },
+        },
+      }),
+    );
+    let lastCheckpoint: Parameters<NonNullable<Parameters<typeof runTurnHooksSegment>[5]["checkpoint"]>>[0] | undefined;
+    async function* truncatedStream() {
+      yield { topic: EVENTS_TOPIC, offset: 0, data: { type: "message.user", id: "m1", text: "hi", at: 1000 } };
+      yield { topic: EVENTS_TOPIC, offset: 1, data: { type: "tool.call", callId: "c1", tool: "ping", input: {}, at: 1010 } };
+    }
+    await expect(
+      runTurnHooksSegment(
+        [resumeHook],
+        "teve:weather:resume",
+        null,
+        {
+          agent: "weather",
+          turnId: "turn_0",
+          sequence: 0,
+          cursor: { offset: 0, line: 0, turns: 0, events: ["*"] },
+          auth: { current: ALICE, initiator: ALICE },
+          model: "mock",
+        },
+        truncatedStream(),
+        {
+          abortSignal: new AbortController().signal,
+          checkpoint: (state) => {
+            lastCheckpoint = state;
+          },
+        },
+      ),
+    ).rejects.toThrow(/before the turn settled/);
+    expect(lastCheckpoint?.cursor.offset).toBe(2);
+
+    async function* remainingStream() {
+      yield { topic: EVENTS_TOPIC, offset: 2, data: { type: "tool.result", callId: "c1", output: { ok: true }, at: 1020 } };
+      yield { topic: EVENTS_TOPIC, offset: 3, data: { type: "turn.end", text: "done", at: 1030 } };
+    }
+    const resumed = await runTurnHooksSegment(
+      [resumeHook],
+      "teve:weather:resume",
       null,
       {
         agent: "weather",
@@ -339,11 +404,22 @@ describe("hooks unit", () => {
         auth: { current: ALICE, initiator: ALICE },
         model: "mock",
       },
-      twoItems(),
-      { abortSignal: abortController.signal, onAction: (action) => void actions.push(action) },
+      remainingStream(),
+      { abortSignal: new AbortController().signal, prior: lastCheckpoint },
     );
-    expect(seenAfterAbort).toEqual(["session.started", "delivery.admitted", "turn.started"]);
-    expect(actions).toEqual([]);
+    expect(resumed.cursor.offset).toBe(4);
+    expect(resumedEvents).toEqual([
+      "session.started",
+      "delivery.admitted",
+      "turn.started",
+      "delivery.consumed",
+      "call.requested",
+      "call.started",
+      "call.settled",
+      "content.completed",
+      "turn.settled",
+      "delivery.settled",
+    ]);
 
     const admittedClears: string[] = [];
     let cancelledReply: readonly unknown[] = [];
