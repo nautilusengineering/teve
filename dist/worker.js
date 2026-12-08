@@ -60,6 +60,7 @@ export async function createTeveWorker(options) {
         namespace: options.namespace ?? "default",
         taskQueue: options.taskQueue ?? config.taskQueue ?? DEFAULT_TASK_QUEUE,
         ...(options.dataConverter !== undefined ? { dataConverter: options.dataConverter } : {}),
+        ...(options.shutdownGraceTime !== undefined ? { shutdownGraceTime: options.shutdownGraceTime } : {}),
         ...(options.workflowBundle !== undefined
             ? { workflowBundle: options.workflowBundle }
             : {
