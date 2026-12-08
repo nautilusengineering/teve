@@ -7,12 +7,14 @@ import { identified, principalTuple, responseSignature, } from "./interactions.j
 import { clientJson, clientToolDeclarations } from "./client-tool-schema.js";
 import { readSessionStream } from "./session-stream.js";
 import { CLIENT_TOOL_CLAIM_HEX, clientToolResultKind, createToolClaim } from "./shared.js";
-import { ANSWER_UPDATE, CANCEL_UPDATE, CLEAR_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, DEFAULT_TASK_QUEUE, EVENTS_TOPIC, MESSAGE_UPDATE, MESSAGES_QUERY, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, MODEL_TOPIC, SANDBOX_STATE_QUERY, SESSION_WORKFLOW, workflowIdOfSession, } from "./types.js";
+import { ANSWER_UPDATE, CANCEL_UPDATE, CLEAR_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, DEFAULT_TASK_QUEUE, EVENTS_TOPIC, MESSAGE_UPDATE, MESSAGES_QUERY, MODEL_RESTART, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, MODEL_TOPIC, SANDBOX_STATE_QUERY, SESSION_WORKFLOW, workflowIdOfSession, } from "./types.js";
 export { channelFileUrl } from "./file-ref.js";
 function modelOutput(data, decoder) {
     const part = JSON.parse(decoder.decode(data));
     if (part.type === "text-delta" && part.delta)
         return { type: "text.delta", text: part.delta };
+    if (part.type === MODEL_RESTART)
+        return { type: "text.reset" };
     if (part.type === "source")
         return part;
 }

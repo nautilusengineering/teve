@@ -38,6 +38,17 @@ export function createChat(client: Client, options: ChatOptions) {
     midLine = !text.endsWith("\n");
   };
   const line = (text: string) => write(`${midLine ? "\n" : ""}${text}\n`);
+  // Removes text that started at the beginning of a line, or notes the restart when the output is not a terminal.
+  const erase = (text: string) => {
+    if (text === "") return;
+    if (!process.stdout.isTTY) return line(dim("(the model started over)"));
+    const width = process.stdout.columns || 80;
+    const rows = text.split("\n").reduce((sum, part) => sum + Math.max(1, Math.ceil(part.length / width)), 0);
+    readline.moveCursor(process.stdout, 0, 1 - rows);
+    readline.cursorTo(process.stdout, 0);
+    readline.clearScreenDown(process.stdout);
+    midLine = false;
+  };
 
   const notify = (text: string) => {
     if (busy) {
@@ -59,19 +70,27 @@ export function createChat(client: Client, options: ChatOptions) {
 
   const play = async (outputs: AsyncIterable<SessionOutput>) => {
     let streamed = false;
+    let step = "";
     for await (const output of outputs) {
       switch (output.type) {
         case "text.delta":
           streamed = true;
+          step += output.text;
           write(output.text);
+          break;
+        case "text.reset":
+          erase(step);
+          step = "";
           break;
         case "tool.call":
           line(dim(`⚙ ${output.tool} ${preview(output.input)}`));
           break;
         case "tool.result":
+          step = "";
           line(dim(`  ↳ ${preview(output.output)}`));
           break;
         case "tool.error":
+          step = "";
           line(red(`  ✗ ${output.message}`));
           break;
         case "call.settled":

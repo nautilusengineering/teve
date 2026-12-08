@@ -5,6 +5,7 @@ import { ApplicationFailure } from "@temporalio/common";
 import type { WorkerOptions } from "@temporalio/worker";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import type { wrapProvider } from "ai";
+import { MODEL_RESTART } from "./types.js";
 
 /** An AI SDK provider. It resolves a model ID to a model. */
 export type ModelProvider = ReturnType<typeof wrapProvider>;
@@ -53,6 +54,8 @@ export function createModelActivities(provider: ModelProvider): ModelActivities 
       try {
         await using stream = WorkflowStreamClient.fromWithinActivity({ batchInterval: "100 milliseconds" });
         const events = stream.topic(streamingTopic);
+        // A retry streams the step again from its start. Readers drop what the earlier attempts streamed.
+        if (context.info.attempt > 1) events.publish(encoder.encode(JSON.stringify({ type: MODEL_RESTART })));
         const streamed = await provider.languageModel(modelId).doStream({ ...options, abortSignal: context.cancellationSignal });
 
         const content: ModelResult["content"] = [];

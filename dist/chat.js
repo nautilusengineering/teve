@@ -19,6 +19,19 @@ export function createChat(client, options) {
         midLine = !text.endsWith("\n");
     };
     const line = (text) => write(`${midLine ? "\n" : ""}${text}\n`);
+    // Removes text that started at the beginning of a line, or notes the restart when the output is not a terminal.
+    const erase = (text) => {
+        if (text === "")
+            return;
+        if (!process.stdout.isTTY)
+            return line(dim("(the model started over)"));
+        const width = process.stdout.columns || 80;
+        const rows = text.split("\n").reduce((sum, part) => sum + Math.max(1, Math.ceil(part.length / width)), 0);
+        readline.moveCursor(process.stdout, 0, 1 - rows);
+        readline.cursorTo(process.stdout, 0);
+        readline.clearScreenDown(process.stdout);
+        midLine = false;
+    };
     const notify = (text) => {
         if (busy) {
             waiting.push(text);
@@ -35,19 +48,27 @@ export function createChat(client, options) {
     const chosen = (asked, text) => (/^\d+$/.test(text) ? asked.question.options?.[Number(text) - 1]?.label : undefined) ?? text;
     const play = async (outputs) => {
         let streamed = false;
+        let step = "";
         for await (const output of outputs) {
             switch (output.type) {
                 case "text.delta":
                     streamed = true;
+                    step += output.text;
                     write(output.text);
+                    break;
+                case "text.reset":
+                    erase(step);
+                    step = "";
                     break;
                 case "tool.call":
                     line(dim(`⚙ ${output.tool} ${preview(output.input)}`));
                     break;
                 case "tool.result":
+                    step = "";
                     line(dim(`  ↳ ${preview(output.output)}`));
                     break;
                 case "tool.error":
+                    step = "";
                     line(red(`  ✗ ${output.message}`));
                     break;
                 case "call.settled":

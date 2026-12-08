@@ -35,6 +35,7 @@ import {
   type FileRef,
   MESSAGE_UPDATE,
   MESSAGES_QUERY,
+  MODEL_RESTART,
   PENDING_INTERACTIONS_QUERY,
   RESPOND_UPDATE,
   type MessageInput,
@@ -73,19 +74,22 @@ export { type ChannelFile, channelFileUrl } from "./file-ref.js";
 export type ModelSource = Extract<LanguageModelStreamPart, { type: "source" }>;
 
 type TextDelta = { type: "text.delta"; text: string };
-type ModelOutput = TextDelta | ModelSource;
+/** A model call started over. Drop the text since the last `tool.result` or `tool.error`, or since the turn began. */
+type TextReset = { type: "text.reset" };
+type ModelOutput = TextDelta | TextReset | ModelSource;
 
 /** A session event or streamed text. Includes provider sources when requested. */
 export type SessionOutput<IncludeSources extends boolean = false> =
-  SessionEvent | TextDelta | (true extends IncludeSources ? ModelSource : never);
+  SessionEvent | TextDelta | TextReset | (true extends IncludeSources ? ModelSource : never);
 
 interface SourceOptions<IncludeSources extends boolean> {
   includeSources?: IncludeSources;
 }
 
 function modelOutput(data: unknown, decoder: TextDecoder): ModelOutput | undefined {
-  const part = JSON.parse(decoder.decode(data as Uint8Array)) as ModelSource | { type: "text-delta"; delta?: string };
+  const part = JSON.parse(decoder.decode(data as Uint8Array)) as ModelSource | { type: "text-delta"; delta?: string } | { type: typeof MODEL_RESTART };
   if (part.type === "text-delta" && part.delta) return { type: "text.delta", text: part.delta };
+  if (part.type === MODEL_RESTART) return { type: "text.reset" };
   if (part.type === "source") return part;
 }
 

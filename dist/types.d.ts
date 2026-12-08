@@ -53,6 +53,8 @@ export declare const CLAUDE_SESSION_QUERY = "claudeSession";
 export declare const CLAUDE_CALL_QUERY = "claudeCall";
 export declare const EVENTS_TOPIC = "events";
 export declare const MODEL_TOPIC = "model";
+/** The `type` of the part that a retried model call publishes on `MODEL_TOPIC` before it streams again. */
+export declare const MODEL_RESTART = "restart";
 export declare const CACHE_TOPIC = "cache";
 export declare const DEFAULT_TASK_QUEUE = "teve";
 export type WorkflowToolKind = "sleep" | "no_reply" | "ask_question" | "agent" | "task-wait" | "task-cancel" | "program";

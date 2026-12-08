@@ -2303,6 +2303,7 @@ A turn iterator stops on completion, failure, cancellation, a question, or an in
 | --- | --- | --- |
 | `message.user` | `text`, `id`, `answers` | The session received the message. `id` is the ID that `sendMessage` gave the message. `answers` is the `callId` of the question that the message answered, and is missing for any other message. |
 | `text.delta` | `text` | The model streamed part of its answer. |
+| `text.reset` | | A model call started over after a provider error or a worker restart. Drop the text since the last `tool.result` or `tool.error`, or since the turn began. When an earlier step of the turn called no tool, such as a step before a `stop` hook continued the turn, this also drops that step's text. |
 | `tool.call` | `callId`, `tool`, `input` | The model requested a tool. |
 | `tool.result` | `callId`, `tool`, `output` | A tool returned. |
 | `tool.error` | `callId`, `tool`, `message` | A tool failed. |

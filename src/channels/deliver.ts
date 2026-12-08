@@ -1,7 +1,7 @@
 import { taskFact } from "./task-facts.js";
 import type { DynamicChannel } from "../define.js";
 import { assertJsonBudget, DynamicDefinitionError, plainJson } from "../dynamic-step.js";
-import { MODEL_TOPIC, type PublishedEvent as TeveEvent } from "../types.js";
+import { MODEL_RESTART, MODEL_TOPIC, type PublishedEvent as TeveEvent } from "../types.js";
 import type { JsonValue } from "../vendor/eve/protocol/session-events/json.js";
 import type { SessionEvent as EveEvent } from "../vendor/eve/protocol/session-event.js";
 import type { CommitLine, ErrorInfo, StoredLine } from "../vendor/eve/protocol/session-events/envelope.js";
@@ -146,6 +146,10 @@ export function translator(input: SegmentInput, tables: Tables) {
   });
   let step = 0;
   let parts = new Map<string, { partId: string; text: string }>();
+  // The parts of attempts that started over. The retry's text parts take their part IDs in order.
+  let restarted: { partId: string; text: string }[] = [];
+  // A model call ended with tool calls. A retry can still replace it, so its narration waits for the next event.
+  let finished = false;
   let begun = input.begins === undefined;
   const startedTasks = new Map<string, string>();
 
@@ -179,226 +183,247 @@ export function translator(input: SegmentInput, tables: Tables) {
     ];
   };
 
+  const endStep = (): CommitLine<EveEvent>[] => {
+    if (!finished) return [];
+    finished = false;
+    const facts = narration();
+    parts = new Map();
+    restarted = [];
+    step += 1;
+    return facts.length > 0 ? [commit(...facts)] : [];
+  };
+
   const modelDecoder = new TextDecoder();
-  return {
-    lines(item: StreamItem): { lines: StoredLine<EveEvent, EveEvent>[]; ends: boolean } {
-      published = item.topic === MODEL_TOPIC ? undefined : (item.data as TeveEvent).at;
-      if (item.topic === MODEL_TOPIC) {
-        if (!begun) return { lines: [], ends: false };
-        const part = JSON.parse(modelDecoder.decode(item.data as Uint8Array)) as ModelPart;
-        if (part.type === "text-delta" && part.id !== undefined && part.delta) {
-          const known = parts.get(part.id);
-          const text = known ?? { partId: `${turnId}:${step}:${part.id}`, text: "" };
-          text.text += part.delta;
-          parts.set(part.id, text);
-          const data = { partId: text.partId, delta: part.delta, ...(known === undefined && { kind: "text" }) };
-          return { lines: [{ progress: { type: "content.delta", scope, data } }], ends: false };
-        }
-        if (part.type === "finish") {
-          const reason = typeof part.finishReason === "string" ? part.finishReason : part.finishReason?.unified;
-          if (reason !== "tool-calls") return { lines: [], ends: false };
-          const facts = narration();
-          parts = new Map();
-          step += 1;
-          return { lines: facts.length > 0 ? [commit(...facts)] : [], ends: false };
-        }
+  const lines = (item: StreamItem): { lines: StoredLine<EveEvent, EveEvent>[]; ends: boolean } => {
+    published = item.topic === MODEL_TOPIC ? undefined : (item.data as TeveEvent).at;
+    if (item.topic === MODEL_TOPIC) {
+      if (!begun) return { lines: [], ends: false };
+      const part = JSON.parse(modelDecoder.decode(item.data as Uint8Array)) as ModelPart;
+      if (part.type === MODEL_RESTART) {
+        // The retry keeps the dead attempt's part IDs, also from a provider that gives each attempt new ones, such
+        // as OpenAI's Responses API. A chat thread then edits its message to the retry's text instead of keeping two.
+        finished = false;
+        restarted = [...parts.values(), ...restarted].map(({ partId }) => ({ partId, text: "" }));
+        parts = new Map();
         return { lines: [], ends: false };
       }
+      if (part.type === "stream-start") return { lines: endStep(), ends: false };
+      if (part.type === "text-delta" && part.id !== undefined && part.delta) {
+        const known = parts.get(part.id) ?? restarted.shift();
+        const text = known ?? { partId: `${turnId}:${step}:${part.id}`, text: "" };
+        text.text += part.delta;
+        parts.set(part.id, text);
+        const data = { partId: text.partId, delta: part.delta, ...(known === undefined && { kind: "text" }) };
+        return { lines: [{ progress: { type: "content.delta", scope, data } }], ends: false };
+      }
+      if (part.type === "finish") {
+        const reason = typeof part.finishReason === "string" ? part.finishReason : part.finishReason?.unified;
+        finished = reason === "tool-calls";
+      }
+      return { lines: [], ends: false };
+    }
 
-      const event = item.data as TeveEvent;
-      if (!begun) {
-        if (event.type !== "message.user" || event.id === undefined || !input.begins?.includes(event.id)) {
-          return { lines: [], ends: false };
-        }
-        begun = true;
-        const started: EveEvent = {
-          type: "turn.started",
-          scope,
-          data: { turnId, cause: { deliveryId: event.id }, follows: null },
+    const ended = endStep();
+    if (ended.length === 0) return eventLines(item.data as TeveEvent);
+    const next = eventLines(item.data as TeveEvent);
+    return { lines: [...ended, ...next.lines], ends: next.ends };
+  };
+
+  const eventLines = (event: TeveEvent): { lines: StoredLine<EveEvent, EveEvent>[]; ends: boolean } => {
+    if (!begun) {
+      if (event.type !== "message.user" || event.id === undefined || !input.begins?.includes(event.id)) {
+        return { lines: [], ends: false };
+      }
+      begun = true;
+      const started: EveEvent = {
+        type: "turn.started",
+        scope,
+        data: { turnId, cause: { deliveryId: event.id }, follows: null },
+      };
+      return { lines: [commit(started)], ends: false };
+    }
+
+    const taskId = event.type === "child.opened" ? startedTasks.get(event.owner.callId) : undefined;
+    const fact = taskFact(event, taskId === undefined ? scope : { ...scope, taskId });
+    if (fact !== undefined) {
+      if (event.type === "call.started" && event.taskId !== undefined) startedTasks.set(event.callId, event.taskId);
+      return { lines: [commit(fact)], ends: false };
+    }
+    switch (event.type) {
+      case "call.requested":
+      case "call.started":
+      case "call.settled":
+      case "interaction.opened":
+      case "interaction.settled":
+      case "response.submitted":
+      case "response.admitted":
+      case "response.settled":
+      case "turn.paused": {
+        const { type, at: _at, ...data } = event;
+        return { lines: [commit({ type, scope, data } as EveEvent)], ends: type === "turn.paused" };
+      }
+      case "call.progress": {
+        const { callId, output } = event;
+        return { lines: [{ progress: { type: "call.progress", scope, data: { callId, output: output as JsonValue } } }], ends: false };
+      }
+      case "tool.call":
+        if (event.channelProjected) return { lines: [], ends: false };
+        return {
+          lines: [
+            commit(
+              {
+                type: "call.requested",
+                scope,
+                data: {
+                  callId: event.callId,
+                  owner: { turnId },
+                  capability: { kind: "tool", name: event.tool },
+                  input: event.input as never,
+                },
+              },
+              ...(event.delegated ? [] : [{ type: "call.started" as const, scope, data: { callId: event.callId } }])
+            ),
+          ],
+          ends: false,
         };
-        return { lines: [commit(started)], ends: false };
-      }
-
-      const taskId = event.type === "child.opened" ? startedTasks.get(event.owner.callId) : undefined;
-      const fact = taskFact(event, taskId === undefined ? scope : { ...scope, taskId });
-      if (fact !== undefined) {
-        if (event.type === "call.started" && event.taskId !== undefined) startedTasks.set(event.callId, event.taskId);
-        return { lines: [commit(fact)], ends: false };
-      }
-      switch (event.type) {
-        case "call.requested":
-        case "call.started":
-        case "call.settled":
-        case "interaction.opened":
-        case "interaction.settled":
-        case "response.submitted":
-        case "response.admitted":
-        case "response.settled":
-        case "turn.paused": {
-          const { type, at: _at, ...data } = event;
-          return { lines: [commit({ type, scope, data } as EveEvent)], ends: type === "turn.paused" };
-        }
-        case "call.progress": {
-          const { callId, output } = event;
-          return { lines: [{ progress: { type: "call.progress", scope, data: { callId, output: output as JsonValue } } }], ends: false };
-        }
-        case "tool.call":
-          if (event.channelProjected) return { lines: [], ends: false };
-          return {
-            lines: [
-              commit(
-                {
-                  type: "call.requested",
-                  scope,
-                  data: {
-                    callId: event.callId,
-                    owner: { turnId },
-                    capability: { kind: "tool", name: event.tool },
-                    input: event.input as never,
-                  },
-                },
-                ...(event.delegated ? [] : [{ type: "call.started" as const, scope, data: { callId: event.callId } }])
-              ),
-            ],
-            ends: false,
-          };
-        case "question.asked":
-          return {
-            lines: [
-              commit(
-                {
-                  type: "interaction.opened",
-                  scope,
-                  data: {
-                    interactionId: event.callId,
-                    subject: { callId: event.callId },
-                    request: { kind: "question", ...event.question } as never,
-                  },
-                },
-                { type: "turn.paused", scope, data: { turnId, awaiting: [{ interactionId: event.callId }] } }
-              ),
-            ],
-            ends: true,
-          };
-        case "signin.asked": {
-          const { type: _type, attemptId, name, callId: _call, tool: _tool, principalId, ...challenge } = event;
-          return {
-            lines: [
-              commit(
-                {
-                  type: "interaction.opened",
-                  scope,
-                  data: {
-                    interactionId: attemptId,
-                    subject: { turnId },
-                    request: {
-                      kind: "sign-in",
-                      prompt: event.instructions ?? `Authorization required for ${name}`,
-                      ...(event.url !== undefined && { link: { url: event.url } }),
-                      signIn: { name, ...challenge },
-                    },
-                    ...(principalId !== undefined && { audience: { principalIds: [principalId] } }),
-                  },
-                },
-                { type: "turn.paused", scope, data: { turnId, awaiting: [{ interactionId: attemptId }] } }
-              ),
-            ],
-            ends: true,
-          };
-        }
-        case "signin.settled": {
-          if (tables.interactions[event.attemptId]?.status !== "open") return { lines: [], ends: false };
-          const { attemptId: interactionId, outcome, reason } = event;
-          const data = { interactionId, outcome, ...(reason !== undefined && { reason }) };
-          return { lines: [commit({ type: "interaction.settled", scope, data })], ends: false };
-        }
-        case "tool.result":
-          if (event.channelProjected || startedTasks.has(event.callId)) return { lines: [], ends: false };
-          return {
-            lines: [
-              commit(...settleQuestion(event.callId, event.output), {
-                type: "call.settled",
+      case "question.asked":
+        return {
+          lines: [
+            commit(
+              {
+                type: "interaction.opened",
                 scope,
-                data: { callId: event.callId, outcome: "completed", output: event.output as never },
-              }),
-            ],
-            ends: false,
-          };
-        case "tool.error": {
-          if (event.channelProjected || startedTasks.has(event.callId)) return { lines: [], ends: false };
-          const error: ErrorInfo = { code: "TOOL_FAILED", message: event.message };
-          return {
-            lines: [
-              commit(...settleQuestion(event.callId, undefined, event.message), {
-                type: "call.settled",
+                data: {
+                  interactionId: event.callId,
+                  subject: { callId: event.callId },
+                  request: { kind: "question", ...event.question } as never,
+                },
+              },
+              { type: "turn.paused", scope, data: { turnId, awaiting: [{ interactionId: event.callId }] } }
+            ),
+          ],
+          ends: true,
+        };
+      case "signin.asked": {
+        const { type: _type, attemptId, name, callId: _call, tool: _tool, principalId, ...challenge } = event;
+        return {
+          lines: [
+            commit(
+              {
+                type: "interaction.opened",
                 scope,
-                data: { callId: event.callId, outcome: "failed", error },
-              }),
-            ],
-            ends: false,
-          };
-        }
-        case "turn.end": {
-          const facts: EveEvent[] = [];
-          const reply: string[] = [];
-          if (event.text !== "") {
-            // The reply takes its text from the session, not from the pieces that streamed. A
-            // retry of this activity starts in the middle of the stream and still posts all of it.
-            const partId = [...parts.values()].at(-1)?.partId ?? `${turnId}:${step}:reply`;
-            reply.push(partId);
-            facts.push({
-              type: "content.completed",
+                data: {
+                  interactionId: attemptId,
+                  subject: { turnId },
+                  request: {
+                    kind: "sign-in",
+                    prompt: event.instructions ?? `Authorization required for ${name}`,
+                    ...(event.url !== undefined && { link: { url: event.url } }),
+                    signIn: { name, ...challenge },
+                  },
+                  ...(principalId !== undefined && { audience: { principalIds: [principalId] } }),
+                },
+              },
+              { type: "turn.paused", scope, data: { turnId, awaiting: [{ interactionId: attemptId }] } }
+            ),
+          ],
+          ends: true,
+        };
+      }
+      case "signin.settled": {
+        if (tables.interactions[event.attemptId]?.status !== "open") return { lines: [], ends: false };
+        const { attemptId: interactionId, outcome, reason } = event;
+        const data = { interactionId, outcome, ...(reason !== undefined && { reason }) };
+        return { lines: [commit({ type: "interaction.settled", scope, data })], ends: false };
+      }
+      case "tool.result":
+        if (event.channelProjected || startedTasks.has(event.callId)) return { lines: [], ends: false };
+        return {
+          lines: [
+            commit(...settleQuestion(event.callId, event.output), {
+              type: "call.settled",
               scope,
-              data: { partId, kind: "text", value: event.text, phase: "reply" },
-            });
-          }
-          facts.push({ type: "turn.settled", scope, data: { turnId, outcome: "completed", reply } });
-          return { lines: [commit(...facts)], ends: true };
+              data: { callId: event.callId, outcome: "completed", output: event.output as never },
+            }),
+          ],
+          ends: false,
+        };
+      case "tool.error": {
+        if (event.channelProjected || startedTasks.has(event.callId)) return { lines: [], ends: false };
+        const error: ErrorInfo = { code: "TOOL_FAILED", message: event.message };
+        return {
+          lines: [
+            commit(...settleQuestion(event.callId, undefined, event.message), {
+              type: "call.settled",
+              scope,
+              data: { callId: event.callId, outcome: "failed", error },
+            }),
+          ],
+          ends: false,
+        };
+      }
+      case "turn.end": {
+        const facts: EveEvent[] = [];
+        const reply: string[] = [];
+        if (event.text !== "") {
+          // The reply takes its text from the session, not from the pieces that streamed. A
+          // retry of this activity starts in the middle of the stream and still posts all of it.
+          const partId = [...parts.values()].at(-1)?.partId ?? `${turnId}:${step}:reply`;
+          reply.push(partId);
+          facts.push({
+            type: "content.completed",
+            scope,
+            data: { partId, kind: "text", value: event.text, phase: "reply" },
+          });
         }
-        case "turn.error":
-          return {
-            lines: [
-              commit({
+        facts.push({ type: "turn.settled", scope, data: { turnId, outcome: "completed", reply } });
+        return { lines: [commit(...facts)], ends: true };
+      }
+      case "turn.error":
+        return {
+          lines: [
+            commit({
+              type: "turn.settled",
+              scope,
+              data: { turnId, outcome: "failed", error: { code: "TURN_FAILED", message: event.message } },
+            }),
+          ],
+          ends: true,
+        };
+      case "turn.cancelled": {
+        const waited = Object.values(tables.interactions).filter((row) => row.status === "open");
+        const ran = Object.values(tables.calls).filter(
+          (row) => row.status !== "settled" && "turnId" in row.owner && row.owner.turnId === turnId
+        );
+        return {
+          lines: [
+            commit(
+              ...waited.map((row): EveEvent => ({
+                type: "interaction.settled",
+                scope,
+                data: { interactionId: row.interactionId, outcome: "interrupted", reason: "Cancelled." },
+              })),
+              ...ran.map((row): EveEvent => ({
+                type: "call.settled",
+                scope,
+                data: { callId: row.callId, outcome: "interrupted", reason: "turn-cancelled" },
+              })),
+              {
                 type: "turn.settled",
                 scope,
-                data: { turnId, outcome: "failed", error: { code: "TURN_FAILED", message: event.message } },
-              }),
-            ],
-            ends: true,
-          };
-        case "turn.cancelled": {
-          const waited = Object.values(tables.interactions).filter((row) => row.status === "open");
-          const ran = Object.values(tables.calls).filter(
-            (row) => row.status !== "settled" && "turnId" in row.owner && row.owner.turnId === turnId
-          );
-          return {
-            lines: [
-              commit(
-                ...waited.map((row): EveEvent => ({
-                  type: "interaction.settled",
-                  scope,
-                  data: { interactionId: row.interactionId, outcome: "interrupted", reason: "Cancelled." },
-                })),
-                ...ran.map((row): EveEvent => ({
-                  type: "call.settled",
-                  scope,
-                  data: { callId: row.callId, outcome: "interrupted", reason: "turn-cancelled" },
-                })),
-                {
-                  type: "turn.settled",
-                  scope,
-                  data: { turnId, outcome: "cancelled", ...(event.id !== undefined && { cause: { deliveryId: event.id } }) },
-                }
-              ),
-            ],
-            ends: true,
-          };
-        }
-        default:
-          return { lines: [], ends: false };
+                data: { turnId, outcome: "cancelled", ...(event.id !== undefined && { cause: { deliveryId: event.id } }) },
+              }
+            ),
+          ],
+          ends: true,
+        };
       }
-    },
+      default:
+        return { lines: [], ends: false };
+    }
   };
+
+  return { lines };
 }
 
 export async function* sessionEvents(input: SegmentInput, items: AsyncIterable<StreamItem>): AsyncGenerator<EveEvent> {

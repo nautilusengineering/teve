@@ -54,7 +54,7 @@ export declare function receiveDelivery(definition: AnyDefinition, input: {
     message?: string;
 }>;
 export declare function translator(input: SegmentInput, tables: Tables): {
-    lines(item: StreamItem): {
+    lines: (item: StreamItem) => {
         lines: StoredLine<EveEvent, EveEvent>[];
         ends: boolean;
     };

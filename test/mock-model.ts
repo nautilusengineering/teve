@@ -26,11 +26,12 @@ export const NO_SUMMARY = "no summary today";
 export function createMockProvider(named: Record<string, { provider: string }> = {}) {
   let toolCalls = 0;
   let summaries = 0;
+  const failed = new Set<string>();
   let current: CallOptions;
-  const say = (text: string): Part[] => [
-    { type: "text-start", id: "text" },
-    ...text.split(/(?<= )/).map((delta): Part => ({ type: "text-delta", id: "text", delta })),
-    { type: "text-end", id: "text" },
+  const say = (text: string, id = "text"): Part[] => [
+    { type: "text-start", id },
+    ...text.split(/(?<= )/).map((delta): Part => ({ type: "text-delta", id, delta })),
+    { type: "text-end", id },
     finish("stop", current),
   ];
   const callTool = (toolName: string, input: unknown): Part[] => [
@@ -61,6 +62,26 @@ export function createMockProvider(named: Record<string, { provider: string }> =
     if (scripted) return callTool(scripted[1] as string, JSON.parse(scripted[2] as string));
     const said = /^say (.+)$/s.exec(text);
     if (said) return say(said[1] as string);
+    // The first call of each of these streams part or all of its answer and then fails, as a dropped connection or
+    // a lost worker does. The retry answers in full. The "anew" ones give the retry new part IDs, as a provider that
+    // gives each response new item IDs does.
+    const checking = (id?: string) => [...say("Let me check.", id).slice(0, -1), ...callTool("echo_value", { checked: true })];
+    const retries: Record<string, [answer: (retried: boolean) => Part[], streamed: (parts: Part[]) => Part[]]> = {
+      "start over": [() => say("You said: start over"), (parts) => parts.slice(0, 3)],
+      "start over after finish": [() => say("You said: start over after finish"), (parts) => parts],
+      "check again": [() => checking(), (parts) => parts.slice(0, 2)],
+      "check twice": [() => checking(), (parts) => parts],
+      "start over anew": [(retried) => say("You said: start over anew", retried ? "item-2" : "item-1"), (parts) => parts.slice(0, 3)],
+      "check anew": [(retried) => checking(retried ? "item-2" : "item-1"), (parts) => parts.slice(0, 2)],
+      "check anew twice": [(retried) => checking(retried ? "item-2" : "item-1"), (parts) => parts],
+    };
+    const retry = retries[text];
+    if (retry !== undefined) {
+      const [answer, streamed] = retry;
+      if (failed.has(text)) return answer(true);
+      failed.add(text);
+      return [...streamed(answer(false)), { type: "error", error: "The connection reset." }];
+    }
     return say(`You said: ${text}`);
   };
 

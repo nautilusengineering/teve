@@ -161,6 +161,22 @@ test("a model failure ends the turn with an error and leaves the session usable"
   expect(next.at(-1)).toEqual({ type: "turn.end", text: "You said: hello" });
 });
 
+test("a model call that fails after streaming starts over, and a reader that drops the reset text shows the answer once", async () => {
+  // A reader keeps the text since its last reset; these turns call no tool.
+  const shown = (outputs: SessionOutput[]) =>
+    outputs.reduce((text, output) => (output.type === "text.reset" ? "" : output.type === "text.delta" ? text + output.text : text), "");
+  const midway = await turn("start-over", "start over");
+  expect(midway.flatMap((output) => (output.type === "text.delta" ? [output.text] : output.type === "text.reset" ? ["(reset)"] : [])))
+    .toEqual(["You ", "said: ", "(reset)", "You ", "said: ", "start ", "over"]);
+  expect(shown(midway)).toBe("You said: start over");
+  expect(midway.at(-1)).toEqual({ type: "turn.end", text: "You said: start over" });
+
+  const finished = await turn("start-over-finished", "start over after finish");
+  expect(streamedText(finished)).toBe("You said: start over after finishYou said: start over after finish");
+  expect(shown(finished)).toBe("You said: start over after finish");
+  expect(finished.at(-1)).toEqual({ type: "turn.end", text: "You said: start over after finish" });
+});
+
 test("a warning about a model call goes to the worker's log and the turn ends normally", async () => {
   const outputs = await turn("warning", "warn");
 
