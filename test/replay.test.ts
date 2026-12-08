@@ -111,6 +111,7 @@ test.each([
   ["t7-before-response-settlement-order.json.gz", "teve:main:eve-8853cf1c-8969-447c-9e94-79f7d6e72bcc"],
   // At cad618b a clear stops a program, interrupts two interactions, and rolls over after a queued turn.
   ["managed-before-clear-stream-retention.json.gz", "teve:managed:managed-clear"],
+  ["session-before-steer-requeue.json.gz", "teve:waiter:before-steer-requeue"],
 ])("the session in %s replays on this version's workflow", async (file, workflowId) => {
   const bytes = readFileSync(new URL(`./fixtures/histories/${file}`, import.meta.url));
   const history: unknown = JSON.parse((file.endsWith(".gz") ? gunzipSync(bytes) : bytes).toString("utf8"));

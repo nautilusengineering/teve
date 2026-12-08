@@ -2385,19 +2385,19 @@ Each caller of `sendMessage` gets the outputs of a turn from its own message on.
 
 | `turnPolicy` | What the message does |
 | --- | --- |
-| `"steer"` | The message joins the turn that runs. The model reads it at the turn's next model call, after the tools of the current step have returned. When the turn ends with no further model call, the message starts the next turn. |
+| `"steer"` | The message joins the turn that runs. The model reads it at the turn's next model call, after the tools of the current step have returned. When the turn ends before another model call, also by a cancel, the message starts the next turn. |
 | `"queue"` | The message waits, and starts the next turn. It ends a `sleep` and withdraws a question that waits. |
 | `"idle"` | The message waits until the session has no turn and no other message that waits. It then starts a turn of its own. It ends no `sleep`, it withdraws no question, and it is never the answer to a question. |
 
-A message that joins a turn ends a `sleep` and withdraws a question that waits. Its caller gets the outputs from its own `message.user` value to the place where that turn stops, and both callers receive the same end of the turn.
+A message that joins a turn ends a `sleep` and withdraws a question that waits. Its caller gets the outputs from its own `message.user` value to where that turn stops, and both callers get the same end of the turn.
 
-A message does not stop a model call that runs. A long answer finishes first, and the turn then ends, so a message that arrives during the answer starts the next turn.
+A message does not stop a running model call. A long answer finishes first, and the turn ends, so a message that arrives during it starts the next turn.
 
-An agent on the Claude Code harness takes a message during a turn in the same way. [Differences from teve's own loop](#differences-from-teves-own-loop) names two details that differ.
+An agent on the Claude Code harness takes a message during a turn the same way. [Differences from teve's own loop](#differences-from-teves-own-loop) names two details that differ.
 
-A message whose text answers the question that the session waits on is that question's answer, as the [`ask_question` row](#tools-from-eve) describes. Its caller gets the outputs from the answer to the place where the turn stops next.
+A message whose text answers the question that the session waits on is that question's answer, as the [`ask_question` row](#tools-from-eve) describes. Its caller gets the outputs from the answer to where the turn stops next.
 
-Use `"idle"` for a message that no person wrote, such as the result of work in another session. A turn that waits for a person's answer can wait for days, and a message with the `idle` policy waits as long. Two such messages get two turns, in the order in which they arrived. The HTTP channel takes `"steer"` and `"queue"` only.
+Use `"idle"` for a message that no person wrote, such as the result of work in another session. A turn that waits for a person's answer can wait for days, and a message with the `idle` policy waits as long. Two such messages get two turns, in the order they arrived. The HTTP channel takes `"steer"` and `"queue"` only.
 
 ### Send the answer of a turn to another session
 
@@ -2459,11 +2459,11 @@ The first session sends the answer before it takes its next message. When the se
 
 `cancelTurn` stops the turn that a session runs. The session stays open, and the next message starts a new turn. The HTTP channel's cancel route, A2A's `CancelTask`, the stop button of the chat page, and Ctrl+C in the terminal chat all do the same.
 
-A cancel returns at once, before the turn has ended. The turn's end arrives where the turn's other outputs arrive: as `turn.cancelled` from `sendMessage`, and as `turn.settled` with the outcome `cancelled` in eve's stream.
+A cancel returns at once, before the turn has ended. The turn's end arrives with the turn's other outputs: as `turn.cancelled` from `sendMessage`, and as `turn.settled` with the outcome `cancelled` in eve's stream.
 
 | What runs when the cancel arrives | What the cancel does |
 | --- | --- |
-| A model call | Stops the call at the provider. Temporal tells the call of the cancel with the reply to a heartbeat, so the stop takes a few seconds, and the turn ends when the call has stopped. |
+| A model call | Stops the call at the provider. Temporal tells the call of the cancel in a heartbeat reply, so the stop takes a few seconds, and the turn ends when the call has stopped. |
 | A sandbox command | Stops the command, within a few seconds for the same reason. The session keeps its sandbox. |
 | `sleep`, or a question from `ask_question` | Ends the wait at once. The question no longer waits, and an answer to it is refused. |
 | A [sign-in](#sign-in) to a connection | Ends the wait at once. The sign-in no longer waits, and its callback is refused. The next turn asks for a new sign-in. |
@@ -2471,13 +2471,13 @@ A cancel returns at once, before the turn has ended. The turn's end arrives wher
 
 After a cancel, the conversation that the model reads has these things from the turn:
 
-- Each message of the turn, including a message that joined it.
+- Each message of the turn, including a joined message that a model call read. A joined message that no model call read starts the next turn.
 - Each step that finished, with its tool calls and their results.
 - Each tool call that the cancel stopped, with the result `The turn was cancelled before this call finished.`
 
-A model call that the cancel stopped leaves nothing in the conversation, and its text so far is not kept.
+A model call that the cancel stopped leaves nothing in the conversation, not even its text so far.
 
-`turnId` names the turn to cancel, in the form that eve's stream gives it: `turn_0` for a session's first turn, `turn_1` for the next. A cancel that names another turn than the one that runs does nothing. Pass the turn that you saw, so that a cancel that arrives late stops no newer turn.
+`turnId` names the turn to cancel, in the form that eve's stream gives it: `turn_0` for a session's first turn, `turn_1` for the next. A cancel that names a turn other than the one that runs does nothing. Pass the turn you saw, so a late cancel stops no newer turn.
 
 A cancel that stops nothing returns `"no_active_turn"`. A message that waited for the next turn starts that turn after the cancel.
 

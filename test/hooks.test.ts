@@ -597,6 +597,10 @@ describe("hooks Temporal integration", () => {
         path.join(dir, "tools/get_weather.ts"),
         `export default { description: "Weather", inputSchema: { type: "object", properties: { city: { type: "string" } } }, execute: ({ city }: { city: string }) => ({ city, temp: 21 }) };`,
       );
+      writeFileSync(
+        path.join(dir, "tools/hold.ts"),
+        `export default { description: "Hold until the turn is cancelled.", inputSchema: { type: "object", properties: {} }, execute: (_input: unknown, { abortSignal }: { abortSignal: AbortSignal }) => new Promise((resolve) => { const timer = setTimeout(() => resolve("held"), 30_000); abortSignal.addEventListener("abort", () => { clearTimeout(timer); resolve("stopped"); }, { once: true }); }) };`,
+      );
     }
     for (const [slug, code] of Object.entries(hooks)) {
       const target = path.join(dir, "hooks", `${slug}.ts`);
@@ -628,8 +632,12 @@ describe("hooks Temporal integration", () => {
             },
             "*": async (event, ctx) => {
               const cached = await ctx.memo("once", () => ({ run: ++memoCalls }));
+              const data = event.data as { turnId?: string; deliveryId?: string; outcome?: string } | undefined;
               log(ctx.session.id + ":facts", {
                 type: event.type,
+                turnId: data?.turnId,
+                deliveryId: data?.deliveryId,
+                outcome: data?.outcome,
                 line: ctx.position.line,
                 index: ctx.position.index,
                 idempotencyKey: ctx.occurrence.idempotencyKey,
@@ -898,6 +906,32 @@ describe("hooks Temporal integration", () => {
       outcome: "failed",
       error: { code: "TURN_FAILED" },
     });
+  }, 60_000);
+
+  test("a message that no model call read when a cancel stops the turn is consumed by the next turn", async () => {
+    const { client } = environment;
+    const ref = { agent: "observer", session: "hook-unread-1" };
+    const workflowId = sessionWorkflowId(ref);
+    type Fact = { type: string; turnId?: string; deliveryId?: string; outcome?: string };
+    const facts = () => (logs[`${workflowId}:facts`] ?? []) as Fact[];
+
+    const pending = runTurn({ ...ref, text: "call hold {}", auth: ALICE });
+    await waitFor(() => facts().some((fact) => fact.type === "call.started"), 15_000, "hold started");
+    const steer = runTurn({ ...ref, text: "and after that?", deliveryId: "hook-unread-steer", auth: ALICE });
+    const handle = client.workflow.getHandle(workflowId);
+    await expect.poll(async () => (await handle.fetchHistory()).events?.some((event) =>
+      event.workflowExecutionUpdateAcceptedEventAttributes?.acceptedRequest?.meta?.updateId === "hook-unread-steer"), { timeout: 15_000 })
+      .toBe(true);
+    await cancelTurn(client, ref);
+    expect(await pending).toMatchObject({ type: "turn.cancelled" });
+    expect(await steer).toEqual({ type: "turn.end", text: "You said: and after that?" });
+
+    await waitFor(() => (logs[`${workflowId}:settled`]?.length ?? 0) >= 2, 15_000, "second turn.settled");
+    const stopped = facts().findIndex((fact) => fact.type === "turn.settled" && fact.turnId === "turn_0");
+    const consumed = facts().filter((fact) => fact.type === "delivery.consumed" && fact.deliveryId === "hook-unread-steer");
+    expect(facts()[stopped]?.outcome).toBe("cancelled");
+    expect(consumed).toEqual([expect.objectContaining({ turnId: "turn_1" })]);
+    expect(facts().indexOf(consumed[0] as Fact)).toBeGreaterThan(stopped);
   }, 60_000);
 
   test("opening ctx.cancel stops before model call and lets only the cancelling hook redirect with ctx.continue", async () => {
