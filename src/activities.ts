@@ -14,7 +14,6 @@ import { INLINE_SIGN_IN_REQUIRED, type InlineAuthOutcome, type InlineAuthPhase }
 import { ApplicationFailure, Context, log } from "@temporalio/activity";
 import { WithStartWorkflowOperation, WorkflowNotFoundError, WorkflowUpdateFailedError } from "@temporalio/client";
 import type { Workflow } from "@temporalio/common";
-import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import {
   type ChannelRecord,
   deliverSegment,
@@ -90,6 +89,7 @@ import { artifactScope, releaseToolArtifactMedia, toolArtifactTarget, updateTool
 import { archiveToolClientResult, projectStoredToolResult } from "./tools/media-result.js";
 import { withToolMedia } from "./tools/read-file-media.js";
 import type { ScheduleHost } from "./schedules/shims/eve.js";
+import { readSessionStream } from "./session-stream.js";
 import {
   registerChannelSubscription, retireSessionSubscriptions as retireSubscriptions, stopChannelSubscription,
 } from "./subscriptions/client.js";
@@ -1119,7 +1119,6 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
               channel: { ...args.channel, state: reached.state, tables: reached.tables, offset: reached.offset },
               ...(reached.begun && { begins: undefined }),
             };
-      const stream = WorkflowStreamClient.create(context.client, args.sessionId);
       let latest = reached;
       return await withHeartbeat(
         () =>
@@ -1127,7 +1126,9 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
             deliverSegment(
               definition,
               input,
-              stream.subscribe<unknown>([EVENTS_TOPIC, MODEL_TOPIC], input.channel.offset, { resultType: true }),
+              readSessionStream(
+                context.client, args.sessionId, [EVENTS_TOPIC, MODEL_TOPIC], input.channel.offset, context.cancellationSignal,
+              ),
               (checkpoint) => {
                 latest = checkpoint;
                 context.heartbeat(checkpoint);
@@ -1608,10 +1609,13 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       const sessionId = context.info.workflowExecution?.workflowId ?? "";
       const prior = context.info.heartbeatDetails as HookCheckpoint | undefined;
       const startOffset = prior?.cursor.offset ?? args.cursor.offset;
-      const stream = WorkflowStreamClient.fromWithinActivity();
-      const subscription = stream.subscribe<unknown>([EVENTS_TOPIC, MODEL_TOPIC], startOffset, { resultType: true });
-      const closeStream = () => void subscription.return(undefined);
-      context.cancellationSignal.addEventListener("abort", closeStream, { once: true });
+      const subscription = readSessionStream(
+        context.client,
+        sessionId,
+        [EVENTS_TOPIC, MODEL_TOPIC],
+        startOffset,
+        context.cancellationSignal,
+      );
       let latest = prior;
       try {
         return await withHeartbeat(
@@ -1636,8 +1640,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
           { details: () => latest },
         );
       } finally {
-        context.cancellationSignal.removeEventListener("abort", closeStream);
-        closeStream();
+        void subscription.return(undefined);
       }
     },
   };
