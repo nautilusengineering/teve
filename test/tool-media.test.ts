@@ -65,9 +65,20 @@ test("stages file snapshots and redacts client media, including when storage is 
     expect(claude.attachments).toEqual([ref]);
     expect(claude.modelOutput).toMatchObject({ type: "error-text", value: expect.stringContaining("Claude Code") });
 
+    const pngWithSize = (width: number, height: number) => {
+      const sized = Buffer.from(bytes);
+      sized.writeUInt32BE(width, 16);
+      sized.writeUInt32BE(height, 20);
+      return sized.toString("base64");
+    };
+    const maxEdge = await projectStoredToolResult(tool, pngWithSize(8000, 8000), context, { target, claude: false, signal });
+    expect(maxEdge.attachments).toHaveLength(1);
+
     for (const file of [
       toolOutputPart.file(png, { mediaType: "image/jpeg" }),
       toolOutputPart.file("AAAA".repeat(1024 * 1024 + 1), { mediaType: "image/png" }),
+      toolOutputPart.file(pngWithSize(8001, 1), { mediaType: "image/png" }),
+      toolOutputPart.file(pngWithSize(1, 8001), { mediaType: "image/png" }),
       toolOutputPart.fileUrl("https://127.0.0.1/private?signature=secret", { mediaType: "image/png" }),
     ]) {
       const raw = file.type === "file" && (file.data.type === "data" ? file.data.data : file.data.url);
@@ -355,6 +366,41 @@ test("real adapters receive nested media or one user message after the full tool
       { type: "file", filename: "long.pdf" },
       { type: "file", filename: "long.pdf" },
     ]);
+
+    const userPhoto = { type: "file" as const, data: { type: "data" as const, data: bytes }, mediaType: "image/png" };
+    const manyImages = (count: number, withUserPhotos: boolean): Prompt => [
+      { role: "user", content: [{ type: "text", text: "Inspect." }, ...(withUserPhotos ? [userPhoto, userPhoto] : [])] },
+      { role: "assistant", content: [{ type: "tool-call", toolName: "snapshot", toolCallId: "many", input: {} }] },
+      { role: "tool", content: [{ type: "tool-result", toolName: "snapshot", toolCallId: "many",
+        output: { type: "content", value: [ref(pdf), ...Array.from({ length: count }, () => ref(image))] } }] },
+    ];
+    const runBudget = async (provider: string, modelId: string, candidate: Prompt) => {
+      const route = new MockLanguageModelV4({ provider, modelId, doGenerate: async () => { throw error; } });
+      await expect(activity.run(async () => await wrapLanguageModel({ model: route, middleware }).doGenerate({ prompt: candidate }))).rejects.toBe(error);
+      return route.doGenerateCalls[0]!.prompt;
+    };
+    const haikuOut = await runBudget("anthropic.messages", "claude-haiku-4-5", manyImages(100, true));
+    const haikuTool = haikuOut[2]!;
+    const haikuParts = haikuTool.role === "tool" && haikuTool.content[0]?.type === "tool-result" && haikuTool.content[0].output.type === "content"
+      ? haikuTool.content[0].output.value : [];
+    expect(haikuParts[0]).toMatchObject({ type: "file", mediaType: "application/pdf" });
+    expect(haikuParts.slice(1, 3)).toMatchObject([
+      { type: "text", text: expect.stringContaining("exceeded the model's media budget") },
+      { type: "text", text: expect.stringContaining("exceeded the model's media budget") },
+    ]);
+    expect(haikuParts.slice(3).every((part) => part.type === "file" && part.mediaType === "image/png")).toBe(true);
+    expect(haikuParts.slice(3)).toHaveLength(98);
+
+    const gatewayHaiku = await runBudget("gateway", "anthropic/claude-haiku-4-5", manyImages(100, true));
+    const gatewayFiles = gatewayHaiku.at(-1);
+    expect(gatewayFiles?.role).toBe("user");
+    expect(gatewayFiles?.role === "user" ? gatewayFiles.content.filter((part) => part.type === "file") : []).toHaveLength(99);
+
+    const sonnet1M = await runBudget("anthropic.messages", "claude-sonnet-4-6", manyImages(105, false));
+    const sonnetTool = sonnet1M[2]!;
+    const sonnetParts = sonnetTool.role === "tool" && sonnetTool.content[0]?.type === "tool-result" && sonnetTool.content[0].output.type === "content"
+      ? sonnetTool.content[0].output.value : [];
+    expect(sonnetParts.filter((part) => part.type === "file")).toHaveLength(106);
 
     await store.lease(scope, Date.now() - 1, "close");
     const expired = await request(anthropic("claude-sonnet-4-6"));
