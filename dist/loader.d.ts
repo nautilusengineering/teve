@@ -7,6 +7,7 @@ import { type ChannelDefinition } from "./channels/shims/channel.js";
 import type { ResolvedConnectionDefinition } from "./connections/shims/eve.js";
 import { AgentSandbox } from "./sandbox/runtime.js";
 import { type MemoryDefinition } from "./memory.js";
+import { type LoadedHook } from "./hooks/runtime.js";
 import { type FixedSchedule, type LoadedSchedules } from "./schedules/load.js";
 import { type AgentManifest, type TurnRef } from "./types.js";
 import { type TaskTarget } from "./execution/tasks/types.js";
@@ -43,6 +44,7 @@ export interface LoadedAgent {
     sandbox?: AgentSandbox;
     dynamicToolSandbox?: () => AgentSandbox;
     memory: Map<string, MemoryDefinition>;
+    hooks: LoadedHook[];
     promptCache?: AgentPromptCacheDefinition;
     keepWarm?: KeepWarmSettings;
     toolSourceDigest?: (source: string) => string | undefined;

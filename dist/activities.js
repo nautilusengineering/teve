@@ -22,6 +22,8 @@ import { assertJsonBudget, digest, DynamicDefinitionError, dynamicMemos, Missing
 import { PROGRAM_LIMITS } from "./execution/code-mode/limits.js";
 import { callableInProgram } from "./execution/code-mode/catalog.js";
 import { toSchema } from "./loader.js";
+import { runClearHooksSegment, runOpeningHooksSegment, runSessionEndHooksSegment, runTurnHooksSegment, } from "./hooks/runtime.js";
+import { HOOK_ACTION_SIGNAL, } from "./hooks/types.js";
 import { memoryOperationId, qualifyMemoryTools, readRecall, recalledMessage, resolveMemoryScope, } from "./memory.js";
 import { ContextContainer, contextStorage, SandboxKey } from "./sandbox/shims/context.js";
 import { dispatchFixedSchedule, dispatchOccurrence, occurrenceHost, PermanentScheduleError, reportOccurrenceFailure, setScheduleCaller, } from "./schedules/runtime.js";
@@ -1284,6 +1286,49 @@ export function createActivities(registry, options = {}) {
         ...delegatedActivities(registry, checkedOffering),
         async endSandbox(args) {
             await sandboxOf(args.agent, args.session)?.end(args.sandboxSession, args.session, args.reason);
+        },
+        async runOpeningHooks(args) {
+            return await withHeartbeat(async (context) => {
+                const hooks = registry.get(args.agent).hooks;
+                return await runOpeningHooksSegment(hooks, args, context.cancellationSignal);
+            });
+        },
+        async runTurnHooks(args) {
+            const context = Context.current();
+            const hooks = registry.get(args.agent).hooks;
+            const prior = context.info.heartbeatDetails;
+            const startOffset = prior?.cursor.offset ?? args.cursor.offset;
+            const stream = WorkflowStreamClient.create(context.client, args.sessionId);
+            let latest = prior;
+            return await withHeartbeat(() => Promise.race([
+                runTurnHooksSegment(hooks, args, stream.subscribe([EVENTS_TOPIC, MODEL_TOPIC], startOffset, { resultType: true }), {
+                    abortSignal: context.cancellationSignal,
+                    prior,
+                    onAction: async (action) => {
+                        await context.client.workflow
+                            .getHandle(args.sessionId)
+                            .signal(HOOK_ACTION_SIGNAL, action)
+                            .catch(() => undefined);
+                    },
+                    checkpoint: (state) => {
+                        latest = state;
+                        context.heartbeat(state);
+                    },
+                }),
+                context.cancelled,
+            ]), { details: () => latest });
+        },
+        async runClearHooks(args) {
+            return await withHeartbeat(async (context) => {
+                const hooks = registry.get(args.agent).hooks;
+                return await runClearHooksSegment(hooks, args, context.cancellationSignal);
+            });
+        },
+        async runSessionEndHooks(args) {
+            await withHeartbeat(async (context) => {
+                const hooks = registry.get(args.agent).hooks;
+                await runSessionEndHooksSegment(hooks, args, context.cancellationSignal);
+            });
         },
     };
 }
