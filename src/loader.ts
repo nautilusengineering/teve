@@ -42,6 +42,8 @@ import type { ResolvedConnectionDefinition } from "./connections/shims/eve.js";
 import { isEveTool, requiresSandbox, SANDBOX_TOOLS, workflowToolKind } from "./sandbox/builtin-tools.js";
 import { AgentSandbox, buildSandboxResources, type SandboxDefinition } from "./sandbox/runtime.js";
 import { type MemoryDefinition, memorySlotManifest, readMemory } from "./memory.js";
+import { type LoadedHook, readHook } from "./hooks/runtime.js";
+import type { HookEventKey } from "./hooks/types.js";
 import { type FixedSchedule, type LoadedSchedules, readSchedules } from "./schedules/load.js";
 import { canonicalJson, expectObjectRecord, expectOnlyKnownKeys } from "./shared.js";
 import { WEB_SEARCH_TOOL_NAME } from "./tools/provider-tool-id.js";
@@ -111,6 +113,7 @@ export interface LoadedAgent {
   sandbox?: AgentSandbox;
   dynamicToolSandbox?: () => AgentSandbox;
   memory: Map<string, MemoryDefinition>;
+  hooks: LoadedHook[];
   promptCache?: AgentPromptCacheDefinition;
   keepWarm?: KeepWarmSettings;
   toolSourceDigest?: (source: string) => string | undefined;
@@ -539,6 +542,12 @@ async function loadAgent(
   if (unread !== undefined) {
     throw new Error(`${relative}/schedules/${unread}: a schedule is a markdown file or a module.`);
   }
+  const hooksDir = path.join(location.dir, "hooks");
+  const hookFiles = (child === "copy" ? [] : listTree(hooksDir)).filter((name) => !TEST_FILE.test(name));
+  const unreadHook = hookFiles.find((name) => !MODULE_FILE.test(name));
+  if (unreadHook !== undefined) {
+    throw new Error(`${relative}/hooks/${unreadHook}: a hook must be a module.`);
+  }
   if (child === "specialist" && (channelFiles.length > 0 || scheduleFiles.length > 0)) {
     throw new Error(`${relative}: subagents cannot define channels or schedules.`);
   }
@@ -549,6 +558,7 @@ async function loadAgent(
     ...channelFiles.map((name) => path.join(channelsDir, name)),
     ...connectionFiles.map((name) => path.join(connectionsDir, name)),
     ...scheduleFiles.filter((name) => MODULE_FILE.test(name)).map((name) => path.join(schedulesDir, name)),
+    ...hookFiles.map((name) => path.join(hooksDir, name)),
     ...(sandboxFile ? [sandboxFile] : []),
     ...instructionFiles.filter((file) => MODULE_FILE.test(file)),
     ...skillFiles.map((name) => path.join(skillsDir, name)),
@@ -557,6 +567,12 @@ async function loadAgent(
   const memory = new Map(
     memoryFiles.map(([slot, file, logicalPath]) => [slot, readMemory(logicalPath, slot, modules.get(file)?.exports.default)])
   );
+  const hooks: LoadedHook[] = hookFiles
+    .map((name) => {
+      const slug = name.replace(MODULE_FILE, "");
+      return readHook(`${relative}/hooks/${name}`, slug, modules.get(path.join(hooksDir, name))?.exports.default);
+    })
+    .toSorted((a, b) => a.slug.localeCompare(b.slug));
 
   const config = modules.get(path.join(location.dir, agentFile))?.exports.default as AgentConfig | undefined;
   if (typeof config?.model !== "string" && !isDynamic(config?.model)) {
@@ -939,6 +955,7 @@ async function loadAgent(
       fixedSchedules: schedules.fixed,
       deferred,
       memory,
+      hooks,
       ...(promptCache !== undefined && { promptCache }),
       ...(keepWarm !== undefined && { keepWarm }),
       ...(children.size > 0 && { children }),
@@ -1026,6 +1043,12 @@ async function loadAgent(
         ...(structuredOutput !== undefined && { structuredOutput }),
         ...(memory.size > 0 && {
           memory: [...memory].map(([slot, definition]) => memorySlotManifest(slot, definition)),
+        }),
+        ...(hooks.length > 0 && {
+          hooks: {
+            slugs: hooks.map(({ slug }) => slug),
+            events: [...new Set(hooks.flatMap(({ definition }) => Object.keys(definition.events) as HookEventKey[]))],
+          },
         }),
       },
     };

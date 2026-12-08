@@ -67,6 +67,15 @@ export interface TeveWorkerOptions {
    * transcripts.
    */
   dataConverter?: WorkerOptions["dataConverter"];
+  /**
+   * How long a shutting-down worker lets running model and tool calls finish before it cancels them.
+   * Default 0: they are cancelled at once. Match the time your host waits after asking the process to stop.
+   */
+  shutdownGraceTime?: WorkerOptions["shutdownGraceTime"];
+  /**
+   * Pre-built workflow bundle from `bundleWorkflowCode`. Avoids running webpack at worker startup.
+   */
+  workflowBundle?: WorkerOptions["workflowBundle"];
   claudeSdk?: ActivityOptions["claudeSdk"];
   /**
    * Chooses the Claude credential of each turn on the Claude Code harness,
@@ -114,12 +123,17 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
     namespace: options.namespace ?? "default",
     taskQueue: options.taskQueue ?? config.taskQueue ?? DEFAULT_TASK_QUEUE,
     ...(options.dataConverter !== undefined ? { dataConverter: options.dataConverter } : {}),
-    workflowsPath: fileURLToPath(new URL(`./workflow.${extension}`, import.meta.url)),
+    ...(options.shutdownGraceTime !== undefined ? { shutdownGraceTime: options.shutdownGraceTime } : {}),
+    ...(options.workflowBundle !== undefined
+      ? { workflowBundle: options.workflowBundle }
+      : {
+          workflowsPath: fileURLToPath(new URL(`./workflow.${extension}`, import.meta.url)),
+          bundlerOptions: workflowBundlerOptions,
+        }),
     // Temporal delivers cancellation on heartbeat responses. Short throttle intervals keep model and tool
     // cancellation responsive.
     defaultHeartbeatThrottleInterval: "2 seconds",
     maxHeartbeatThrottleInterval: "2 seconds",
-    bundlerOptions: workflowBundlerOptions,
     activities: {
       ...createActivities(registry, {
         ...(options.toolArtifacts !== undefined && { toolArtifacts: options.toolArtifacts }),

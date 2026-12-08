@@ -5,7 +5,7 @@ import { CancelledFailure } from "@temporalio/common";
 import type { PollInput, PollResult } from "@temporalio/workflow-streams/workflow";
 import { MockActivityEnvironment, TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
-import { afterAll, beforeAll, expect, test, vi } from "vitest";
+import { afterAll, beforeAll, expect, test } from "vitest";
 import { createActivities } from "../src/activities.js";
 import {
   cancelTurn, endSession, type SendMessageOptions, type SessionOutput, sendMessage, sessionStreamOffset, sessionWorkflowId,
@@ -133,36 +133,17 @@ const failingStreamItems = (message: string) => new Client({
   }] },
 });
 
-test("a reader falls back to the poll Update when the worker answers no streamItems Query", async () => {
-  const ref = { agent: "echo", session: "older-worker" };
-  await turn(ref, "first");
-  // The text a worker gives for a Query it has no handler for, which the fake below copies.
-  await expect(client.workflow.getHandle(sessionWorkflowId(ref)).query("noSuchQuery"))
-    .rejects.toThrow(expect.objectContaining({ name: "QueryNotRegisteredError", message: expect.stringContaining("did not register a handler for noSuchQuery") }));
-  const older = failingStreamItems(`Workflow did not register a handler for ${STREAM_ITEMS_QUERY}. Registered queries: [events]`);
-  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-  const outputs: SessionOutput[] = [];
-  let warnings: unknown[][];
-  try {
-    for await (const output of sendMessage(older, { ...ref, text: "hello" })) outputs.push(output);
-  } finally {
-    warnings = [...warn.mock.calls];
-    warn.mockRestore();
-  }
-
-  expect(outputs.at(-1)).toMatchObject({ type: "turn.end", text: "You said: hello" });
-  expect(await acceptedUpdates(sessionWorkflowId(ref))).toContain("__temporal_workflow_stream_poll");
-  expect(warnings).toEqual([[expect.stringContaining(sessionWorkflowId(ref))]]);
-  await endSession(client, ref);
-});
-
-test("a reader throws, and keeps the session's Updates, when the streamItems Query fails for another reason", async () => {
+test("a reader throws, and keeps the session's Updates, when the streamItems Query fails", async () => {
   const ref = { agent: "echo", session: "failing-query" };
   await turn(ref, "hello");
-  const failing = failingStreamItems("Cannot read properties of undefined (reading 'slice')");
-
-  const reader = readSessionStream(failing, sessionWorkflowId(ref), [EVENTS_TOPIC], 0);
-  await expect(reader.next()).rejects.toThrow("Cannot read properties of undefined");
+  for (const message of [
+    `Workflow did not register a handler for ${STREAM_ITEMS_QUERY}. Registered queries: [events]`,
+    "Cannot read properties of undefined (reading 'slice')",
+  ]) {
+    const failing = failingStreamItems(message);
+    const reader = readSessionStream(failing, sessionWorkflowId(ref), [EVENTS_TOPIC], 0);
+    await expect(reader.next()).rejects.toThrow(message);
+  }
   expect(await acceptedUpdates(sessionWorkflowId(ref))).toEqual([MESSAGE_UPDATE]);
   await endSession(client, ref);
 });

@@ -1,9 +1,15 @@
 {
   "name": "@nautilusengineering/teve",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "A filesystem-first framework for durable AI agents on Temporal and the AI SDK.",
   "license": "Apache-2.0",
-  "repository": "github:nautilusengineering/teve",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nautilusengineering/teve.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "bin": {
     "teve": "./bin/teve.js"
@@ -128,6 +134,10 @@
     "./events": {
       "types": "./dist/vendor/eve/public/events/index.d.ts",
       "default": "./dist/vendor/eve/public/events/index.js"
+    },
+    "./hooks": {
+      "types": "./dist/vendor/eve/public/hooks/index.d.ts",
+      "default": "./dist/vendor/eve/public/hooks/index.js"
     },
     "./memory": {
       "types": "./dist/memory/index.d.ts",

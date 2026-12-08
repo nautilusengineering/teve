@@ -21,6 +21,8 @@ import { assertJsonBudget, digest, DynamicDefinitionError, dynamicMemos, Missing
 import { PROGRAM_LIMITS } from "./execution/code-mode/limits.js";
 import { callableInProgram } from "./execution/code-mode/catalog.js";
 import { toSchema } from "./loader.js";
+import { runHookLinesSegment, runTurnHooksSegment, } from "./hooks/runtime.js";
+import { HOOK_ACTION_SIGNAL, } from "./hooks/types.js";
 import { memoryOperationId, qualifyMemoryTools, readRecall, recalledMessage, resolveMemoryScope, } from "./memory.js";
 import { ContextContainer, contextStorage, SandboxKey } from "./sandbox/shims/context.js";
 import { dispatchFixedSchedule, dispatchOccurrence, occurrenceHost, PermanentScheduleError, reportOccurrenceFailure, setScheduleCaller, } from "./schedules/runtime.js";
@@ -165,6 +167,11 @@ export function createActivities(registry, options = {}) {
     function channelProjection(agent, frame) {
         const channel = frame.identity.channel;
         return projectDynamicChannel(channel === undefined ? undefined : agent.channels.get(channel.name), channel, frame.turn.schedule !== undefined);
+    }
+    function hookChannelOf(agent, args) {
+        if (args.channel === undefined && !args.scheduled)
+            return null;
+        return projectDynamicChannel(args.channel === undefined ? undefined : agent.channels.get(args.channel.name), args.channel, args.scheduled === true);
     }
     function dynamicContext(name, sessionId, frame, channel, snapshot) {
         let messages;
@@ -1283,6 +1290,44 @@ export function createActivities(registry, options = {}) {
         ...delegatedActivities(registry, checkedOffering),
         async endSandbox(args) {
             await sandboxOf(args.agent, args.session)?.end(args.sandboxSession, args.session, args.reason);
+        },
+        async runHookLines(args) {
+            return await withHeartbeat(async (context) => {
+                const loaded = registry.get(args.agent);
+                const sessionId = context.info.workflowExecution?.workflowId ?? "";
+                return await runHookLinesSegment(loaded.hooks, sessionId, hookChannelOf(loaded, args), args, context.cancellationSignal);
+            });
+        },
+        async runTurnHooks(args) {
+            const context = Context.current();
+            const loaded = registry.get(args.agent);
+            const sessionId = context.info.workflowExecution?.workflowId ?? "";
+            const prior = context.info.heartbeatDetails;
+            const startOffset = prior?.cursor.offset ?? args.cursor.offset;
+            const subscription = readSessionStream(context.client, sessionId, [EVENTS_TOPIC, MODEL_TOPIC], startOffset, context.cancellationSignal);
+            let latest = prior;
+            try {
+                return await withHeartbeat(() => Promise.race([
+                    runTurnHooksSegment(loaded.hooks, sessionId, hookChannelOf(loaded, args), args, subscription, {
+                        abortSignal: context.cancellationSignal,
+                        prior,
+                        onAction: async (action) => {
+                            await context.client.workflow
+                                .getHandle(sessionId)
+                                .signal(HOOK_ACTION_SIGNAL, action)
+                                .catch(() => undefined);
+                        },
+                        checkpoint: (state) => {
+                            latest = state;
+                            context.heartbeat(state);
+                        },
+                    }),
+                    context.cancelled,
+                ]), { details: () => latest });
+            }
+            finally {
+                void subscription.return(undefined);
+            }
         },
     };
 }
