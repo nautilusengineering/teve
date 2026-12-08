@@ -100,6 +100,32 @@ const revisionModel = new MockLanguageModelV4({
     return streamOf(textParts(system === "Memo: new" ? "used the new revision" : "used stale memos"), "stop");
   },
 });
+const endsTurnModel = new MockLanguageModelV4({
+  modelId: "ends-turn",
+  doStream: async ({ prompt }) => {
+    const last = JSON.stringify(prompt.at(-1));
+    if (prompt.at(-1)?.role === "tool") {
+      return streamOf(textParts(last.includes("Write the question.") ? "I could not ask." : "continued after the call"), "stop");
+    }
+    if (last.includes("deploy then ask")) {
+      const tool = `${root}/agents/ends-turn/tools/changed.ts`;
+      writeFileSync(tool, readFileSync(tool, "utf8").replace('"old result"', '"new result"'));
+      expect(await registry.load()).toEqual([]);
+      return streamOf([
+        ...textParts("One question first."),
+        callPart("changed", {}, "deploy-changed"), callPart("ask_user", { question: "Which repo?" }, "deploy-ask"),
+      ], "tool-calls");
+    }
+    if (last.includes("ask badly")) return streamOf([callPart("ask_user", { question: "" }, "bad-ask")], "tool-calls");
+    if (last.includes("ask for data")) return streamOf([callPart("ask_user", { question: "Which repo?" }, "data-ask")], "tool-calls");
+    if (last.includes("ask while steered")) {
+      return streamOf([
+        callPart("sleep", { seconds: 60 }, "steered-sleep"), callPart("ask_user", { question: "Which repo?" }, "steered-ask"),
+      ], "tool-calls");
+    }
+    return streamOf(textParts(last.includes("use the api repo") ? "Using the api repo." : "done"), "stop");
+  },
+});
 
 const templates = {
   "turn-east": "durable", "turn-west": "durable",
@@ -144,7 +170,7 @@ beforeAll(async () => {
   worker = await createTeveWorker({
     root, registry, connection: environment.nativeConnection,
     provider: new MockProviderV4({ languageModels: {
-      mock: mock.model, "mock-vip": mock.vip, "step-script": stepFirst, "step-script-vip": stepVip, "hooks-script": hookModel, budget: budgetModel, revision: revisionModel, "continue-model": mock.model,
+      mock: mock.model, "mock-vip": mock.vip, "step-script": stepFirst, "step-script-vip": stepVip, "hooks-script": hookModel, budget: budgetModel, revision: revisionModel, "continue-model": mock.model, "ends-turn": endsTurnModel,
     } }),
   });
   running = worker.run();
@@ -524,6 +550,78 @@ test("legacy, explicit turn, and static step agents schedule no step resolution"
     expect(activities).not.toContain("resolveModelStep");
     expect(activities).not.toContain("stopModelStep");
   }
+});
+
+const settledTurns = (ref: { agent: string; session: string }) =>
+  (globalThis as { endsTurnSettled?: Record<string, unknown[]> }).endsTurnSettled?.[sessionWorkflowId(ref)];
+
+test("an endsTurn tool ends the turn after its step with no reply, and the static agent runs the deployed tool", async () => {
+  const ref = { agent: "ends-turn", session: "deploy" };
+  expect(registry.get(ref.agent).dynamic).toBeUndefined();
+  const before = endsTurnModel.doStreamCalls.length;
+  const outputs = await turn(ref.session, "deploy then ask", ref.agent);
+  const results = outputs.filter((event) => event.type === "tool.result");
+  expect(results).toHaveLength(2);
+  expect(results).toEqual(expect.arrayContaining([
+    expect.objectContaining({ tool: "changed", output: "new result" }),
+    expect.objectContaining({ tool: "ask_user", output: { asked: "Which repo?" } }),
+  ]));
+  expect(outputs.filter((event) => event.type === "tool.error")).toEqual([]);
+  expect(outputs.filter((event) => event.type === "text.delta").map((event) => event.text).join("")).toBe("One question first.");
+  expect(outputs.at(-1)).toEqual({ type: "turn.end", text: "" });
+  const calls = endsTurnModel.doStreamCalls.slice(before);
+  expect(calls).toHaveLength(1);
+  const offered = Object.fromEntries((calls[0]?.tools ?? []).map(({ name, ...tool }) => [name, tool]));
+  expect(offered.ask_user).toEqual({
+    ...offered.ask_plain,
+    description: expect.stringMatching(/^Ask the person one question\.\n\nCalling this tool ends your turn once it succeeds/),
+  });
+  const activities = await activityNames(ref);
+  expect(activities).not.toContain("resolveModelStep");
+  expect(activities).not.toContain("stopModelStep");
+  await expect.poll(() => settledTurns(ref)).toEqual([
+    { outcome: "completed", reply: [], tools: expect.arrayContaining(["changed", "ask_user"]) },
+  ]);
+});
+
+test("a failed endsTurn call leaves the turn running", async () => {
+  const before = endsTurnModel.doStreamCalls.length;
+  const outputs = await turn("bad-ask", "ask badly", "ends-turn");
+  expect(outputs.find((event) => event.type === "tool.error" && event.tool === "ask_user"))
+    .toMatchObject({ message: expect.stringContaining("Write the question.") });
+  expect(outputs.at(-1)).toEqual({ type: "turn.end", text: "I could not ask." });
+  expect(endsTurnModel.doStreamCalls.length - before).toBe(2);
+});
+
+test("a structured turn that an endsTurn call ends without its answer fails", async () => {
+  const before = endsTurnModel.doStreamCalls.length;
+  const outputs: SessionOutput[] = [];
+  for await (const event of sendMessage(client, {
+    agent: "ends-turn", session: "structured-ask", text: "ask for data", outputSchema: { type: "object", properties: {} },
+  })) outputs.push(event);
+  expect(outputs.at(-1)).toEqual({
+    type: "turn.error", message: expect.stringContaining("could not produce a result matching the requested schema"),
+  });
+  expect(endsTurnModel.doStreamCalls.length - before).toBe(1);
+});
+
+test("a message that steers the step of an endsTurn call starts the next turn", async () => {
+  const ref = { agent: "ends-turn", session: "steered" };
+  const before = endsTurnModel.doStreamCalls.length;
+  const outputs: SessionOutput[] = [];
+  let steer: ReturnType<typeof turn> | undefined;
+  for await (const output of sendMessage(client, { ...ref, text: "ask while steered" })) {
+    outputs.push(output);
+    if (output.type === "tool.call" && output.tool === "sleep") steer = turn(ref.session, "use the api repo", ref.agent);
+  }
+  expect(outputs.find((event) => event.type === "tool.result" && event.tool === "sleep"))
+    .toMatchObject({ output: { interrupted: true } });
+  expect(outputs.at(-1)).toEqual({ type: "turn.end", text: "" });
+  expect((await steer)?.at(-1)).toEqual({ type: "turn.end", text: "Using the api repo." });
+  const calls = endsTurnModel.doStreamCalls.slice(before);
+  expect(calls).toHaveLength(2);
+  expect(calls[1]?.prompt.at(-2)).toMatchObject({ role: "tool" });
+  expect(JSON.stringify(calls[1]?.prompt.at(-1))).toContain("use the api repo");
 });
 
 test("durable memos canonicalize keys, reject invalid JSON, and limit each value and bank", async () => {

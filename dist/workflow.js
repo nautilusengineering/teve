@@ -312,7 +312,7 @@ function providerAnswer(schema, text) {
     return schemaProblem(schema, input, "input") === undefined ? { input } : undefined;
 }
 const endsWithoutReply = (agent) => ({ steps }) => {
-    const quiet = new Set(agent.tools.flatMap((manifest) => (manifest.workflow === "no_reply" ? [manifest.name] : [])));
+    const quiet = new Set(agent.tools.flatMap((manifest) => (manifest.workflow === "no_reply" || manifest.endsTurn ? [manifest.name] : [])));
     return steps.at(-1)?.toolResults.some((result) => quiet.has(result.toolName)) ?? false;
 };
 function completedStep(step) {
@@ -545,6 +545,8 @@ function toolRuns(agent, events, sandbox, session, turn) {
                 // Opted-in turns read their frozen requester even if another person submitted a message or response.
                 const promptCall = programOwner !== undefined && wf.patched("clean-up-program-prompts")
                     ? { ...call, program: true } : call;
+                if (manifest.endsTurn && session.workingTasks?.())
+                    throw new Error("Wait for working tasks before ending the turn.");
                 const output = manifest.subscription
                     ? await session.runSubscriptionTool(request)
                     : manifest.workflow

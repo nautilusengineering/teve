@@ -440,6 +440,7 @@ export interface ToolManifest {
   taskRead?: true;
   /** Hints that the tool is read-only and safe for Claude Code to run concurrently with other read-only calls. */
   readOnly?: true;
+  endsTurn?: true;
   connection?: boolean;
 }
 
