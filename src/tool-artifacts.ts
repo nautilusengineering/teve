@@ -10,8 +10,9 @@ export interface ToolArtifactQuota {
   maxBytes: number;
 }
 
+// Media has no object limit, as in eve; compaction and clear free it.
 const QUOTAS = {
-  media: Object.freeze({ maxObjects: 16, maxBytes: 24 * 1024 * 1024 }),
+  media: Object.freeze({ maxObjects: Number.POSITIVE_INFINITY, maxBytes: 24 * 1024 * 1024 }),
   result: Object.freeze({ maxObjects: 16, maxBytes: 8 * 1024 * 1024 }),
 } satisfies Record<ToolArtifact["kind"], ToolArtifactQuota>;
 

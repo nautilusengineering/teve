@@ -1,13 +1,14 @@
 import { utf8Length } from "../shared.js";
 import { storeToolArtifact } from "../tool-artifacts.js";
 import { artifactLabel } from "../tool-media-ref.js";
-import { INLINE_IMAGE_MEDIA_TYPES, verifyMediaType } from "../vendor/eve/internal/attachments/media-metadata.js";
+import { INLINE_IMAGE_MEDIA_TYPES, readImageDimensions, verifyMediaType } from "../vendor/eve/internal/attachments/media-metadata.js";
 import { defaultToolModelOutput, } from "../vendor/eve/tools/model-output.js";
 import { downloadToolMedia } from "./media-download.js";
 import { withDeclaredToolFiles } from "./media-declarations.js";
 import { projectToolResult } from "./result.js";
 const UNAVAILABLE = { type: "result-unavailable", reason: "invalid-json", message: "The tool finished, but its client result is unavailable." };
 const mediaError = (value) => ({ type: "error-text", value });
+const MAX_IMAGE_SIDE_PX = 8_000;
 const maxFileBytes = (mediaType) => mediaType === "application/pdf" ? 20 * 1024 * 1024 :
     INLINE_IMAGE_MEDIA_TYPES.has(mediaType) ? 3 * 1024 * 1024 : 0;
 function stageBytes(source, max, signal) {
@@ -141,6 +142,12 @@ export async function projectStoredToolResult(definition, output, context, optio
             const bytes = await stageBytes(source, limit, options.signal);
             if (verifyMediaType(bytes, mediaType) !== mediaType)
                 throw new Error("Wrong file signature.");
+            if (INLINE_IMAGE_MEDIA_TYPES.has(mediaType)) {
+                const size = readImageDimensions(bytes);
+                if (size !== undefined && (size.width > MAX_IMAGE_SIDE_PX || size.height > MAX_IMAGE_SIDE_PX)) {
+                    throw new Error("The image exceeded its dimension limit.");
+                }
+            }
             const ref = await storeToolArtifact(target.store, target.scope, bytes, {
                 kind: "media", mediaType, ...(filename && { filename }),
             }, target.expiresAt);
