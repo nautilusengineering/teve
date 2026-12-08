@@ -1104,7 +1104,9 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
             deliverSegment(
               definition,
               input,
-              readSessionStream(context.client, args.sessionId, [EVENTS_TOPIC, MODEL_TOPIC], input.channel.offset),
+              readSessionStream(
+                context.client, args.sessionId, [EVENTS_TOPIC, MODEL_TOPIC], input.channel.offset, context.cancellationSignal,
+              ),
               (checkpoint) => {
                 latest = checkpoint;
                 context.heartbeat(checkpoint);
