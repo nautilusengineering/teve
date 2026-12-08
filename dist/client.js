@@ -7,7 +7,7 @@ import { identified, principalTuple, responseSignature, } from "./interactions.j
 import { clientJson, clientToolDeclarations } from "./client-tool-schema.js";
 import { readSessionStream } from "./session-stream.js";
 import { CLIENT_TOOL_CLAIM_HEX, clientToolResultKind, createToolClaim } from "./shared.js";
-import { ANSWER_UPDATE, CANCEL_UPDATE, CLEAR_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, DEFAULT_TASK_QUEUE, EVENTS_TOPIC, MESSAGE_UPDATE, MESSAGES_QUERY, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, MODEL_TOPIC, SANDBOX_STATE_QUERY, SESSION_WORKFLOW, workflowIdOfSession, } from "./types.js";
+import { ANSWER_UPDATE, CANCEL_UPDATE, CLEAR_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, DEFAULT_TASK_QUEUE, EVENTS_QUERY, EVENTS_TOPIC, MESSAGE_UPDATE, MESSAGES_QUERY, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, MODEL_TOPIC, SANDBOX_STATE_QUERY, SESSION_WORKFLOW, workflowIdOfSession, } from "./types.js";
 export { channelFileUrl } from "./file-ref.js";
 function modelOutput(data, decoder, reasoning = false) {
     const part = JSON.parse(decoder.decode(data));
@@ -54,16 +54,70 @@ async function* readTurn(client, workflowId, offset, begins, options = {}, signa
         }
     }
 }
-/** Yields the turn that `read` reads, and stops the reader when the send fails or the caller leaves. */
-async function* turnOutputs(update, read) {
-    const reading = new AbortController();
-    const outputs = read(reading.signal);
+/** The event that a turn's outcome ends a reader with. */
+function outcomeEvent(outcome) {
+    switch (outcome.type) {
+        case "reply": {
+            const { type: _type, ...ended } = outcome;
+            return { type: "turn.end", ...ended };
+        }
+        case "error":
+            return { type: "turn.error", message: outcome.message };
+        case "cancelled":
+            return { type: "turn.cancelled" };
+        case "question": {
+            const { type: _type, ...asked } = outcome;
+            return { type: "question.asked", ...asked };
+        }
+        case "awaiting-input": {
+            const { type: _type, ...paused } = outcome;
+            return { type: "turn.paused", ...paused };
+        }
+        case "sign-in": {
+            const { type: _type, ...asked } = outcome;
+            return { type: "signin.asked", ...asked };
+        }
+    }
+}
+/** The offset of the first event at or after `offset` in the session's stream that `mine` matches. */
+async function streamOffsetOf(client, workflowId, offset, mine) {
+    const handle = client.workflow.getHandle(workflowId);
+    for (let from = offset;;) {
+        const page = await handle.query(EVENTS_QUERY, from);
+        const found = page.events.find(([, event]) => event.type !== "cancel.ignored" && mine(event));
+        if (found !== undefined)
+            return found[0];
+        if (page.next >= page.end || page.next <= from)
+            return undefined;
+        from = page.next;
+    }
+}
+/**
+ * Yields the turn that `read` reads, and stops the reader when the send fails or the caller leaves. A repeated send
+ * reads with the reader that `repeated` gives instead.
+ */
+async function* turnOutputs(update, read, repeated) {
+    let reading = new AbortController();
+    let outputs = read(reading.signal);
+    const stop = () => {
+        reading.abort();
+        void outputs.return(undefined).catch(() => undefined);
+    };
     const failed = update.result().then(() => undefined, (error) => ({ error: refusal(error) }));
+    const never = new Promise(() => { });
+    let repeat = (repeated ?? never).then((read) => (read === undefined ? never : { read }));
     try {
         while (true) {
             const next = outputs.next();
             const failureOrNext = async () => (await failed) ?? (await next);
-            const first = await Promise.race([next, failureOrNext()]);
+            const first = await Promise.race([next, failureOrNext(), repeat]);
+            if ("read" in first) {
+                stop();
+                reading = new AbortController();
+                outputs = first.read(reading.signal);
+                repeat = never;
+                continue;
+            }
             if ("error" in first)
                 throw first.error;
             if (first.done) {
@@ -76,14 +130,13 @@ async function* turnOutputs(update, read) {
         }
     }
     finally {
-        reading.abort();
-        void outputs.return(undefined).catch(() => undefined);
+        stop();
     }
 }
 function messageInput(options) {
     const clientTools = options.clientTools === undefined ? undefined : clientToolDeclarations(options.clientTools);
     return {
-        id: randomUUID(),
+        id: options.deliveryId ?? randomUUID(),
         text: options.text,
         ...((options.approvals || clientTools !== undefined) && { interactionTransport: "direct" }),
         ...(clientTools !== undefined && { clientTools }),
@@ -91,6 +144,7 @@ function messageInput(options) {
         ...(options.turnPolicy !== undefined && { turnPolicy: options.turnPolicy }),
         ...(options.files !== undefined && { files: options.files }),
         ...(options.auth != null && { auth: options.auth }),
+        ...(options.history !== undefined && { history: options.history }),
         ...(options.outputSchema !== undefined && { outputSchema: options.outputSchema }),
         ...(options.replyTo !== undefined && { replyTo: options.replyTo }),
     };
@@ -115,13 +169,32 @@ export async function* sendMessage(client, options) {
     const description = await client.workflow.getHandle(workflowId).describe().catch(ignoreNotFound);
     const offset = description?.status.name === "RUNNING" ? await stream.getOffset() : 0;
     const update = await startMessage(client, workflowId, options, message);
+    let begun = false;
     const mine = (event) => (event.type === "message.user" && event.id === message.id) ||
         (event.type === "response.submitted" && event.deliveryId === message.id);
-    yield* turnOutputs(update, (signal) => readTurn(client, workflowId, offset, mine, options, signal));
+    const begins = (event) => (begun ||= mine(event));
+    const readFrom = (from) => (signal) => readTurn(client, workflowId, from, begins, options, signal);
+    // A repeated ID gets the first send's outcome while its message is before `offset` or gone with an earlier run.
+    // A new message is in the stream before its outcome, so a reader that lags behind still reads its turn. A failed
+    // Query counts as no message, so the outcome is never lost. A message that submitMessage admitted has no outcome:
+    // its turn is read from its message, or from `offset` while the message waits to start it.
+    const repeated = options.deliveryId === undefined ? undefined : update.result().then(async (outcome) => {
+        if (begun)
+            return undefined;
+        const admitted = outcome.type === "admitted";
+        const at = await streamOffsetOf(client, workflowId, admitted ? 0 : offset, mine).catch(() => undefined);
+        if (admitted)
+            return at === undefined || at >= offset ? undefined : readFrom(at);
+        if (at !== undefined)
+            return undefined;
+        const event = outcomeEvent(outcome);
+        return async function* () { yield event; };
+    }, () => undefined);
+    yield* turnOutputs(update, readFrom(offset), repeated);
 }
 /** Durably admits a message and releases its Update slot before the turn completes. */
 export async function submitMessage(client, options) {
-    const message = { ...messageInput(options), id: options.deliveryId ?? randomUUID(), admissionOnly: true };
+    const message = { ...messageInput(options), admissionOnly: true };
     const update = await startMessage(client, sessionWorkflowId(options), options, message);
     await update.result().catch((error) => { throw refusal(error); });
     return { deliveryId: message.id };
