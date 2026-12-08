@@ -2298,7 +2298,7 @@ A claim stays with its first client. If a connection drops, the client can submi
 | `replyTo` | The session that gets the answer of this message's turn, as a message. See [Send the answer of a turn to another session](#send-the-answer-of-a-turn-to-another-session). |
 | `taskQueue` | The task queue of the worker, when it is not `teve`. |
 
-`sendMessage` and `answerQuestion` yield the model provider's `source` parts when `includeSources` is `true`. The default iterator yields session events and text deltas. To include sources when resuming a stream, pass `{ includeSources: true }` as the fifth argument to `streamTurn`.
+`sendMessage` and `answerQuestion` yield the model provider's `source` parts when `includeSources` is `true`, and `reasoning.delta` when `includeReasoning` is `true`. The default iterator yields session events and text deltas. To include either when resuming a stream, pass the same option as the fifth argument to `streamTurn`. Claude Opus 4.7 and later, Sonnet 5 and later, Haiku 5.5 and Fable stream thinking with empty text by default, so `includeReasoning` yields nothing for them unless the agent sets `modelOptions: { providerOptions: { anthropic: { thinking: { type: "adaptive", display: "summarized" } } } }`. On Opus 4.7 and 4.8 that setting also turns thinking on.
 
 A turn iterator stops on completion, failure, cancellation, a question, or an interaction pause. The last value from `sendMessage` or `answerQuestion` is `turn.end`, `turn.error`, `turn.cancelled`, `question.asked`, or `turn.paused`. Use `streamTurn` with a saved offset to read the turn after submitting an interaction response. A sign-in does not stop the iterator. The turn continues by itself when the sign-in ends:
 
@@ -2306,6 +2306,7 @@ A turn iterator stops on completion, failure, cancellation, a question, or an in
 | --- | --- | --- |
 | `message.user` | `text`, `id`, `answers` | The session received the message. `id` is the ID that `sendMessage` gave the message. `answers` is the `callId` of the question that the message answered, and is missing for any other message. |
 | `text.delta` | `text` | The model streamed part of its answer. |
+| `reasoning.delta` | `text` | The model streamed part of its reasoning. Only with `includeReasoning: true`. |
 | `tool.call` | `callId`, `tool`, `input` | The model requested a tool. |
 | `tool.result` | `callId`, `tool`, `output` | A tool returned. |
 | `tool.error` | `callId`, `tool`, `message` | A tool failed. |

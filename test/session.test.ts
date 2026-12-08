@@ -161,6 +161,20 @@ test("a model failure ends the turn with an error and leaves the session usable"
   expect(next.at(-1)).toEqual({ type: "turn.end", text: "You said: hello" });
 });
 
+test("a reader gets the model's reasoning as it streams when it asks for it", async () => {
+  const think = async (includeReasoning: boolean) => {
+    const outputs: SessionOutput[] = [];
+    for await (const output of sendMessage(client, { agent: "weather", session: "reasoning", text: "think", includeReasoning })) {
+      outputs.push(output);
+    }
+    expect(outputs.at(-1)).toEqual({ type: "turn.end", text: "Done thinking." });
+    return outputs.flatMap((output) => (output.type === "reasoning.delta" ? [output.text] : []));
+  };
+
+  expect(await think(false)).toEqual([]);
+  expect(await think(true)).toEqual(["The user wants ", "a short answer."]);
+});
+
 test("a warning about a model call goes to the worker's log and the turn ends normally", async () => {
   const outputs = await turn("warning", "warn");
 
