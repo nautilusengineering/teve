@@ -228,6 +228,8 @@ describe("managed tasks on a native session", () => {
         }
       } else if (command === "short" && taskIds.length === 0) {
         calls.push(call("short", { message: "say short child" }));
+      } else if (command === "short-hold" && taskIds.length === 0) {
+        calls.push(call("short", { message: "hold-orphan" }));
       } else if (command === "isolated" && !prompt.includes("touch root-only")) {
         calls.push(call("bash", { command: "touch root-only" }));
       } else if (command === "isolated" && !prompt.includes("test ! -e root-only")) {
@@ -1116,7 +1118,7 @@ describe("managed tasks on a native session", () => {
     }
   }, 30_000);
 
-  test("the model can stop a working task and an orphaned idle child expires", async () => {
+  test("the model can stop a working task and an orphaned child expires once idle", async () => {
     const observed: SessionOutput[] = [];
     const sent = send("stop-tool", "delegate:hold-stop-tool", alice, (event) => observed.push(event));
     await expect.poll(() => sawHold(observed), { timeout: 10_000 }).toBe(true);
@@ -1128,13 +1130,19 @@ describe("managed tasks on a native session", () => {
     const shortOpened = short.find((event) => event.type === "child.opened")!;
     await expect.poll(() => bindingFor("expiry", shortOpened), { timeout: 5_000 }).toBeUndefined();
 
-    const expired = await send("orphan", "root:short");
-    const opened = expired.find((event) => event.type === "child.opened")!;
-    const record = (await bindingFor("orphan", opened))!;
-    expect(record.status).toBe("idle");
+    // The child's one-second lease starts when it reports, so the parent ends while the child holds its turn.
+    let opened: ChildOpened | undefined;
+    const ended = expect(send("orphan", "root:short-hold", alice, (event) => {
+      if (event.type === "child.opened") opened = event;
+    })).rejects.toThrow();
+    await waitForChild("hold-orphan");
+    await expect.poll(() => opened, { timeout: 5_000 }).toBeDefined();
+    const { binding, status } = (await bindingFor("orphan", opened!))!;
+    expect(status).toBe("working");
     await parent("orphan").terminate("test orphan recovery");
-    const child = env.client.workflow.getHandle(record.binding.workflowId);
-    await child.result();
+    await ended;
+    childReleases.get("hold-orphan")!();
+    await env.client.workflow.getHandle(binding.workflowId).result();
   }, 20_000);
 
   test("each admitted call gets a full deadline even when its child has not reported", async () => {
