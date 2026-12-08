@@ -18,11 +18,22 @@ type TextDelta = {
     type: "text.delta";
     text: string;
 };
-type ModelOutput = TextDelta | ModelSource;
-/** A session event or streamed text. Includes provider sources when requested. */
-export type SessionOutput<IncludeSources extends boolean = false> = SessionEvent | TextDelta | (true extends IncludeSources ? ModelSource : never);
+/** The model's reasoning as it streams, when the reader asks for it with `includeReasoning`. */
+type ReasoningDelta = {
+    type: "reasoning.delta";
+    text: string;
+};
+type ModelOutput = TextDelta | ReasoningDelta | ModelSource;
+/** A session event or streamed text. Includes provider sources and reasoning when requested. */
+export type SessionOutput<IncludeSources extends boolean = false> = SessionEvent | TextDelta | ReasoningDelta | (true extends IncludeSources ? ModelSource : never);
 interface SourceOptions<IncludeSources extends boolean> {
     includeSources?: IncludeSources;
+    /**
+     * Also yield the model's reasoning as `reasoning.delta`, for providers that stream it. Claude Opus 4.7 and later,
+     * Sonnet 5 and later, Haiku 5.5 and Fable stream empty thinking text unless the agent sets
+     * `modelOptions.providerOptions.anthropic.thinking` to `{ type: "adaptive", display: "summarized" }`.
+     */
+    includeReasoning?: boolean;
 }
 export interface SessionRef {
     agent: string;

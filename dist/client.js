@@ -9,10 +9,12 @@ import { readSessionStream } from "./session-stream.js";
 import { CLIENT_TOOL_CLAIM_HEX, clientToolResultKind, createToolClaim } from "./shared.js";
 import { ANSWER_UPDATE, CANCEL_UPDATE, CLEAR_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, DEFAULT_TASK_QUEUE, EVENTS_TOPIC, MESSAGE_UPDATE, MESSAGES_QUERY, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, MODEL_TOPIC, SANDBOX_STATE_QUERY, SESSION_WORKFLOW, workflowIdOfSession, } from "./types.js";
 export { channelFileUrl } from "./file-ref.js";
-function modelOutput(data, decoder) {
+function modelOutput(data, decoder, reasoning = false) {
     const part = JSON.parse(decoder.decode(data));
     if (part.type === "text-delta" && part.delta)
         return { type: "text.delta", text: part.delta };
+    if (part.type === "reasoning-delta" && part.delta && reasoning)
+        return { type: "reasoning.delta", text: part.delta };
     if (part.type === "source")
         return part;
 }
@@ -23,15 +25,15 @@ const ignoreNotFound = (error) => {
     throw error;
 };
 const refusal = (error) => error instanceof WorkflowUpdateFailedError && error.cause ? new Error(error.cause.message, { cause: error }) : error;
-async function* readTurn(client, workflowId, offset, begins, includeSources = false, signal) {
+async function* readTurn(client, workflowId, offset, begins, options = {}, signal) {
     const decoder = new TextDecoder();
     let begun = begins === undefined;
     for await (const item of readSessionStream(client, workflowId, [EVENTS_TOPIC, MODEL_TOPIC], offset, signal)) {
         if (item.topic === MODEL_TOPIC) {
             if (!begun)
                 continue;
-            const output = modelOutput(item.data, decoder);
-            if (output !== undefined && (output.type !== "source" || includeSources))
+            const output = modelOutput(item.data, decoder, options.includeReasoning);
+            if (output !== undefined && (output.type !== "source" || options.includeSources))
                 yield output;
             continue;
         }
@@ -115,7 +117,7 @@ export async function* sendMessage(client, options) {
     const update = await startMessage(client, workflowId, options, message);
     const mine = (event) => (event.type === "message.user" && event.id === message.id) ||
         (event.type === "response.submitted" && event.deliveryId === message.id);
-    yield* turnOutputs(update, (signal) => readTurn(client, workflowId, offset, mine, options.includeSources, signal));
+    yield* turnOutputs(update, (signal) => readTurn(client, workflowId, offset, mine, options, signal));
 }
 /** Durably admits a message and releases its Update slot before the turn completes. */
 export async function submitMessage(client, options) {
@@ -127,7 +129,7 @@ export async function submitMessage(client, options) {
 export function streamTurn(client, ref, offset, deliveryId, options = {}) {
     const begins = deliveryId === undefined ? undefined : (event) => (event.type === "message.user" && event.id === deliveryId) ||
         (event.type === "response.submitted" && event.deliveryId === deliveryId);
-    return readTurn(client, sessionWorkflowId(ref), offset, begins, options.includeSources);
+    return readTurn(client, sessionWorkflowId(ref), offset, begins, options);
 }
 /** Returns the current durable stream offset. Capture it before submitting a response. */
 export function sessionStreamOffset(client, ref) {
@@ -191,7 +193,7 @@ export async function* answerQuestion(client, options) {
             }],
         waitForStage: "ACCEPTED",
     });
-    yield* turnOutputs(update, (signal) => readTurn(client, workflowId, offset, undefined, options.includeSources, signal));
+    yield* turnOutputs(update, (signal) => readTurn(client, workflowId, offset, undefined, options, signal));
 }
 /**
  * Acknowledges cancellation of the targeted turn immediately. Follow the stream for the terminal

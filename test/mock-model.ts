@@ -61,6 +61,15 @@ export function createMockProvider(named: Record<string, { provider: string }> =
     if (scripted) return callTool(scripted[1] as string, JSON.parse(scripted[2] as string));
     const said = /^say (.+)$/s.exec(text);
     if (said) return say(said[1] as string);
+    if (text === "think") {
+      return [
+        { type: "reasoning-start", id: "thought" },
+        { type: "reasoning-delta", id: "thought", delta: "The user wants " },
+        { type: "reasoning-delta", id: "thought", delta: "a short answer." },
+        { type: "reasoning-end", id: "thought" },
+        ...say("Done thinking."),
+      ];
+    }
     return say(`You said: ${text}`);
   };
 
