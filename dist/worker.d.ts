@@ -43,6 +43,10 @@ export interface TeveWorkerOptions {
      * transcripts.
      */
     dataConverter?: WorkerOptions["dataConverter"];
+    /**
+     * Pre-built workflow bundle from `bundleWorkflowCode`. Avoids running webpack at worker startup.
+     */
+    workflowBundle?: WorkerOptions["workflowBundle"];
     claudeSdk?: ActivityOptions["claudeSdk"];
     /**
      * Chooses the Claude credential of each turn on the Claude Code harness,

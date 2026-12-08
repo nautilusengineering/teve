@@ -4,7 +4,7 @@ import type { Client } from "@temporalio/client";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { getSandboxState } from "@nautilusengineering/teve/client";
-import { afterAll, beforeAll, expect, test } from "vitest";
+import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { cancelTurn, endSession, getMessages, type SessionOutput, sendMessage, sessionWorkflowId } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
@@ -319,63 +319,97 @@ test("the sandbox query returns null before the session first opens a sandbox", 
   expect(lifecycle(ref.agent, ref.session)).toEqual([]);
 });
 
-test("a sandbox stops once its session has been idle for idleTimeoutMs, and the next turn resumes it", async () => {
-  expect(registry.get("idler").sandbox?.idleTimeoutMs(null)).toBe(3_000);
-  expect(registry.get("coder").sandbox?.idleTimeoutMs(null)).toBeUndefined();
+describe("sandbox idle and session expiry", () => {
+  let clock: TestWorkflowEnvironment;
+  let clockWorker: Worker;
+  let clockRunning: Promise<void>;
 
-  await call("window", "note", { text: "kept" }, "idler");
-  expect(await call("window", "note", {}, "idler")).toMatchObject({ type: "tool.result", output: { note: "kept" } });
-  const idleSince = Date.now();
-  expect(lifecycle("idler", "window")).toEqual(["start", "resume"]);
+  beforeAll(async () => {
+    clock = await TestWorkflowEnvironment.createTimeSkipping();
+    clockWorker = await createTeveWorker({ root, registry, connection: clock.nativeConnection, provider: mock.provider });
+    clockRunning = clockWorker.run();
+  });
 
-  const ref = { agent: "idler", session: "window" };
-  const workflowId = sessionWorkflowId(ref);
-  const handle = client.workflow.getHandle(workflowId);
-  const sessionId = `${workflowId}:${(await handle.describe()).runId}`;
-  const recorded = {
-    sessionId,
-    providerName: "recording",
-    generation: expect.any(String),
-    stateProtocolVersion: 1,
-    state: { dir: path.join(root, ".teve", "sandbox-cache", "recording", sessionId.replace(/[^\w-]/g, "_")) },
+  afterAll(async () => {
+    clockWorker?.shutdown();
+    await clockRunning;
+    await clock?.teardown();
+  });
+
+  const callOnClock = async (session: string, tool: string, input: unknown, agent: string): Promise<ToolOutcome> => {
+    const text = `call ${tool} ${JSON.stringify(input)}`;
+    const outcomes: ToolOutcome[] = [];
+    for await (const output of sendMessage(clock.client, { agent, session, text })) {
+      if (output.type === "turn.error") throw new Error(output.message);
+      if (output.type === "tool.result" || output.type === "tool.error") outcomes.push(output);
+    }
+    expect(outcomes).toHaveLength(1);
+    return outcomes[0] as ToolOutcome;
   };
-  expect(await getSandboxState(client, ref)).toEqual({ ...recorded, running: { idleTimeoutMs: 3_000 } });
 
-  await expect.poll(() => lifecycle("idler", "window"), { timeout: 15_000 }).toEqual(["start", "resume", "idle"]);
-  expect(Date.now() - idleSince).toBeGreaterThan(2_500);
+  test("a sandbox stops once its session has been idle for idleTimeoutMs, and the next turn resumes it", async () => {
+    expect(registry.get("idler").sandbox?.idleTimeoutMs(null)).toBe(3_000);
+    expect(registry.get("coder").sandbox?.idleTimeoutMs(null)).toBeUndefined();
 
-  await expect.poll(() => getSandboxState(client, ref)).toEqual(recorded);
-  const messages = await getMessages(client, ref);
-  const history = await handle.fetchHistory();
-  const stopped = await getSandboxState(client, ref);
-  expect(stopped).toEqual(recorded);
-  expect(await getSandboxState(client, ref)).toEqual(stopped);
-  expect(await getMessages(client, ref)).toEqual(messages);
-  expect(await handle.fetchHistory()).toEqual(history);
-  expect(lifecycle("idler", "window")).toEqual(["start", "resume", "idle"]);
+    await callOnClock("window", "note", { text: "kept" }, "idler");
+    expect(await callOnClock("window", "note", {}, "idler")).toMatchObject({ type: "tool.result", output: { note: "kept" } });
+    expect(lifecycle("idler", "window")).toEqual(["start", "resume"]);
 
-  expect(await call("window", "note", {}, "idler")).toMatchObject({ type: "tool.result", output: { note: "kept" } });
-  await expect
-    .poll(() => lifecycle("idler", "window"), { timeout: 15_000 })
-    .toEqual(["start", "resume", "idle", "resume", "idle"]);
+    const ref = { agent: "idler", session: "window" };
+    const workflowId = sessionWorkflowId(ref);
+    const handle = clock.client.workflow.getHandle(workflowId);
+    const sessionId = `${workflowId}:${(await handle.describe()).runId}`;
+    const recorded = {
+      sessionId,
+      providerName: "recording",
+      generation: expect.any(String),
+      stateProtocolVersion: 1,
+      state: { dir: path.join(root, ".teve", "sandbox-cache", "recording", sessionId.replace(/[^\w-]/g, "_")) },
+    };
+    expect(await getSandboxState(clock.client, ref)).toEqual({ ...recorded, running: { idleTimeoutMs: 3_000 } });
 
-  await endSession(client, { agent: "idler", session: "window" });
-  expect(lifecycle("idler", "window").at(-1)).toBe("end");
-});
+    await clock.sleep(2_000);
+    expect(lifecycle("idler", "window")).toEqual(["start", "resume"]);
 
-test("with idleTimeoutMs 0 the sandbox stops when the turn ends, and the session still ends on time", async () => {
-  await call("zero", "note", { text: "x" }, "eager");
-  const idleSince = Date.now();
-  await expect.poll(() => lifecycle("eager", "zero"), { timeout: 5_000 }).toEqual(["start", "idle"]);
+    await clock.sleep(1_500);
+    await expect.poll(() => lifecycle("idler", "window"), { timeout: 10_000 }).toEqual(["start", "resume", "idle"]);
 
-  await expect.poll(() => lifecycle("eager", "zero"), { timeout: 15_000 }).toEqual(["start", "idle", "end"]);
-  expect(Date.now() - idleSince).toBeGreaterThan(3_000);
-  expect(Date.now() - idleSince).toBeLessThan(8_000);
-});
+    await expect.poll(() => getSandboxState(clock.client, ref)).toEqual(recorded);
+    const messages = await getMessages(clock.client, ref);
+    const history = await handle.fetchHistory();
+    const stopped = await getSandboxState(clock.client, ref);
+    expect(stopped).toEqual(recorded);
+    expect(await getSandboxState(clock.client, ref)).toEqual(stopped);
+    expect(await getMessages(clock.client, ref)).toEqual(messages);
+    expect(await handle.fetchHistory()).toEqual(history);
+    expect(lifecycle("idler", "window")).toEqual(["start", "resume", "idle"]);
 
-test("a sandbox that a tool stopped gets no idle stop", async () => {
-  expect(await call("stopped", "stop_sandbox", {}, "eager")).toMatchObject({ type: "tool.result" });
-  await expect.poll(() => lifecycle("eager", "stopped"), { timeout: 15_000 }).toEqual(["start", "stop", "end"]);
+    expect(await callOnClock("window", "note", {}, "idler")).toMatchObject({ type: "tool.result", output: { note: "kept" } });
+    await clock.sleep(3_500);
+    await expect
+      .poll(() => lifecycle("idler", "window"), { timeout: 10_000 })
+      .toEqual(["start", "resume", "idle", "resume", "idle"]);
+
+    await endSession(clock.client, ref);
+    expect(lifecycle("idler", "window").at(-1)).toBe("end");
+  });
+
+  test("with idleTimeoutMs 0 the sandbox stops when the turn ends, and the session still ends on time", async () => {
+    await callOnClock("zero", "note", { text: "x" }, "eager");
+    await expect.poll(() => lifecycle("eager", "zero"), { timeout: 10_000 }).toEqual(["start", "idle"]);
+
+    await clock.sleep(3_000);
+    expect(lifecycle("eager", "zero")).toEqual(["start", "idle"]);
+
+    await clock.sleep(1_500);
+    await expect.poll(() => lifecycle("eager", "zero"), { timeout: 10_000 }).toEqual(["start", "idle", "end"]);
+  });
+
+  test("a sandbox that a tool stopped gets no idle stop", async () => {
+    expect(await callOnClock("stopped", "stop_sandbox", {}, "eager")).toMatchObject({ type: "tool.result" });
+    await clock.sleep(4_500);
+    await expect.poll(() => lifecycle("eager", "stopped"), { timeout: 10_000 }).toEqual(["start", "stop", "end"]);
+  });
 });
 
 test("an agent with sandbox.ts beside a sandbox directory fails to load", async () => {
