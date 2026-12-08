@@ -105,12 +105,11 @@ test("a session that waits continues as new between keep-warm requests, and the 
     .poll(
       async () => {
         runs.add(await runId());
-        return fake.warm("w-patient").length;
+        return runs.size > 1 && fake.warm("w-patient").length >= 4;
       },
       { timeout: 60_000, interval: 500 }
     )
-    .toBeGreaterThanOrEqual(4);
-  expect(runs.size).toBeGreaterThan(1);
+    .toBe(true);
 
   const state = await carried();
   expect(state?.keepWarm).toMatchObject({
