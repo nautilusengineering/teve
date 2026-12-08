@@ -1,4 +1,6 @@
 import type { SessionAuthContext } from "../../channels/shims/channel.js";
+import type { ParentSession } from "../../execution/tasks/types.js";
+import type { RuntimeSandboxSession } from "../../vendor/eve/shared/sandbox-session.js";
 import { type ConnectionAuthorizationChallenge } from "../../vendor/eve/connections/errors.js";
 import { ContextKey } from "../../vendor/eve/context/key.js";
 import { type AuthorizationCallback, type AuthorizationDefinition, type ConnectionAuthResolver, type ConnectionAuthorizationContext, type ConnectionCallbackContext, type ConnectionClient, type ConnectionPrincipal, type HeadersDefinition, type TokenResult, type ToolFilterDefinition } from "../../vendor/eve/shared/connection-types.js";
@@ -8,19 +10,25 @@ export declare const ConnectionSessionKey: ContextKey<{
     readonly id: string;
     readonly turnId: string;
 }>;
+export interface SessionAuth {
+    readonly current: SessionAuthContext | null;
+    readonly initiator: SessionAuthContext | null;
+}
+export type SessionParent = ParentSession;
+export interface SessionPredecessor {
+    readonly sessionId: string;
+}
+export interface SessionTurn {
+    readonly id: string;
+    readonly sequence: number;
+}
 export interface SessionContext {
     readonly session: {
         readonly id: string;
-        readonly auth: {
-            readonly current: SessionAuthContext | null;
-            readonly initiator: SessionAuthContext | null;
-        };
-        readonly turn: {
-            readonly id: string;
-            readonly sequence: number;
-        };
+        readonly auth: SessionAuth;
+        readonly turn: SessionTurn;
     };
-    getSandbox(): Promise<never>;
+    getSandbox(): Promise<RuntimeSandboxSession>;
 }
 export declare function buildConnectionCallbackContext(): ConnectionCallbackContext;
 export declare const readTurnPrincipals: () => undefined;

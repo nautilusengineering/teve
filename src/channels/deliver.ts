@@ -4,7 +4,7 @@ import { assertJsonBudget, DynamicDefinitionError, plainJson } from "../dynamic-
 import { MODEL_RESTART, MODEL_TOPIC, type PublishedEvent as TeveEvent } from "../types.js";
 import type { JsonValue } from "../vendor/eve/protocol/session-events/json.js";
 import type { SessionEvent as EveEvent } from "../vendor/eve/protocol/session-event.js";
-import type { CommitLine, ErrorInfo, StoredLine } from "../vendor/eve/protocol/session-events/envelope.js";
+import type { Cause, CommitLine, ErrorInfo, StoredLine, Usage } from "../vendor/eve/protocol/session-events/envelope.js";
 import { emptySessionView, foldLine } from "../vendor/eve/protocol/session-projection/fold.js";
 import { snapshotOf } from "../vendor/eve/protocol/session-projection/session-view.js";
 import type { SessionView as Tables } from "../vendor/eve/protocol/session-projection/tables.js";
@@ -67,9 +67,18 @@ const sessionOf = (input: { sessionId: string; turnId: string }, auth: SessionAu
 });
 
 /** eve's tables use objects with no prototype. JSON gives them one back, so this takes it away again. */
-function restoreTables(saved: unknown): Tables {
+export function restoreTables(saved: unknown): Tables {
   const tables = emptySessionView() as unknown as Record<string, unknown>;
-  for (const [name, value] of Object.entries((saved ?? {}) as Record<string, unknown>)) {
+  if (typeof saved !== "object" || saved === null) return tables as unknown as Tables;
+  for (const [name, value] of Object.entries(saved as Record<string, unknown>)) {
+    if (name === "usage" && typeof value === "object" && value !== null) {
+      const savedUsage = value as { total?: Usage; byKind?: Record<string, Usage> };
+      tables.usage = {
+        total: savedUsage.total ?? (tables.usage as Tables["usage"]).total,
+        byKind: Object.assign(Object.create(null) as Record<string, Usage>, savedUsage.byKind ?? {}),
+      };
+      continue;
+    }
     const empty = tables[name];
     tables[name] =
       typeof empty === "object" && empty !== null && Object.getPrototypeOf(empty) === null
@@ -133,36 +142,152 @@ interface ModelPart {
   type: string;
   id?: string;
   delta?: string;
+  modelId?: string;
   finishReason?: { unified?: string } | string;
+  usage?: {
+    inputTokens?: { total?: number; cacheRead?: number; cacheWrite?: number };
+    outputTokens?: { total?: number };
+  };
 }
 
-export function translator(input: SegmentInput, tables: Tables) {
+export interface TranslatorOptions {
+  /** Emit model run lifecycle, reasoning, usage, structured results, and interrupted partial content. */
+  readonly modelEvents?: true;
+  readonly model?: string;
+  readonly cancelCause?: (eventId: string | undefined) => Cause | undefined;
+}
+
+function modelUsageOf(part: ModelPart["usage"]): Usage | undefined {
+  if (part === undefined) return undefined;
+  const inputTokens = part.inputTokens?.total ?? 0;
+  const outputTokens = part.outputTokens?.total ?? 0;
+  const cacheReadTokens = part.inputTokens?.cacheRead ?? 0;
+  const cacheWriteTokens = part.inputTokens?.cacheWrite ?? 0;
+  if (inputTokens === 0 && outputTokens === 0 && cacheReadTokens === 0 && cacheWriteTokens === 0) return undefined;
+  return { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens };
+}
+
+export function translator(input: SegmentInput, tables: Tables, options?: TranslatorOptions) {
   const { turnId } = input;
   const scope = { turnId };
+  const modelEvents = options?.modelEvents === true;
   let published: number | undefined;
   const commit = (...facts: EveEvent[]): CommitLine<EveEvent> => ({
     at: new Date(published ?? Date.now()).toISOString(),
     facts,
   });
   let step = 0;
+  let runOpen = false;
+  // The attempt of the next run: 0, or one more than the run that a restart abandoned.
+  let attempt = 0;
+  let currentModelId = options?.model ?? "unknown";
   let parts = new Map<string, { partId: string; text: string }>();
+  let reasoningParts = new Map<string, { partId: string; text: string }>();
   // The parts of attempts that started over. The retry's text parts take their part IDs in order.
   let restarted: { partId: string; text: string }[] = [];
   // Readers show a dead attempt's text in these parts until a fact completes them.
   const retired = new Set<string>();
-  // A model call ended with tool calls. A retry can still replace it, so its narration waits for what comes next.
-  let finished = false;
+  // A model call finished. A retry can still replace it, so what its finish completes waits for what comes next.
+  let finished: ModelPart | undefined;
   let begun = input.begins === undefined;
   const startedTasks = new Map<string, string>();
+  const runId = () => `${turnId}:run_${step}`;
 
-  const narration = (): EveEvent[] =>
-    [...parts.values()]
+  const ensureRunFacts = (): EveEvent[] => {
+    if (!modelEvents || runOpen) return [];
+    runOpen = true;
+    const id = runId();
+    const runScope = { turnId, runId: id };
+    return [
+      { type: "model.requested", scope: runScope, data: { runId: id, owner: { turnId } } },
+      { type: "model.started", scope: runScope, data: { runId: id, modelId: currentModelId, attempt } },
+    ];
+  };
+
+  const completedParts = (
+    entries: Iterable<{ partId: string; text: string }>,
+    kind: "text" | "reasoning",
+    phase: "narration" | "reply",
+    extra?: { runId?: string; interrupted?: true },
+  ): EveEvent[] => {
+    const partScope = extra?.runId !== undefined ? { turnId, runId: extra.runId } : scope;
+    return [...entries]
       .filter((part) => part.text !== "")
       .map((part): EveEvent => ({
         type: "content.completed",
-        scope,
-        data: { partId: part.partId, kind: "text", value: part.text, phase: "narration" },
+        scope: partScope,
+        data: {
+          partId: part.partId,
+          kind,
+          value: part.text,
+          phase,
+          ...(extra?.runId !== undefined && { runId: extra.runId }),
+          ...(extra?.interrupted && { interrupted: true as const }),
+        },
       }));
+  };
+
+  // The next delivery knows nothing of the retired parts, so whatever ends or pauses this one completes them, with the
+  // text the retry streamed into them. A reply holds its step's whole text, so beside one they end empty.
+  const retire = (reply: readonly string[] = []): EveEvent[] => {
+    const streamed = new Map([...parts.values()].map(({ partId, text }) => [partId, text]));
+    const facts = [...retired]
+      .filter((partId) => !reply.includes(partId))
+      .map((partId): EveEvent => {
+        const value = reply.length > 0 ? "" : (streamed.get(partId) ?? "");
+        return { type: "content.completed", scope, data: { partId, kind: "text", value, phase: "narration" } };
+      });
+    retired.clear();
+    return facts;
+  };
+
+  const flushInterrupted = (outcome: "failed" | "interrupted", error?: ErrorInfo): { facts: EveEvent[]; reply: string[] } => {
+    const facts: EveEvent[] = [];
+    const reply: string[] = [];
+    const activeRun = runOpen ? runId() : undefined;
+    if (activeRun !== undefined) {
+      facts.push(...completedParts(reasoningParts.values(), "reasoning", "narration", { runId: activeRun, interrupted: true }));
+    }
+    const textFacts = completedParts(parts.values(), "text", "reply", {
+      ...(activeRun !== undefined && { runId: activeRun }),
+      interrupted: true,
+    });
+    for (const fact of textFacts) {
+      if (fact.type === "content.completed") reply.push(fact.data.partId);
+    }
+    facts.push(...textFacts);
+    reasoningParts = new Map();
+    parts = new Map();
+    if (activeRun !== undefined) {
+      facts.push({
+        type: "model.settled",
+        scope: { turnId, runId: activeRun },
+        data: { runId: activeRun, outcome, ...(error !== undefined && { error }) },
+      });
+      runOpen = false;
+      attempt = 0;
+    }
+    return { facts, reply };
+  };
+
+  const openTurnWork = (interactionReason: string, callReason: string): EveEvent[] => {
+    const waited = Object.values(tables.interactions).filter((row) => row.status === "open");
+    const ran = Object.values(tables.calls).filter(
+      (row) => row.status !== "settled" && "turnId" in row.owner && row.owner.turnId === turnId
+    );
+    return [
+      ...waited.map((row): EveEvent => ({
+        type: "interaction.settled",
+        scope,
+        data: { interactionId: row.interactionId, outcome: "interrupted", reason: interactionReason },
+      })),
+      ...ran.map((row): EveEvent => ({
+        type: "call.settled",
+        scope,
+        data: { callId: row.callId, outcome: "interrupted", reason: callReason },
+      })),
+    ];
+  };
 
   const settleQuestion = (callId: string, output: unknown, failed?: string): EveEvent[] => {
     const row = tables.interactions[callId];
@@ -185,29 +310,66 @@ export function translator(input: SegmentInput, tables: Tables) {
     ];
   };
 
-  // The next delivery knows nothing of the retired parts, so whatever ends or pauses this one completes them, with the
-  // text the retry streamed into them. A reply holds its step's whole text, so beside one they end empty.
-  const retire = (reply: readonly string[] = []): EveEvent[] => {
-    const streamed = new Map([...parts.values()].map(({ partId, text }) => [partId, text]));
-    const facts = [...retired]
-      .filter((partId) => !reply.includes(partId))
-      .map((partId): EveEvent => {
-        const value = reply.length > 0 ? "" : (streamed.get(partId) ?? "");
-        return { type: "content.completed", scope, data: { partId, kind: "text", value, phase: "narration" } };
-      });
-    retired.clear();
-    return facts;
+  const endStep = (): CommitLine<EveEvent>[] => {
+    const part = finished;
+    if (part === undefined) return [];
+    finished = undefined;
+    const reason = typeof part.finishReason === "string" ? part.finishReason : part.finishReason?.unified;
+    if (!modelEvents) {
+      if (reason !== "tool-calls") return [];
+      const facts = completedParts(parts.values(), "text", "narration");
+      for (const { partId } of parts.values()) retired.delete(partId);
+      parts = new Map();
+      restarted = [];
+      step += 1;
+      return facts.length > 0 ? [commit(...facts)] : [];
+    }
+    const id = runId();
+    const runScope = { turnId, runId: id };
+    const facts: EveEvent[] = [
+      ...ensureRunFacts(),
+      ...completedParts(reasoningParts.values(), "reasoning", "narration", { runId: id }),
+    ];
+    if (reason === "tool-calls") {
+      facts.push(...completedParts(parts.values(), "text", "narration", { runId: id }));
+      parts = new Map();
+    }
+    facts.push({
+      type: "model.settled",
+      scope: runScope,
+      data: { runId: id, outcome: "completed", finishReason: reason ?? "stop" },
+    });
+    const usage = modelUsageOf(part.usage);
+    if (usage !== undefined) {
+      facts.push({ type: "usage.recorded", scope: runScope, data: { owner: { runId: id }, kind: "model", usage } });
+    }
+    reasoningParts = new Map();
+    runOpen = false;
+    attempt = 0;
+    step += 1;
+    return [commit(...facts)];
   };
 
-  const endStep = (): CommitLine<EveEvent>[] => {
-    if (!finished) return [];
-    finished = false;
-    const facts = narration();
-    for (const { partId } of parts.values()) retired.delete(partId);
+  // A channel's retry keeps the dead attempt's part IDs, also from a provider that gives each attempt new ones, such as
+  // OpenAI's Responses API. A chat thread then edits its message to the retry's text instead of keeping two. Hooks
+  // read eve's run facts instead: the dead attempt's run settles abandoned, which drops its previews, and the retry
+  // starts a new run with new part IDs, whose attempt continues the count.
+  const restart = (): StoredLine<EveEvent, EveEvent>[] => {
+    finished = undefined;
+    if (modelEvents) {
+      parts = new Map();
+      reasoningParts = new Map();
+      if (!runOpen) return [];
+      const id = runId();
+      runOpen = false;
+      attempt += 1;
+      step += 1;
+      return [commit({ type: "model.settled", scope: { turnId, runId: id }, data: { runId: id, outcome: "abandoned" } })];
+    }
+    restarted = [...parts.values(), ...restarted].map(({ partId }) => ({ partId, text: "" }));
+    for (const { partId } of restarted) retired.add(partId);
     parts = new Map();
-    restarted = [];
-    step += 1;
-    return facts.length > 0 ? [commit(...facts)] : [];
+    return [];
   };
 
   const modelDecoder = new TextDecoder();
@@ -216,15 +378,7 @@ export function translator(input: SegmentInput, tables: Tables) {
     if (item.topic === MODEL_TOPIC && !begun) return { lines: [], ends: false };
     const part =
       item.topic === MODEL_TOPIC ? (JSON.parse(modelDecoder.decode(item.data as Uint8Array)) as ModelPart) : undefined;
-    if (part?.type === MODEL_RESTART) {
-      // The retry keeps the dead attempt's part IDs, also from a provider that gives each attempt new ones, such
-      // as OpenAI's Responses API. A chat thread then edits its message to the retry's text instead of keeping two.
-      finished = false;
-      restarted = [...parts.values(), ...restarted].map(({ partId }) => ({ partId, text: "" }));
-      for (const { partId } of restarted) retired.add(partId);
-      parts = new Map();
-      return { lines: [], ends: false };
-    }
+    if (part?.type === MODEL_RESTART) return { lines: restart(), ends: false };
     // A failed attempt can stream an error after its finish, and its retry publishes its restart before its other
     // parts, so any other part or event keeps a finished call. A Claude Code turn can stream several model messages
     // with no stream-start or event between them.
@@ -234,18 +388,27 @@ export function translator(input: SegmentInput, tables: Tables) {
   };
 
   const modelLines = (part: ModelPart): { lines: StoredLine<EveEvent, EveEvent>[]; ends: boolean } => {
-    if (part.type === "text-delta" && part.id !== undefined && part.delta) {
-      const known = parts.get(part.id) ?? restarted.shift();
-      const text = known ?? { partId: `${turnId}:${step}:${part.id}`, text: "" };
-      text.text += part.delta;
-      parts.set(part.id, text);
-      const data = { partId: text.partId, delta: part.delta, ...(known === undefined && { kind: "text" }) };
-      return { lines: [{ progress: { type: "content.delta", scope, data } }], ends: false };
+    if (modelEvents && part.type === "response-metadata" && typeof part.modelId === "string" && part.modelId !== "") {
+      currentModelId = part.modelId;
+      return { lines: [], ends: false };
     }
-    if (part.type === "finish") {
-      const reason = typeof part.finishReason === "string" ? part.finishReason : part.finishReason?.unified;
-      finished = reason === "tool-calls";
+    if ((part.type === "text-delta" || (modelEvents && part.type === "reasoning-delta")) && part.id !== undefined && part.delta) {
+      const isReasoning = part.type === "reasoning-delta";
+      const out: StoredLine<EveEvent, EveEvent>[] = [];
+      const intro = ensureRunFacts();
+      if (intro.length > 0) out.push(commit(...intro));
+      const map = isReasoning ? reasoningParts : parts;
+      const known = map.get(part.id) ?? (isReasoning ? undefined : restarted.shift());
+      const entry = known ?? { partId: `${turnId}:${step}:${isReasoning ? "r:" : ""}${part.id}`, text: "" };
+      entry.text += part.delta;
+      map.set(part.id, entry);
+      const deltaScope = modelEvents ? { turnId, runId: runId() } : scope;
+      const kind = isReasoning ? "reasoning" : "text";
+      const data = { partId: entry.partId, delta: part.delta, ...(known === undefined && { kind }) };
+      out.push({ progress: { type: "content.delta", scope: deltaScope, data } });
+      return { lines: out, ends: false };
     }
+    if (part.type === "finish") finished = part;
     return { lines: [], ends: false };
   };
 
@@ -387,8 +550,22 @@ export function translator(input: SegmentInput, tables: Tables) {
       }
       case "turn.end": {
         const facts: EveEvent[] = [];
+        if (modelEvents && runOpen) {
+          const id = runId();
+          facts.push({ type: "model.settled", scope: { turnId, runId: id }, data: { runId: id, outcome: "completed" } });
+          runOpen = false;
+          attempt = 0;
+        }
         const reply: string[] = [];
-        if (event.text !== "") {
+        if (modelEvents && event.data !== undefined) {
+          const partId = `${turnId}:${step}:result`;
+          reply.push(partId);
+          facts.push({
+            type: "content.completed",
+            scope,
+            data: { partId, kind: "result", value: event.data as never, phase: "reply" },
+          });
+        } else if (event.text !== "") {
           // The reply takes its text from the session, not from the pieces that streamed. A
           // retry of this activity starts in the middle of the stream and still posts all of it.
           const partId = [...parts.values()].at(-1)?.partId ?? `${turnId}:${step}:reply`;
@@ -402,40 +579,43 @@ export function translator(input: SegmentInput, tables: Tables) {
         facts.push(...retire(reply), { type: "turn.settled", scope, data: { turnId, outcome: "completed", reply } });
         return { lines: [commit(...facts)], ends: true };
       }
-      case "turn.error":
-        return {
-          lines: [
-            commit(...retire(), {
-              type: "turn.settled",
-              scope,
-              data: { turnId, outcome: "failed", error: { code: "TURN_FAILED", message: event.message } },
-            }),
-          ],
-          ends: true,
-        };
-      case "turn.cancelled": {
-        const waited = Object.values(tables.interactions).filter((row) => row.status === "open");
-        const ran = Object.values(tables.calls).filter(
-          (row) => row.status !== "settled" && "turnId" in row.owner && row.owner.turnId === turnId
+      case "turn.error": {
+        const error: ErrorInfo = { code: "TURN_FAILED", message: event.message };
+        if (!modelEvents) {
+          return {
+            lines: [commit(...retire(), { type: "turn.settled", scope, data: { turnId, outcome: "failed", error } })],
+            ends: true,
+          };
+        }
+        const { facts, reply } = flushInterrupted("failed", error);
+        facts.push(
+          ...openTurnWork("Turn failed.", "turn-failed"),
+          { type: "turn.settled", scope, data: { turnId, outcome: "failed", error, ...(reply.length > 0 && { reply }) } },
         );
+        return { lines: [commit(...facts)], ends: true };
+      }
+      case "turn.cancelled": {
+        const flushed = modelEvents ? flushInterrupted("interrupted") : { facts: [], reply: [] };
+        const cause = options?.cancelCause
+          ? options.cancelCause(event.id)
+          : event.id !== undefined
+            ? { deliveryId: event.id }
+            : undefined;
         return {
           lines: [
             commit(
-              ...waited.map((row): EveEvent => ({
-                type: "interaction.settled",
-                scope,
-                data: { interactionId: row.interactionId, outcome: "interrupted", reason: "Cancelled." },
-              })),
-              ...ran.map((row): EveEvent => ({
-                type: "call.settled",
-                scope,
-                data: { callId: row.callId, outcome: "interrupted", reason: "turn-cancelled" },
-              })),
+              ...flushed.facts,
+              ...openTurnWork("Cancelled.", "turn-cancelled"),
               ...retire(),
               {
                 type: "turn.settled",
                 scope,
-                data: { turnId, outcome: "cancelled", ...(event.id !== undefined && { cause: { deliveryId: event.id } }) },
+                data: {
+                  turnId,
+                  outcome: "cancelled",
+                  ...(cause !== undefined && { cause }),
+                  ...(flushed.reply.length > 0 && { reply: flushed.reply }),
+                },
               }
             ),
           ],

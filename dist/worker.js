@@ -60,12 +60,17 @@ export async function createTeveWorker(options) {
         namespace: options.namespace ?? "default",
         taskQueue: options.taskQueue ?? config.taskQueue ?? DEFAULT_TASK_QUEUE,
         ...(options.dataConverter !== undefined ? { dataConverter: options.dataConverter } : {}),
-        workflowsPath: fileURLToPath(new URL(`./workflow.${extension}`, import.meta.url)),
+        ...(options.shutdownGraceTime !== undefined ? { shutdownGraceTime: options.shutdownGraceTime } : {}),
+        ...(options.workflowBundle !== undefined
+            ? { workflowBundle: options.workflowBundle }
+            : {
+                workflowsPath: fileURLToPath(new URL(`./workflow.${extension}`, import.meta.url)),
+                bundlerOptions: workflowBundlerOptions,
+            }),
         // Temporal delivers cancellation on heartbeat responses. Short throttle intervals keep model and tool
         // cancellation responsive.
         defaultHeartbeatThrottleInterval: "2 seconds",
         maxHeartbeatThrottleInterval: "2 seconds",
-        bundlerOptions: workflowBundlerOptions,
         activities: {
             ...createActivities(registry, {
                 ...(options.toolArtifacts !== undefined && { toolArtifacts: options.toolArtifacts }),

@@ -5,11 +5,11 @@ export const DYNAMIC_CARRY_BYTES = 1536 * 1024;
 export const DYNAMIC_TURN_BYTES = 8 * 1024 * 1024;
 export const DYNAMIC_RUN_BYTES = 40 * 1024 * 1024;
 /** Trim only the state that dynamic definitions add to continue-as-new. */
-export function carriedDynamicMemos(bank) {
+export function carriedDynamicMemos(bank, limit = DYNAMIC_CARRY_BYTES) {
     if (bank === undefined)
         return undefined;
     let bytes = utf8Length(JSON.stringify(bank));
-    if (bytes <= DYNAMIC_CARRY_BYTES)
+    if (bytes <= limit)
         return bank;
     const entries = { ...bank.entries };
     let remaining = Object.keys(entries).length;
@@ -18,7 +18,7 @@ export function carriedDynamicMemos(bank) {
         delete entries[key];
         if (--remaining === 0)
             break;
-        if (bytes <= DYNAMIC_CARRY_BYTES)
+        if (bytes <= limit)
             return { revision: bank.revision, entries };
     }
     return undefined;

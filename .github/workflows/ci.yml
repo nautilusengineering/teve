@@ -4,10 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.ref == 'refs/heads/main' && format('ci-main-{0}', github.run_id) || format('ci-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   verify:
@@ -54,3 +58,98 @@ jobs:
 
       - name: Full test suite
         run: pnpm vitest run --exclude test/replay.test.ts
+
+  publish:
+    name: Publish to npm
+    needs: verify
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    concurrency:
+      group: publish-npm-${{ github.ref }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Check npm version
+        id: version
+        run: |
+          NAME=$(node -p "require('./package.json').name")
+          VERSION=$(node -p "require('./package.json').version")
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          EXISTING=$(npm view "${NAME}@${VERSION}" version 2>/dev/null || true)
+          if [ "$EXISTING" = "$VERSION" ]; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "${NAME}@${VERSION} is already published on npm."
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            echo "Ready to publish ${NAME}@${VERSION}."
+          fi
+
+      - name: Configure npm token if provided
+        if: steps.version.outputs.published == 'false'
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "$NPM_TOKEN" ]; then
+            printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > ~/.npmrc
+          fi
+
+      - name: Publish package to npm
+        if: steps.version.outputs.published == 'false'
+        run: npm publish --provenance --access public
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ steps.version.outputs.name }}
+          VERSION: ${{ steps.version.outputs.version }}
+          PUBLISHED: ${{ steps.version.outputs.published }}
+        run: |
+          TAG="v${VERSION}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "GitHub release ${TAG} already exists."
+            exit 0
+          fi
+
+          if [ "$PUBLISHED" = "true" ]; then
+            PUBLISHED_SHA=$(node -e '
+              const name = process.env.NAME;
+              const version = process.env.VERSION;
+              const repoPrefix = `git+https://github.com/${process.env.GITHUB_REPOSITORY}@`.toLowerCase();
+              const url = `https://registry.npmjs.org/-/npm/v1/attestations/${name.replace("/", "%2f")}@${version}`;
+              fetch(url)
+                .then((res) => (res.ok ? res.json() : null))
+                .then((data) => {
+                  const prov = (data?.attestations ?? []).find(
+                    (a) => a.predicateType === "https://slsa.dev/provenance/v1",
+                  );
+                  const payloadB64 = prov?.bundle?.dsseEnvelope?.payload;
+                  if (!payloadB64) return;
+                  const payload = JSON.parse(Buffer.from(payloadB64, "base64").toString("utf8"));
+                  const deps = payload?.predicate?.buildDefinition?.resolvedDependencies ?? [];
+                  const match = deps.find(
+                    (d) =>
+                      typeof d?.uri === "string" &&
+                      d.uri.toLowerCase().startsWith(repoPrefix) &&
+                      typeof d?.digest?.gitCommit === "string",
+                  );
+                  if (match) process.stdout.write(match.digest.gitCommit);
+                })
+                .catch(() => {});
+            ')
+            if [ "$PUBLISHED_SHA" != "$GITHUB_SHA" ]; then
+              echo "Skipping ${TAG} release creation: ${NAME}@${VERSION} was not published from ${GITHUB_SHA}."
+              exit 0
+            fi
+          fi
+
+          gh release create "$TAG" --target "${GITHUB_SHA}" --title "$TAG" --generate-notes
