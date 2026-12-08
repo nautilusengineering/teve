@@ -843,7 +843,7 @@ export function createActivities(registry, options = {}) {
                 };
             let latest = reached;
             return await withHeartbeat(() => Promise.race([
-                deliverSegment(definition, input, readSessionStream(context.client, args.sessionId, [EVENTS_TOPIC, MODEL_TOPIC], input.channel.offset), (checkpoint) => {
+                deliverSegment(definition, input, readSessionStream(context.client, args.sessionId, [EVENTS_TOPIC, MODEL_TOPIC], input.channel.offset, context.cancellationSignal), (checkpoint) => {
                     latest = checkpoint;
                     context.heartbeat(checkpoint);
                 }),
