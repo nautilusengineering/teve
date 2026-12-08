@@ -9,11 +9,14 @@ import { sessionOperations, withSessionHost } from "../src/channels/session.js";
 import { readOwnedInvocationRun } from "../src/channels/shims/session.js";
 import { getMessages, type SessionOutput, sendMessage, sessionWorkflowId } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
+import { readSessionStream } from "../src/session-stream.js";
 import {
   DEFAULT_TASK_QUEUE,
   EVENTS_QUERY,
+  EVENTS_TOPIC,
   type EventsPage,
   MESSAGE_UPDATE,
+  type PublishedEvent,
   READ_FROM_QUERY,
   type ReadFrom,
   type SessionInput,
@@ -202,6 +205,32 @@ test("a reader pages through the events of a long session from its start, and ba
   const between = await handle.query<EventsPage, [number, number]>(EVENTS_QUERY, low, high);
   expect(between.events.map(([offset]) => offset)).toEqual(forward.slice(2, 6).map(([offset]) => offset));
   expect(between.next).toBe(low);
+});
+
+test("a stream reader follows the session into its next runs, and a read from before a run's log starts at it", async () => {
+  const workflowId = sessionWorkflowId({ agent: "echo", session: "followed" });
+  await turn("echo", "followed", "message 0");
+  const replies: string[] = [];
+  const reading = (async () => {
+    for await (const { data } of readSessionStream(client, workflowId, [EVENTS_TOPIC], 0)) {
+      const event = data as PublishedEvent;
+      if (event.type === "turn.end") replies.push(event.text);
+      if (replies.length === 12) return;
+    }
+  })();
+  const runs = new Set([await runId("echo", "followed")]);
+  for (let index = 1; index < 12; index++) {
+    await expect.poll(() => replies.length, { timeout: 10_000 }).toBe(index);
+    await turn("echo", "followed", `message ${index}`);
+    runs.add(await runId("echo", "followed"));
+  }
+  await reading;
+
+  expect(runs.size).toBeGreaterThan(1);
+  expect(replies).toEqual(Array.from({ length: 12 }, (_, index) => `You said: message ${index}`));
+  const first = await readSessionStream(client, workflowId, [], 0).next();
+  expect(first.value?.offset).toBe((await carried("echo", "followed"))?.stream.base_offset);
+  expect(first.value?.offset).toBeGreaterThan(0);
 });
 
 test("a message that waits for its turn keeps the session in its run until the message has its answer", async () => {

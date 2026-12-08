@@ -8,6 +8,7 @@ import {
 import type { Workflow } from "@temporalio/common";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import { sessionWorkflowId } from "../client.js";
+import { readSessionStream } from "../session-stream.js";
 import type { AgentRegistry } from "../loader.js";
 import { createLogger } from "../sandbox/shims/logging.js";
 import { emitToSubscriptionRoute } from "../subscriptions/client.js";
@@ -106,11 +107,7 @@ function delivery(
     sessionId,
     deliveryId,
     stream() {
-      const items = WorkflowStreamClient.create(client, sessionId).subscribe<unknown>(
-        [EVENTS_TOPIC, MODEL_TOPIC],
-        turn.offset,
-        { resultType: true }
-      );
+      const items = readSessionStream(client, sessionId, [EVENTS_TOPIC, MODEL_TOPIC], turn.offset);
       const events = sessionEvents(
         { sessionId, turnId: deliveryId, channel: { name: "", offset: turn.offset }, ...(turn.begins && { begins: turn.begins }) },
         items

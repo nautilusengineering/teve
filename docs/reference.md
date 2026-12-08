@@ -35,6 +35,7 @@ Paths are relative to the agent directory.
 | `schedules/<name>.ts` | With `defineDynamicSchedules`: schedules that a person or the agent creates while the agent runs. See [Dynamic schedules](#dynamic-schedules). |
 | `memory/<slot>.ts` | A memory slot named `<slot>`. Default-exports `defineMemory({ ... })`. See [Memory](#memory). |
 | `memory.ts` | One memory slot named `memory`, in place of a `memory/` directory. |
+| `hooks/<name>.ts` | A hook named `<name>` (nested paths allowed). Default-exports `defineHook({ events })` from `@nautilusengineering/teve/hooks`. See [Hooks](./hooks.md). |
 
 teve ignores files in `tools/`, `skills/`, and `instructions/` that are named `*.test.*` or `*.spec.*`. Tool files can import other files from the agent directory and packages from the project's `node_modules`. Tool names and skill names use letters, digits, `_`, and `-`.
 
@@ -2291,6 +2292,8 @@ A claim stays with its first client. If a connection drops, the client can submi
 | `turnPolicy` | `"steer"`, `"queue"`, or `"idle"`. It decides what a message does that arrives during a turn. The default is `"steer"`. See [A message during a turn](#a-message-during-a-turn). |
 | `files` | A list of `{ url, mediaType, filename? }`. A `url` is an `https:` URL that the model's provider can open, or a [`channelFileUrl`](#a-channel-of-your-own) that a channel of the agent reads. |
 | `auth` | Who sent the message, for a [user-scoped connection](#who-the-person-is). |
+| `history` | Earlier conversation the session lacks, such as a chat your app kept after its session ended: a list of `{ role, text }` with the role `user` or `assistant`. Each becomes a turn of its own before the message, which then starts the next turn instead of joining one that runs. teve sets no limit of its own: the message and its `history` go in one Temporal Update, whose input the server refuses above its blob size limit (2 MB by default), and the entries count toward the context window and compaction like any turn. |
+| `deliveryId` | The message's ID and the ID of its Update. A repeat in the same workflow run, or after continue-as-new for the session's last 32 messages, starts no turn. `sendMessage` then yields the first send's outcome, such as `turn.end`, as its one event. A repeat of a message that `submitMessage` admitted yields that message's turn, as `streamTurn` does. |
 | `outputSchema` | A JSON Schema for the answer. The turn's `turn.end` value then has the answer as `data`, and an empty `text`. The agent's [`structuredOutput`](#a-structured-answer-from-the-provider) decides how the model gives the answer. A message with `outputSchema` does not join a turn that runs. It starts the next one. |
 | `replyTo` | The session that gets the answer of this message's turn, as a message. See [Send the answer of a turn to another session](#send-the-answer-of-a-turn-to-another-session). |
 | `taskQueue` | The task queue of the worker, when it is not `teve`. |
@@ -2545,9 +2548,11 @@ The callback route sends a fourth update, `completeSignIn`, with `{ attemptId, n
 
 An answer with an `id` appears in the session's stream as a `message.user` event with that `id`, as an answer that a person typed does. The A2A channel finds its answers in the stream this way.
 
-A session also answers the `events` Query. It takes a stream offset and returns `{ events, next, end }`: the session's events from that offset with the offset of each, the offset to ask for next, and the offset after the stream's last item. One answer holds about 256 KB of events. An event that this version published has an `at` field with the time of its publication in milliseconds. A read of the stream is a Temporal Update, and Temporal limits the Updates of one workflow. The A2A channel therefore reads the events with this Query. The Query also returns a `cancel.ignored` event, with the `id` of the cancel, for each cancel that stopped nothing. `sendMessage` and `answerQuestion` leave that event out.
+A session also answers the `events` Query. It takes a stream offset and returns `{ events, next, end }`: the session's events from that offset with the offset of each, the offset to ask for next, and the offset after the stream's last item. One answer holds about 256 KB of events. An event that this version published has an `at` field with the time of its publication in milliseconds. The A2A channel reads the events with this Query. The Query also returns a `cancel.ignored` event, with the `id` of the cancel, for each cancel that stopped nothing. `sendMessage` and `answerQuestion` leave that event out.
 
 The Query takes a second offset, `before`. With it, the answer holds the newest events below `before` and at or above the first offset, oldest first, again about 256 KB of them. `next` is then the `before` of the page of older events, and it equals the first offset when no older event is left. A reader of the end of a long session asks with `before` set to a large number and reads back from there.
+
+Every other reader of the stream in teve reads with a second Query, `streamItems`, and spends none of the session's Updates: `sendMessage`, `answerQuestion`, `streamTurn`, `followTask`, the HTTP channel's stream route, turn hooks, and the delivery of a turn to a channel. While items arrive, a reader sees each within about 100 ms. After a quiet stretch, it sees the next item up to a second late. While no worker runs, a reader waits for one, as before. A worker from an earlier version of teve has no `streamItems` Query, so deploy the worker before clients that read with it.
 
 `sendMessage` starts the session with Temporal's Update-With-Start, for which Temporal recommends Temporal Server 1.28 or later. A worker from an earlier version of teve has no `sendMessage` update, so deploy the worker before the code that calls `sendMessage`. The `message` signal of earlier versions still starts a turn, with no result.
 
@@ -2575,7 +2580,7 @@ eve stores the whole stream of a session, so its clients read any session from l
 
 `@nautilusengineering/teve/worker` serves agents from a worker process that you run yourself.
 
-`createTeveWorker({ root, connection, namespace?, taskQueue?, provider?, registry?, dataConverter?, claudeSdk?, toolArtifacts? })` returns a Temporal `Worker` that serves every agent under `root`. Call `run()` on the worker. `taskQueue` and `provider` override the project config. `claudeSdk` is a function that returns the Claude Agent SDK for the [Claude Code harness](#claude-code-harness). The default loads the installed package, and a test passes a scripted SDK.
+`createTeveWorker({ root, connection, namespace?, taskQueue?, provider?, registry?, dataConverter?, shutdownGraceTime?, claudeSdk?, toolArtifacts? })` returns a Temporal `Worker` that serves every agent under `root`. Call `run()` on the worker. `taskQueue` and `provider` override the project config. `shutdownGraceTime` is how long a stopping worker lets running model and tool calls finish before it cancels them; the default, 0, cancels them at once, so match it to how long your host waits after it asks the process to stop. `claudeSdk` is a function that returns the Claude Agent SDK for the [Claude Code harness](#claude-code-harness). The default loads the installed package, and a test passes a scripted SDK.
 
 Pass an `AgentRegistry` as `registry` to reload agents while the worker runs. Call `registry.load()` to read the agent files again. `load()` returns one message for each agent that failed to load, and a failed agent keeps its last good version.
 

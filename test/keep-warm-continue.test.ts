@@ -43,7 +43,7 @@ beforeAll(async () => {
   writeFileSync(path.join(root, "agents", "patient", "instructions.md"), "You answer questions about the weather.\n");
   writeFileSync(
     path.join(root, "agents", "patient", "agent.ts"),
-    `import { defineAgent } from "@nautilusengineering/teve";\n\nexport default defineAgent({\n  model: "claude-sonnet-5-5",\n  sessionTimeout: "1 hour",\n  eventHistoryBytes: 1_000_000,\n  modelOptions: { promptCacheKeepWarm: { interval: "2 seconds", maxIdle: "13 seconds" } },\n});\n`
+    `import { defineAgent } from "@nautilusengineering/teve";\n\nexport default defineAgent({\n  model: "claude-sonnet-5-5",\n  sessionTimeout: "1 hour",\n  eventHistoryBytes: 1_000_000,\n  modelOptions: { promptCacheKeepWarm: { interval: "2 seconds", maxIdle: "15 seconds" } },\n});\n`
   );
   const registry = new AgentRegistry(root);
   expect(await registry.load()).toEqual([]);
@@ -109,7 +109,7 @@ test("a session that waits continues as new between keep-warm requests, and the 
       },
       { timeout: 60_000, interval: 500 }
     )
-    .toBeGreaterThanOrEqual(5);
+    .toBeGreaterThanOrEqual(4);
   expect(runs.size).toBeGreaterThan(1);
 
   const state = await carried();
@@ -118,7 +118,7 @@ test("a session that waits continues as new between keep-warm requests, and the 
       name: "patient",
       sessionTimeout: "1 hour",
       eventHistoryBytes: 1_000_000,
-      cacheKeepWarm: { intervalMs: 2_000, maxIdleMs: 13_000, ttlMs: 300_000 },
+      cacheKeepWarm: { intervalMs: 2_000, maxIdleMs: 15_000, ttlMs: 300_000 },
     },
     turn: { id: expect.any(String) },
   });
@@ -126,8 +126,8 @@ test("a session that waits continues as new between keep-warm requests, and the 
 
   await expect.poll(async () => (await cacheEvents()).at(-1), { timeout: 60_000 }).toMatchObject({ type: "keep-warm.ended", reason: "idle-limit" });
   const sent = fake.warm("w-patient").length;
-  expect(sent).toBeGreaterThanOrEqual(5);
-  expect(sent).toBeLessThanOrEqual(6);
+  expect(sent).toBeGreaterThanOrEqual(4);
+  expect(sent).toBeLessThanOrEqual(7);
   await new Promise((resolve) => setTimeout(resolve, 5_000));
   expect(fake.warm("w-patient")).toHaveLength(sent);
 

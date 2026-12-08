@@ -14,7 +14,6 @@ import { INLINE_SIGN_IN_REQUIRED, type InlineAuthOutcome, type InlineAuthPhase }
 import { ApplicationFailure, Context, log } from "@temporalio/activity";
 import { WithStartWorkflowOperation, WorkflowNotFoundError, WorkflowUpdateFailedError } from "@temporalio/client";
 import type { Workflow } from "@temporalio/common";
-import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import {
   type ChannelRecord,
   deliverSegment,
@@ -47,6 +46,19 @@ import { callableInProgram } from "./execution/code-mode/catalog.js";
 import type { ProgramStepInput } from "./execution/code-mode/types.js";
 import { type AgentRegistry, type LoadedAgent, type LoadedTool, type DynamicTurn, toSchema } from "./loader.js";
 import {
+  type HookCheckpoint,
+  runHookLinesSegment,
+  runTurnHooksSegment,
+} from "./hooks/runtime.js";
+import {
+  HOOK_ACTION_SIGNAL,
+  type HookContextInput,
+  type HookLinesInput,
+  type HookLinesResult,
+  type HookTurnInput,
+  type HookTurnResult,
+} from "./hooks/types.js";
+import {
   type MemoryCapturePhase,
   type MemoryScopeContext,
   memoryOperationId,
@@ -77,6 +89,7 @@ import { artifactScope, releaseToolArtifactMedia, toolArtifactTarget, updateTool
 import { archiveToolClientResult, projectStoredToolResult } from "./tools/media-result.js";
 import { withToolMedia } from "./tools/read-file-media.js";
 import type { ScheduleHost } from "./schedules/shims/eve.js";
+import { readSessionStream } from "./session-stream.js";
 import {
   registerChannelSubscription, retireSessionSubscriptions as retireSubscriptions, stopChannelSubscription,
 } from "./subscriptions/client.js";
@@ -374,6 +387,15 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       channel === undefined ? undefined : agent.channels.get(channel.name),
       channel,
       frame.turn.schedule !== undefined,
+    );
+  }
+
+  function hookChannelOf(agent: LoadedAgent, args: HookContextInput): DynamicChannel | null {
+    if (args.channel === undefined && !args.scheduled) return null;
+    return projectDynamicChannel(
+      args.channel === undefined ? undefined : agent.channels.get(args.channel.name),
+      args.channel,
+      args.scheduled === true,
     );
   }
 
@@ -1097,7 +1119,6 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
               channel: { ...args.channel, state: reached.state, tables: reached.tables, offset: reached.offset },
               ...(reached.begun && { begins: undefined }),
             };
-      const stream = WorkflowStreamClient.create(context.client, args.sessionId);
       let latest = reached;
       return await withHeartbeat(
         () =>
@@ -1105,7 +1126,9 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
             deliverSegment(
               definition,
               input,
-              stream.subscribe<unknown>([EVENTS_TOPIC, MODEL_TOPIC], input.channel.offset, { resultType: true }),
+              readSessionStream(
+                context.client, args.sessionId, [EVENTS_TOPIC, MODEL_TOPIC], input.channel.offset, context.cancellationSignal,
+              ),
               (checkpoint) => {
                 latest = checkpoint;
                 context.heartbeat(checkpoint);
@@ -1564,6 +1587,61 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
 
     async endSandbox(args: EndSandboxInput): Promise<void> {
       await sandboxOf(args.agent, args.session)?.end(args.sandboxSession, args.session, args.reason);
+    },
+
+    async runHookLines(args: HookLinesInput): Promise<HookLinesResult> {
+      return await withHeartbeat(async (context) => {
+        const loaded = registry.get(args.agent);
+        const sessionId = context.info.workflowExecution?.workflowId ?? "";
+        return await runHookLinesSegment(
+          loaded.hooks,
+          sessionId,
+          hookChannelOf(loaded, args),
+          args,
+          context.cancellationSignal,
+        );
+      });
+    },
+
+    async runTurnHooks(args: HookTurnInput): Promise<HookTurnResult> {
+      const context = Context.current();
+      const loaded = registry.get(args.agent);
+      const sessionId = context.info.workflowExecution?.workflowId ?? "";
+      const prior = context.info.heartbeatDetails as HookCheckpoint | undefined;
+      const startOffset = prior?.cursor.offset ?? args.cursor.offset;
+      const subscription = readSessionStream(
+        context.client,
+        sessionId,
+        [EVENTS_TOPIC, MODEL_TOPIC],
+        startOffset,
+        context.cancellationSignal,
+      );
+      let latest = prior;
+      try {
+        return await withHeartbeat(
+          () =>
+            Promise.race([
+              runTurnHooksSegment(loaded.hooks, sessionId, hookChannelOf(loaded, args), args, subscription, {
+                abortSignal: context.cancellationSignal,
+                prior,
+                onAction: async (action) => {
+                  await context.client.workflow
+                    .getHandle(sessionId)
+                    .signal(HOOK_ACTION_SIGNAL, action)
+                    .catch(() => undefined);
+                },
+                checkpoint: (state) => {
+                  latest = state;
+                  context.heartbeat(state);
+                },
+              }),
+              context.cancelled,
+            ]),
+          { details: () => latest },
+        );
+      } finally {
+        void subscription.return(undefined);
+      }
     },
   };
 }

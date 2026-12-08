@@ -3,8 +3,9 @@ import path from "node:path";
 import type { Client } from "@temporalio/client";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
+import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import { afterAll, beforeAll, expect, test } from "vitest";
-import { getMessages } from "../src/client.js";
+import { getMessages, sessionWorkflowId } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
 import { ContextContainer, ContinuationTokenKey, contextStorage } from "../src/sandbox/shims/context.js";
 import { dispatchOccurrence, occurrenceHost, PermanentScheduleError, setScheduleCaller } from "../src/schedules/runtime.js";
@@ -24,7 +25,7 @@ import {
   syncSchedules,
 } from "../src/worker.js";
 import type { Inbound, PlatformCall } from "./fixtures/project/lib/chat-adapter.js";
-import { copyFixture } from "./helpers.js";
+import { copyFixture, waitForSessionEvent } from "./helpers.js";
 import { createMockProvider } from "./mock-model.js";
 
 const mock = createMockProvider();
@@ -262,10 +263,12 @@ test('with `session: "thread"`, a firing joins the conversation of the thread, a
     expression: { type: "cron", cron: "0 11 * * *" },
     payload: { task: "Queued.", inThread: true },
   });
+  const busyWorkflowId = sessionWorkflowId(thread);
+  const busyOffset = await WorkflowStreamClient.create(client, busyWorkflowId).getOffset();
   const busy: Inbound = { kind: "message", thread: "plan:t-5", id: "m-busy", text: 'call sleep {"seconds":30}', user: "alice" };
   await handler(new Request("http://localhost/eve/v1/plan", { method: "POST", body: JSON.stringify(busy) }));
   await handler.settled();
-  await new Promise((resolve) => setTimeout(resolve, 2_000));
+  await waitForSessionEvent(client, busyWorkflowId, (event) => event.type === "tool.call" && event.tool === "sleep", busyOffset);
   await client.schedule.getHandle(queued.scheduleId).trigger();
   await expect.poll(() => shown("plan:t-5").at(-1), { timeout: 30_000 }).toBe("You said: Queued.");
   expect(shown("plan:t-5").at(-2)).toBe('Tool said: {"type":"text","value":"Stopped early because a new message arrived."}');

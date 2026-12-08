@@ -12,19 +12,20 @@ import { retainToolMedia, toolMediaHandles } from "./tool-media-ref.js";
 import { defineSearchAttributeKey, HandlerUnfinishedPolicy } from "@temporalio/common";
 import { msToNumber } from "@temporalio/common/lib/time.js";
 import * as wf from "@temporalio/workflow";
-import { decodePayloadWire, WorkflowStream } from "@temporalio/workflow-streams/workflow";
+import { decodePayloadWire, encodePayloadWire, WorkflowStream, } from "@temporalio/workflow-streams/workflow";
 import { experimental_createSteering, generateText, jsonSchema, Output, stepCountIs, streamText, tool, } from "ai";
 import { afterCompaction, CHECKPOINT_MARKER, compactionLimits, compactMessages, estimateTokens, HANDOFF_REQUEST, inputTokenCount, shouldCompact, withMeasurement, } from "./compaction.js";
 import { rootMessage, utf8Length } from "./shared.js";
 import { clientToolDeclarations, clientToolValue } from "./client-tool-schema.js";
 import { withClientTools } from "./client-tool-turn.js";
 import { activityModels } from "./workflow-model.js";
+import { hasClearHooks, hasOpeningHooks, hasSessionEndHooks, HOOK_ACTION_SIGNAL, } from "./hooks/types.js";
 import { applyStepDelta, carriedDynamicMemos, dynamicPage, DYNAMIC_CARRY_BYTES, DYNAMIC_FRAME_BYTES, DYNAMIC_RUN_BYTES, DYNAMIC_SNAPSHOT_LIMIT, DYNAMIC_SNAPSHOT_PAGED, DYNAMIC_TURN_BYTES, } from "./dynamic-state.js";
 import { APPROVAL_ID_PREFIX, APPROVAL_OPTIONS, APPROVAL_TIMEOUT_MS, RELAY_ID_PREFIX, identified, Interactions, samePrincipal, CLIENT_TOOL_TIMEOUT_MS, } from "./interactions.js";
 import { KEEP_WARM_MAX_OUTPUT_TOKENS, keepWarmOptions, withoutLastAnswer } from "./keep-warm.js";
 import { promptCaching } from "./prompt-cache.js";
 import { invalidInput, schemaProblem } from "./json-schema.js";
-import { ANSWER_UPDATE, CACHE_TOPIC, CANCEL_UPDATE, CLEAR_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, CLAUDE_CALL_QUERY, CLAUDE_SESSION_QUERY, CLAUDE_TOOL_UPDATE, CLAUDE_TRANSCRIPT_LIMIT_BYTES, CLAUDE_TRANSCRIPT_SIGNAL, DYNAMIC_FRAME_QUERY, EVENTS_QUERY, EVENTS_TOPIC, MAX_TOOL_RESULT_CHARS, MESSAGE_SIGNAL, MESSAGE_UPDATE, MESSAGES_QUERY, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, OPEN_QUESTION_QUERY, MODEL_TOPIC, READ_FROM_QUERY, REPLY_TEXT_PLACEHOLDER, replyMessageId, SANDBOX_STATE_QUERY, SIGN_IN_UPDATE, turnIdOf, workflowIdOfSession, } from "./types.js";
+import { ANSWER_UPDATE, CACHE_TOPIC, CANCEL_UPDATE, CLEAR_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, CLAUDE_CALL_QUERY, CLAUDE_SESSION_QUERY, CLAUDE_TOOL_UPDATE, CLAUDE_TRANSCRIPT_LIMIT_BYTES, CLAUDE_TRANSCRIPT_SIGNAL, DYNAMIC_FRAME_QUERY, EVENTS_QUERY, EVENTS_TOPIC, MAX_TOOL_RESULT_CHARS, MESSAGE_SIGNAL, MESSAGE_UPDATE, MESSAGES_QUERY, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, OPEN_QUESTION_QUERY, MODEL_TOPIC, READ_FROM_QUERY, REPLY_TEXT_PLACEHOLDER, replyMessageId, SANDBOX_STATE_QUERY, SIGN_IN_UPDATE, STREAM_ITEMS_QUERY, turnIdOf, workflowIdOfSession, } from "./types.js";
 import { catalogCallName, CALL_TOOL_NAME } from "./connections/catalog-tools.js";
 import { WEB_SEARCH_TOOL_ID } from "./tools/provider-tool-id.js";
 import { defaultToolModelOutput } from "./vendor/eve/tools/model-output.js";
@@ -96,6 +97,16 @@ const { receiveFromChannel } = wf.proxyActivities({
     retry: { maximumAttempts: 3 },
 });
 const { deliverToChannel } = wf.proxyActivities({
+    startToCloseTimeout: "1 day",
+    heartbeatTimeout: "30 seconds",
+    retry: { maximumAttempts: 5 },
+});
+const { runHookLines } = wf.proxyActivities({
+    startToCloseTimeout: "5 minutes",
+    heartbeatTimeout: "30 seconds",
+    retry: { maximumAttempts: 1 },
+});
+const { runTurnHooks } = wf.proxyActivities({
     startToCloseTimeout: "1 day",
     heartbeatTimeout: "30 seconds",
     retry: { maximumAttempts: 5 },
@@ -876,7 +887,8 @@ export async function agentSession(input) {
     };
     let steering;
     let steered = 0;
-    const hasQueued = () => inbox.length > 0 || deferred.length > 0 || childInbox.length > 0 || subscriptionQueue.length > 0;
+    const hasUserQueued = () => inbox.length > 0 || deferred.length > 0 || childInbox.length > 0 || subscriptionQueue.length > 0;
+    const hasQueued = () => hasUserQueued() || hookContinuation !== undefined || hookEndSession !== undefined;
     const messageCaller = (message) => message.channel === undefined ? message.auth ?? null : message.channel.auth ?? null;
     const matchesTaskCaller = (message) => taskIdentity === undefined || taskOwner(messageCaller(message)) === taskOwner(taskIdentity.current);
     const hasMessage = () => {
@@ -992,6 +1004,25 @@ export async function agentSession(input) {
                 add(next, event);
         }
         return { events: page, next, end };
+    });
+    // Readers poll this Query instead of the stream's poll Update, since each Update counts toward the run's limit.
+    wf.setHandler(wf.defineQuery(STREAM_ITEMS_QUERY), ({ topics, from_offset: from }) => {
+        const base = stream["baseOffset"];
+        const log = stream["log"];
+        const start = Math.max(from, base);
+        const wanted = new Set(topics);
+        const items = [];
+        let bytes = 0;
+        for (const [index, { topic, payload }] of log.slice(start - base).entries()) {
+            if (wanted.size > 0 && !wanted.has(topic))
+                continue;
+            const data = encodePayloadWire(payload);
+            bytes += data.length + topic.length;
+            if (bytes > EVENTS_PAGE_BYTES && items.length > 0)
+                return { items, next_offset: start + index, more_ready: true };
+            items.push({ topic, data, offset: start + index });
+        }
+        return { items, next_offset: Math.max(from, base + log.length), more_ready: false };
     });
     /**
      * A replacement Claude Code attempt needs outstanding steering messages that the failed process had not
@@ -1127,12 +1158,93 @@ export async function agentSession(input) {
     let turnId = "";
     let delivering;
     let changed = {};
+    let hookCursor = input.carried?.hooks;
+    let runningHooks;
+    let hookEndSession;
+    let hookContinuation;
+    let sessionEndError;
+    const hookContext = (cursor) => ({
+        agent: input.agent,
+        cursor,
+        auth: { current: currentTurnAuth(), initiator: initiator ?? null },
+        ...(channel !== undefined && { channel: { name: channel.name, state: channel.state } }),
+        ...(schedule !== undefined && { scheduled: true }),
+        ...(child !== undefined && { parent: child.parent }),
+    });
+    const runClearHooks = async (ids) => {
+        if (ids.length === 0 || hookCursor === undefined || !hasClearHooks(hookCursor.events))
+            return;
+        for (const changeId of ids) {
+            const currentCursor = hookCursor;
+            if (currentCursor === undefined)
+                break;
+            const result = await runHookLines({
+                ...hookContext(currentCursor),
+                kind: "clear",
+                changeId,
+                now: Date.now(),
+                afterOffset: streamEnd(),
+            }).catch((error) => {
+                if (wf.isCancellation(error))
+                    throw error;
+                wf.log.warn("teve could not run hooks for a session clear", { error: rootMessage(error) });
+                return undefined;
+            });
+            if (result !== undefined) {
+                hookCursor = result.cursor;
+                if (result.end !== undefined)
+                    hookEndSession ??= result.end;
+            }
+        }
+    };
+    const finishHooks = async () => {
+        const active = runningHooks;
+        runningHooks = undefined;
+        if (active === undefined)
+            return undefined;
+        try {
+            const result = await active;
+            hookCursor = result.cursor;
+            return result;
+        }
+        catch (error) {
+            if (wf.isCancellation(error))
+                throw error;
+            wf.log.warn("teve could not run a turn's hooks", { error: rootMessage(error) });
+            return undefined;
+        }
+    };
+    wf.setHandler(wf.defineSignal(HOOK_ACTION_SIGNAL), (action) => {
+        if (action.type === "end") {
+            hookEndSession ??= { hook: action.hook, ...(action.reason !== undefined && { reason: action.reason }) };
+            hookContinuation = undefined;
+        }
+        const turn = running;
+        if (turn === undefined || (action.turnId !== undefined && action.turnId !== turn.id))
+            return;
+        if (action.type === "fail") {
+            if (turn.hookFailure === undefined && turn.cancelledBy === undefined) {
+                turn.hookFailure = action.message;
+                interactions.closeAll("interrupted");
+                tasks?.stopWorking("parent turn failed");
+                turn.scope.cancel();
+            }
+            return;
+        }
+        if (turn.cancelledBy === undefined) {
+            turn.cancelledBy = `hook:${action.hook}`;
+            interactions.closeAll("interrupted");
+            tasks?.stopWorking("parent turn cancelled");
+            turn.scope.cancel();
+        }
+    });
     const accept = async (message) => {
         if (!message.received)
             schedule = message.schedule;
         if (message.channel === undefined) {
-            if (!message.received)
+            if (!message.received && !(message.hookContinuation && message.auth === undefined)) {
                 sender = message.auth ?? null;
+            }
             return message.text;
         }
         if (message.received)
@@ -2480,9 +2592,11 @@ export async function agentSession(input) {
                 : {}),
             ...(warm !== undefined ? { keepWarm: warm } : {}),
             ...(hasToolArtifacts && { hasToolArtifacts: true }),
+            ...(hookCursor !== undefined && { hooks: hookCursor }),
         },
     });
-    const canContinueAsNew = () => running === undefined && inbox.every((message) => message.id === undefined) && deferred.length === 0 &&
+    const canContinueAsNew = () => running === undefined && runningHooks === undefined && hookContinuation === undefined && hookEndSession === undefined &&
+        inbox.every((message) => message.id === undefined) && deferred.length === 0 &&
         (claude?.bytes ?? 0) < claudeLimitBytes && dynamicFrames.size === 0 &&
         !interactions.busy && childInbox.length === 0 && (tasks === undefined || tasks.canCarry(boundAddedCarry())) &&
         (!usesDynamicCarry || pagedDynamicBudgets() || boundAddedCarry() ||
@@ -3101,6 +3215,7 @@ export async function agentSession(input) {
     };
     wf.setHandler(wf.defineUpdate(CANCEL_UPDATE), (cancel) => {
         const id = wf.currentUpdateInfo()?.id ?? wf.uuid4();
+        hookContinuation = undefined;
         const turn = running;
         const forThisTurn = turn !== undefined && cancel?.turnId !== null && (cancel?.turnId === undefined || cancel.turnId === turn.id);
         if (forThisTurn && turn.cancelledBy === undefined) {
@@ -3128,6 +3243,7 @@ export async function agentSession(input) {
     // Clear cancels the running turn. Already queued messages start against the cleared conversation.
     wf.setHandler(wf.defineUpdate(CLEAR_UPDATE), async (clear) => {
         const id = wf.currentUpdateInfo()?.id ?? wf.uuid4();
+        hookContinuation = undefined;
         const turn = running;
         if (turn === undefined) {
             clearConversation(id);
@@ -3135,6 +3251,7 @@ export async function agentSession(input) {
                 await releasingMedia;
             if (tasks !== undefined)
                 await tasks.finish();
+            await runClearHooks([id]);
             return;
         }
         authorizeTurnStop(clear?.auth);
@@ -3153,7 +3270,15 @@ export async function agentSession(input) {
     });
     try {
         while (true) {
+            if (hookEndSession !== undefined) {
+                ending = "completed";
+                return;
+            }
             const received = await nextMessage();
+            if (hookEndSession !== undefined) {
+                ending = "completed";
+                return;
+            }
             if (!received && subscriptionQueue.length === 0) {
                 ending = "expired";
                 return;
@@ -3164,6 +3289,7 @@ export async function agentSession(input) {
             let subscriptionEvent;
             let batch;
             if (admission !== undefined) {
+                hookContinuation = undefined;
                 activeChild = admission;
                 batch = [{
                         text: admission.message, auth: admission.turnAuth === undefined ? admission.auth : admission.turnAuth.requester,
@@ -3175,11 +3301,13 @@ export async function agentSession(input) {
                 childInteractionError = undefined;
             }
             else if (inbox.length > 0 || deferred.length > 0) {
+                hookContinuation = undefined;
                 const firstDeclaration = inbox.findIndex((message) => message.clientTools !== undefined);
                 const count = strictBatching ? 1 : firstDeclaration < 0 ? inbox.length : Math.max(1, firstDeclaration);
                 batch = inbox.length > 0 ? inbox.splice(0, count) : deferred.splice(0, 1);
             }
-            else {
+            else if (subscriptionQueue.length > 0) {
+                hookContinuation = undefined;
                 subscriptionEvent = subscriptionQueue.shift();
                 if (subscriptionEvent === undefined)
                     continue;
@@ -3191,6 +3319,13 @@ export async function agentSession(input) {
                         auth: subscriptionEvent.auth,
                         admissionOnly: true,
                     }];
+            }
+            else if (hookContinuation !== undefined) {
+                batch = [hookContinuation];
+                hookContinuation = undefined;
+            }
+            else {
+                continue;
             }
             const declarationMessage = batch[0]?.clientTools === undefined ? undefined : batch[0];
             const clientDeclarations = declarationMessage?.clientTools;
@@ -3211,7 +3346,9 @@ export async function agentSession(input) {
             const said = [];
             const openingParts = [];
             const heard = messages.length;
+            const turnStartOffset = streamEnd();
             const batchCallers = [];
+            const hookDeliveries = [];
             for (const message of batch) {
                 const text = subscriptionEvent === undefined ? await accept(message) : message.text;
                 if (initiator === undefined)
@@ -3228,6 +3365,13 @@ export async function agentSession(input) {
                     type: "text",
                     text: `Earlier in the conversation, the ${role} said:\n${content}`,
                 })), ...claudeParts(message, text));
+                const deliveryId = message.id ?? `message_${streamEnd()}`;
+                hookDeliveries.push({
+                    id: deliveryId,
+                    text: message.text,
+                    auth: message.hookContinuation ? (message.auth ?? null) : messageCaller(message),
+                    ...(message.hookSlugs !== undefined && { hookSlugs: message.hookSlugs }),
+                });
                 events.publish({ type: "message.user", text: message.text, ...(message.id !== undefined && { id: message.id }) });
                 if (message.id !== undefined && !message.admissionOnly)
                     waiting.push(message.id);
@@ -3370,6 +3514,52 @@ export async function agentSession(input) {
                     eventHistoryBytes = agent.eventHistoryBytes ?? (child === undefined ? 0 : 128 * 1024);
                     if (agent.sandbox)
                         hasSandbox = true;
+                    if (agent.hooks !== undefined && wf.patched("agent-hooks")) {
+                        const hookEvents = agent.hooks.events;
+                        hookCursor = hookCursor === undefined
+                            ? { offset: turnStartOffset, line: 0, turns: sequence, events: hookEvents }
+                            : { ...hookCursor, events: hookEvents };
+                        const startTurnHooks = (deliveries) => {
+                            const turnInputForHooks = {
+                                ...hookContext(hookCursor),
+                                turnId: turn.id,
+                                sequence,
+                                model: agent.model,
+                                ...(deliveries !== undefined && { deliveries }),
+                            };
+                            runningHooks = new wf.CancellationScope({ cancellable: true, parent: sessionScope }).run(() => runTurnHooks(turnInputForHooks));
+                            runningHooks.catch(() => undefined);
+                        };
+                        if (hasOpeningHooks(hookEvents)) {
+                            const opening = await runHookLines({
+                                ...hookContext(hookCursor),
+                                kind: "opening",
+                                turnId: turn.id,
+                                sequence,
+                                now: ref.now,
+                                model: agent.model,
+                                deliveries: hookDeliveries,
+                                afterOffset: streamEnd(),
+                            });
+                            hookCursor = opening.cursor;
+                            startTurnHooks();
+                            if (opening.error !== undefined)
+                                throw new Error(opening.error.message);
+                            const cancelledHook = opening.end?.hook ?? opening.cancel?.hook;
+                            if (cancelledHook !== undefined) {
+                                if (opening.end !== undefined) {
+                                    hookEndSession ??= opening.end;
+                                    hookContinuation = undefined;
+                                }
+                                turn.cancelledBy = `hook:${cancelledHook}`;
+                                turn.scope.cancel();
+                                await wf.CancellationScope.current().cancelRequested;
+                            }
+                        }
+                        else {
+                            startTurnHooks(hookDeliveries);
+                        }
+                    }
                     const recalled = (agent.memory?.length ?? 0) > 0 ? await recallMemory({ agent: input.agent, turn: ref, sequence, input: turnInput }) : [];
                     const captures = agent.memory?.filter((slot) => slot.capture.includes("turn.completed")).length ?? 0;
                     // What memory recalled is in the turn's model calls and never in the conversation. `own` are the
@@ -3820,7 +4010,7 @@ export async function agentSession(input) {
             }
             catch (error) {
                 steering = undefined;
-                if (wf.isCancellation(error) && turn.cancelledBy === undefined)
+                if (wf.isCancellation(error) && turn.cancelledBy === undefined && turn.hookFailure === undefined)
                     throw error;
                 // Restore the measurement from before the uncommitted part of the turn. Completed segments can
                 // already have replaced the conversation with a compacted one.
@@ -3841,7 +4031,7 @@ export async function agentSession(input) {
                         if (delivering === undefined)
                             startDelivery();
                     }
-                    const message = rootMessage(error);
+                    const message = turn.hookFailure ?? rootMessage(error);
                     events.publish({ type: "turn.error", message });
                     ended = { type: "error", message };
                     settle(ended);
@@ -3890,13 +4080,18 @@ export async function agentSession(input) {
             turnEnds.push(streamEnd());
             if (warm !== undefined)
                 warm.since = Date.now();
-            for (const id of turn.clears.splice(0))
+            const clearedIds = turn.clears.splice(0);
+            for (const id of clearedIds)
                 clearConversation(id);
             if (releasingMedia !== undefined)
                 await releasingMedia;
             if (tasks !== undefined)
                 await tasks.finish();
             await finishDelivery();
+            const hookResult = await finishHooks();
+            await runClearHooks(clearedIds);
+            if (hookResult?.end !== undefined)
+                hookEndSession ??= hookResult.end;
             const outcome = ended;
             if (asker !== undefined && outcome !== undefined)
                 await sendAnswer(asker, outcome);
@@ -3930,6 +4125,28 @@ export async function agentSession(input) {
                     wf.log.warn("teve could not capture a turn in memory", { error: rootMessage(error) });
                 });
             }
+            if (hookEndSession !== undefined) {
+                hookContinuation = undefined;
+                ending = "completed";
+                return;
+            }
+            if (hookResult !== undefined &&
+                hookResult.continuations.length > 0 &&
+                clearedIds.length === 0 &&
+                !hasUserQueued()) {
+                const continuations = hookResult.continuations;
+                const note = "This message was sent automatically after the last turn, not by a person.";
+                const extraContext = continuations.flatMap((entry) => entry.context ?? []);
+                const explicitAuth = continuations.find((entry) => entry.auth !== undefined)?.auth;
+                hookContinuation = {
+                    id: `continue:${turn.id}`,
+                    text: continuations.map((entry) => entry.text).join("\n\n"),
+                    context: [note, ...extraContext],
+                    ...(explicitAuth !== undefined && { auth: explicitAuth }),
+                    hookContinuation: true,
+                    hookSlugs: continuations.map((entry) => entry.slug),
+                };
+            }
             if ((continueForDynamicBudget || wf.workflowInfo().continueAsNewSuggested) && canContinueAsNew())
                 await continueAsNew();
         }
@@ -3944,10 +4161,25 @@ export async function agentSession(input) {
             if (childClosedByParent && wf.patched("complete-child-on-parent-close"))
                 return;
         }
+        else {
+            sessionEndError = { code: "SESSION_FAILED", message: rootMessage(error) };
+        }
         throw error;
     }
     finally {
         acceptingSubscriptionEvents = false;
+        if (!continuing && hookCursor !== undefined && hasSessionEndHooks(hookCursor.events)) {
+            await wf.CancellationScope.nonCancellable(() => runHookLines({
+                ...hookContext(hookCursor),
+                kind: "session.ended",
+                now: Date.now(),
+                outcome: sessionEndError !== undefined ? "failed" : "completed",
+                ...(hookEndSession !== undefined && { cause: { hook: hookEndSession.hook } }),
+                ...(sessionEndError !== undefined && { error: sessionEndError }),
+            })).catch((error) => {
+                wf.log.warn("teve could not run session.ended hooks", { error: rootMessage(error) });
+            });
+        }
         if (!continuing && (activeSubscriptions.size > 0 || pendingSubscriptions.size > 0)) {
             const now = Date.now();
             const subscriptions = [...liveSubscriptions(now), ...livePendingSubscriptions(now)];

@@ -3,7 +3,7 @@ import type { Client } from "@temporalio/client";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { afterAll, beforeAll, expect, test } from "vitest";
-import { channelFileUrl, getMessages, sendMessage } from "../src/client.js";
+import { channelFileUrl, getMessages, sendMessage, sessionWorkflowId } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
 import { AgentRegistry, type ChannelHandler, createChannelHandler, createTeveWorker } from "../src/worker.js";
 import type { Inbound, PlatformCall } from "./fixtures/project/lib/chat-adapter.js";
@@ -131,7 +131,10 @@ test("a typed reply in the thread answers the question, by number or in the pers
 
 test("a message that arrives during a turn joins it, and the thread gets one reply", async () => {
   await webhook({ kind: "message", thread: "test:t-4", id: "s-1", text: 'call sleep {"seconds":300}' });
-  await expect.poll(() => callsIn("test:t-4").length, { timeout: 20_000 }).toBeGreaterThan(0);
+  // Wait for the sleep's timer. A message that arrives before the turn's first model call gets a turn of its own.
+  const session = client.workflow.getHandle(sessionWorkflowId({ agent: "waiter", session: "chat:test:t-4" }));
+  const sleeping = async () => ((await session.fetchHistory()).events ?? []).some((event) => event.timerStartedEventAttributes);
+  await expect.poll(sleeping, { timeout: 20_000 }).toBe(true);
   await webhook({ kind: "message", thread: "test:t-4", id: "s-2", text: "hurry" });
 
   await expect.poll(() => shown("test:t-4"), { timeout: 20_000 }).toEqual(["You said: hurry"]);

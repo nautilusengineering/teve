@@ -3,6 +3,8 @@
 // Copyright 2026 Vercel, Inc., Apache-2.0; see src/vendor/eve/LICENSE.
 import { type AlsContext, AuthKey, contextStorage, loadContext } from "../../sandbox/shims/context.js";
 import type { SessionAuthContext } from "../../channels/shims/channel.js";
+import type { ParentSession } from "../../execution/tasks/types.js";
+import type { RuntimeSandboxSession } from "../../vendor/eve/shared/sandbox-session.js";
 import {
   type ConnectionAuthorizationChallenge,
   ConnectionAuthorizationFailedError,
@@ -40,13 +42,29 @@ export const ConnectionSessionKey = new ContextKey<{ readonly id: string; readon
   "teve.connectionSession"
 );
 
+export interface SessionAuth {
+  readonly current: SessionAuthContext | null;
+  readonly initiator: SessionAuthContext | null;
+}
+
+export type SessionParent = ParentSession;
+
+export interface SessionPredecessor {
+  readonly sessionId: string;
+}
+
+export interface SessionTurn {
+  readonly id: string;
+  readonly sequence: number;
+}
+
 export interface SessionContext {
   readonly session: {
     readonly id: string;
-    readonly auth: { readonly current: SessionAuthContext | null; readonly initiator: SessionAuthContext | null };
-    readonly turn: { readonly id: string; readonly sequence: number };
+    readonly auth: SessionAuth;
+    readonly turn: SessionTurn;
   };
-  getSandbox(): Promise<never>;
+  getSandbox(): Promise<RuntimeSandboxSession>;
 }
 
 export function buildConnectionCallbackContext(): ConnectionCallbackContext {

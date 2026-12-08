@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { WithStartWorkflowOperation, WorkflowNotFoundError, } from "@temporalio/client";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import { sessionWorkflowId } from "../client.js";
+import { readSessionStream } from "../session-stream.js";
 import { createLogger } from "../sandbox/shims/logging.js";
 import { emitToSubscriptionRoute } from "../subscriptions/client.js";
 import { checkEventInput, closestEventsHint, readEventCatalog } from "../subscriptions/events.js";
@@ -22,7 +23,7 @@ function delivery(client, sessionId, deliveryId, update, turn) {
         sessionId,
         deliveryId,
         stream() {
-            const items = WorkflowStreamClient.create(client, sessionId).subscribe([EVENTS_TOPIC, MODEL_TOPIC], turn.offset, { resultType: true });
+            const items = readSessionStream(client, sessionId, [EVENTS_TOPIC, MODEL_TOPIC], turn.offset);
             const events = sessionEvents({ sessionId, turnId: deliveryId, channel: { name: "", offset: turn.offset }, ...(turn.begins && { begins: turn.begins }) }, items);
             return events;
         },

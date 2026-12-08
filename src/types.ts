@@ -9,6 +9,7 @@ import type { ChildBinding, ParentSession, TaskCatalog, TaskEvent } from "./exec
 import type { ToolArtifact, ToolMediaPart } from "./tool-media-ref.js";
 import type { MessagePart } from "./vendor/eve/shared/message-content.js";
 import type { DynamicChannel, ModelReasoning, StepPreparation } from "./define.js";
+import type { HookCursor, HookManifest } from "./hooks/types.js";
 import type { MemorySlotManifest } from "./memory.js";
 import type { Duration } from "@temporalio/common";
 import type { WorkflowStreamState } from "@temporalio/workflow-streams/workflow";
@@ -50,6 +51,7 @@ export const SANDBOX_STATE_QUERY = "sandboxState";
 export const OPEN_QUESTION_QUERY = "openQuestion";
 export const READ_FROM_QUERY = "readFrom";
 export const EVENTS_QUERY = "events";
+export const STREAM_ITEMS_QUERY = "streamItems";
 export const CLAUDE_TRANSCRIPT_SIGNAL = "claudeTranscript";
 export const CLAUDE_TOOL_UPDATE = "claudeTool";
 export const CLAUDE_SESSION_QUERY = "claudeSession";
@@ -471,6 +473,8 @@ export interface AgentManifest {
    */
   claudeTranscriptLimitBytes?: number;
   memory?: MemorySlotManifest[];
+  /** Authored hooks under `agent/hooks/`. Omitted when the agent defines no hooks. */
+  hooks?: HookManifest;
   /** Older loadAgent results omit this field. Replay must keep the original cache behavior. */
   modelProfile?: ModelCacheProfile;
   /**
@@ -665,4 +669,5 @@ export interface CarriedState {
   claude?: { id: string; batches: ClaudeTranscriptBatch[]; summary?: string; contextTokens?: number };
   keepWarm?: KeepWarmState;
   hasToolArtifacts?: true;
+  hooks?: HookCursor;
 }
