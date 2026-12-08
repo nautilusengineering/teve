@@ -1,6 +1,6 @@
 import type { DynamicChannel } from "../define.js";
 import type { SessionEvent as EveEvent } from "../vendor/eve/protocol/session-event.js";
-import type { StoredLine } from "../vendor/eve/protocol/session-events/envelope.js";
+import type { Cause, StoredLine } from "../vendor/eve/protocol/session-events/envelope.js";
 import type { SessionView as Tables } from "../vendor/eve/protocol/session-projection/tables.js";
 import type { Answer } from "../vendor/eve/shared/input.js";
 import type { MessageContent } from "../vendor/eve/shared/message-content.js";
@@ -37,6 +37,8 @@ export type SegmentCheckpoint = SegmentResult & {
     begun: boolean;
 };
 export declare const textOf: (message: MessageContent | undefined) => string;
+/** eve's tables use objects with no prototype. JSON gives them one back, so this takes it away again. */
+export declare function restoreTables(saved: unknown): Tables;
 type AnyDefinition = ChannelDefinition<any, any>;
 export declare function projectDynamicChannel(definition: AnyDefinition | undefined, channel: Pick<ChannelRecord, "name" | "state"> | undefined, scheduled: boolean): DynamicChannel;
 export declare function receiveDelivery(definition: AnyDefinition, input: {
@@ -53,7 +55,13 @@ export declare function receiveDelivery(definition: AnyDefinition, input: {
     state: unknown;
     message?: string;
 }>;
-export declare function translator(input: SegmentInput, tables: Tables): {
+export interface TranslatorOptions {
+    /** Emit model run lifecycle, reasoning, usage, structured results, and interrupted partial content. */
+    readonly modelEvents?: true;
+    readonly model?: string;
+    readonly cancelCause?: (eventId: string | undefined) => Cause | undefined;
+}
+export declare function translator(input: SegmentInput, tables: Tables, options?: TranslatorOptions): {
     lines(item: StreamItem): {
         lines: StoredLine<EveEvent, EveEvent>[];
         ends: boolean;

@@ -79,6 +79,7 @@ const ENTRIES = [
   "public/sessions/index.ts",
   "public/memory/file/provider.ts",
   "public/memory/file/backends/in-memory.ts",
+  "public/hooks/index.ts",
 ];
 
 if (add && !ENTRIES.includes(add)) throw new Error(`Unknown eve entry "${add}".`);
@@ -142,6 +143,7 @@ const SHIMS = {
   "shared/agent-definition.ts": "schedules/shims/eve.ts",
   "public/memory/index.ts": "memory/shims/eve.ts",
   "public/memory/file/backends/default.ts": "memory/shims/eve.ts",
+  "dynamic/definition.ts": "hooks/shims/dynamic.ts",
 };
 
 const PACKAGES = {

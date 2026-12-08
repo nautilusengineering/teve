@@ -48,6 +48,10 @@ export interface TeveWorkerOptions {
      * Default 0: they are cancelled at once. Match the time your host waits after asking the process to stop.
      */
     shutdownGraceTime?: WorkerOptions["shutdownGraceTime"];
+    /**
+     * Pre-built workflow bundle from `bundleWorkflowCode`. Avoids running webpack at worker startup.
+     */
+    workflowBundle?: WorkerOptions["workflowBundle"];
     claudeSdk?: ActivityOptions["claudeSdk"];
     /**
      * Chooses the Claude credential of each turn on the Claude Code harness,

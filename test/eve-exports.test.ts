@@ -11,6 +11,7 @@ const at = "2026-10-09T00:00:00.000Z";
 
 test("the built package resolves each new subpath by name", async () => {
   expect(Object.keys(await import("@nautilusengineering/teve/events"))).toEqual(expect.arrayContaining(["createStreamChecker", "isTerminal", "isCompleted", "foldEvents"]));
+  expect(Object.keys(await import("@nautilusengineering/teve/hooks")).sort()).toEqual(["defineHook"]);
   expect(Object.keys(await import("@nautilusengineering/teve/sessions")).sort()).toEqual(["EveError", "SessionNotActiveError"]);
   expect(Object.keys(await import("@nautilusengineering/teve/memory")).sort()).toEqual(["defineMemory", "defineMemoryProvider"]);
   expect(Object.keys(await import("@nautilusengineering/teve/memory/scope"))).toEqual(["byPrincipal"]);

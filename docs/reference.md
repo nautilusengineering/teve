@@ -35,6 +35,7 @@ Paths are relative to the agent directory.
 | `schedules/<name>.ts` | With `defineDynamicSchedules`: schedules that a person or the agent creates while the agent runs. See [Dynamic schedules](#dynamic-schedules). |
 | `memory/<slot>.ts` | A memory slot named `<slot>`. Default-exports `defineMemory({ ... })`. See [Memory](#memory). |
 | `memory.ts` | One memory slot named `memory`, in place of a `memory/` directory. |
+| `hooks/<name>.ts` | A hook named `<name>` (nested paths allowed). Default-exports `defineHook({ events })` from `@nautilusengineering/teve/hooks`. See [Hooks](./hooks.md). |
 
 teve ignores files in `tools/`, `skills/`, and `instructions/` that are named `*.test.*` or `*.spec.*`. Tool files can import other files from the agent directory and packages from the project's `node_modules`. Tool names and skill names use letters, digits, `_`, and `-`.
 

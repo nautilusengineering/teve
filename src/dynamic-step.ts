@@ -66,7 +66,7 @@ export function dynamicMemos(
     Object.fromEntries(Object.entries(record).sort(([a], [b]) => a.localeCompare(b)));
   let closed = false;
   return {
-    memo(file: string): DynamicContext["memo"] {
+    memo(file: string) {
       const seen = new Set<string>();
       const used: Record<string, JSONValue> = {};
       bySource.set(file, used);

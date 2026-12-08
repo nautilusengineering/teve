@@ -8,7 +8,6 @@ import { customProvider, generateText, jsonSchema, Output, streamText, wrapProvi
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { createActivities } from "../src/activities.js";
 import { clearSession, endSession, getMessages, type SessionOutput, sendMessage, sessionWorkflowId } from "../src/client.js";
-import { temporalCliPath } from "../src/connect.js";
 import { KEEP_WARM_MAX_OUTPUT_TOKENS, keepWarmBody, keepWarmOptions, withoutLastAnswer } from "../src/keep-warm.js";
 import { modelCacheProfile } from "../src/prompt-cache.js";
 import { requestBodyMiddleware, takesKeepWarm } from "../src/request-body.js";
@@ -57,10 +56,7 @@ beforeAll(async () => {
 
   registry = new AgentRegistry(root);
   expect(await registry.load()).toEqual([]);
-  const cli = temporalCliPath();
-  environment = await TestWorkflowEnvironment.createLocal(
-    cli ? { server: { executable: { type: "existing-path", path: cli } } } : undefined
-  );
+  environment = await TestWorkflowEnvironment.createTimeSkipping();
   client = environment.client;
   worker = await createTeveWorker({ root, registry, connection: environment.nativeConnection, provider });
   running = worker.run();
@@ -104,7 +100,7 @@ const cacheEvents = async (ref: Ref) =>
       return "idleMs" in event ? (({ idleMs: _idle, ...sent }) => sent)(event) : event;
     });
 
-const settle = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const advance = (ms: number) => environment.sleep(ms);
 
 const cached = (body: { tools?: unknown; system?: unknown; messages: unknown[]; output_config?: unknown; thinking?: unknown }) => ({
   tools: (body.tools as Record<string, unknown>[] | undefined)?.map(({ eager_input_streaming: _eager, ...tool }) => tool),
@@ -122,7 +118,8 @@ test("while a session waits, it sends the request of its last model call again, 
   const before = await getMessages(client, ref);
   const items = await streamItems(ref);
 
-  await expect.poll(() => fake.warm("w-replay").length, { timeout: 30_000 }).toBeGreaterThan(0);
+  await advance(2_100);
+  await expect.poll(() => fake.warm("w-replay").length, { timeout: 10_000 }).toBeGreaterThan(0);
   const [request] = fake.warm("w-replay") as [(typeof fake.bodies)[number]];
   const last = fake.turns("w-replay").at(-1) as (typeof fake.bodies)[number];
 
@@ -159,7 +156,8 @@ test("while a session waits, it sends the request of its last model call again, 
     "assistant",
   ]);
   const sent = fake.warm("w-replay").length;
-  await expect.poll(() => fake.warm("w-replay").length, { timeout: 30_000 }).toBeGreaterThan(sent);
+  await advance(2_100);
+  await expect.poll(() => fake.warm("w-replay").length, { timeout: 10_000 }).toBeGreaterThan(sent);
   expect(cached(fake.warm("w-replay").at(-1) as (typeof fake.bodies)[number])).toEqual(
     cached(fake.turns("w-replay").at(-1) as (typeof fake.bodies)[number])
   );
@@ -179,10 +177,11 @@ test("a per-message tool catalog is never replayed by keep-warm", async () => {
   })) outputs.push(event);
   expect(outputs.at(-1)?.type).toBe("turn.end");
   expect(JSON.stringify(fake.turns(tag).at(-1)?.tools)).toContain("client_summary");
-  await settle(2_600);
+  await advance(2_600);
   expect(fake.warm(tag)).toHaveLength(0);
   expect((await turn(ref, "ordinary follow-up")).at(-1)?.type).toBe("turn.end");
-  await expect.poll(() => fake.warm(tag).length, { timeout: 30_000 }).toBeGreaterThan(0);
+  await advance(2_100);
+  await expect.poll(() => fake.warm(tag).length, { timeout: 10_000 }).toBeGreaterThan(0);
   expect(JSON.stringify(fake.warm(tag))).not.toContain("client_summary");
   await endSession(client, ref);
 });
@@ -191,8 +190,15 @@ test("the requests stop when the session has waited for `maxIdle`", async () => 
   const ref = { agent: "brief", session: "limit" };
   await turn(ref, "hello w-limit");
 
-  await expect.poll(() => fake.warm("w-limit").length, { timeout: 30_000 }).toBe(2);
-  await settle(5_000);
+  await advance(2_100);
+  await expect.poll(() => fake.warm("w-limit").length, { timeout: 10_000 }).toBe(1);
+  await advance(2_100);
+  await expect.poll(() => fake.warm("w-limit").length, { timeout: 10_000 }).toBe(2);
+  await advance(2_000);
+  await expect
+    .poll(async () => (await cacheEvents(ref)).at(-1), { timeout: 10_000 })
+    .toEqual({ type: "keep-warm.ended", reason: "idle-limit" });
+  await advance(5_000);
   expect(fake.warm("w-limit")).toHaveLength(2);
 
   const events = (await client.workflow.getHandle(sessionWorkflowId(ref)).fetchHistory()).events ?? [];
@@ -222,7 +228,8 @@ test("the requests stop when the session has waited for `maxIdle`", async () => 
   expect((await cacheEvents(ref)).at(-1)).toEqual({ type: "keep-warm.ended", reason: "idle-limit" });
 
   await turn(ref, "again");
-  await expect.poll(() => fake.warm("w-limit").length, { timeout: 30_000 }).toBeGreaterThan(2);
+  await advance(2_100);
+  await expect.poll(() => fake.warm("w-limit").length, { timeout: 10_000 }).toBeGreaterThan(2);
   await endSession(client, ref);
 });
 
@@ -233,6 +240,7 @@ test("a managed turn keeps the same task tool list in its keep-warm request", as
   expect(copy).toBeDefined();
   expect(registry.get(copy!.agent).keepWarm).toBeUndefined();
   await turn(ref, marker);
+  await advance(2_100);
   await expect.poll(() => fake.warm(marker).length, { timeout: 10_000 }).toBeGreaterThan(0);
   const request = fake.turns(marker).at(-1)!;
   for (const name of ["reviewer", "eve__task_wait", "eve__task_cancel"]) {
@@ -245,12 +253,13 @@ test("a managed turn keeps the same task tool list in its keep-warm request", as
 test("a clear ends the requests, and a session with no model call sends none", async () => {
   const ref = { agent: "warm", session: "cleared" };
   await turn(ref, "hello w-cleared");
-  await expect.poll(() => fake.warm("w-cleared").length, { timeout: 30_000 }).toBeGreaterThan(0);
+  await advance(2_100);
+  await expect.poll(() => fake.warm("w-cleared").length, { timeout: 10_000 }).toBeGreaterThan(0);
 
   await clearSession(client, ref);
-  await settle(1_000);
+  await advance(1_000);
   const sent = fake.warm("w-cleared").length;
-  await settle(5_000);
+  await advance(5_000);
   expect(fake.warm("w-cleared")).toHaveLength(sent);
   expect(await getMessages(client, ref)).toEqual([]);
   await endSession(client, ref);
@@ -271,14 +280,15 @@ test("a turn whose model call failed, and a model call that used no cache, start
   } finally {
     fake.state.caches = true;
   }
-  await settle(5_000);
+  await advance(5_000);
   expect(fake.warm("w-down")).toHaveLength(0);
   expect(fake.warm("w-short")).toHaveLength(0);
   expect(await cacheEvents(failed)).toEqual([]);
   expect(await cacheEvents(short)).toEqual([]);
 
   expect((await turn(short, "again")).at(-1)).toMatchObject({ type: "turn.end" });
-  await expect.poll(() => fake.warm("w-short").length, { timeout: 30_000 }).toBeGreaterThan(0);
+  await advance(2_100);
+  await expect.poll(() => fake.warm("w-short").length, { timeout: 10_000 }).toBeGreaterThan(0);
   await endSession(client, failed);
   await endSession(client, short);
 });
@@ -288,11 +298,12 @@ test("a request that reads nothing from the cache is the last one", async () => 
   fake.state.reads = false;
   try {
     await turn(ref, "hello w-missed");
+    await advance(2_100);
     await expect
-      .poll(async () => (await cacheEvents(ref)).at(-1), { timeout: 30_000 })
+      .poll(async () => (await cacheEvents(ref)).at(-1), { timeout: 10_000 })
       .toEqual({ type: "keep-warm.ended", reason: "missed" });
     expect((await cacheEvents(ref))[0]).toMatchObject({ type: "keep-warm.sent", read: 0 });
-    await settle(5_000);
+    await advance(5_000);
     expect(fake.warm("w-missed")).toHaveLength(1);
   } finally {
     fake.state.reads = true;
@@ -305,8 +316,10 @@ test("a request that Anthropic refuses is the last one, and the session goes on"
   fake.state.fails = true;
   try {
     await turn(ref, "hello w-refused");
+    await advance(2_100);
+    await advance(10_000);
     await expect
-      .poll(async () => (await cacheEvents(ref)).at(-1), { timeout: 60_000 })
+      .poll(async () => (await cacheEvents(ref)).at(-1), { timeout: 10_000 })
       .toEqual({ type: "keep-warm.ended", reason: "failed" });
     expect((await cacheEvents(ref))[0]).toEqual({ type: "keep-warm.failed", message: "Anthropic refused the request." });
   } finally {
@@ -322,7 +335,8 @@ test("a session that answers with the provider's structured output keeps the sch
   fake.state.answer = '{"count":1}';
   expect((await turn(ref, "count w-schema", schema)).at(-1)).toEqual({ type: "turn.end", text: "", data: { count: 1 } });
 
-  await expect.poll(() => fake.warm("w-schema").length, { timeout: 30_000 }).toBeGreaterThan(0);
+  await advance(2_100);
+  await expect.poll(() => fake.warm("w-schema").length, { timeout: 10_000 }).toBeGreaterThan(0);
   const [request] = fake.warm("w-schema") as [(typeof fake.bodies)[number]];
   const last = fake.turns("w-schema").at(-1) as (typeof fake.bodies)[number];
   expect(request.max_tokens).toBe(1);
@@ -330,7 +344,8 @@ test("a session that answers with the provider's structured output keeps the sch
   expect(JSON.stringify(cached(request))).toBe(JSON.stringify(cached(last)));
   expect(JSON.stringify(request.system)).toContain('"ttl":"1h"');
   expect((await cacheEvents(ref))[0]).toMatchObject({ type: "keep-warm.sent", written: 0, output: 1 });
-  await expect.poll(() => fake.warm("w-schema").length, { timeout: 30_000 }).toBeGreaterThan(1);
+  await advance(2_100);
+  await expect.poll(() => fake.warm("w-schema").length, { timeout: 10_000 }).toBeGreaterThan(1);
   expect(await getMessages(client, ref)).toHaveLength(2);
   fake.state.answer = "ok";
   await endSession(client, ref);
@@ -342,7 +357,8 @@ test("a tool call in the answer to a keep-warm request does not run", async () =
   expect((await turn(ref, "hello w-tool-call")).at(-1)).toMatchObject({ type: "turn.end" });
   const events = (await streamItems(ref)).filter((item) => item.topic === EVENTS_TOPIC);
 
-  await expect.poll(async () => (await cacheEvents(ref)).length, { timeout: 30_000 }).toBeGreaterThan(0);
+  await advance(2_100);
+  await expect.poll(async () => (await cacheEvents(ref)).length, { timeout: 10_000 }).toBeGreaterThan(0);
   fake.state.toolCall = undefined;
   expect((await cacheEvents(ref))[0]).toMatchObject({ type: "keep-warm.sent" });
   expect((await streamItems(ref)).filter((item) => item.topic === EVENTS_TOPIC)).toEqual(events);
@@ -358,12 +374,15 @@ test("a session of a chat channel posts nothing for a keep-warm request", async 
   const response = await handler(new Request("http://localhost/eve/v1/test", { method: "POST", body: JSON.stringify(body) }));
   expect(response?.status).toBe(200);
   await handler.settled();
-  await expect.poll(() => JSON.stringify(inThread()), { timeout: 30_000 }).toContain("Hello from the channel.");
+  await expect.poll(() => JSON.stringify(inThread()), { timeout: 10_000 }).toContain("Hello from the channel.");
   const ref = { agent: "waiter", session: "chat:test:warm-1" };
-  await expect.poll(async () => (await getMessages(client, ref)).length, { timeout: 30_000 }).toBe(2);
+  await expect.poll(async () => (await getMessages(client, ref)).length, { timeout: 10_000 }).toBe(2);
   const posted = inThread().length;
 
-  await expect.poll(() => fake.warm("w-channel").length, { timeout: 30_000 }).toBeGreaterThan(1);
+  await advance(2_100);
+  await expect.poll(() => fake.warm("w-channel").length, { timeout: 10_000 }).toBeGreaterThan(0);
+  await advance(2_100);
+  await expect.poll(() => fake.warm("w-channel").length, { timeout: 10_000 }).toBeGreaterThan(1);
   expect(inThread()).toHaveLength(posted);
   expect(await getMessages(client, ref)).toHaveLength(2);
   fake.state.answer = "ok";
@@ -375,7 +394,7 @@ test("an agent without the option, a model of the AI Gateway, and a model with n
   await turn({ agent: "off", session: "none" }, "hello w-off");
   await turn({ agent: "gateway", session: "none" }, "hello");
   await turn({ agent: "other", session: "none" }, "hello");
-  await settle(5_000);
+  await advance(5_000);
 
   expect(fake.warm("w-off")).toHaveLength(0);
   expect(fake.bodies.filter((body) => body.stream !== true)).toHaveLength(without);
