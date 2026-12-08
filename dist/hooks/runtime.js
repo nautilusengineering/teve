@@ -1,202 +1,109 @@
-import { assertJsonBudget, digest, plainJson } from "../dynamic-step.js";
-import { canonicalJson, utf8Length } from "../shared.js";
-import { EVENTS_TOPIC, MODEL_TOPIC, turnIdOf, } from "../types.js";
-import { textOf } from "../channels/deliver.js";
+import { restoreTables, textOf, translator } from "../channels/deliver.js";
 import { taskFact } from "../channels/task-facts.js";
+import { carriedDynamicMemos } from "../dynamic-state.js";
+import { dynamicMemos } from "../dynamic-step.js";
+import { identified, samePrincipal } from "../interactions.js";
+import { utf8Length } from "../shared.js";
+import { EVENTS_TOPIC, MODEL_TOPIC, turnIdOf, } from "../types.js";
 import { authoringEventTypes } from "../vendor/eve/protocol/session-events/authoring.js";
-import { emptyPreviews, emptySessionView, foldLine, } from "../vendor/eve/protocol/session-projection/fold.js";
+import { emptyPreviews, foldLine } from "../vendor/eve/protocol/session-projection/fold.js";
 import { snapshotOf } from "../vendor/eve/protocol/session-projection/session-view.js";
 import { assertHookForm, HOOK_CONTINUE_KEYS, } from "../vendor/eve/public/definitions/hook.js";
 const VALID_EVENT_KEYS = new Set(["*", ...authoringEventTypes]);
+const HOOK_TABLES_MAX_BYTES = 48 * 1024;
+const HOOK_MEMOS_MAX_BYTES = 32 * 1024;
+const HOOK_MEMO_REVISION = "hooks";
 export function readHook(logicalPath, slug, value) {
     assertHookForm(value, logicalPath);
     const { events } = value;
     for (const [key, handler] of Object.entries(events)) {
-        if (!VALID_EVENT_KEYS.has(key)) {
+        if (!VALID_EVENT_KEYS.has(key))
             throw new Error(`${logicalPath} has unknown hook event "${key}".`);
-        }
         if (handler !== undefined && typeof handler !== "function") {
             throw new Error(`${logicalPath} event handler "${key}" must be a function.`);
         }
     }
     return { slug, logicalPath, definition: value };
 }
-const HOOK_TABLES_MAX_BYTES = 48 * 1024;
-const HOOK_MEMOS_MAX_BYTES = 32 * 1024;
-const MEMO_KEY_MAX_BYTES = 8 * 1024;
-const MEMO_VALUE_MAX_BYTES = 16 * 1024;
-function errorMessage(error) {
-    return error instanceof Error ? error.message : String(error);
-}
+const errorMessage = (error) => (error instanceof Error ? error.message : String(error));
+const hookSlugOfCancel = (id) => id?.startsWith("hook:") ? id.slice("hook:".length) : undefined;
+const sourceNameOfChannel = (channel) => channel === null ? "direct" : channel.name ?? channel.kind;
+const plainJsonCopy = (value) => JSON.parse(JSON.stringify(value));
 function principalOfAuth(auth) {
     if (auth == null)
         return undefined;
-    return {
-        id: auth.principalId,
-        type: auth.principalType,
-        ...(auth.issuer !== undefined && { issuer: auth.issuer }),
-    };
+    return { id: auth.principalId, type: auth.principalType, ...(auth.issuer !== undefined && { issuer: auth.issuer }) };
 }
-function principalKey(auth, fallback) {
-    const effective = auth === undefined ? fallback : auth;
-    if (effective === null)
-        return "none";
-    return JSON.stringify([
-        effective.principalType,
-        effective.authenticator,
-        effective.issuer ?? null,
-        effective.principalId,
-    ]);
+function sameCaller(left, right, fallback) {
+    const a = left === undefined ? fallback : left;
+    const b = right === undefined ? fallback : right;
+    return (!identified(a) && !identified(b)) || samePrincipal(a, b);
 }
-function sourceNameOfChannel(channel) {
-    if (channel === null)
-        return "direct";
-    if (channel.name !== null)
-        return channel.name;
-    return channel.kind;
-}
-/** Restore eve's null-prototype dictionaries after JSON round-tripping through Temporal. */
-export function restoreTables(saved) {
-    const tables = emptySessionView();
-    if (typeof saved !== "object" || saved === null)
-        return tables;
-    for (const [name, value] of Object.entries(saved)) {
-        if (name === "usage" && typeof value === "object" && value !== null) {
-            const savedUsage = value;
-            const byKind = Object.assign(Object.create(null), savedUsage.byKind ?? {});
-            tables.usage = {
-                total: savedUsage.total ?? tables.usage.total,
-                byKind,
-            };
-            continue;
-        }
-        const empty = tables[name];
-        tables[name] =
-            typeof empty === "object" && empty !== null && Object.getPrototypeOf(empty) === null
-                ? Object.assign(Object.create(null), value)
-                : value;
-    }
-    return tables;
-}
-export function restorePreviews(saved) {
+function restorePreviews(saved) {
     const previews = emptyPreviews();
     if (typeof saved !== "object" || saved === null)
         return previews;
     const raw = saved;
-    if (raw.calls && typeof raw.calls === "object") {
+    if (raw.calls && typeof raw.calls === "object")
         Object.assign(previews.calls, raw.calls);
-    }
-    if (raw.parts && typeof raw.parts === "object") {
+    if (raw.parts && typeof raw.parts === "object")
         Object.assign(previews.parts, raw.parts);
-    }
     return previews;
-}
-function plainTables(tables) {
-    return JSON.parse(JSON.stringify(tables));
 }
 /** Bound hook tables and memos so Temporal activity results and Continue-As-New stay well within payload limits. */
 export function compactCursor(cursor) {
     let tables = cursor.tables;
     if (tables !== undefined && utf8Length(JSON.stringify(tables)) > HOOK_TABLES_MAX_BYTES) {
-        const copy = JSON.parse(JSON.stringify(tables));
-        const calls = copy.calls;
-        if (calls) {
-            for (const row of Object.values(calls)) {
-                if (row.status === "settled") {
-                    delete row.output;
-                    delete row.input;
-                }
+        const copy = plainJsonCopy(tables);
+        for (const row of Object.values((copy.calls ?? {}))) {
+            if (row.status === "settled") {
+                delete row.output;
+                delete row.input;
             }
         }
-        const parts = copy.parts;
-        if (parts) {
-            for (const row of Object.values(parts)) {
-                if (typeof row.value === "string" && row.value.length > 512) {
-                    row.value = `${row.value.slice(0, 512)}…`;
-                }
-                else if (typeof row.value === "object" && row.value !== null) {
-                    delete row.value;
-                }
-            }
+        for (const row of Object.values((copy.parts ?? {}))) {
+            if (typeof row.value === "string" && row.value.length > 512)
+                row.value = `${row.value.slice(0, 512)}…`;
+            else if (typeof row.value === "object" && row.value !== null)
+                delete row.value;
         }
+        const openOnly = (table) => Object.fromEntries(Object.entries((table ?? {})).filter(([, row]) => row.status !== "settled"));
         tables = utf8Length(JSON.stringify(copy)) <= HOOK_TABLES_MAX_BYTES
             ? copy
             : {
                 position: copy.position,
                 session: copy.session,
                 usage: copy.usage,
-                calls: {},
+                calls: openOnly(copy.calls),
                 changes: {},
                 children: {},
-                deliveries: {},
-                interactions: {},
+                deliveries: openOnly(copy.deliveries),
+                interactions: openOnly(copy.interactions),
                 parts: {},
-                responses: {},
-                runs: {},
+                responses: openOnly(copy.responses),
+                runs: openOnly(copy.runs),
                 tasks: {},
-                turns: {},
+                turns: openOnly(copy.turns),
             };
     }
-    let memos = cursor.memos;
-    if (memos !== undefined && utf8Length(JSON.stringify(memos)) > HOOK_MEMOS_MAX_BYTES) {
-        const trimmed = {};
-        for (const [scope, entries] of Object.entries(memos).reverse()) {
-            const candidate = { ...trimmed, [scope]: entries };
-            if (utf8Length(JSON.stringify(candidate)) > HOOK_MEMOS_MAX_BYTES)
-                break;
-            trimmed[scope] = entries;
-        }
-        memos = Object.keys(trimmed).length > 0 ? trimmed : undefined;
-    }
+    const trimmedMemos = cursor.memos !== undefined && Object.keys(cursor.memos.entries).length > 0
+        ? carriedDynamicMemos(cursor.memos, HOOK_MEMOS_MAX_BYTES)
+        : undefined;
     return {
         offset: cursor.offset,
         line: cursor.line,
         turns: cursor.turns,
+        events: cursor.events,
         ...(cursor.sessionStarted && { sessionStarted: true }),
         ...(cursor.cleared && { cleared: true }),
-        ...(cursor.hasClear && { hasClear: true }),
-        ...(cursor.hasSessionEnd && { hasSessionEnd: true }),
         ...(tables !== undefined && { tables }),
         ...(cursor.previews !== undefined && { previews: cursor.previews }),
-        ...(memos !== undefined && { memos }),
+        ...(trimmedMemos !== undefined && { memos: trimmedMemos }),
     };
-}
-function modelUsageOf(part) {
-    if (part === undefined)
-        return undefined;
-    const inputTokens = part.inputTokens?.total ?? 0;
-    const outputTokens = part.outputTokens?.total ?? 0;
-    const cacheReadTokens = part.inputTokens?.cacheRead ?? 0;
-    const cacheWriteTokens = part.inputTokens?.cacheWrite ?? 0;
-    if (inputTokens === 0 && outputTokens === 0 && cacheReadTokens === 0 && cacheWriteTokens === 0) {
-        return undefined;
-    }
-    return { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens };
-}
-function settleQuestion(tables, scope, callId, output, failed) {
-    const row = tables.interactions[callId];
-    if (row === undefined || row.status !== "open")
-        return [];
-    const answer = output?.status === "answered"
-        ? output.answer
-        : undefined;
-    const option = row.request.options?.find((candidate) => candidate.id === answer || candidate.label === answer);
-    return [
-        {
-            type: "interaction.settled",
-            scope,
-            data: answer !== undefined
-                ? { interactionId: callId, outcome: "accepted", response: option ? { optionId: option.id } : { text: answer } }
-                : failed !== undefined
-                    ? { interactionId: callId, outcome: "failed", reason: failed }
-                    : { interactionId: callId, outcome: "withdrawn", reason: "superseded-by-message" },
-        },
-    ];
 }
 /**
  * Translates raw Temporal stream items (`EVENTS_TOPIC` + `MODEL_TOPIC`) into eve `StoredLine`s
- * covering session start, deliveries, turns, model runs, usage, content deltas/completions,
- * tool calls, interactions, tasks, and clears.
+ * by layering session, delivery, and clear framing over `deliver.ts`'s shared `translator()`.
  */
 export function createHookLineTranslator(options) {
     const { tables, turnId } = options;
@@ -204,25 +111,23 @@ export function createHookLineTranslator(options) {
     const scope = { turnId };
     let sessionStarted = options.sessionStarted;
     let cleared = options.cleared;
-    let turnOpen = options.openingHandled === true;
+    let turnOpen = tables.turns[turnId] !== undefined && tables.turns[turnId].status !== "settled";
     let turns = options.turns;
-    const openDeliveries = [];
-    if (turnOpen) {
-        for (const [id, row] of Object.entries(tables.deliveries)) {
-            if (row.status !== "settled" && row.turnId === turnId)
-                openDeliveries.push(id);
-        }
-    }
+    const deliveryById = new Map((options.deliveries ?? []).map((entry) => [entry.id, entry]));
+    const openDeliveries = turnOpen
+        ? Object.entries(tables.deliveries)
+            .filter(([, row]) => row.status !== "settled" && row.turnId === turnId)
+            .map(([id]) => id)
+        : [];
     const answeredByMessage = new Set();
-    const clearing = new Set();
-    const startedTasks = new Map();
-    let step = 0;
-    let runOpen = false;
-    let currentModelId = options.model;
-    let textParts = new Map();
-    let reasoningParts = new Map();
-    const modelDecoder = new TextDecoder();
-    const runId = () => `${turnId}:run_${step}`;
+    const turnLines = translator({ sessionId: options.sessionId, turnId, channel: { name: channelSource, offset: 0 } }, tables, {
+        modelEvents: true,
+        model: options.model,
+        cancelCause: (id) => {
+            const hook = hookSlugOfCancel(id);
+            return hook !== undefined ? { hook } : id !== undefined ? { deliveryId: id } : undefined;
+        },
+    });
     const commit = (atMs, ...facts) => ({
         at: new Date(atMs ?? Date.now()).toISOString(),
         facts,
@@ -231,187 +136,49 @@ export function createHookLineTranslator(options) {
         type: "delivery.settled",
         data: { deliveryId, outcome, turnId },
     }));
-    const sessionStartLine = (atMs) => {
-        if (sessionStarted)
-            return undefined;
-        sessionStarted = true;
-        return commit(atMs, {
-            type: "session.started",
-            data: {
-                runtime: { agentId: options.agent, eveVersion: "teve" },
-                ...(options.parent !== undefined && {
-                    parent: { sessionId: options.parent.sessionId, callId: options.parent.callId },
-                }),
-            },
-        });
-    };
-    const openingLinesForMessages = (messages, atMs) => {
+    const openingLinesForDeliveries = (deliveries, atMs) => {
         const out = [];
-        const started = sessionStartLine(atMs);
-        if (started !== undefined)
-            out.push(started);
-        for (const message of messages) {
-            const hookSlugs = message.hookSlugs && message.hookSlugs.length > 0 ? message.hookSlugs : undefined;
-            if (hookSlugs !== undefined) {
-                const facts = [];
-                const principal = principalOfAuth(message.auth);
-                for (const [index, slug] of hookSlugs.entries()) {
-                    const deliveryId = index === 0 ? message.id : `${message.id}:${slug}`;
-                    const source = { channel: channelSource, hook: slug };
-                    facts.push({
-                        type: "delivery.admitted",
-                        data: { deliveryId, source, ...(principal !== undefined && { principal }) },
-                    });
-                    if (!turnOpen) {
-                        const follows = turns > 0 && !cleared ? turnIdOf(turns - 1) : null;
-                        cleared = false;
-                        turnOpen = true;
-                        facts.push({
-                            type: "turn.started",
-                            scope,
-                            data: { turnId, cause: { deliveryId }, follows },
-                        });
-                    }
-                    facts.push({
-                        type: "delivery.consumed",
-                        scope,
-                        data: { deliveryId, turnId, parts: [{ kind: "text", text: message.text }] },
-                    });
-                    openDeliveries.push(deliveryId);
+        if (!sessionStarted) {
+            sessionStarted = true;
+            out.push(commit(atMs, {
+                type: "session.started",
+                data: {
+                    runtime: { agentId: options.agent, eveVersion: "teve" },
+                    ...(options.parent !== undefined && {
+                        parent: { sessionId: options.parent.sessionId, callId: options.parent.callId },
+                    }),
+                },
+            }));
+        }
+        for (const delivery of deliveries) {
+            const slugs = delivery.hookSlugs && delivery.hookSlugs.length > 0 ? delivery.hookSlugs : [undefined];
+            const principal = principalOfAuth(delivery.auth);
+            const facts = [];
+            for (const [index, slug] of slugs.entries()) {
+                const deliveryId = index === 0 ? delivery.id : `${delivery.id}:${slug}`;
+                const source = slug === undefined ? { channel: channelSource } : { channel: channelSource, hook: slug };
+                facts.push({ type: "delivery.admitted", data: { deliveryId, source, ...(principal !== undefined && { principal }) } });
+                if (!turnOpen) {
+                    const follows = turns > 0 && !cleared ? turnIdOf(turns - 1) : null;
+                    cleared = false;
+                    turnOpen = true;
+                    facts.push({ type: "turn.started", scope, data: { turnId, cause: { deliveryId }, follows } });
                 }
-                if (facts.length > 0)
-                    out.push(commit(atMs, ...facts));
-                continue;
-            }
-            const deliveryId = message.id;
-            const principal = principalOfAuth(message.auth === undefined ? options.auth.current : message.auth);
-            const source = { channel: channelSource };
-            const facts = [
-                { type: "delivery.admitted", data: { deliveryId, source, ...(principal !== undefined && { principal }) } },
-            ];
-            if (!turnOpen) {
-                const follows = turns > 0 && !cleared ? turnIdOf(turns - 1) : null;
-                cleared = false;
-                turnOpen = true;
                 facts.push({
-                    type: "turn.started",
+                    type: "delivery.consumed",
                     scope,
-                    data: { turnId, cause: { deliveryId }, follows },
+                    data: { deliveryId, turnId, parts: [{ kind: "text", text: delivery.text }] },
                 });
+                openDeliveries.push(deliveryId);
             }
-            facts.push({
-                type: "delivery.consumed",
-                scope,
-                data: { deliveryId, turnId, parts: [{ kind: "text", text: message.text }] },
-            });
-            openDeliveries.push(deliveryId);
-            out.push(commit(atMs, ...facts));
+            if (facts.length > 0)
+                out.push(commit(atMs, ...facts));
         }
         return out;
     };
-    const ensureRunFacts = () => {
-        if (runOpen)
-            return [];
-        runOpen = true;
-        const id = runId();
-        const runScope = { turnId, runId: id };
-        return [
-            { type: "model.requested", scope: runScope, data: { runId: id, owner: { turnId } } },
-            { type: "model.started", scope: runScope, data: { runId: id, modelId: currentModelId, attempt: 0 } },
-        ];
-    };
     const translateItem = (item) => {
         if (item.topic === MODEL_TOPIC) {
-            if (!turnOpen)
-                return { lines: [], ended: false };
-            const part = JSON.parse(modelDecoder.decode(item.data));
-            if (part.type === "response-metadata" && typeof part.modelId === "string" && part.modelId !== "") {
-                currentModelId = part.modelId;
-                return { lines: [], ended: false };
-            }
-            if (part.type === "text-delta" && part.id !== undefined && part.delta) {
-                const out = [];
-                const intro = ensureRunFacts();
-                if (intro.length > 0)
-                    out.push(commit(undefined, ...intro));
-                const id = runId();
-                const known = textParts.get(part.id);
-                const entry = known ?? { partId: `${turnId}:${step}:${part.id}`, text: "" };
-                entry.text += part.delta;
-                textParts.set(part.id, entry);
-                out.push({
-                    progress: {
-                        type: "content.delta",
-                        scope: { turnId, runId: id },
-                        data: { partId: entry.partId, delta: part.delta, ...(known === undefined && { kind: "text" }) },
-                    },
-                });
-                return { lines: out, ended: false };
-            }
-            if (part.type === "reasoning-delta" && part.id !== undefined && part.delta) {
-                const out = [];
-                const intro = ensureRunFacts();
-                if (intro.length > 0)
-                    out.push(commit(undefined, ...intro));
-                const id = runId();
-                const known = reasoningParts.get(part.id);
-                const entry = known ?? { partId: `${turnId}:${step}:r:${part.id}`, text: "" };
-                entry.text += part.delta;
-                reasoningParts.set(part.id, entry);
-                out.push({
-                    progress: {
-                        type: "content.delta",
-                        scope: { turnId, runId: id },
-                        data: { partId: entry.partId, delta: part.delta, ...(known === undefined && { kind: "reasoning" }) },
-                    },
-                });
-                return { lines: out, ended: false };
-            }
-            if (part.type === "finish") {
-                const id = runId();
-                const runScope = { turnId, runId: id };
-                const facts = [...ensureRunFacts()];
-                for (const entry of reasoningParts.values()) {
-                    if (entry.text !== "") {
-                        facts.push({
-                            type: "content.completed",
-                            scope: runScope,
-                            data: { partId: entry.partId, runId: id, kind: "reasoning", value: entry.text, phase: "narration" },
-                        });
-                    }
-                }
-                const reason = typeof part.finishReason === "string" ? part.finishReason : part.finishReason?.unified ?? "stop";
-                if (reason === "tool-calls") {
-                    for (const entry of textParts.values()) {
-                        if (entry.text !== "") {
-                            facts.push({
-                                type: "content.completed",
-                                scope: runScope,
-                                data: { partId: entry.partId, runId: id, kind: "text", value: entry.text, phase: "narration" },
-                            });
-                        }
-                    }
-                    textParts = new Map();
-                }
-                facts.push({
-                    type: "model.settled",
-                    scope: runScope,
-                    data: { runId: id, outcome: "completed", finishReason: reason },
-                });
-                const usage = modelUsageOf(part.usage);
-                if (usage !== undefined) {
-                    facts.push({
-                        type: "usage.recorded",
-                        scope: runScope,
-                        data: { owner: { runId: id }, kind: "model", usage },
-                    });
-                }
-                reasoningParts = new Map();
-                runOpen = false;
-                step += 1;
-                return { lines: [commit(undefined, ...facts)], ended: false };
-            }
-            return { lines: [], ended: false };
+            return turnOpen ? { lines: turnLines.lines(item).lines, ended: false } : { lines: [], ended: false };
         }
         if (item.topic !== EVENTS_TOPIC)
             return { lines: [], ended: false };
@@ -419,9 +186,7 @@ export function createHookLineTranslator(options) {
         const atMs = event.at;
         if (event.type === "cancel.ignored") {
             return {
-                lines: [
-                    commit(atMs, { type: "delivery.admitted", data: { deliveryId: event.id, source: { control: "cancel" } } }, { type: "delivery.settled", data: { deliveryId: event.id, outcome: "ignored" } }),
-                ],
+                lines: [commit(atMs, { type: "delivery.admitted", data: { deliveryId: event.id, source: { control: "cancel" } } }, { type: "delivery.settled", data: { deliveryId: event.id, outcome: "ignored" } })],
                 ended: false,
             };
         }
@@ -429,30 +194,22 @@ export function createHookLineTranslator(options) {
             const deliveryId = event.id ?? `message_${item.offset}`;
             if (event.answers !== undefined)
                 answeredByMessage.add(event.answers);
-            const auth = options.messageAuth !== undefined && Object.hasOwn(options.messageAuth, deliveryId)
-                ? options.messageAuth[deliveryId]
-                : options.auth.current;
-            const hookSlugs = options.messageHooks?.[deliveryId];
-            const lines = openingLinesForMessages([{ id: deliveryId, text: event.text, auth, ...(hookSlugs !== undefined && { hookSlugs }) }], atMs ?? Date.now());
-            return { lines, ended: false };
+            const delivery = deliveryById.get(deliveryId) ?? { id: deliveryId, text: event.text, auth: options.auth.current };
+            return { lines: openingLinesForDeliveries([delivery], atMs ?? Date.now()), ended: false };
         }
         if ((event.type === "context.started" || event.type === "context.settled") && event.kind === "clear") {
             const { changeId } = event;
             if (event.type === "context.started") {
                 const facts = [];
-                if (!clearing.has(changeId)) {
+                if (tables.deliveries[changeId] === undefined) {
                     facts.push({ type: "delivery.admitted", data: { deliveryId: changeId, source: { control: "clear" } } });
                 }
-                clearing.add(changeId);
                 facts.push({ type: "context.started", data: { changeId, kind: "clear", cause: { deliveryId: changeId } } });
                 return { lines: [commit(atMs, ...facts)], ended: false };
             }
-            clearing.delete(changeId);
             cleared = true;
             return {
-                lines: [
-                    commit(atMs, { type: "context.settled", data: { changeId, kind: "clear", outcome: "completed", selects: null } }, { type: "delivery.settled", data: { deliveryId: changeId, outcome: "applied" } }),
-                ],
+                lines: [commit(atMs, { type: "context.settled", data: { changeId, kind: "clear", outcome: "completed", selects: null } }, { type: "delivery.settled", data: { deliveryId: changeId, outcome: "applied" } })],
                 ended: false,
             };
         }
@@ -464,242 +221,57 @@ export function createHookLineTranslator(options) {
             }
             return { lines: [], ended: false };
         }
-        const taskId = event.type === "child.opened" ? startedTasks.get(event.owner.callId) : undefined;
-        const tFact = taskFact(event, taskId === undefined ? scope : { ...scope, taskId });
-        if (tFact !== undefined) {
-            if (event.type === "call.started" && event.taskId !== undefined)
-                startedTasks.set(event.callId, event.taskId);
-            return { lines: [commit(atMs, tFact)], ended: false };
+        if (event.type === "call.progress") {
+            return { lines: turnLines.lines(item).lines, ended: false };
         }
-        switch (event.type) {
-            case "call.requested":
-            case "call.started":
-            case "call.settled":
-            case "interaction.opened":
-            case "interaction.settled":
-            case "response.submitted":
-            case "response.admitted":
-            case "response.settled":
-            case "turn.paused": {
-                const facts = [];
-                if (event.type === "response.submitted" && tables.deliveries[event.deliveryId] === undefined) {
-                    facts.push({ type: "delivery.admitted", data: { deliveryId: event.deliveryId, source: { channel: channelSource } } }, { type: "delivery.consumed", scope, data: { deliveryId: event.deliveryId, turnId, parts: [] } });
-                }
-                const { type, at: _at, ...data } = event;
-                facts.push({ type, scope, data });
-                if (event.type === "response.settled") {
-                    const deliveryId = tables.responses[event.responseId]?.deliveryId;
-                    if (deliveryId !== undefined &&
-                        !Object.values(tables.responses).some((response) => response.deliveryId === deliveryId && response.responseId !== event.responseId && response.status !== "settled")) {
-                        facts.push({ type: "delivery.settled", data: { deliveryId, outcome: "applied", turnId } });
-                    }
-                }
-                if (event.type === "turn.paused")
-                    facts.push(...settleOpenDeliveries("awaiting-input"));
-                return { lines: [commit(atMs, ...facts)], ended: false };
-            }
-            case "call.progress":
-                return {
-                    lines: [{ progress: { type: "call.progress", scope, data: { callId: event.callId, output: event.output } } }],
-                    ended: false,
-                };
-            case "tool.call":
-                if (event.channelProjected)
-                    return { lines: [], ended: false };
-                return {
-                    lines: [
-                        commit(atMs, {
-                            type: "call.requested",
-                            scope,
-                            data: {
-                                callId: event.callId,
-                                owner: { turnId },
-                                capability: { kind: "tool", name: event.tool },
-                                input: event.input,
-                            },
-                        }, ...(event.delegated ? [] : [{ type: "call.started", scope, data: { callId: event.callId } }])),
-                    ],
-                    ended: false,
-                };
-            case "question.asked":
-                return {
-                    lines: [
-                        commit(atMs, {
-                            type: "interaction.opened",
-                            scope,
-                            data: {
-                                interactionId: event.callId,
-                                subject: { callId: event.callId },
-                                request: { kind: "question", ...event.question },
-                            },
-                        }, { type: "turn.paused", scope, data: { turnId, awaiting: [{ interactionId: event.callId }] } }, ...settleOpenDeliveries("awaiting-input")),
-                    ],
-                    ended: false,
-                };
-            case "signin.asked": {
-                const { type: _type, attemptId, name, callId: _call, tool: _tool, principalId, ...challenge } = event;
-                return {
-                    lines: [
-                        commit(atMs, {
-                            type: "interaction.opened",
-                            scope,
-                            data: {
-                                interactionId: attemptId,
-                                subject: { turnId },
-                                request: {
-                                    kind: "sign-in",
-                                    prompt: event.instructions ?? `Authorization required for ${name}`,
-                                    ...(event.url !== undefined && { link: { url: event.url } }),
-                                    signIn: { name, ...challenge },
-                                },
-                                ...(principalId !== undefined && { audience: { principalIds: [principalId] } }),
-                            },
-                        }, { type: "turn.paused", scope, data: { turnId, awaiting: [{ interactionId: attemptId }] } }),
-                    ],
-                    ended: false,
-                };
-            }
-            case "signin.settled": {
-                if (tables.interactions[event.attemptId]?.status !== "open")
-                    return { lines: [], ended: false };
-                const { attemptId: interactionId, outcome, reason } = event;
-                return {
-                    lines: [commit(atMs, { type: "interaction.settled", scope, data: { interactionId, outcome, ...(reason !== undefined && { reason }) } })],
-                    ended: false,
-                };
-            }
-            case "tool.result": {
-                if (event.channelProjected || startedTasks.has(event.callId))
-                    return { lines: [], ended: false };
-                const facts = [];
-                if (tables.interactions[event.callId]?.status === "open" &&
-                    event.output?.status === "answered" &&
-                    !answeredByMessage.has(event.callId)) {
-                    const deliveryId = `answer_${event.callId}`;
-                    facts.push({ type: "delivery.admitted", data: { deliveryId, source: { channel: channelSource } } });
-                    openDeliveries.push(deliveryId);
-                }
-                facts.push(...settleQuestion(tables, scope, event.callId, event.output), { type: "call.settled", scope, data: { callId: event.callId, outcome: "completed", output: event.output } });
-                return { lines: [commit(atMs, ...facts)], ended: false };
-            }
-            case "tool.error": {
-                if (event.channelProjected || startedTasks.has(event.callId))
-                    return { lines: [], ended: false };
-                const error = { code: "TOOL_FAILED", message: event.message };
-                return {
-                    lines: [
-                        commit(atMs, ...settleQuestion(tables, scope, event.callId, undefined, event.message), { type: "call.settled", scope, data: { callId: event.callId, outcome: "failed", error } }),
-                    ],
-                    ended: false,
-                };
-            }
-            case "turn.end": {
-                const facts = [];
-                if (runOpen) {
-                    const id = runId();
-                    facts.push({ type: "model.settled", scope: { turnId, runId: id }, data: { runId: id, outcome: "completed" } });
-                    runOpen = false;
-                }
-                const reply = [];
-                if (event.data !== undefined) {
-                    const partId = `${turnId}:${step}:result`;
-                    reply.push(partId);
-                    facts.push({
-                        type: "content.completed",
-                        scope,
-                        data: { partId, kind: "result", value: event.data, phase: "reply" },
-                    });
-                }
-                else if (event.text !== "") {
-                    const partId = [...textParts.values()].at(-1)?.partId ?? `${turnId}:${step}:reply`;
-                    reply.push(partId);
-                    facts.push({
-                        type: "content.completed",
-                        scope,
-                        data: { partId, kind: "text", value: event.text, phase: "reply" },
-                    });
-                }
-                facts.push({ type: "turn.settled", scope, data: { turnId, outcome: "completed", reply } }, ...settleOpenDeliveries("handled"));
-                turnOpen = false;
-                turns += 1;
-                return { lines: [commit(atMs, ...facts)], ended: true };
-            }
-            case "turn.error": {
-                const facts = [];
-                const error = { code: "TURN_FAILED", message: event.message };
-                if (runOpen) {
-                    const id = runId();
-                    facts.push({ type: "model.settled", scope: { turnId, runId: id }, data: { runId: id, outcome: "failed", error } });
-                    runOpen = false;
-                }
-                const waited = Object.values(tables.interactions).filter((row) => row.status === "open");
-                const ran = Object.values(tables.calls).filter((row) => row.status !== "settled" && "turnId" in row.owner && row.owner.turnId === turnId);
-                facts.push(...waited.map((row) => ({
-                    type: "interaction.settled",
-                    scope,
-                    data: { interactionId: row.interactionId, outcome: "interrupted", reason: "Turn failed." },
-                })), ...ran.map((row) => ({
-                    type: "call.settled",
-                    scope,
-                    data: { callId: row.callId, outcome: "interrupted", reason: "turn-failed" },
-                })), { type: "turn.settled", scope, data: { turnId, outcome: "failed", error } }, ...settleOpenDeliveries("failed"));
-                turnOpen = false;
-                turns += 1;
-                return { lines: [commit(atMs, ...facts)], ended: true };
-            }
-            case "turn.cancelled": {
-                const facts = [];
-                const hookSlug = options.getCancelledByHook?.();
-                const cancelId = event.id;
-                const isHookCancel = hookSlug !== undefined || (cancelId !== undefined && cancelId.startsWith("hook:"));
-                const resolvedHook = hookSlug ?? (cancelId?.startsWith("hook:") ? cancelId.slice("hook:".length) : undefined);
-                if (cancelId !== undefined && !isHookCancel) {
-                    facts.push({
-                        type: "delivery.admitted",
-                        data: { deliveryId: cancelId, source: { control: event.clear ? "clear" : "cancel" } },
-                    });
-                }
-                if (runOpen) {
-                    const id = runId();
-                    facts.push({ type: "model.settled", scope: { turnId, runId: id }, data: { runId: id, outcome: "interrupted" } });
-                    runOpen = false;
-                }
-                const waited = Object.values(tables.interactions).filter((row) => row.status === "open");
-                const ran = Object.values(tables.calls).filter((row) => row.status !== "settled" && "turnId" in row.owner && row.owner.turnId === turnId);
-                const cause = resolvedHook !== undefined
-                    ? { hook: resolvedHook }
-                    : cancelId !== undefined
-                        ? { deliveryId: cancelId }
-                        : undefined;
-                facts.push(...waited.map((row) => ({
-                    type: "interaction.settled",
-                    scope,
-                    data: { interactionId: row.interactionId, outcome: "interrupted", reason: "Cancelled." },
-                })), ...ran.map((row) => ({
-                    type: "call.settled",
-                    scope,
-                    data: { callId: row.callId, outcome: "interrupted", reason: "turn-cancelled" },
-                })), {
-                    type: "turn.settled",
-                    scope,
-                    data: { turnId, outcome: "cancelled", ...(cause !== undefined && { cause }) },
-                }, ...settleOpenDeliveries("handled"));
-                if (cancelId !== undefined && !isHookCancel) {
-                    if (event.clear)
-                        clearing.add(cancelId);
-                    else
-                        facts.push({ type: "delivery.settled", data: { deliveryId: cancelId, outcome: "applied", turnId } });
-                }
-                turnOpen = false;
-                turns += 1;
-                return { lines: [commit(atMs, ...facts)], ended: true };
-            }
-            default:
-                return { lines: [], ended: false };
+        const beforeFacts = [];
+        if (event.type === "tool.result" &&
+            tables.interactions[event.callId]?.status === "open" &&
+            event.output?.status === "answered" &&
+            !answeredByMessage.has(event.callId)) {
+            const deliveryId = `answer_${event.callId}`;
+            beforeFacts.push({ type: "delivery.admitted", data: { deliveryId, source: { channel: channelSource } } });
+            openDeliveries.push(deliveryId);
         }
+        if (event.type === "response.submitted" && tables.deliveries[event.deliveryId] === undefined) {
+            beforeFacts.push({ type: "delivery.admitted", data: { deliveryId: event.deliveryId, source: { channel: channelSource } } }, { type: "delivery.consumed", scope, data: { deliveryId: event.deliveryId, turnId, parts: [] } });
+        }
+        const cancelHook = event.type === "turn.cancelled" ? hookSlugOfCancel(event.id) : undefined;
+        if (cancelHook !== undefined)
+            options.onHookCancel?.(cancelHook);
+        if (event.type === "turn.cancelled" && event.id !== undefined && cancelHook === undefined) {
+            beforeFacts.push({
+                type: "delivery.admitted",
+                data: { deliveryId: event.id, source: { control: event.clear ? "clear" : "cancel" } },
+            });
+        }
+        const turnFacts = turnLines.lines(item).lines.flatMap((line) => ("facts" in line ? line.facts : []));
+        const afterFacts = [];
+        if (event.type === "response.settled") {
+            const deliveryId = tables.responses[event.responseId]?.deliveryId;
+            if (deliveryId !== undefined &&
+                !Object.values(tables.responses).some((row) => row.deliveryId === deliveryId && row.responseId !== event.responseId && row.status !== "settled")) {
+                afterFacts.push({ type: "delivery.settled", data: { deliveryId, outcome: "applied", turnId } });
+            }
+        }
+        if (turnFacts.some((fact) => fact.type === "turn.paused")) {
+            afterFacts.push(...settleOpenDeliveries("awaiting-input"));
+        }
+        let ended = false;
+        if (event.type === "turn.end" || event.type === "turn.error" || event.type === "turn.cancelled") {
+            afterFacts.push(...settleOpenDeliveries(event.type === "turn.error" ? "failed" : "handled"));
+            if (event.type === "turn.cancelled" && event.id !== undefined && cancelHook === undefined && !event.clear) {
+                afterFacts.push({ type: "delivery.settled", data: { deliveryId: event.id, outcome: "applied", turnId } });
+            }
+            turnOpen = false;
+            turns += 1;
+            ended = true;
+        }
+        const facts = [...beforeFacts, ...turnFacts, ...afterFacts];
+        return { lines: facts.length > 0 ? [commit(atMs, ...facts)] : [], ended };
     };
     return {
-        openingLinesForMessages,
+        openingLinesForDeliveries,
         translateItem,
         state: () => ({ sessionStarted, cleared, turns }),
     };
@@ -713,9 +285,8 @@ function dynamicTurnOf(tables, turnId) {
         return null;
     const input = [];
     for (const delivery of Object.values(tables.deliveries)) {
-        if (delivery.turnId === id && delivery.parts !== undefined) {
+        if (delivery.turnId === id && delivery.parts !== undefined)
             input.push(...delivery.parts);
-        }
     }
     const status = row.status === "settled"
         ? "settled"
@@ -724,46 +295,10 @@ function dynamicTurnOf(tables, turnId) {
             : "running";
     return { id, status, input };
 }
-function openHookMemo(sessionId, memoScope, prior, abortSignal) {
-    const seen = new Set();
-    const used = {};
-    let closed = false;
-    const memo = async (key, run) => {
-        if (closed)
-            throw new Error("ctx.memo is only available while the hook handler is running.");
-        const safeKey = plainJson(key, "A hook memo key");
-        assertJsonBudget(safeKey, MEMO_KEY_MAX_BYTES, "A hook memo key");
-        const id = digest(JSON.stringify([memoScope, canonicalJson(safeKey)]));
-        if (seen.has(id))
-            throw new Error("A hook handler used the same memo key twice in one run.");
-        seen.add(id);
-        let value;
-        if (prior !== undefined && Object.hasOwn(prior, id)) {
-            value = prior[id];
-        }
-        else {
-            const idempotencyKey = `${sessionId}:${memoScope}:memo:${id}`;
-            value = plainJson((await run({ abortSignal, idempotencyKey })) ?? null, "A hook memo value");
-            assertJsonBudget(value, MEMO_VALUE_MAX_BYTES, "A hook memo value");
-        }
-        if (closed)
-            throw new Error("ctx.memo finished after the hook handler settled.");
-        used[id] = value;
-        return structuredClone(value);
-    };
-    return {
-        memo,
-        used: () => used,
-        close: () => {
-            closed = true;
-        },
-    };
-}
 async function dispatchHookLine(state, line, linePosition, duringTurn) {
-    foldLine(state.tables, line, linePosition, {
-        retention: "operational",
-        previews: state.previews,
-    });
+    if (state.abortSignal.aborted)
+        return;
+    foldLine(state.tables, line, linePosition, { retention: "operational", previews: state.previews });
     const view = snapshotOf(state.tables, state.previews);
     const now = "at" in line ? new Date(line.at) : new Date();
     const invocations = [];
@@ -780,25 +315,25 @@ async function dispatchHookLine(state, line, linePosition, duringTurn) {
             const key = fact.type;
             const position = { line: linePosition, index };
             for (const hook of state.hooks) {
-                if (hook.definition.events[key] !== undefined) {
+                if (hook.definition.events[key] !== undefined)
                     invocations.push({ hook, key, event: fact, position });
-                }
             }
             for (const hook of state.hooks) {
-                if (hook.definition.events["*"] !== undefined) {
+                if (hook.definition.events["*"] !== undefined)
                     invocations.push({ hook, key: "*", event: fact, position });
-                }
             }
         }
     }
     for (const { hook, key, event, position } of invocations) {
+        if (state.abortSignal.aborted)
+            return;
         const handler = hook.definition.events[key];
         if (handler === undefined)
             continue;
         const hookId = `hook:${hook.slug}`;
         const memoScope = `${hookId}#${key}`;
         const idempotencyKey = `${state.sessionId}:${hookId}:${position.line}.${position.index}:${key}`;
-        const memos = openHookMemo(state.sessionId, memoScope, state.memos[memoScope], state.abortSignal);
+        const memos = dynamicMemos(state.sessionId, HOOK_MEMO_REVISION, state.memos, state.abortSignal);
         let settled = false;
         const requestedCancels = [];
         const requestedEnds = [];
@@ -821,24 +356,18 @@ async function dispatchHookLine(state, line, linePosition, duringTurn) {
         const continueTurn = (message, options = {}) => {
             assertOpen("continue");
             const text = textOf(message).trim();
-            if (text === "") {
+            if (text === "")
                 throw new TypeError(`Hook "${hook.logicalPath}" called ctx.continue() without a message.`);
-            }
             if (event.type !== "turn.settled")
                 return { queued: false, reason: "not-settled" };
             const settledTurn = event.data;
-            const cancelledHere = settledTurn.outcome === "cancelled" &&
-                state.cancelledByHook !== undefined &&
-                state.cancelledByHook === hook.slug;
-            if (settledTurn.outcome !== "completed" && !cancelledHere) {
+            const cancelledHere = settledTurn.outcome === "cancelled" && state.cancelledByHook === hook.slug;
+            if (settledTurn.outcome !== "completed" && !cancelledHere)
                 return { queued: false, reason: "not-completed" };
-            }
             const existing = [...state.continuations, ...requestedContinuations];
-            if (existing.some((entry) => entry.slug === hook.slug)) {
+            if (existing.some((entry) => entry.slug === hook.slug))
                 return { queued: false, reason: "already-queued" };
-            }
-            if (existing.length > 0 &&
-                principalKey(existing[0].auth, state.auth.current) !== principalKey(options.auth, state.auth.current)) {
+            if (existing.length > 0 && !sameCaller(existing[0].auth, options.auth, state.auth.current)) {
                 return { queued: false, reason: "auth-conflict" };
             }
             requestedContinuations.push({
@@ -863,7 +392,7 @@ async function dispatchHookLine(state, line, linePosition, duringTurn) {
             turn: dynamicTurnOf(state.tables, state.turn?.id),
             now,
             occurrence: { idempotencyKey, abortSignal: state.abortSignal },
-            memo: memos.memo,
+            memo: memos.memo(memoScope),
             getSandbox: state.getSandbox ?? (() => Promise.reject(new Error("This agent has no sandbox."))),
             cancel,
             end,
@@ -872,18 +401,12 @@ async function dispatchHookLine(state, line, linePosition, duringTurn) {
         try {
             await handler(event, ctx);
             settled = true;
-            const used = memos.used();
-            if (Object.keys(used).length > 0) {
-                state.memos[memoScope] = used;
-            }
-            else {
-                delete state.memos[memoScope];
-            }
+            if (state.abortSignal.aborted)
+                return;
             // Apply queued commands only after the handler succeeds without throwing.
             if (requestedEnds.length > 0 && state.end === undefined) {
                 state.end = requestedEnds[0];
                 if (duringTurn && state.turn !== null && event.type !== "turn.settled") {
-                    state.cancelledByHook ??= hook.slug;
                     await state.onAction?.({
                         type: "end",
                         turnId: state.turn.id,
@@ -896,7 +419,6 @@ async function dispatchHookLine(state, line, linePosition, duringTurn) {
                 const first = requestedCancels[0];
                 state.cancel = { hook: hook.slug, ...(first.reason !== undefined && { reason: first.reason }) };
                 if (duringTurn && state.turn !== null && event.type !== "turn.settled") {
-                    state.cancelledByHook ??= hook.slug;
                     await state.onAction?.({
                         type: "cancel",
                         turnId: state.turn.id,
@@ -905,16 +427,13 @@ async function dispatchHookLine(state, line, linePosition, duringTurn) {
                     });
                 }
             }
-            if (requestedContinuations.length > 0) {
+            if (requestedContinuations.length > 0)
                 state.continuations.push(...requestedContinuations);
-            }
         }
         catch (error) {
             settled = true;
-            const used = memos.used();
-            if (Object.keys(used).length > 0) {
-                state.memos[memoScope] = { ...(state.memos[memoScope] ?? {}), ...used };
-            }
+            if (state.abortSignal.aborted)
+                return;
             const message = errorMessage(error);
             if (state.allowTurnErrors && state.error === undefined) {
                 const isDuring = duringTurn && event.type !== "turn.settled";
@@ -926,136 +445,193 @@ async function dispatchHookLine(state, line, linePosition, duringTurn) {
         }
         finally {
             settled = true;
+            // Preserve prior memo entries across events so handlers on later facts keep earlier lookups.
+            const used = memos.forSource(memoScope);
+            if (Object.keys(used).length > 0) {
+                state.memos = { revision: HOOK_MEMO_REVISION, entries: { ...state.memos.entries, ...used } };
+            }
             memos.close();
         }
     }
 }
-export async function runOpeningHooksSegment(hooks, input, abortSignal) {
+const restoreMemoBank = (saved) => ({
+    revision: HOOK_MEMO_REVISION,
+    entries: saved?.revision === HOOK_MEMO_REVISION ? { ...saved.entries } : {},
+});
+export async function runHookLinesSegment(hooks, sessionId, channel, input, abortSignal) {
     const tables = restoreTables(input.cursor.tables);
-    const previews = emptyPreviews();
-    const memos = structuredClone(input.cursor.memos ?? {});
-    const translator = createHookLineTranslator({
-        agent: input.agent,
-        sessionId: input.sessionId,
-        turnId: input.turnId,
-        turns: input.cursor.turns,
-        model: input.model,
-        channel: input.channel,
-        auth: input.auth,
-        parent: input.parent,
-        tables,
-        sessionStarted: input.cursor.sessionStarted === true,
-        cleared: input.cursor.cleared === true,
-    });
     const runner = {
         hooks,
         agent: input.agent,
-        sessionId: input.sessionId,
-        turn: { id: input.turnId, sequence: input.sequence },
+        sessionId,
+        turn: input.kind === "opening" ? { id: input.turnId, sequence: input.sequence } : null,
         auth: input.auth,
-        channel: input.channel,
+        channel,
         parent: input.parent,
         tables,
-        previews,
-        memos,
+        previews: emptyPreviews(),
+        memos: restoreMemoBank(input.cursor.memos),
         abortSignal,
-        allowTurnErrors: true,
+        allowTurnErrors: input.kind === "opening",
         continuations: [],
     };
     let linePos = input.cursor.line;
-    const lines = translator.openingLinesForMessages(input.messages, input.now);
+    let offset = input.cursor.offset;
+    let sessionStarted = input.cursor.sessionStarted === true;
+    let cleared = input.cursor.cleared === true;
+    let turns = input.cursor.turns;
+    const at = new Date(input.now).toISOString();
+    let lines;
+    if (input.kind === "opening") {
+        const lineTranslator = createHookLineTranslator({
+            agent: input.agent,
+            sessionId,
+            turnId: input.turnId,
+            turns: input.cursor.turns,
+            model: input.model,
+            channel,
+            auth: input.auth,
+            parent: input.parent,
+            tables,
+            sessionStarted,
+            cleared,
+        });
+        lines = lineTranslator.openingLinesForDeliveries(input.deliveries, input.now);
+        const st = lineTranslator.state();
+        sessionStarted = st.sessionStarted;
+        cleared = st.cleared;
+        turns = st.turns;
+        offset = input.afterOffset;
+    }
+    else if (input.kind === "clear") {
+        const alreadyAdmitted = tables.deliveries[input.changeId] !== undefined;
+        lines = [
+            {
+                at,
+                facts: [
+                    ...(!alreadyAdmitted ? [{ type: "delivery.admitted", data: { deliveryId: input.changeId, source: { control: "clear" } } }] : []),
+                    { type: "context.started", data: { changeId: input.changeId, kind: "clear", cause: { deliveryId: input.changeId } } },
+                ],
+            },
+            {
+                at,
+                facts: [
+                    { type: "context.settled", data: { changeId: input.changeId, kind: "clear", outcome: "completed", selects: null } },
+                    { type: "delivery.settled", data: { deliveryId: input.changeId, outcome: "applied" } },
+                ],
+            },
+        ];
+        cleared = true;
+        offset = input.afterOffset;
+    }
+    else {
+        lines = [{
+                at,
+                facts: [{
+                        type: "session.ended",
+                        data: {
+                            outcome: input.outcome,
+                            ...(input.cause !== undefined && { cause: input.cause }),
+                            ...(input.error !== undefined && { error: input.error }),
+                        },
+                    }],
+            }];
+    }
     for (const line of lines) {
-        await dispatchHookLine(runner, line, linePos, true);
+        if (abortSignal.aborted)
+            break;
+        await dispatchHookLine(runner, line, linePos, input.kind === "opening");
         linePos += 1;
     }
-    const st = translator.state();
-    const cursor = compactCursor({
-        offset: input.afterOffset,
-        line: linePos,
-        turns: st.turns,
-        ...(st.sessionStarted && { sessionStarted: true }),
-        ...(st.cleared && { cleared: true }),
-        ...(input.cursor.hasClear && { hasClear: true }),
-        ...(input.cursor.hasSessionEnd && { hasSessionEnd: true }),
-        tables: plainTables(tables),
-        memos,
-    });
     return {
-        cursor,
+        cursor: compactCursor({
+            offset,
+            line: linePos,
+            turns,
+            events: input.cursor.events,
+            ...(sessionStarted && { sessionStarted: true }),
+            ...(cleared && { cleared: true }),
+            tables: plainJsonCopy(tables),
+            memos: runner.memos,
+        }),
         ...(runner.cancel !== undefined && { cancel: runner.cancel }),
         ...(runner.end !== undefined && { end: runner.end }),
         ...(runner.error !== undefined && { error: { hook: runner.error.hook, message: runner.error.message } }),
     };
 }
-export async function runTurnHooksSegment(hooks, input, items, options) {
+export async function runTurnHooksSegment(hooks, sessionId, channel, input, items, options) {
     const baseCursor = options.prior?.cursor ?? input.cursor;
     const tables = restoreTables(baseCursor.tables);
     const previews = restorePreviews(baseCursor.previews);
-    const memos = structuredClone(baseCursor.memos ?? {});
     let linePos = baseCursor.line;
     const runner = {
         hooks,
         agent: input.agent,
-        sessionId: input.sessionId,
+        sessionId,
         turn: { id: input.turnId, sequence: input.sequence },
         auth: input.auth,
-        channel: input.channel,
+        channel,
         parent: input.parent,
         tables,
         previews,
-        memos,
+        memos: restoreMemoBank(baseCursor.memos),
         abortSignal: options.abortSignal,
         onAction: options.onAction,
         allowTurnErrors: true,
-        cancelledByHook: options.prior?.cancelledByHook ?? input.cancelledByHook,
         cancel: options.prior?.cancel,
         end: options.prior?.end,
         continuations: [...(options.prior?.continuations ?? [])],
         error: options.prior?.error,
     };
-    const translator = createHookLineTranslator({
+    const lineTranslator = createHookLineTranslator({
         agent: input.agent,
-        sessionId: input.sessionId,
+        sessionId,
         turnId: input.turnId,
         turns: baseCursor.turns,
         model: input.model,
-        channel: input.channel,
+        channel,
         auth: input.auth,
         parent: input.parent,
         tables,
         sessionStarted: baseCursor.sessionStarted === true,
         cleared: baseCursor.cleared === true,
-        openingHandled: input.openingHandled === true || options.prior !== undefined,
-        messageAuth: input.messageAuth,
-        messageHooks: input.messageHooks,
-        getCancelledByHook: () => runner.cancelledByHook,
+        deliveries: input.deliveries,
+        onHookCancel: (slug) => {
+            runner.cancelledByHook = slug;
+        },
     });
-    let offset = baseCursor.offset;
-    let ended = false;
-    for await (const item of items) {
-        const result = translator.translateItem(item);
-        for (const line of result.lines) {
-            await dispatchHookLine(runner, line, linePos, true);
-            linePos += 1;
-        }
-        offset = item.offset + 1;
-        ended = result.ended;
-        const st = translator.state();
-        const snap = compactCursor({
+    const snapshotCursor = (offset, includePreviews) => {
+        const st = lineTranslator.state();
+        return compactCursor({
             offset,
             line: linePos,
             turns: st.turns,
+            events: baseCursor.events,
             ...(st.sessionStarted && { sessionStarted: true }),
             ...(st.cleared && { cleared: true }),
-            ...(baseCursor.hasClear && { hasClear: true }),
-            ...(baseCursor.hasSessionEnd && { hasSessionEnd: true }),
-            tables: plainTables(tables),
-            ...(ended ? {} : { previews: JSON.parse(JSON.stringify(previews)) }),
-            memos,
+            tables: plainJsonCopy(tables),
+            ...(includePreviews && { previews: plainJsonCopy(previews) }),
+            memos: runner.memos,
         });
+    };
+    let offset = baseCursor.offset;
+    let ended = false;
+    for await (const item of items) {
+        if (options.abortSignal.aborted)
+            break;
+        const result = lineTranslator.translateItem(item);
+        for (const line of result.lines) {
+            if (options.abortSignal.aborted)
+                break;
+            await dispatchHookLine(runner, line, linePos, true);
+            linePos += 1;
+        }
+        if (options.abortSignal.aborted)
+            break;
+        offset = item.offset + 1;
+        ended = result.ended;
         options.checkpoint?.({
-            cursor: snap,
-            ...(runner.cancelledByHook !== undefined && { cancelledByHook: runner.cancelledByHook }),
+            cursor: snapshotCursor(offset, !ended),
             ...(runner.cancel !== undefined && { cancel: runner.cancel }),
             ...(runner.end !== undefined && { end: runner.end }),
             continuations: runner.continuations,
@@ -1064,113 +640,11 @@ export async function runTurnHooksSegment(hooks, input, items, options) {
         if (ended)
             break;
     }
-    const st = translator.state();
-    const finalCursor = compactCursor({
-        offset,
-        line: linePos,
-        turns: st.turns,
-        ...(st.sessionStarted && { sessionStarted: true }),
-        ...(st.cleared && { cleared: true }),
-        ...(baseCursor.hasClear && { hasClear: true }),
-        ...(baseCursor.hasSessionEnd && { hasSessionEnd: true }),
-        tables: plainTables(tables),
-        memos,
-    });
     return {
-        cursor: finalCursor,
+        cursor: snapshotCursor(offset, false),
         continuations: runner.end !== undefined ? [] : runner.continuations,
         ...(runner.cancel !== undefined && { cancel: runner.cancel }),
         ...(runner.end !== undefined && { end: runner.end }),
         ...(runner.error !== undefined && { error: runner.error }),
     };
-}
-export async function runClearHooksSegment(hooks, input, abortSignal) {
-    const tables = restoreTables(input.cursor.tables);
-    const previews = emptyPreviews();
-    const memos = structuredClone(input.cursor.memos ?? {});
-    const runner = {
-        hooks,
-        agent: input.agent,
-        sessionId: input.sessionId,
-        turn: null,
-        auth: input.auth,
-        channel: input.channel,
-        parent: input.parent,
-        tables,
-        previews,
-        memos,
-        abortSignal,
-        allowTurnErrors: false,
-        continuations: [],
-    };
-    let linePos = input.cursor.line;
-    const at = new Date(input.now).toISOString();
-    const lines = [
-        {
-            at,
-            facts: [
-                { type: "delivery.admitted", data: { deliveryId: input.changeId, source: { control: "clear" } } },
-                { type: "context.started", data: { changeId: input.changeId, kind: "clear", cause: { deliveryId: input.changeId } } },
-            ],
-        },
-        {
-            at,
-            facts: [
-                { type: "context.settled", data: { changeId: input.changeId, kind: "clear", outcome: "completed", selects: null } },
-                { type: "delivery.settled", data: { deliveryId: input.changeId, outcome: "applied" } },
-            ],
-        },
-    ];
-    for (const line of lines) {
-        await dispatchHookLine(runner, line, linePos, false);
-        linePos += 1;
-    }
-    return {
-        cursor: compactCursor({
-            offset: input.afterOffset,
-            line: linePos,
-            turns: input.cursor.turns,
-            ...(input.cursor.sessionStarted && { sessionStarted: true }),
-            cleared: true,
-            ...(input.cursor.hasClear && { hasClear: true }),
-            ...(input.cursor.hasSessionEnd && { hasSessionEnd: true }),
-            tables: plainTables(tables),
-            memos,
-        }),
-        ...(runner.end !== undefined && { end: runner.end }),
-    };
-}
-export async function runSessionEndHooksSegment(hooks, input, abortSignal) {
-    const tables = restoreTables(input.cursor.tables);
-    const previews = emptyPreviews();
-    const memos = structuredClone(input.cursor.memos ?? {});
-    const runner = {
-        hooks,
-        agent: input.agent,
-        sessionId: input.sessionId,
-        turn: null,
-        auth: input.auth,
-        channel: input.channel,
-        parent: input.parent,
-        tables,
-        previews,
-        memos,
-        abortSignal,
-        allowTurnErrors: false,
-        continuations: [],
-    };
-    const line = {
-        at: new Date(input.now).toISOString(),
-        facts: [
-            {
-                type: "session.ended",
-                data: {
-                    outcome: input.outcome,
-                    ...(input.cause !== undefined && { cause: input.cause }),
-                    ...(input.error !== undefined && { error: input.error }),
-                },
-            },
-        ],
-    };
-    await dispatchHookLine(runner, line, input.cursor.line, false);
 }

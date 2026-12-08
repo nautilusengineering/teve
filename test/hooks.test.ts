@@ -9,11 +9,11 @@ import {
   compactCursor,
   createHookLineTranslator,
   readHook,
-  runOpeningHooksSegment,
+  runHookLinesSegment,
   runTurnHooksSegment,
 } from "../src/hooks/runtime.js";
 import { CLEAR_UPDATE, EVENTS_TOPIC, MODEL_TOPIC } from "../src/types.js";
-import { createStreamChecker, type StoredLine } from "../src/vendor/eve/public/events/index.js";
+import { createStreamChecker, reply as replyParts, type StoredLine } from "../src/vendor/eve/public/events/index.js";
 import { defineHook, type HookContext } from "../src/vendor/eve/public/hooks/index.js";
 import { emptySessionView } from "../src/vendor/eve/protocol/session-projection/fold.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
@@ -180,18 +180,19 @@ describe("hooks unit", () => {
         },
       }),
     );
-    const opening = await runOpeningHooksSegment(
+    const opening = await runHookLinesSegment(
       [hookA],
+      "teve:weather:unit",
+      null,
       {
+        kind: "opening",
         agent: "weather",
-        sessionId: "teve:weather:unit",
         turnId: "turn_0",
         sequence: 0,
         now: Date.now(),
-        cursor: { offset: 0, line: 0, turns: 0 },
-        messages: [{ id: "m1", text: "hello", auth: ALICE }],
+        cursor: { offset: 0, line: 0, turns: 0, events: ["turn.started"] },
+        deliveries: [{ id: "m1", text: "hello", auth: ALICE }],
         auth: { current: ALICE, initiator: ALICE },
-        channel: null,
         model: "mock",
         afterOffset: 1,
       },
@@ -201,7 +202,7 @@ describe("hooks unit", () => {
     expect(opening.error).toEqual({ hook: "a", message: "handler boom" });
     expect(() => leaked?.cancel()).toThrow(/after its handler settled/);
     expect(() => leaked?.end()).toThrow(/after its handler settled/);
-    await expect(leaked?.memo("k", () => 1)).rejects.toThrow(/only available while the hook handler is running/);
+    await expect(leaked?.memo("k", () => 1)).rejects.toThrow(/ctx\.memo is only available/);
 
     const hookEmpty = readHook(
       "agent/hooks/empty.ts",
@@ -224,14 +225,14 @@ describe("hooks unit", () => {
     }
     await runTurnHooksSegment(
       [hookEmpty],
+      "teve:weather:unit2",
+      null,
       {
         agent: "weather",
-        sessionId: "teve:weather:unit2",
         turnId: "turn_0",
         sequence: 0,
-        cursor: { offset: 0, line: 0, turns: 0 },
+        cursor: { offset: 0, line: 0, turns: 0, events: ["turn.settled"] },
         auth: { current: ALICE, initiator: ALICE },
-        channel: null,
         model: "mock",
       },
       singleTurn(),
@@ -243,6 +244,7 @@ describe("hooks unit", () => {
       offset: 10,
       line: 10,
       turns: 1,
+      events: ["*"],
       tables: {
         position: 10,
         session: { status: "open", turnCount: 1 },
@@ -260,6 +262,169 @@ describe("hooks unit", () => {
       },
     });
     expect(Buffer.byteLength(JSON.stringify(big.tables))).toBeLessThanOrEqual(48 * 1024);
+  });
+
+  test("retains conditional ctx.memo entries across events, halts on abort, preserves cancelled text, and admits clear once", async () => {
+    let memoRuns = 0;
+    const seenMemo: number[] = [];
+    const memoHook = readHook(
+      "agent/hooks/memo.ts",
+      "memo",
+      defineHook({
+        events: {
+          "*": async (event, ctx) => {
+            if (event.type === "call.settled" || event.type === "turn.settled") {
+              const value = await ctx.memo("cfg", () => ({ run: ++memoRuns }));
+              seenMemo.push(value.run);
+            }
+          },
+        },
+      }),
+    );
+    async function* toolTurn() {
+      yield { topic: EVENTS_TOPIC, offset: 0, data: { type: "message.user", id: "m1", text: "go", at: 1000 } };
+      yield { topic: EVENTS_TOPIC, offset: 1, data: { type: "tool.call", callId: "c1", tool: "ping", input: {}, at: 1010 } };
+      yield { topic: EVENTS_TOPIC, offset: 2, data: { type: "tool.result", callId: "c1", output: { ok: true }, at: 1020 } };
+      yield { topic: EVENTS_TOPIC, offset: 3, data: { type: "turn.end", text: "done", at: 1030 } };
+    }
+    await runTurnHooksSegment(
+      [memoHook],
+      "teve:weather:memo",
+      null,
+      {
+        agent: "weather",
+        turnId: "turn_0",
+        sequence: 0,
+        cursor: { offset: 0, line: 0, turns: 0, events: ["*"] },
+        auth: { current: ALICE, initiator: ALICE },
+        model: "mock",
+      },
+      toolTurn(),
+      { abortSignal: new AbortController().signal },
+    );
+    expect(memoRuns).toBe(1);
+    expect(seenMemo).toEqual([1, 1]);
+
+    const abortController = new AbortController();
+    const seenAfterAbort: string[] = [];
+    const actions: unknown[] = [];
+    const abortHook = readHook(
+      "agent/hooks/abort.ts",
+      "abort",
+      defineHook({
+        events: {
+          "*": (event, ctx) => {
+            seenAfterAbort.push(event.type);
+            if (event.type === "turn.started") {
+              abortController.abort();
+              ctx.cancel("should not signal after abort");
+            }
+          },
+        },
+      }),
+    );
+    async function* twoItems() {
+      yield { topic: EVENTS_TOPIC, offset: 0, data: { type: "message.user", id: "m1", text: "hi", at: 1000 } };
+      yield { topic: EVENTS_TOPIC, offset: 1, data: { type: "turn.end", text: "bye", at: 1010 } };
+    }
+    await runTurnHooksSegment(
+      [abortHook],
+      "teve:weather:abort",
+      null,
+      {
+        agent: "weather",
+        turnId: "turn_0",
+        sequence: 0,
+        cursor: { offset: 0, line: 0, turns: 0, events: ["*"] },
+        auth: { current: ALICE, initiator: ALICE },
+        model: "mock",
+      },
+      twoItems(),
+      { abortSignal: abortController.signal, onAction: (action) => void actions.push(action) },
+    );
+    expect(seenAfterAbort).toEqual(["session.started", "delivery.admitted", "turn.started"]);
+    expect(actions).toEqual([]);
+
+    const admittedClears: string[] = [];
+    let cancelledReply: readonly unknown[] = [];
+    const checker = createStreamChecker();
+    let checkPos = 0;
+    const cancelClearTables = emptySessionView();
+    const cancelClearTranslator = createHookLineTranslator({
+      agent: "weather",
+      sessionId: "teve:weather:clear-turn",
+      turnId: "turn_0",
+      turns: 0,
+      model: "mock",
+      channel: null,
+      auth: { current: ALICE, initiator: ALICE },
+      tables: cancelClearTables,
+      sessionStarted: false,
+      cleared: false,
+    });
+    const cancelItems = [
+      { topic: EVENTS_TOPIC, offset: 0, data: { type: "message.user", id: "m1", text: "stream", at: 1000 } },
+      { topic: MODEL_TOPIC, offset: 1, data: encodePart({ type: "reasoning-delta", id: "r1", delta: "thinking" }) },
+      { topic: MODEL_TOPIC, offset: 2, data: encodePart({ type: "text-delta", id: "t1", delta: "partial answer" }) },
+      { topic: EVENTS_TOPIC, offset: 3, data: { type: "turn.cancelled", id: "clear-1", clear: true as const, at: 1100 } },
+    ];
+    for (const item of cancelItems) {
+      for (const line of cancelClearTranslator.translateItem(item).lines) {
+        expect(checker.check(line as StoredLine, checkPos++)).toEqual([]);
+      }
+    }
+
+    const clearHook = readHook(
+      "agent/hooks/clear-check.ts",
+      "clear-check",
+      defineHook({
+        events: {
+          "delivery.admitted": (event) => {
+            if (event.data.deliveryId === "clear-1") admittedClears.push(event.data.deliveryId);
+          },
+          "turn.settled": (event, ctx) => {
+            cancelledReply = replyParts(ctx.view, event.data.turnId);
+          },
+        },
+      }),
+    );
+    async function* cancelledStream() {
+      for (const item of cancelItems) yield item;
+    }
+    const turnResult = await runTurnHooksSegment(
+      [clearHook],
+      "teve:weather:clear-turn",
+      null,
+      {
+        agent: "weather",
+        turnId: "turn_0",
+        sequence: 0,
+        cursor: { offset: 0, line: 0, turns: 0, events: ["delivery.admitted", "turn.settled", "context.settled"] },
+        auth: { current: ALICE, initiator: ALICE },
+        model: "mock",
+      },
+      cancelledStream(),
+      { abortSignal: new AbortController().signal },
+    );
+    expect(cancelledReply).toEqual([
+      expect.objectContaining({ kind: "text", value: "partial answer", interrupted: true }),
+    ]);
+    await runHookLinesSegment(
+      [clearHook],
+      "teve:weather:clear-turn",
+      null,
+      {
+        kind: "clear",
+        agent: "weather",
+        changeId: "clear-1",
+        now: 1200,
+        afterOffset: 6,
+        cursor: turnResult.cursor,
+        auth: { current: ALICE, initiator: ALICE },
+      },
+      new AbortController().signal,
+    );
+    expect(admittedClears).toEqual(["clear-1"]);
   });
 });
 
@@ -579,9 +744,10 @@ describe("hooks Temporal integration", () => {
     expect(await pending).toMatchObject({ type: "turn.cancelled" });
 
     await waitFor(() => (logs[`${cancelWorkflowId}:settled`]?.length ?? 0) >= 1, 15_000, "cancelled turn.settled");
-    const [cancelled] = logs[`${cancelWorkflowId}:settled`] as { outcome: string }[];
+    const [cancelled] = logs[`${cancelWorkflowId}:settled`] as { outcome: string; reply: string[] }[];
     expect(cancelled?.outcome).toBe("cancelled");
     expect((logs[`${cancelWorkflowId}:deltas`] as string[]).join("")).toContain("still thinking ");
+    expect(cancelled?.reply.join("")).toContain("still thinking ");
 
     const failSession = "hook-fail-1";
     const failWorkflowId = sessionWorkflowId({ agent: "observer", session: failSession });

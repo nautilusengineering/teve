@@ -22,7 +22,7 @@ import { assertJsonBudget, digest, DynamicDefinitionError, dynamicMemos, Missing
 import { PROGRAM_LIMITS } from "./execution/code-mode/limits.js";
 import { callableInProgram } from "./execution/code-mode/catalog.js";
 import { toSchema } from "./loader.js";
-import { runClearHooksSegment, runOpeningHooksSegment, runSessionEndHooksSegment, runTurnHooksSegment, } from "./hooks/runtime.js";
+import { runHookLinesSegment, runTurnHooksSegment, } from "./hooks/runtime.js";
 import { HOOK_ACTION_SIGNAL, } from "./hooks/types.js";
 import { memoryOperationId, qualifyMemoryTools, readRecall, recalledMessage, resolveMemoryScope, } from "./memory.js";
 import { ContextContainer, contextStorage, SandboxKey } from "./sandbox/shims/context.js";
@@ -167,6 +167,11 @@ export function createActivities(registry, options = {}) {
     function channelProjection(agent, frame) {
         const channel = frame.identity.channel;
         return projectDynamicChannel(channel === undefined ? undefined : agent.channels.get(channel.name), channel, frame.turn.schedule !== undefined);
+    }
+    function hookChannelOf(agent, args) {
+        if (args.channel === undefined && !args.scheduled)
+            return null;
+        return projectDynamicChannel(args.channel === undefined ? undefined : agent.channels.get(args.channel.name), args.channel, args.scheduled === true);
     }
     function dynamicContext(name, sessionId, frame, channel, snapshot) {
         let messages;
@@ -1287,48 +1292,47 @@ export function createActivities(registry, options = {}) {
         async endSandbox(args) {
             await sandboxOf(args.agent, args.session)?.end(args.sandboxSession, args.session, args.reason);
         },
-        async runOpeningHooks(args) {
+        async runHookLines(args) {
             return await withHeartbeat(async (context) => {
-                const hooks = registry.get(args.agent).hooks;
-                return await runOpeningHooksSegment(hooks, args, context.cancellationSignal);
+                const loaded = registry.get(args.agent);
+                const sessionId = context.info.workflowExecution?.workflowId ?? "";
+                return await runHookLinesSegment(loaded.hooks, sessionId, hookChannelOf(loaded, args), args, context.cancellationSignal);
             });
         },
         async runTurnHooks(args) {
             const context = Context.current();
-            const hooks = registry.get(args.agent).hooks;
+            const loaded = registry.get(args.agent);
+            const sessionId = context.info.workflowExecution?.workflowId ?? "";
             const prior = context.info.heartbeatDetails;
             const startOffset = prior?.cursor.offset ?? args.cursor.offset;
-            const stream = WorkflowStreamClient.create(context.client, args.sessionId);
+            const stream = WorkflowStreamClient.fromWithinActivity();
+            const subscription = stream.subscribe([EVENTS_TOPIC, MODEL_TOPIC], startOffset, { resultType: true });
+            const closeStream = () => void subscription.return(undefined);
+            context.cancellationSignal.addEventListener("abort", closeStream, { once: true });
             let latest = prior;
-            return await withHeartbeat(() => Promise.race([
-                runTurnHooksSegment(hooks, args, stream.subscribe([EVENTS_TOPIC, MODEL_TOPIC], startOffset, { resultType: true }), {
-                    abortSignal: context.cancellationSignal,
-                    prior,
-                    onAction: async (action) => {
-                        await context.client.workflow
-                            .getHandle(args.sessionId)
-                            .signal(HOOK_ACTION_SIGNAL, action)
-                            .catch(() => undefined);
-                    },
-                    checkpoint: (state) => {
-                        latest = state;
-                        context.heartbeat(state);
-                    },
-                }),
-                context.cancelled,
-            ]), { details: () => latest });
-        },
-        async runClearHooks(args) {
-            return await withHeartbeat(async (context) => {
-                const hooks = registry.get(args.agent).hooks;
-                return await runClearHooksSegment(hooks, args, context.cancellationSignal);
-            });
-        },
-        async runSessionEndHooks(args) {
-            await withHeartbeat(async (context) => {
-                const hooks = registry.get(args.agent).hooks;
-                await runSessionEndHooksSegment(hooks, args, context.cancellationSignal);
-            });
+            try {
+                return await withHeartbeat(() => Promise.race([
+                    runTurnHooksSegment(loaded.hooks, sessionId, hookChannelOf(loaded, args), args, subscription, {
+                        abortSignal: context.cancellationSignal,
+                        prior,
+                        onAction: async (action) => {
+                            await context.client.workflow
+                                .getHandle(sessionId)
+                                .signal(HOOK_ACTION_SIGNAL, action)
+                                .catch(() => undefined);
+                        },
+                        checkpoint: (state) => {
+                            latest = state;
+                            context.heartbeat(state);
+                        },
+                    }),
+                    context.cancelled,
+                ]), { details: () => latest });
+            }
+            finally {
+                context.cancellationSignal.removeEventListener("abort", closeStream);
+                closeStream();
+            }
         },
     };
 }

@@ -1,10 +1,10 @@
 // Pure workflow-safe types for agent hooks (no Node built-ins).
-import type { JSONValue } from "ai";
-import type { DynamicChannel } from "../define.js";
-import type { ParentSession } from "../execution/tasks/types.js";
+import type { ChannelRecord } from "../channels/deliver.js";
 import type { SessionAuthContext } from "../channels/shims/channel.js";
-import type { Cause, ErrorInfo } from "../vendor/eve/protocol/session-events/envelope.js";
+import type { ParentSession } from "../execution/tasks/types.js";
+import type { DynamicMemoBank } from "../types.js";
 import type { AuthoringEventType } from "../vendor/eve/protocol/session-events/authoring.js";
+import type { Cause, ErrorInfo } from "../vendor/eve/protocol/session-events/envelope.js";
 
 export const HOOK_ACTION_SIGNAL = "hookAction";
 
@@ -29,19 +29,31 @@ const CLEAR_EVENTS: ReadonlySet<string> = new Set([
 
 const SESSION_END_EVENTS: ReadonlySet<string> = new Set(["*", "session.ended"]);
 
-export const hasOpeningHooks = (manifest: HookManifest | undefined): boolean =>
-  manifest !== undefined && manifest.events.some((key) => OPENING_EVENTS.has(key));
+export const hasOpeningHooks = (events: readonly HookEventKey[] | undefined): boolean =>
+  events !== undefined && events.some((key) => OPENING_EVENTS.has(key));
 
-export const hasClearHooks = (manifest: HookManifest | undefined): boolean =>
-  manifest !== undefined && manifest.events.some((key) => CLEAR_EVENTS.has(key));
+export const hasClearHooks = (events: readonly HookEventKey[] | undefined): boolean =>
+  events !== undefined && events.some((key) => CLEAR_EVENTS.has(key));
 
-export const hasSessionEndHooks = (manifest: HookManifest | undefined): boolean =>
-  manifest !== undefined && manifest.events.some((key) => SESSION_END_EVENTS.has(key));
+export const hasSessionEndHooks = (events: readonly HookEventKey[] | undefined): boolean =>
+  events !== undefined && events.some((key) => SESSION_END_EVENTS.has(key));
 
 /** Summary of an agent's authored hooks exposed on the workflow manifest. */
 export interface HookManifest {
   readonly slugs: readonly string[];
   readonly events: readonly HookEventKey[];
+}
+
+export interface HookAuth {
+  readonly current: SessionAuthContext | null;
+  readonly initiator: SessionAuthContext | null;
+}
+
+export interface HookDelivery {
+  readonly id: string;
+  readonly text: string;
+  readonly auth: SessionAuthContext | null;
+  readonly hookSlugs?: readonly string[];
 }
 
 /** One continuation queued by a `turn.settled` or `*` hook via `ctx.continue()`. */
@@ -69,65 +81,60 @@ export interface HookCursor {
   readonly offset: number;
   readonly line: number;
   readonly turns: number;
+  readonly events: readonly HookEventKey[];
   readonly sessionStarted?: true;
   readonly cleared?: true;
-  readonly hasClear?: true;
-  readonly hasSessionEnd?: true;
   readonly tables?: unknown;
   readonly previews?: unknown;
-  readonly memos?: Record<string, Record<string, JSONValue>>;
+  readonly memos?: DynamicMemoBank;
 }
 
-export interface HookMessageMeta {
-  readonly id: string;
-  readonly text: string;
-  readonly auth?: SessionAuthContext | null;
-  readonly hook?: string;
-  readonly hookSlugs?: readonly string[];
-}
-
-export interface HookOpeningInput {
+export interface HookContextInput {
   readonly agent: string;
-  readonly sessionId: string;
-  readonly turnId: string;
-  readonly sequence: number;
-  readonly now: number;
   readonly cursor: HookCursor;
-  readonly messages: readonly HookMessageMeta[];
-  readonly auth: {
-    readonly current: SessionAuthContext | null;
-    readonly initiator: SessionAuthContext | null;
-  };
-  readonly channel: DynamicChannel | null;
+  readonly auth: HookAuth;
+  readonly channel?: Pick<ChannelRecord, "name" | "state">;
+  readonly scheduled?: boolean;
   readonly parent?: ParentSession;
-  readonly model: string;
-  readonly afterOffset: number;
 }
 
-export interface HookOpeningResult {
+export type HookLinesInput = HookContextInput & (
+  | {
+      readonly kind: "opening";
+      readonly turnId: string;
+      readonly sequence: number;
+      readonly now: number;
+      readonly model: string;
+      readonly deliveries: readonly HookDelivery[];
+      readonly afterOffset: number;
+    }
+  | {
+      readonly kind: "clear";
+      readonly changeId: string;
+      readonly now: number;
+      readonly afterOffset: number;
+    }
+  | {
+      readonly kind: "session.ended";
+      readonly now: number;
+      readonly outcome: "completed" | "failed";
+      readonly cause?: Cause;
+      readonly error?: ErrorInfo;
+    }
+);
+
+export interface HookLinesResult {
   readonly cursor: HookCursor;
   readonly cancel?: { readonly hook: string; readonly reason?: string };
   readonly end?: HookEndRequest;
   readonly error?: { readonly hook: string; readonly message: string };
 }
 
-export interface HookTurnInput {
-  readonly agent: string;
-  readonly sessionId: string;
+export interface HookTurnInput extends HookContextInput {
   readonly turnId: string;
   readonly sequence: number;
-  readonly cursor: HookCursor;
-  readonly auth: {
-    readonly current: SessionAuthContext | null;
-    readonly initiator: SessionAuthContext | null;
-  };
-  readonly channel: DynamicChannel | null;
-  readonly parent?: ParentSession;
   readonly model: string;
-  readonly openingHandled?: true;
-  readonly messageAuth?: Readonly<Record<string, SessionAuthContext | null>>;
-  readonly messageHooks?: Readonly<Record<string, readonly string[]>>;
-  readonly cancelledByHook?: string;
+  readonly deliveries?: readonly HookDelivery[];
 }
 
 export interface HookTurnResult {
@@ -136,40 +143,4 @@ export interface HookTurnResult {
   readonly cancel?: { readonly hook: string; readonly reason?: string };
   readonly end?: HookEndRequest;
   readonly error?: { readonly hook: string; readonly message: string; readonly duringTurn: boolean };
-}
-
-export interface HookClearInput {
-  readonly agent: string;
-  readonly sessionId: string;
-  readonly changeId: string;
-  readonly now: number;
-  readonly cursor: HookCursor;
-  readonly auth: {
-    readonly current: SessionAuthContext | null;
-    readonly initiator: SessionAuthContext | null;
-  };
-  readonly channel: DynamicChannel | null;
-  readonly parent?: ParentSession;
-  readonly afterOffset: number;
-}
-
-export interface HookClearResult {
-  readonly cursor: HookCursor;
-  readonly end?: HookEndRequest;
-}
-
-export interface HookEndInput {
-  readonly agent: string;
-  readonly sessionId: string;
-  readonly now: number;
-  readonly cursor: HookCursor;
-  readonly outcome: "completed" | "failed";
-  readonly cause?: Cause;
-  readonly error?: ErrorInfo;
-  readonly auth: {
-    readonly current: SessionAuthContext | null;
-    readonly initiator: SessionAuthContext | null;
-  };
-  readonly channel: DynamicChannel | null;
-  readonly parent?: ParentSession;
 }

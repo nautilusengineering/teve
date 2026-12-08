@@ -14,6 +14,6 @@ const CLEAR_EVENTS = new Set([
     "delivery.settled",
 ]);
 const SESSION_END_EVENTS = new Set(["*", "session.ended"]);
-export const hasOpeningHooks = (manifest) => manifest !== undefined && manifest.events.some((key) => OPENING_EVENTS.has(key));
-export const hasClearHooks = (manifest) => manifest !== undefined && manifest.events.some((key) => CLEAR_EVENTS.has(key));
-export const hasSessionEndHooks = (manifest) => manifest !== undefined && manifest.events.some((key) => SESSION_END_EVENTS.has(key));
+export const hasOpeningHooks = (events) => events !== undefined && events.some((key) => OPENING_EVENTS.has(key));
+export const hasClearHooks = (events) => events !== undefined && events.some((key) => CLEAR_EVENTS.has(key));
+export const hasSessionEndHooks = (events) => events !== undefined && events.some((key) => SESSION_END_EVENTS.has(key));

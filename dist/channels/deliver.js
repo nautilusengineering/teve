@@ -13,9 +13,19 @@ const sessionOf = (input, auth) => ({
     turn: { id: input.turnId, sequence: 0 },
 });
 /** eve's tables use objects with no prototype. JSON gives them one back, so this takes it away again. */
-function restoreTables(saved) {
+export function restoreTables(saved) {
     const tables = emptySessionView();
-    for (const [name, value] of Object.entries((saved ?? {}))) {
+    if (typeof saved !== "object" || saved === null)
+        return tables;
+    for (const [name, value] of Object.entries(saved)) {
+        if (name === "usage" && typeof value === "object" && value !== null) {
+            const savedUsage = value;
+            tables.usage = {
+                total: savedUsage.total ?? tables.usage.total,
+                byKind: Object.assign(Object.create(null), savedUsage.byKind ?? {}),
+            };
+            continue;
+        }
         const empty = tables[name];
         tables[name] =
             typeof empty === "object" && empty !== null && Object.getPrototypeOf(empty) === null
@@ -55,25 +65,106 @@ export async function receiveDelivery(definition, input) {
     const delivered = (replacement ?? input.delivery);
     return { state, ...(delivered.message !== undefined ? { message: textOf(delivered.message) } : {}) };
 }
-export function translator(input, tables) {
+function modelUsageOf(part) {
+    if (part === undefined)
+        return undefined;
+    const inputTokens = part.inputTokens?.total ?? 0;
+    const outputTokens = part.outputTokens?.total ?? 0;
+    const cacheReadTokens = part.inputTokens?.cacheRead ?? 0;
+    const cacheWriteTokens = part.inputTokens?.cacheWrite ?? 0;
+    if (inputTokens === 0 && outputTokens === 0 && cacheReadTokens === 0 && cacheWriteTokens === 0)
+        return undefined;
+    return { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens };
+}
+export function translator(input, tables, options) {
     const { turnId } = input;
     const scope = { turnId };
+    const modelEvents = options?.modelEvents === true;
     let published;
     const commit = (...facts) => ({
         at: new Date(published ?? Date.now()).toISOString(),
         facts,
     });
     let step = 0;
+    let runOpen = false;
+    let currentModelId = options?.model ?? "unknown";
     let parts = new Map();
+    let reasoningParts = new Map();
     let begun = input.begins === undefined;
     const startedTasks = new Map();
-    const narration = () => [...parts.values()]
-        .filter((part) => part.text !== "")
-        .map((part) => ({
-        type: "content.completed",
-        scope,
-        data: { partId: part.partId, kind: "text", value: part.text, phase: "narration" },
-    }));
+    const runId = () => `${turnId}:run_${step}`;
+    const ensureRunFacts = () => {
+        if (!modelEvents || runOpen)
+            return [];
+        runOpen = true;
+        const id = runId();
+        const runScope = { turnId, runId: id };
+        return [
+            { type: "model.requested", scope: runScope, data: { runId: id, owner: { turnId } } },
+            { type: "model.started", scope: runScope, data: { runId: id, modelId: currentModelId, attempt: 0 } },
+        ];
+    };
+    const completedParts = (entries, kind, phase, extra) => {
+        const partScope = extra?.runId !== undefined ? { turnId, runId: extra.runId } : scope;
+        return [...entries]
+            .filter((part) => part.text !== "")
+            .map((part) => ({
+            type: "content.completed",
+            scope: partScope,
+            data: {
+                partId: part.partId,
+                kind,
+                value: part.text,
+                phase,
+                ...(extra?.runId !== undefined && { runId: extra.runId }),
+                ...(extra?.interrupted && { interrupted: true }),
+            },
+        }));
+    };
+    const flushInterrupted = (outcome, error) => {
+        const facts = [];
+        const reply = [];
+        const activeRun = runOpen ? runId() : undefined;
+        if (activeRun !== undefined) {
+            facts.push(...completedParts(reasoningParts.values(), "reasoning", "narration", { runId: activeRun, interrupted: true }));
+        }
+        const textFacts = completedParts(parts.values(), "text", "reply", {
+            ...(activeRun !== undefined && { runId: activeRun }),
+            interrupted: true,
+        });
+        for (const fact of textFacts) {
+            if (fact.type === "content.completed")
+                reply.push(fact.data.partId);
+        }
+        facts.push(...textFacts);
+        reasoningParts = new Map();
+        parts = new Map();
+        if (activeRun !== undefined) {
+            facts.push({
+                type: "model.settled",
+                scope: { turnId, runId: activeRun },
+                data: { runId: activeRun, outcome, ...(error !== undefined && { error }) },
+            });
+            runOpen = false;
+        }
+        return { facts, reply };
+    };
+    const openTurnWork = (interactionReason, callReason) => {
+        const waited = Object.values(tables.interactions).filter((row) => row.status === "open");
+        const ran = Object.values(tables.calls).filter((row) => row.status !== "settled" && "turnId" in row.owner && row.owner.turnId === turnId);
+        return [
+            ...waited.map((row) => ({
+                type: "interaction.settled",
+                scope,
+                data: { interactionId: row.interactionId, outcome: "interrupted", reason: interactionReason },
+            })),
+            ...ran.map((row) => ({
+                type: "call.settled",
+                scope,
+                data: { callId: row.callId, outcome: "interrupted", reason: callReason },
+            })),
+        ];
+    };
     const settleQuestion = (callId, output, failed) => {
         const row = tables.interactions[callId];
         if (row === undefined || row.status !== "open")
@@ -102,22 +193,60 @@ export function translator(input, tables) {
                 if (!begun)
                     return { lines: [], ends: false };
                 const part = JSON.parse(modelDecoder.decode(item.data));
-                if (part.type === "text-delta" && part.id !== undefined && part.delta) {
-                    const known = parts.get(part.id);
-                    const text = known ?? { partId: `${turnId}:${step}:${part.id}`, text: "" };
-                    text.text += part.delta;
-                    parts.set(part.id, text);
-                    const data = { partId: text.partId, delta: part.delta, ...(known === undefined && { kind: "text" }) };
-                    return { lines: [{ progress: { type: "content.delta", scope, data } }], ends: false };
+                if (modelEvents && part.type === "response-metadata" && typeof part.modelId === "string" && part.modelId !== "") {
+                    currentModelId = part.modelId;
+                    return { lines: [], ends: false };
+                }
+                if ((part.type === "text-delta" || (modelEvents && part.type === "reasoning-delta")) && part.id !== undefined && part.delta) {
+                    const isReasoning = part.type === "reasoning-delta";
+                    const out = [];
+                    const intro = ensureRunFacts();
+                    if (intro.length > 0)
+                        out.push(commit(...intro));
+                    const map = isReasoning ? reasoningParts : parts;
+                    const known = map.get(part.id);
+                    const entry = known ?? { partId: `${turnId}:${step}:${isReasoning ? "r:" : ""}${part.id}`, text: "" };
+                    entry.text += part.delta;
+                    map.set(part.id, entry);
+                    const deltaScope = modelEvents ? { turnId, runId: runId() } : scope;
+                    const kind = isReasoning ? "reasoning" : "text";
+                    const data = { partId: entry.partId, delta: part.delta, ...(known === undefined && { kind }) };
+                    out.push({ progress: { type: "content.delta", scope: deltaScope, data } });
+                    return { lines: out, ends: false };
                 }
                 if (part.type === "finish") {
                     const reason = typeof part.finishReason === "string" ? part.finishReason : part.finishReason?.unified;
-                    if (reason !== "tool-calls")
-                        return { lines: [], ends: false };
-                    const facts = narration();
-                    parts = new Map();
+                    if (!modelEvents) {
+                        if (reason !== "tool-calls")
+                            return { lines: [], ends: false };
+                        const facts = completedParts(parts.values(), "text", "narration");
+                        parts = new Map();
+                        step += 1;
+                        return { lines: facts.length > 0 ? [commit(...facts)] : [], ends: false };
+                    }
+                    const id = runId();
+                    const runScope = { turnId, runId: id };
+                    const facts = [
+                        ...ensureRunFacts(),
+                        ...completedParts(reasoningParts.values(), "reasoning", "narration", { runId: id }),
+                    ];
+                    if (reason === "tool-calls") {
+                        facts.push(...completedParts(parts.values(), "text", "narration", { runId: id }));
+                        parts = new Map();
+                    }
+                    facts.push({
+                        type: "model.settled",
+                        scope: runScope,
+                        data: { runId: id, outcome: "completed", finishReason: reason ?? "stop" },
+                    });
+                    const usage = modelUsageOf(part.usage);
+                    if (usage !== undefined) {
+                        facts.push({ type: "usage.recorded", scope: runScope, data: { owner: { runId: id }, kind: "model", usage } });
+                    }
+                    reasoningParts = new Map();
+                    runOpen = false;
                     step += 1;
-                    return { lines: facts.length > 0 ? [commit(...facts)] : [], ends: false };
+                    return { lines: [commit(...facts)], ends: false };
                 }
                 return { lines: [], ends: false };
             }
@@ -251,8 +380,22 @@ export function translator(input, tables) {
                 }
                 case "turn.end": {
                     const facts = [];
+                    if (modelEvents && runOpen) {
+                        const id = runId();
+                        facts.push({ type: "model.settled", scope: { turnId, runId: id }, data: { runId: id, outcome: "completed" } });
+                        runOpen = false;
+                    }
                     const reply = [];
-                    if (event.text !== "") {
+                    if (modelEvents && event.data !== undefined) {
+                        const partId = `${turnId}:${step}:result`;
+                        reply.push(partId);
+                        facts.push({
+                            type: "content.completed",
+                            scope,
+                            data: { partId, kind: "result", value: event.data, phase: "reply" },
+                        });
+                    }
+                    else if (event.text !== "") {
                         // The reply takes its text from the session, not from the pieces that streamed. A
                         // retry of this activity starts in the middle of the stream and still posts all of it.
                         const partId = [...parts.values()].at(-1)?.partId ?? `${turnId}:${step}:reply`;
@@ -266,34 +409,36 @@ export function translator(input, tables) {
                     facts.push({ type: "turn.settled", scope, data: { turnId, outcome: "completed", reply } });
                     return { lines: [commit(...facts)], ends: true };
                 }
-                case "turn.error":
-                    return {
-                        lines: [
-                            commit({
-                                type: "turn.settled",
-                                scope,
-                                data: { turnId, outcome: "failed", error: { code: "TURN_FAILED", message: event.message } },
-                            }),
-                        ],
-                        ends: true,
-                    };
+                case "turn.error": {
+                    const error = { code: "TURN_FAILED", message: event.message };
+                    if (!modelEvents) {
+                        return {
+                            lines: [commit({ type: "turn.settled", scope, data: { turnId, outcome: "failed", error } })],
+                            ends: true,
+                        };
+                    }
+                    const { facts, reply } = flushInterrupted("failed", error);
+                    facts.push(...openTurnWork("Turn failed.", "turn-failed"), { type: "turn.settled", scope, data: { turnId, outcome: "failed", error, ...(reply.length > 0 && { reply }) } });
+                    return { lines: [commit(...facts)], ends: true };
+                }
                 case "turn.cancelled": {
-                    const waited = Object.values(tables.interactions).filter((row) => row.status === "open");
-                    const ran = Object.values(tables.calls).filter((row) => row.status !== "settled" && "turnId" in row.owner && row.owner.turnId === turnId);
+                    const flushed = modelEvents ? flushInterrupted("interrupted") : { facts: [], reply: [] };
+                    const cause = options?.cancelCause
+                        ? options.cancelCause(event.id)
+                        : event.id !== undefined
+                            ? { deliveryId: event.id }
+                            : undefined;
                     return {
                         lines: [
-                            commit(...waited.map((row) => ({
-                                type: "interaction.settled",
-                                scope,
-                                data: { interactionId: row.interactionId, outcome: "interrupted", reason: "Cancelled." },
-                            })), ...ran.map((row) => ({
-                                type: "call.settled",
-                                scope,
-                                data: { callId: row.callId, outcome: "interrupted", reason: "turn-cancelled" },
-                            })), {
+                            commit(...flushed.facts, ...openTurnWork("Cancelled.", "turn-cancelled"), {
                                 type: "turn.settled",
                                 scope,
-                                data: { turnId, outcome: "cancelled", ...(event.id !== undefined && { cause: { deliveryId: event.id } }) },
+                                data: {
+                                    turnId,
+                                    outcome: "cancelled",
+                                    ...(cause !== undefined && { cause }),
+                                    ...(flushed.reply.length > 0 && { reply: flushed.reply }),
+                                },
                             }),
                         ],
                         ends: true,

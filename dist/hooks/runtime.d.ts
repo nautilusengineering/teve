@@ -1,11 +1,10 @@
 import type { DynamicChannel } from "../define.js";
 import { type StreamItem } from "../channels/deliver.js";
-import type { SessionAuthContext } from "../channels/shims/channel.js";
 import type { SessionEvent as EveEvent } from "../vendor/eve/protocol/session-event.js";
 import type { StoredLine } from "../vendor/eve/protocol/session-events/envelope.js";
-import type { SessionPreviews, SessionView as Tables } from "../vendor/eve/protocol/session-projection/tables.js";
+import type { SessionView as Tables } from "../vendor/eve/protocol/session-projection/tables.js";
 import { type HookDefinition } from "../vendor/eve/public/definitions/hook.js";
-import type { HookActionSignal, HookClearInput, HookClearResult, HookContinuation, HookCursor, HookEndInput, HookEndRequest, HookMessageMeta, HookOpeningInput, HookOpeningResult, HookTurnInput, HookTurnResult } from "./types.js";
+import type { HookActionSignal, HookAuth, HookContinuation, HookCursor, HookDelivery, HookEndRequest, HookLinesInput, HookLinesResult, HookTurnInput, HookTurnResult } from "./types.js";
 /** Validated hook module loaded from `agent/hooks/`. */
 export interface LoadedHook {
     readonly slug: string;
@@ -16,7 +15,6 @@ export declare function readHook(logicalPath: string, slug: string, value: unkno
 export type HookLine = StoredLine<EveEvent, EveEvent>;
 export interface HookCheckpoint {
     readonly cursor: HookCursor;
-    readonly cancelledByHook?: string;
     readonly cancel?: {
         readonly hook: string;
         readonly reason?: string;
@@ -29,9 +27,6 @@ export interface HookCheckpoint {
         readonly duringTurn: boolean;
     };
 }
-/** Restore eve's null-prototype dictionaries after JSON round-tripping through Temporal. */
-export declare function restoreTables(saved: unknown): Tables;
-export declare function restorePreviews(saved: unknown): SessionPreviews;
 /** Bound hook tables and memos so Temporal activity results and Continue-As-New stay well within payload limits. */
 export declare function compactCursor(cursor: HookCursor): HookCursor;
 export interface HookTranslatorOptions {
@@ -41,10 +36,7 @@ export interface HookTranslatorOptions {
     readonly turns: number;
     readonly model: string;
     readonly channel: DynamicChannel | null;
-    readonly auth: {
-        readonly current: SessionAuthContext | null;
-        readonly initiator: SessionAuthContext | null;
-    };
+    readonly auth: HookAuth;
     readonly parent?: {
         readonly sessionId: string;
         readonly callId: string;
@@ -52,18 +44,15 @@ export interface HookTranslatorOptions {
     readonly tables: Tables;
     readonly sessionStarted: boolean;
     readonly cleared: boolean;
-    readonly openingHandled?: boolean;
-    readonly messageAuth?: Readonly<Record<string, SessionAuthContext | null>>;
-    readonly messageHooks?: Readonly<Record<string, readonly string[]>>;
-    readonly getCancelledByHook?: () => string | undefined;
+    readonly deliveries?: readonly HookDelivery[];
+    readonly onHookCancel?: (slug: string) => void;
 }
 /**
  * Translates raw Temporal stream items (`EVENTS_TOPIC` + `MODEL_TOPIC`) into eve `StoredLine`s
- * covering session start, deliveries, turns, model runs, usage, content deltas/completions,
- * tool calls, interactions, tasks, and clears.
+ * by layering session, delivery, and clear framing over `deliver.ts`'s shared `translator()`.
  */
 export declare function createHookLineTranslator(options: HookTranslatorOptions): {
-    openingLinesForMessages: (messages: readonly HookMessageMeta[], atMs: number) => HookLine[];
+    openingLinesForDeliveries: (deliveries: readonly HookDelivery[], atMs: number) => HookLine[];
     translateItem: (item: StreamItem) => {
         lines: HookLine[];
         ended: boolean;
@@ -74,12 +63,10 @@ export declare function createHookLineTranslator(options: HookTranslatorOptions)
         turns: number;
     };
 };
-export declare function runOpeningHooksSegment(hooks: readonly LoadedHook[], input: HookOpeningInput, abortSignal: AbortSignal): Promise<HookOpeningResult>;
-export declare function runTurnHooksSegment(hooks: readonly LoadedHook[], input: HookTurnInput, items: AsyncIterable<StreamItem>, options: {
+export declare function runHookLinesSegment(hooks: readonly LoadedHook[], sessionId: string, channel: DynamicChannel | null, input: HookLinesInput, abortSignal: AbortSignal): Promise<HookLinesResult>;
+export declare function runTurnHooksSegment(hooks: readonly LoadedHook[], sessionId: string, channel: DynamicChannel | null, input: HookTurnInput, items: AsyncIterable<StreamItem>, options: {
     readonly abortSignal: AbortSignal;
     readonly onAction?: (action: HookActionSignal) => Promise<void> | void;
     readonly checkpoint?: (state: HookCheckpoint) => void;
     readonly prior?: HookCheckpoint;
 }): Promise<HookTurnResult>;
-export declare function runClearHooksSegment(hooks: readonly LoadedHook[], input: HookClearInput, abortSignal: AbortSignal): Promise<HookClearResult>;
-export declare function runSessionEndHooksSegment(hooks: readonly LoadedHook[], input: HookEndInput, abortSignal: AbortSignal): Promise<void>;

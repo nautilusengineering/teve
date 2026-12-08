@@ -101,7 +101,7 @@ const { deliverToChannel } = wf.proxyActivities({
     heartbeatTimeout: "30 seconds",
     retry: { maximumAttempts: 5 },
 });
-const { runOpeningHooks, runClearHooks, runSessionEndHooks } = wf.proxyActivities({
+const { runHookLines } = wf.proxyActivities({
     startToCloseTimeout: "5 minutes",
     heartbeatTimeout: "30 seconds",
     retry: { maximumAttempts: 1 },
@@ -1140,16 +1140,44 @@ export async function agentSession(input) {
     let delivering;
     let changed = {};
     let hookCursor = input.carried?.hooks;
-    let hookManifest;
     let runningHooks;
     let hookEndSession;
     let hookContinuation;
     let sessionEndError;
-    const currentHookChannel = () => channel !== undefined
-        ? { name: channel.name, kind: channel.name === "eve" ? "http" : `channel:${channel.name}`, metadata: {} }
-        : schedule !== undefined
-            ? { name: null, kind: "schedule", metadata: {} }
-            : null;
+    const hookContext = (cursor) => ({
+        agent: input.agent,
+        cursor,
+        auth: { current: currentTurnAuth(), initiator: initiator ?? null },
+        ...(channel !== undefined && { channel: { name: channel.name, state: channel.state } }),
+        ...(schedule !== undefined && { scheduled: true }),
+        ...(child !== undefined && { parent: child.parent }),
+    });
+    const runClearHooks = async (ids) => {
+        if (ids.length === 0 || hookCursor === undefined || !hasClearHooks(hookCursor.events))
+            return;
+        for (const changeId of ids) {
+            const currentCursor = hookCursor;
+            if (currentCursor === undefined)
+                break;
+            const result = await runHookLines({
+                ...hookContext(currentCursor),
+                kind: "clear",
+                changeId,
+                now: Date.now(),
+                afterOffset: streamEnd(),
+            }).catch((error) => {
+                if (wf.isCancellation(error))
+                    throw error;
+                wf.log.warn("teve could not run hooks for a session clear", { error: rootMessage(error) });
+                return undefined;
+            });
+            if (result !== undefined) {
+                hookCursor = result.cursor;
+                if (result.end !== undefined)
+                    hookEndSession ??= result.end;
+            }
+        }
+    };
     const finishHooks = async () => {
         const active = runningHooks;
         runningHooks = undefined;
@@ -1186,7 +1214,6 @@ export async function agentSession(input) {
         }
         if (turn.cancelledBy === undefined) {
             turn.cancelledBy = `hook:${action.hook}`;
-            turn.cancelledByHook = action.hook;
             interactions.closeAll("interrupted");
             tasks?.stopWorking("parent turn cancelled");
             turn.scope.cancel();
@@ -3205,29 +3232,7 @@ export async function agentSession(input) {
                 await releasingMedia;
             if (tasks !== undefined)
                 await tasks.finish();
-            if (hookCursor !== undefined && (hookCursor.hasClear || hasClearHooks(hookManifest))) {
-                const clearedResult = await runClearHooks({
-                    agent: input.agent,
-                    sessionId: info.workflowId,
-                    changeId: id,
-                    now: Date.now(),
-                    cursor: hookCursor,
-                    auth: { current: currentTurnAuth(), initiator: initiator ?? null },
-                    channel: currentHookChannel(),
-                    ...(child !== undefined && { parent: child.parent }),
-                    afterOffset: streamEnd(),
-                }).catch((error) => {
-                    if (wf.isCancellation(error))
-                        throw error;
-                    wf.log.warn("teve could not run hooks for a session clear", { error: rootMessage(error) });
-                    return undefined;
-                });
-                if (clearedResult !== undefined) {
-                    hookCursor = clearedResult.cursor;
-                    if (clearedResult.end !== undefined)
-                        hookEndSession ??= clearedResult.end;
-                }
-            }
+            await runClearHooks([id]);
             return;
         }
         authorizeTurnStop(clear?.auth);
@@ -3324,9 +3329,7 @@ export async function agentSession(input) {
             const heard = messages.length;
             const turnStartOffset = streamEnd();
             const batchCallers = [];
-            const batchMeta = [];
-            const messageAuth = {};
-            const messageHooks = {};
+            const hookDeliveries = [];
             for (const message of batch) {
                 const text = subscriptionEvent === undefined ? await accept(message) : message.text;
                 if (initiator === undefined)
@@ -3343,18 +3346,11 @@ export async function agentSession(input) {
                     type: "text",
                     text: `Earlier in the conversation, the ${role} said:\n${content}`,
                 })), ...claudeParts(message, text));
-                const msgOffset = streamEnd();
-                const deliveryId = message.id ?? `message_${msgOffset}`;
-                const admittedAuth = message.hookContinuation
-                    ? (message.auth ?? null)
-                    : messageCaller(message);
-                messageAuth[deliveryId] = admittedAuth;
-                if (message.hookSlugs !== undefined)
-                    messageHooks[deliveryId] = message.hookSlugs;
-                batchMeta.push({
+                const deliveryId = message.id ?? `message_${streamEnd()}`;
+                hookDeliveries.push({
                     id: deliveryId,
                     text: message.text,
-                    auth: admittedAuth,
+                    auth: message.hookContinuation ? (message.auth ?? null) : messageCaller(message),
                     ...(message.hookSlugs !== undefined && { hookSlugs: message.hookSlugs }),
                 });
                 events.publish({ type: "message.user", text: message.text, ...(message.id !== undefined && { id: message.id }) });
@@ -3500,80 +3496,49 @@ export async function agentSession(input) {
                     if (agent.sandbox)
                         hasSandbox = true;
                     if (agent.hooks !== undefined && wf.patched("agent-hooks")) {
-                        hookManifest = agent.hooks;
-                        const wantsClear = hasClearHooks(agent.hooks);
-                        const wantsEnd = hasSessionEndHooks(agent.hooks);
+                        const hookEvents = agent.hooks.events;
                         hookCursor = hookCursor === undefined
-                            ? {
-                                offset: turnStartOffset,
-                                line: 0,
-                                turns: sequence,
-                                ...(wantsClear && { hasClear: true }),
-                                ...(wantsEnd && { hasSessionEnd: true }),
-                            }
-                            : {
-                                ...hookCursor,
-                                ...(wantsClear ? { hasClear: true } : {}),
-                                ...(wantsEnd ? { hasSessionEnd: true } : {}),
-                            };
-                        const hookAuth = { current: currentTurnAuth(), initiator: initiator ?? null };
-                        const hookChannel = currentHookChannel();
-                        const startTurnHooks = (openingHandled, cancelledByHook) => {
+                            ? { offset: turnStartOffset, line: 0, turns: sequence, events: hookEvents }
+                            : { ...hookCursor, events: hookEvents };
+                        const startTurnHooks = (deliveries) => {
                             const turnInputForHooks = {
-                                agent: input.agent,
-                                sessionId: info.workflowId,
+                                ...hookContext(hookCursor),
                                 turnId: turn.id,
                                 sequence,
-                                cursor: hookCursor,
-                                auth: hookAuth,
-                                channel: hookChannel,
-                                ...(child !== undefined && { parent: child.parent }),
                                 model: agent.model,
-                                ...(openingHandled && { openingHandled: true }),
-                                ...(!openingHandled && { messageAuth, messageHooks }),
-                                ...(cancelledByHook !== undefined && { cancelledByHook }),
+                                ...(deliveries !== undefined && { deliveries }),
                             };
                             runningHooks = new wf.CancellationScope({ cancellable: true, parent: sessionScope }).run(() => runTurnHooks(turnInputForHooks));
                             runningHooks.catch(() => undefined);
                         };
-                        if (hasOpeningHooks(agent.hooks)) {
-                            const opening = await runOpeningHooks({
-                                agent: input.agent,
-                                sessionId: info.workflowId,
+                        if (hasOpeningHooks(hookEvents)) {
+                            const opening = await runHookLines({
+                                ...hookContext(hookCursor),
+                                kind: "opening",
                                 turnId: turn.id,
                                 sequence,
                                 now: ref.now,
-                                cursor: hookCursor,
-                                messages: batchMeta,
-                                auth: hookAuth,
-                                channel: hookChannel,
-                                ...(child !== undefined && { parent: child.parent }),
                                 model: agent.model,
+                                deliveries: hookDeliveries,
                                 afterOffset: streamEnd(),
                             });
                             hookCursor = opening.cursor;
-                            const cancelledHook = opening.end?.hook ?? opening.cancel?.hook;
-                            startTurnHooks(true, cancelledHook);
-                            if (opening.error !== undefined) {
+                            startTurnHooks();
+                            if (opening.error !== undefined)
                                 throw new Error(opening.error.message);
-                            }
-                            if (opening.end !== undefined) {
-                                hookEndSession ??= opening.end;
-                                hookContinuation = undefined;
-                                turn.cancelledBy = `hook:${opening.end.hook}`;
-                                turn.cancelledByHook = opening.end.hook;
-                                turn.scope.cancel();
-                                await wf.CancellationScope.current().cancelRequested;
-                            }
-                            if (opening.cancel !== undefined) {
-                                turn.cancelledBy = `hook:${opening.cancel.hook}`;
-                                turn.cancelledByHook = opening.cancel.hook;
+                            const cancelledHook = opening.end?.hook ?? opening.cancel?.hook;
+                            if (cancelledHook !== undefined) {
+                                if (opening.end !== undefined) {
+                                    hookEndSession ??= opening.end;
+                                    hookContinuation = undefined;
+                                }
+                                turn.cancelledBy = `hook:${cancelledHook}`;
                                 turn.scope.cancel();
                                 await wf.CancellationScope.current().cancelRequested;
                             }
                         }
                         else {
-                            startTurnHooks();
+                            startTurnHooks(hookDeliveries);
                         }
                     }
                     const recalled = (agent.memory?.length ?? 0) > 0 ? await recallMemory({ agent: input.agent, turn: ref, sequence, input: turnInput }) : [];
@@ -4105,34 +4070,7 @@ export async function agentSession(input) {
                 await tasks.finish();
             await finishDelivery();
             const hookResult = await finishHooks();
-            if (clearedIds.length > 0 && hookCursor !== undefined && (hookCursor.hasClear || hasClearHooks(hookManifest))) {
-                for (const changeId of clearedIds) {
-                    const currentCursor = hookCursor;
-                    if (currentCursor === undefined)
-                        break;
-                    const clearedResult = await runClearHooks({
-                        agent: input.agent,
-                        sessionId: info.workflowId,
-                        changeId,
-                        now: Date.now(),
-                        cursor: currentCursor,
-                        auth: { current: currentTurnAuth(), initiator: initiator ?? null },
-                        channel: currentHookChannel(),
-                        ...(child !== undefined && { parent: child.parent }),
-                        afterOffset: streamEnd(),
-                    }).catch((error) => {
-                        if (wf.isCancellation(error))
-                            throw error;
-                        wf.log.warn("teve could not run hooks for a session clear", { error: rootMessage(error) });
-                        return undefined;
-                    });
-                    if (clearedResult !== undefined) {
-                        hookCursor = clearedResult.cursor;
-                        if (clearedResult.end !== undefined)
-                            hookEndSession ??= clearedResult.end;
-                    }
-                }
-            }
+            await runClearHooks(clearedIds);
             if (hookResult?.end !== undefined)
                 hookEndSession ??= hookResult.end;
             const outcome = ended;
@@ -4211,18 +4149,14 @@ export async function agentSession(input) {
     }
     finally {
         acceptingSubscriptionEvents = false;
-        if (!continuing && hookCursor !== undefined && (hookCursor.hasSessionEnd || hasSessionEndHooks(hookManifest))) {
-            await wf.CancellationScope.nonCancellable(() => runSessionEndHooks({
-                agent: input.agent,
-                sessionId: info.workflowId,
+        if (!continuing && hookCursor !== undefined && hasSessionEndHooks(hookCursor.events)) {
+            await wf.CancellationScope.nonCancellable(() => runHookLines({
+                ...hookContext(hookCursor),
+                kind: "session.ended",
                 now: Date.now(),
-                cursor: hookCursor,
                 outcome: sessionEndError !== undefined ? "failed" : "completed",
                 ...(hookEndSession !== undefined && { cause: { hook: hookEndSession.hook } }),
                 ...(sessionEndError !== undefined && { error: sessionEndError }),
-                auth: { current: currentTurnAuth(), initiator: initiator ?? null },
-                channel: currentHookChannel(),
-                ...(child !== undefined && { parent: child.parent }),
             })).catch((error) => {
                 wf.log.warn("teve could not run session.ended hooks", { error: rootMessage(error) });
             });
