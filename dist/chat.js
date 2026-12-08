@@ -9,14 +9,29 @@ const preview = (value) => {
     const text = (typeof value === "string" ? value : (JSON.stringify(value) ?? "")).replace(/\s+/g, " ");
     return text.length > 160 ? `${text.slice(0, 160)}…` : text;
 };
+// What a terminal shows two columns wide: emoji, and East Asian wide and fullwidth characters such as ideographs, kana
+// and Hangul.
+const WIDE = /\p{RGI_Emoji}|[\u1100-\u115f\u2329\u232a\u2e80-\u303e\u3041-\u3247\u3250-\u4dbf\u4e00-\ua4cf\ua960-\ua97f\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6\u{16fe0}-\u{1b2ff}\u{1f200}-\u{1f265}\u{20000}-\u{3fffd}]/v;
+const graphemes = new Intl.Segmenter();
 /**
  * What to write to take a step's text off a terminal `width` columns wide. `shown` is the output since that text began
  * at the start of a line, and `lines` are the lines among it that are not the step's text, which are printed again.
  */
 export function eraseStep(shown, lines, width) {
-    const rows = shown
-        .split("\n")
-        .reduce((sum, row) => sum + Math.max(1, Math.ceil(stripVTControlCharacters(row).length / width)), 0);
+    let rows = 0;
+    for (const row of shown.split("\n")) {
+        rows += 1;
+        let column = 0;
+        for (const { segment } of graphemes.segment(stripVTControlCharacters(row))) {
+            const cells = WIDE.test(segment) ? 2 : 1;
+            // A wide character that does not fit at the end of a row starts the next one.
+            if (column + cells > width) {
+                rows += 1;
+                column = 0;
+            }
+            column += cells;
+        }
+    }
     return `${rows > 1 ? `\x1b[${rows - 1}A` : ""}\r\x1b[J${lines.map((line) => `${line}\n`).join("")}`;
 }
 export function createChat(client, options) {

@@ -2,30 +2,30 @@ import { expect, test } from "vitest";
 import { eraseStep } from "../src/chat.js";
 
 // The rows of a terminal `width` columns wide after `output`. It follows text, newlines, a carriage return, the cursor
-// going up, and a clear to the end of the screen, and it skips colors.
+// going up, and a clear to the end of the screen, and it skips colors. Ideographs and emoji take two columns, and one
+// that does not fit at the end of a row starts the next.
 function screen(output: string, width: number): string[] {
-  const rows = [""];
+  const rows: string[][] = [[]];
   let row = 0;
   let column = 0;
-  for (const [, count, code, char] of output.matchAll(/\x1b\[(\d*)([AJm])|([\s\S])/g)) {
+  const next = () => {
+    row += 1;
+    column = 0;
+    rows[row] ??= [];
+  };
+  for (const [, count, code, char] of output.matchAll(/\x1b\[(\d*)([AJm])|([\s\S])/gu)) {
     if (code === "A") row -= Number(count || 1);
     else if (code === "J") rows.splice(row, Infinity, rows[row]!.slice(0, column));
     else if (char === "\r") column = 0;
-    else if (char === "\n") {
-      row += 1;
-      column = 0;
-      rows[row] ??= "";
-    } else if (char !== undefined) {
-      if (column === width) {
-        row += 1;
-        column = 0;
-        rows[row] ??= "";
-      }
-      rows[row] = rows[row]!.slice(0, column) + char + rows[row]!.slice(column + 1);
-      column += 1;
+    else if (char === "\n") next();
+    else if (char !== undefined) {
+      const cells = char.codePointAt(0)! >= 0x2e80 || /\p{Emoji_Presentation}/u.test(char) ? 2 : 1;
+      if (column + cells > width) next();
+      rows[row]!.splice(column, cells, char, ...(cells === 2 ? [""] : []));
+      column += cells;
     }
   }
-  return rows;
+  return rows.map((cells) => cells.join(""));
 }
 
 test("a restart takes the step's text off the terminal and keeps a status line printed among it", () => {
@@ -48,4 +48,16 @@ test("a restart takes the step's text off the terminal and keeps a status line p
 test("a restart takes text that still ends in the middle of a line off the terminal", () => {
   const before = "› hi\nYou said: ";
   expect(screen(before + eraseStep("You said: ", [], 80), 80)).toEqual(["› hi", ""]);
+});
+
+test("a restart counts the two columns of each ideograph and emoji in the rows it takes off", () => {
+  // Nine columns hold four ideographs and leave the ninth empty, so nine ideographs take three rows.
+  const ideographs = "今日の東京は晴れで";
+  expect(screen(`› 天気\n${ideographs}`, 9)).toEqual(["› 天気", "今日の東", "京は晴れ", "で"]);
+  expect(screen(`› 天気\n${ideographs}${eraseStep(ideographs, [], 9)}`, 9)).toEqual(["› 天気", ""]);
+
+  // Fourteen characters fit in fourteen columns, but six emoji make the line two rows.
+  const emoji = "Checks: ✅✅✅✅✅✅";
+  expect(screen(`› hi\n${emoji}`, 14)).toEqual(["› hi", "Checks: ✅✅✅", "✅✅✅"]);
+  expect(screen(`› hi\n${emoji}${eraseStep(emoji, [], 14)}`, 14)).toEqual(["› hi", ""]);
 });

@@ -185,6 +185,20 @@ export function translator(input: SegmentInput, tables: Tables) {
     ];
   };
 
+  // The next delivery knows nothing of the retired parts, so whatever ends or pauses this one completes them, with the
+  // text the retry streamed into them. A reply holds its step's whole text, so beside one they end empty.
+  const retire = (reply: readonly string[] = []): EveEvent[] => {
+    const streamed = new Map([...parts.values()].map(({ partId, text }) => [partId, text]));
+    const facts = [...retired]
+      .filter((partId) => !reply.includes(partId))
+      .map((partId): EveEvent => {
+        const value = reply.length > 0 ? "" : (streamed.get(partId) ?? "");
+        return { type: "content.completed", scope, data: { partId, kind: "text", value, phase: "narration" } };
+      });
+    retired.clear();
+    return facts;
+  };
+
   const endStep = (): CommitLine<EveEvent>[] => {
     if (!finished) return [];
     finished = false;
@@ -266,7 +280,8 @@ export function translator(input: SegmentInput, tables: Tables) {
       case "response.settled":
       case "turn.paused": {
         const { type, at: _at, ...data } = event;
-        return { lines: [commit({ type, scope, data } as EveEvent)], ends: type === "turn.paused" };
+        const paused = type === "turn.paused";
+        return { lines: [commit(...(paused ? retire() : []), { type, scope, data } as EveEvent)], ends: paused };
       }
       case "call.progress": {
         const { callId, output } = event;
@@ -305,6 +320,7 @@ export function translator(input: SegmentInput, tables: Tables) {
                   request: { kind: "question", ...event.question } as never,
                 },
               },
+              ...retire(),
               { type: "turn.paused", scope, data: { turnId, awaiting: [{ interactionId: event.callId }] } }
             ),
           ],
@@ -330,6 +346,7 @@ export function translator(input: SegmentInput, tables: Tables) {
                   ...(principalId !== undefined && { audience: { principalIds: [principalId] } }),
                 },
               },
+              ...retire(),
               { type: "turn.paused", scope, data: { turnId, awaiting: [{ interactionId: attemptId }] } }
             ),
           ],
@@ -382,18 +399,13 @@ export function translator(input: SegmentInput, tables: Tables) {
             data: { partId, kind: "text", value: event.text, phase: "reply" },
           });
         }
-        // The reply holds the step's whole text, so the other parts that a restart took end empty.
-        for (const partId of retired) {
-          if (reply.includes(partId)) continue;
-          facts.push({ type: "content.completed", scope, data: { partId, kind: "text", value: "", phase: "narration" } });
-        }
-        facts.push({ type: "turn.settled", scope, data: { turnId, outcome: "completed", reply } });
+        facts.push(...retire(reply), { type: "turn.settled", scope, data: { turnId, outcome: "completed", reply } });
         return { lines: [commit(...facts)], ends: true };
       }
       case "turn.error":
         return {
           lines: [
-            commit({
+            commit(...retire(), {
               type: "turn.settled",
               scope,
               data: { turnId, outcome: "failed", error: { code: "TURN_FAILED", message: event.message } },
@@ -419,6 +431,7 @@ export function translator(input: SegmentInput, tables: Tables) {
                 scope,
                 data: { callId: row.callId, outcome: "interrupted", reason: "turn-cancelled" },
               })),
+              ...retire(),
               {
                 type: "turn.settled",
                 scope,

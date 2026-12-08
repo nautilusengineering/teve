@@ -36,6 +36,8 @@ function stream() {
   return { event, model, text, finish };
 }
 
+type Stream = ReturnType<typeof stream>;
+
 async function* of(items: StreamItem[]) {
   yield* items;
 }
@@ -150,6 +152,16 @@ const translated = async (items: StreamItem[]) => {
   return events;
 };
 
+// A reader that keeps a text per part: each delta adds to it, and a completion replaces it.
+const shownParts = (events: Awaited<ReturnType<typeof translated>>) => {
+  const shown: Record<string, string> = {};
+  for (const event of events) {
+    if (event.type === "content.delta") shown[event.data.partId] = (shown[event.data.partId] ?? "") + event.data.delta;
+    if (event.type === "content.completed") shown[event.data.partId] = String(event.data.value);
+  }
+  return shown;
+};
+
 test("model calls that end with tool calls and follow each other with no stream-start keep each call's narration", async () => {
   const { event, finish, text } = stream();
   const events = await translated([
@@ -181,13 +193,41 @@ test("a reply of two parts that starts over leaves none of the dead attempt's te
     event({ type: "turn.end", text: "Looking it up. It is 21 degrees." }),
   ]);
 
-  // A reader that keeps a text per part: each delta adds to it, and a completion replaces it.
-  const shown: Record<string, string> = {};
-  for (const event of events) {
-    if (event.type === "content.delta") shown[event.data.partId] = (shown[event.data.partId] ?? "") + event.data.delta;
-    if (event.type === "content.completed") shown[event.data.partId] = String(event.data.value);
-  }
-  expect(shown).toEqual({ "t:0:0": "", "t:0:1": "Looking it up. It is 21 degrees." });
+  expect(shownParts(events)).toEqual({ "t:0:0": "", "t:0:1": "Looking it up. It is 21 degrees." });
+});
+
+test.each([
+  ["fails", ({ event }: Stream) => [event({ type: "turn.error", message: "The model is down." })]],
+  ["is cancelled", ({ event }: Stream) => [event({ type: "turn.cancelled" })]],
+  [
+    "asks a question",
+    ({ event, finish }: Stream) => [
+      finish("tool-calls"),
+      event({ type: "tool.call", callId: "c-1", tool: "ask_question", input: { question: "Which city?" } }),
+      event({ type: "question.asked", callId: "c-1", tool: "ask_question", question: { prompt: "Which city?" } }),
+    ],
+  ],
+  [
+    "waits for an approval",
+    ({ event, finish }: Stream) => [
+      finish("tool-calls"),
+      event({ type: "tool.call", callId: "c-1", tool: "get_weather", input: { city: "Paris" } }),
+      event({ type: "turn.paused", turnId: "t", awaiting: [{ interactionId: "c-1" }] }),
+    ],
+  ],
+  ["asks to sign in", ({ event, finish }: Stream) => [finish("tool-calls"), event(signIn)]],
+])("a call that starts over and then %s leaves none of the dead attempt's text in any part", async (_name, end) => {
+  const items = stream();
+  const { model, text } = items;
+  const events = await translated([
+    ...text("0", "Let me look. "),
+    ...text("1", "It is "),
+    model({ type: MODEL_RESTART }),
+    ...text("0", "Looking it up. "),
+    ...end(items),
+  ]);
+
+  expect(shownParts(events)).toEqual({ "t:0:0": "Looking it up. ", "t:0:1": "" });
 });
 
 test("a turn that fails posts a notice to the thread", async () => {
