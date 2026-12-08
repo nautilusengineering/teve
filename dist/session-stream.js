@@ -1,11 +1,8 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { isGrpcCancelledError, isGrpcDeadlineError, isGrpcServiceError, QueryNotRegisteredError, ServiceError, } from "@temporalio/client";
-import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
+import { isGrpcCancelledError, isGrpcDeadlineError, isGrpcServiceError, ServiceError, } from "@temporalio/client";
 import { decodePayloadWire } from "@temporalio/workflow-streams/workflow";
 import { STREAM_ITEMS_QUERY } from "./types.js";
 const CLOSED = new Set(["COMPLETED", "FAILED", "CANCELLED", "TERMINATED", "TIMED_OUT"]);
-// The client throws QueryNotRegisteredError for any INVALID_ARGUMENT, a throwing handler too, so match the worker's text.
-const unregistered = (error) => error instanceof QueryNotRegisteredError && error.message.includes(`did not register a handler for ${STREAM_ITEMS_QUERY}`);
 // A Query needs a worker to answer it. While none polls, it fails at the call's deadline (CANCELLED when the server's
 // timer for that deadline ends the call first), or at once after the task queue has gone a while without a poller.
 // The poll Update waits for a worker instead, and so does the reader.
@@ -21,8 +18,8 @@ const paused = (ms, signal) => sleep(ms, true, { signal }).catch(() => false);
  * the workflow, at a tenth of the time since the last item and between 100 ms and 1 s, and reads only once the
  * history grew. It follows Continue-As-New to the latest run, and ends after it reads the rest of a closed run.
  * An empty `topics` reads every topic. While no worker answers the Query, it waits and reads again, as after an
- * empty read. A worker from before the Query gets the library's poll Updates instead. `signal` ends the read
- * during a wait or a Query, which `return()` cannot do until the next item, and the read gives no item after it.
+ * empty read. `signal` ends the read during a wait or a Query, which `return()` cannot do until the next item, and
+ * the read gives no item after it.
  */
 export async function* readSessionStream(client, workflowId, topics, from, signal) {
     const { payloadConverter } = client.options.loadedDataConverter;
@@ -35,7 +32,6 @@ export async function* readSessionStream(client, workflowId, topics, from, signa
     let seen;
     let quiet = false;
     let closed = false;
-    let answered = false;
     while (true) {
         if (quiet) {
             if (!(await paused(Math.min(1_000, Math.max(100, (Date.now() - lastItemAt) / 10)), signal)))
@@ -67,14 +63,8 @@ export async function* readSessionStream(client, workflowId, topics, from, signa
                 quiet = true;
                 continue;
             }
-            if (answered || !unregistered(error))
-                throw error;
-            console.warn(`[teve] ${workflowId} has no ${STREAM_ITEMS_QUERY} Query, so this reader polls with Updates. Deploy the worker first.`);
-            yield* WorkflowStreamClient.create(client, workflowId)
-                .subscribe(topics.length > 0 ? topics : undefined, offset, { resultType: true });
-            return;
+            throw error;
         }
-        answered = true;
         for (const item of page.items) {
             if (signal?.aborted)
                 return;

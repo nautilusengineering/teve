@@ -1304,10 +1304,7 @@ export function createActivities(registry, options = {}) {
             const sessionId = context.info.workflowExecution?.workflowId ?? "";
             const prior = context.info.heartbeatDetails;
             const startOffset = prior?.cursor.offset ?? args.cursor.offset;
-            const stream = WorkflowStreamClient.fromWithinActivity();
-            const subscription = stream.subscribe([EVENTS_TOPIC, MODEL_TOPIC], startOffset, { resultType: true });
-            const closeStream = () => void subscription.return(undefined);
-            context.cancellationSignal.addEventListener("abort", closeStream, { once: true });
+            const subscription = readSessionStream(context.client, sessionId, [EVENTS_TOPIC, MODEL_TOPIC], startOffset, context.cancellationSignal);
             let latest = prior;
             try {
                 return await withHeartbeat(() => Promise.race([
@@ -1329,8 +1326,7 @@ export function createActivities(registry, options = {}) {
                 ]), { details: () => latest });
             }
             finally {
-                context.cancellationSignal.removeEventListener("abort", closeStream);
-                closeStream();
+                void subscription.return(undefined);
             }
         },
     };
