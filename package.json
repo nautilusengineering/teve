@@ -129,6 +129,10 @@
       "types": "./dist/vendor/eve/public/events/index.d.ts",
       "default": "./dist/vendor/eve/public/events/index.js"
     },
+    "./hooks": {
+      "types": "./dist/vendor/eve/public/hooks/index.d.ts",
+      "default": "./dist/vendor/eve/public/hooks/index.js"
+    },
     "./memory": {
       "types": "./dist/memory/index.d.ts",
       "default": "./dist/memory/index.js"

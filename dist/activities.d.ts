@@ -10,6 +10,7 @@ import { type CompletedSignIn, type ConnectionToolResult, type StartedSignIn } f
 import type { ModelMessage } from "ai";
 import type { ProgramStepInput } from "./execution/code-mode/types.js";
 import { type AgentRegistry } from "./loader.js";
+import { type HookLinesInput, type HookLinesResult, type HookTurnInput, type HookTurnResult } from "./hooks/types.js";
 import { type MemoryCapturePhase } from "./memory.js";
 import type { AgentPromptCacheDefinition, ModelCacheProfile } from "./prompt-cache.js";
 import type { SandboxSessionEndReason, SandboxSessionState } from "./sandbox/runtime.js";
@@ -188,5 +189,7 @@ export declare function createActivities(registry: AgentRegistry, options?: Acti
      */
     sendToSession({ agent, workflowId, message }: SendToSessionInput): Promise<void>;
     endSandbox(args: EndSandboxInput): Promise<void>;
+    runHookLines(args: HookLinesInput): Promise<HookLinesResult>;
+    runTurnHooks(args: HookTurnInput): Promise<HookTurnResult>;
 };
 export type TeveActivities = ReturnType<typeof createActivities>;
