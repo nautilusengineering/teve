@@ -1,5 +1,5 @@
 import type { JSONValue } from "ai";
-import type { DynamicContext, StepPreparation } from "./define.js";
+import type { StepPreparation } from "./define.js";
 import type { DynamicMemoBank, ToolManifest } from "./types.js";
 export declare class DynamicDefinitionError extends Error {
 }
@@ -10,7 +10,10 @@ export declare const digest: (text: string) => string;
 export declare function assertJsonBudget(value: unknown, limit: number, label: string): void;
 export declare function plainJson(value: unknown, label: string): JSONValue;
 export declare function dynamicMemos(sessionId: string, revision: string, prior: DynamicMemoBank | undefined | (() => Promise<DynamicMemoBank | undefined>), abortSignal: AbortSignal, restoring?: boolean): {
-    memo(file: string): DynamicContext["memo"];
+    memo(file: string): <T>(key: unknown, run: (info: {
+        abortSignal: AbortSignal;
+        idempotencyKey: string;
+    }) => T | Promise<T>) => Promise<T>;
     finish(): DynamicMemoBank;
     forSource(file: string): Record<string, JSONValue>;
     close(): void;

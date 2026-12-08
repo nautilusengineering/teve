@@ -35,6 +35,7 @@ Paths are relative to the agent directory.
 | `schedules/<name>.ts` | With `defineDynamicSchedules`: schedules that a person or the agent creates while the agent runs. See [Dynamic schedules](#dynamic-schedules). |
 | `memory/<slot>.ts` | A memory slot named `<slot>`. Default-exports `defineMemory({ ... })`. See [Memory](#memory). |
 | `memory.ts` | One memory slot named `memory`, in place of a `memory/` directory. |
+| `hooks/<name>.ts` | A hook named `<name>` (nested paths allowed). Default-exports `defineHook({ events })` from `@nautilusengineering/teve/hooks`. See [Hooks](./hooks.md). |
 
 teve ignores files in `tools/`, `skills/`, and `instructions/` that are named `*.test.*` or `*.spec.*`. Tool files can import other files from the agent directory and packages from the project's `node_modules`. Tool names and skill names use letters, digits, `_`, and `-`.
 
@@ -2577,7 +2578,7 @@ eve stores the whole stream of a session, so its clients read any session from l
 
 `@nautilusengineering/teve/worker` serves agents from a worker process that you run yourself.
 
-`createTeveWorker({ root, connection, namespace?, taskQueue?, provider?, registry?, dataConverter?, claudeSdk?, toolArtifacts? })` returns a Temporal `Worker` that serves every agent under `root`. Call `run()` on the worker. `taskQueue` and `provider` override the project config. `claudeSdk` is a function that returns the Claude Agent SDK for the [Claude Code harness](#claude-code-harness). The default loads the installed package, and a test passes a scripted SDK.
+`createTeveWorker({ root, connection, namespace?, taskQueue?, provider?, registry?, dataConverter?, shutdownGraceTime?, claudeSdk?, toolArtifacts? })` returns a Temporal `Worker` that serves every agent under `root`. Call `run()` on the worker. `taskQueue` and `provider` override the project config. `shutdownGraceTime` is how long a stopping worker lets running model and tool calls finish before it cancels them; the default, 0, cancels them at once, so match it to how long your host waits after it asks the process to stop. `claudeSdk` is a function that returns the Claude Agent SDK for the [Claude Code harness](#claude-code-harness). The default loads the installed package, and a test passes a scripted SDK.
 
 Pass an `AgentRegistry` as `registry` to reload agents while the worker runs. Call `registry.load()` to read the agent files again. `load()` returns one message for each agent that failed to load, and a failed agent keeps its last good version.
 

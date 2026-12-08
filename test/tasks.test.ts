@@ -400,7 +400,7 @@ describe("managed tasks on a native session", () => {
     `);
     const short = path.join(main, "subagents", "short");
     mkdirSync(short, { recursive: true });
-    writeFileSync(path.join(short, "agent.ts"), 'export default { model: "task-child", description: "Short task", sessionTimeout: "1 second" };');
+    writeFileSync(path.join(short, "agent.ts"), 'export default { model: "task-child", description: "Short task", sessionTimeout: "5 minutes" };');
     mcp = await startMcpServer(new Set(["test-token"]));
     mkdirSync(path.join(child, "connections"), { recursive: true });
     writeFileSync(path.join(child, "connections", "tracker.ts"), `
@@ -901,7 +901,7 @@ describe("managed tasks on a native session", () => {
     }
   }, 15_000);
 
-  test("a delegated approval stops the call clock and expires on the approval clock", async () => {
+  test("a delegated approval and idle child expiry follow the workflow clock", async () => {
     const clock = await TestWorkflowEnvironment.createTimeSkipping();
     try {
       const timerWorker = await createTeveWorker({
@@ -963,6 +963,32 @@ describe("managed tasks on a native session", () => {
         await child.result();
         expect(existsSync(path.join(cache, marker!))).toBe(false);
 
+        const clockParent = (session: string) => clock.client.workflow.getHandle(sessionWorkflowId({ agent: "main", session }));
+        const clockBindingFor = (session: string, childOpened: ChildOpened) =>
+          clockParent(session).query<{ binding: ChildBinding; status: string } | undefined, [{ callId: string; childId: string; owner: string }]>(
+            TASK_BINDING_QUERY,
+            { callId: childOpened.owner.callId, childId: childOpened.sessionId, owner: taskOwner(alice) },
+          );
+        const clockSend = async (session: string, text: string) => {
+          const seen: SessionOutput[] = [];
+          for await (const event of sendMessage(clock.client, { agent: "main", session, auth: alice, text })) seen.push(event);
+          return seen;
+        };
+
+        const shortEvents = await clockSend("expiry", "root:short");
+        const shortOpened = shortEvents.find((event) => event.type === "child.opened")!;
+        expect((await clockBindingFor("expiry", shortOpened))?.status).toBe("idle");
+        await clock.sleep(5 * 60_000 + 1_000);
+        await expect.poll(() => clockBindingFor("expiry", shortOpened), { timeout: 5_000 }).toBeUndefined();
+
+        const expired = await clockSend("orphan", "root:short");
+        const orphanOpened = expired.find((event) => event.type === "child.opened")!;
+        const record = (await clockBindingFor("orphan", orphanOpened))!;
+        expect(record.status).toBe("idle");
+        await clockParent("orphan").terminate("test orphan recovery");
+        const orphanChild = clock.client.workflow.getHandle(record.binding.workflowId);
+        await clock.sleep(5 * 60_000 + 1_000);
+        await orphanChild.result();
       });
     } finally {
       await clock.teardown();
@@ -1116,25 +1142,13 @@ describe("managed tasks on a native session", () => {
     }
   }, 30_000);
 
-  test("the model can stop a working task and an orphaned idle child expires", async () => {
+  test("the model can stop a working task", async () => {
     const observed: SessionOutput[] = [];
     const sent = send("stop-tool", "delegate:hold-stop-tool", alice, (event) => observed.push(event));
     await expect.poll(() => sawHold(observed), { timeout: 10_000 }).toBe(true);
     const cancel = await post("stop-tool", "cancel task");
     expect(await cancel.result()).toEqual({ type: "reply", text: "Stopped the child." });
     expect(await sent).toContainEqual(expect.objectContaining({ type: "call.settled", outcome: "interrupted" }));
-
-    const short = await send("expiry", "root:short");
-    const shortOpened = short.find((event) => event.type === "child.opened")!;
-    await expect.poll(() => bindingFor("expiry", shortOpened), { timeout: 5_000 }).toBeUndefined();
-
-    const expired = await send("orphan", "root:short");
-    const opened = expired.find((event) => event.type === "child.opened")!;
-    const record = (await bindingFor("orphan", opened))!;
-    expect(record.status).toBe("idle");
-    await parent("orphan").terminate("test orphan recovery");
-    const child = env.client.workflow.getHandle(record.binding.workflowId);
-    await child.result();
   }, 20_000);
 
   test("each admitted call gets a full deadline even when its child has not reported", async () => {
