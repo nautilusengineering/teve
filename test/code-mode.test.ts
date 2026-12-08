@@ -697,7 +697,7 @@ describe("code mode in a Temporal session", () => {
   test.each(["foreground", "workflow"])("steering uses the correct lifetime for %s", async (tool) => {
     const events: SessionOutput[] = [];
     const session = `steer-${tool}`;
-    const seconds = tool === "foreground" ? 30 : 1.2;
+    const seconds = tool === "foreground" ? 30 : 3;
     const program = run(session, `
       await ctx.progress("waiting");
       await ctx.sleep(${seconds});
@@ -719,7 +719,7 @@ describe("code mode in a Temporal session", () => {
     const output = await collect(sendMessage(env.client, {
       agent, session: "keep-offering",
       text: "call workflow " + JSON.stringify({ js: `
-        await ctx.sleep(1);
+        await ctx.sleep(2);
         return await ctx.agent("reviewer", { message: "say reviewed" });
       ` }),
     }));
