@@ -37,6 +37,7 @@ import {
   type FileRef,
   MESSAGE_UPDATE,
   MESSAGES_QUERY,
+  MODEL_RESTART,
   PENDING_INTERACTIONS_QUERY,
   RESPOND_UPDATE,
   type MessageInput,
@@ -77,11 +78,13 @@ export type ModelSource = Extract<LanguageModelStreamPart, { type: "source" }>;
 type TextDelta = { type: "text.delta"; text: string };
 /** The model's reasoning as it streams, when the reader asks for it with `includeReasoning`. */
 type ReasoningDelta = { type: "reasoning.delta"; text: string };
-type ModelOutput = TextDelta | ReasoningDelta | ModelSource;
+/** A model call started over. Drop text and reasoning since the last `tool.result` or `tool.error`, or since the turn began. */
+type TextReset = { type: "text.reset" };
+type ModelOutput = TextDelta | ReasoningDelta | TextReset | ModelSource;
 
 /** A session event or streamed text. Includes provider sources and reasoning when requested. */
 export type SessionOutput<IncludeSources extends boolean = false> =
-  SessionEvent | TextDelta | ReasoningDelta | (true extends IncludeSources ? ModelSource : never);
+  SessionEvent | TextDelta | ReasoningDelta | TextReset | (true extends IncludeSources ? ModelSource : never);
 
 interface SourceOptions<IncludeSources extends boolean> {
   includeSources?: IncludeSources;
@@ -94,9 +97,13 @@ interface SourceOptions<IncludeSources extends boolean> {
 }
 
 function modelOutput(data: unknown, decoder: TextDecoder, reasoning = false): ModelOutput | undefined {
-  const part = JSON.parse(decoder.decode(data as Uint8Array)) as ModelSource | { type: "text-delta" | "reasoning-delta"; delta?: string };
+  const part = JSON.parse(decoder.decode(data as Uint8Array)) as
+    | ModelSource
+    | { type: "text-delta" | "reasoning-delta"; delta?: string }
+    | { type: typeof MODEL_RESTART };
   if (part.type === "text-delta" && part.delta) return { type: "text.delta", text: part.delta };
   if (part.type === "reasoning-delta" && part.delta && reasoning) return { type: "reasoning.delta", text: part.delta };
+  if (part.type === MODEL_RESTART) return { type: "text.reset" };
   if (part.type === "source") return part;
 }
 

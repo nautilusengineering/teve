@@ -7,7 +7,7 @@ import { identified, principalTuple, responseSignature, } from "./interactions.j
 import { clientJson, clientToolDeclarations } from "./client-tool-schema.js";
 import { readSessionStream } from "./session-stream.js";
 import { CLIENT_TOOL_CLAIM_HEX, clientToolResultKind, createToolClaim } from "./shared.js";
-import { ANSWER_UPDATE, CANCEL_UPDATE, CLEAR_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, DEFAULT_TASK_QUEUE, EVENTS_QUERY, EVENTS_TOPIC, MESSAGE_UPDATE, MESSAGES_QUERY, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, MODEL_TOPIC, SANDBOX_STATE_QUERY, SESSION_WORKFLOW, workflowIdOfSession, } from "./types.js";
+import { ANSWER_UPDATE, CANCEL_UPDATE, CLEAR_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, DEFAULT_TASK_QUEUE, EVENTS_QUERY, EVENTS_TOPIC, MESSAGE_UPDATE, MESSAGES_QUERY, MODEL_RESTART, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, MODEL_TOPIC, SANDBOX_STATE_QUERY, SESSION_WORKFLOW, workflowIdOfSession, } from "./types.js";
 export { channelFileUrl } from "./file-ref.js";
 function modelOutput(data, decoder, reasoning = false) {
     const part = JSON.parse(decoder.decode(data));
@@ -15,6 +15,8 @@ function modelOutput(data, decoder, reasoning = false) {
         return { type: "text.delta", text: part.delta };
     if (part.type === "reasoning-delta" && part.delta && reasoning)
         return { type: "reasoning.delta", text: part.delta };
+    if (part.type === MODEL_RESTART)
+        return { type: "text.reset" };
     if (part.type === "source")
         return part;
 }

@@ -4,7 +4,7 @@ import { emptySessionView, foldLine } from "../vendor/eve/protocol/session-proje
 import { translator } from "./deliver.js";
 const SOURCE = { channel: "eve" };
 export const answerDeliveryId = (callId) => `answer_${callId}`;
-export function sessionLineTranslator(sessionId, turns = 0) {
+export function sessionLineTranslator(sessionId, turns = 0, options) {
     const tables = emptySessionView();
     let number = turns;
     let turn;
@@ -18,8 +18,17 @@ export function sessionLineTranslator(sessionId, turns = 0) {
         return turn.open.splice(0).map((deliveryId) => ({ type: "delivery.settled", data: { deliveryId, outcome, turnId } }));
     };
     const translate = (item) => {
-        if (item.topic === MODEL_TOPIC)
-            return turn?.lines(item).lines[0];
+        if (item.topic === MODEL_TOPIC) {
+            if (turn === undefined)
+                return undefined;
+            const emitted = turn.lines(item).lines;
+            const modelFacts = emitted.flatMap((line) => ("facts" in line ? line.facts : []));
+            if (modelFacts.length > 0) {
+                const at = emitted.find((line) => "facts" in line).at;
+                return { at, facts: modelFacts };
+            }
+            return emitted.find((line) => "progress" in line);
+        }
         if (item.topic !== EVENTS_TOPIC)
             return undefined;
         const event = item.data;
@@ -37,7 +46,11 @@ export function sessionLineTranslator(sessionId, turns = 0) {
                 const follows = number > 0 && !cleared ? turnIdOf(number - 1) : null;
                 cleared = false;
                 number += 1;
-                turn = { id: turnId, lines: translator({ sessionId, turnId, channel: { name: SOURCE.channel, offset: 0 } }, tables).lines, open: [] };
+                turn = {
+                    id: turnId,
+                    lines: translator({ sessionId, turnId, channel: { name: SOURCE.channel, offset: 0 } }, tables, options?.modelEvents ? { modelEvents: true } : undefined).lines,
+                    open: [],
+                };
                 facts.push({ type: "turn.started", scope: { turnId }, data: { turnId, cause: { deliveryId }, follows } });
             }
             const turnId = turn.id;

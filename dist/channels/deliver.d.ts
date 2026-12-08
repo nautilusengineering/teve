@@ -62,7 +62,7 @@ export interface TranslatorOptions {
     readonly cancelCause?: (eventId: string | undefined) => Cause | undefined;
 }
 export declare function translator(input: SegmentInput, tables: Tables, options?: TranslatorOptions): {
-    lines(item: StreamItem): {
+    lines: (item: StreamItem) => {
         lines: StoredLine<EveEvent, EveEvent>[];
         ends: boolean;
     };

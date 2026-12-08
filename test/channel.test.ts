@@ -142,6 +142,30 @@ test("a message that arrives during a turn joins it, and the thread gets one rep
   expect(conversation.map((message) => message.role)).toEqual(["user", "assistant", "tool", "user", "assistant"]);
 });
 
+test("a model call that starts over, before or after its finish, posts its narration once", async () => {
+  await webhook({ kind: "message", thread: "test:t-retry", id: "r-1", text: "check again" });
+  await expect.poll(() => shown("test:t-retry").length, { timeout: 20_000 }).toBe(2);
+  await webhook({ kind: "message", thread: "test:t-retry", id: "r-2", text: "check twice" });
+  await expect.poll(() => shown("test:t-retry").length, { timeout: 20_000 }).toBe(4);
+
+  const reply = expect.stringMatching(/^Tool said: /);
+  expect(shown("test:t-retry")).toEqual(["Let me check.", reply, "Let me check.", reply]);
+});
+
+test("a model call that starts over with new part IDs posts its text once", async () => {
+  await webhook({ kind: "message", thread: "test:t-retry-reply", id: "n-1", text: "start over anew" });
+  await expect.poll(() => shown("test:t-retry-reply").at(-1), { timeout: 20_000 }).toBe("You said: start over anew");
+  expect(shown("test:t-retry-reply")).toEqual(["You said: start over anew"]);
+
+  await webhook({ kind: "message", thread: "test:t-retry-ids", id: "n-2", text: "check anew" });
+  await expect.poll(() => shown("test:t-retry-ids").length, { timeout: 20_000 }).toBe(2);
+  await webhook({ kind: "message", thread: "test:t-retry-ids", id: "n-3", text: "check anew twice" });
+  await expect.poll(() => shown("test:t-retry-ids").length, { timeout: 20_000 }).toBe(4);
+
+  const reply = expect.stringMatching(/^Tool said: /);
+  expect(shown("test:t-retry-ids")).toEqual(["Let me check.", reply, "Let me check.", reply]);
+});
+
 test("channel.receive starts a conversation from your side, and its delivery has a result and a stream", async () => {
   const delivery = await handler.receive({
     agent: "waiter",

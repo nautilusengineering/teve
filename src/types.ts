@@ -58,6 +58,8 @@ export const CLAUDE_SESSION_QUERY = "claudeSession";
 export const CLAUDE_CALL_QUERY = "claudeCall";
 export const EVENTS_TOPIC = "events";
 export const MODEL_TOPIC = "model";
+/** The `type` of the part that a retried model call publishes on `MODEL_TOPIC` before it streams again. */
+export const MODEL_RESTART = "restart";
 export const CACHE_TOPIC = "cache";
 
 export const DEFAULT_TASK_QUEUE = "teve";

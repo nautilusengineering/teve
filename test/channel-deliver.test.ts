@@ -1,9 +1,17 @@
 import { createMemoryState } from "@chat-adapter/state-memory";
 import { expect, test } from "vitest";
-import { deliverSegment, projectDynamicChannel, type SegmentCheckpoint, type StreamItem } from "../src/channels/deliver.js";
+import {
+  deliverSegment,
+  projectDynamicChannel,
+  type SegmentCheckpoint,
+  sessionEvents,
+  type StreamItem,
+} from "../src/channels/deliver.js";
 import { sessionLineTranslator } from "../src/channels/session-lines.js";
 import { channelDefinition } from "../src/channels/shims/channel.js";
-import { EVENTS_TOPIC, MODEL_TOPIC } from "../src/types.js";
+import { EVENTS_TOPIC, MODEL_RESTART, MODEL_TOPIC } from "../src/types.js";
+import { createStreamChecker } from "../src/vendor/eve/protocol/session-events/checker.js";
+import type { StoredLine } from "../src/vendor/eve/protocol/session-events/envelope.js";
 import { chatSdkChannel } from "../src/vendor/eve/public/channels/chat-sdk/index.js";
 import { createTestAdapter, platformCalls } from "./fixtures/project/lib/chat-adapter.js";
 
@@ -27,8 +35,10 @@ function stream() {
   });
   const text = (id: string, ...deltas: string[]) => deltas.map((delta) => model({ type: "text-delta", id, delta }));
   const finish = (reason: "stop" | "tool-calls") => model({ type: "finish", finishReason: { unified: reason } });
-  return { event, text, finish };
+  return { event, model, text, finish };
 }
+
+type Stream = ReturnType<typeof stream>;
 
 async function* of(items: StreamItem[]) {
   yield* items;
@@ -134,6 +144,92 @@ test("a retry that starts in the middle of a streamed reply still posts the whol
     of(items.slice(3))
   );
   expect(callsIn("u-3").at(-1)).toEqual(["editMessage", "The answer is long and it streams."]);
+});
+
+const translated = async (items: StreamItem[]) => {
+  const events = [];
+  for await (const event of sessionEvents({ sessionId: "s", turnId: "t", channel: { name: "chat", offset: 0 } }, of(items))) {
+    events.push(event);
+  }
+  return events;
+};
+
+// A reader that keeps a text per part: each delta adds to it, and a completion replaces it.
+const shownParts = (events: Awaited<ReturnType<typeof translated>>) => {
+  const shown: Record<string, string> = {};
+  for (const event of events) {
+    if (event.type === "content.delta") shown[event.data.partId] = (shown[event.data.partId] ?? "") + event.data.delta;
+    if (event.type === "content.completed") shown[event.data.partId] = String(event.data.value);
+  }
+  return shown;
+};
+
+test("model calls that end with tool calls and follow each other with no stream-start keep each call's narration", async () => {
+  const { event, finish, text } = stream();
+  const events = await translated([
+    ...text("0", "Let me check."),
+    finish("tool-calls"),
+    ...text("0", "One more look."),
+    finish("tool-calls"),
+    ...text("0", "It is 21 degrees."),
+    finish("stop"),
+    event({ type: "turn.end", text: "It is 21 degrees." }),
+  ]);
+
+  expect(events.flatMap((event) => (event.type === "content.completed" ? [event.data] : []))).toEqual([
+    { partId: "t:0:0", kind: "text", value: "Let me check.", phase: "narration" },
+    { partId: "t:1:0", kind: "text", value: "One more look.", phase: "narration" },
+    { partId: "t:2:0", kind: "text", value: "It is 21 degrees.", phase: "reply" },
+  ]);
+});
+
+test("a reply of two parts that starts over leaves none of the dead attempt's text in either part", async () => {
+  const { event, finish, model, text } = stream();
+  const events = await translated([
+    ...text("0", "Let me look. "),
+    ...text("1", "It is "),
+    model({ type: MODEL_RESTART }),
+    ...text("0", "Looking it up. "),
+    ...text("1", "It is ", "21 degrees."),
+    finish("stop"),
+    event({ type: "turn.end", text: "Looking it up. It is 21 degrees." }),
+  ]);
+
+  expect(shownParts(events)).toEqual({ "t:0:0": "", "t:0:1": "Looking it up. It is 21 degrees." });
+});
+
+test.each([
+  ["fails", ({ event }: Stream) => [event({ type: "turn.error", message: "The model is down." })]],
+  ["is cancelled", ({ event }: Stream) => [event({ type: "turn.cancelled" })]],
+  [
+    "asks a question",
+    ({ event, finish }: Stream) => [
+      finish("tool-calls"),
+      event({ type: "tool.call", callId: "c-1", tool: "ask_question", input: { question: "Which city?" } }),
+      event({ type: "question.asked", callId: "c-1", tool: "ask_question", question: { prompt: "Which city?" } }),
+    ],
+  ],
+  [
+    "waits for an approval",
+    ({ event, finish }: Stream) => [
+      finish("tool-calls"),
+      event({ type: "tool.call", callId: "c-1", tool: "get_weather", input: { city: "Paris" } }),
+      event({ type: "turn.paused", turnId: "t", awaiting: [{ interactionId: "c-1" }] }),
+    ],
+  ],
+  ["asks to sign in", ({ event, finish }: Stream) => [finish("tool-calls"), event(signIn)]],
+])("a call that starts over and then %s leaves none of the dead attempt's text in any part", async (_name, end) => {
+  const items = stream();
+  const { model, text } = items;
+  const events = await translated([
+    ...text("0", "Let me look. "),
+    ...text("1", "It is "),
+    model({ type: MODEL_RESTART }),
+    ...text("0", "Looking it up. "),
+    ...end(items),
+  ]);
+
+  expect(shownParts(events)).toEqual({ "t:0:0": "Looking it up. ", "t:0:1": "" });
 });
 
 test("a turn that fails posts a notice to the thread", async () => {
@@ -276,4 +372,62 @@ test("dynamic definitions see the channel's metadata projection and the delivery
   expect(projectDynamicChannel(undefined, { name: "eve" }, false)).toEqual({ name: "eve", kind: "http", metadata: {} });
   expect(projectDynamicChannel(undefined, undefined, true)).toEqual({ name: null, kind: "schedule", metadata: {} });
   expect(projectDynamicChannel(undefined, undefined, false)).toEqual({ name: null, kind: "unknown", metadata: {} });
+});
+
+test("sessionLineTranslator with modelEvents emits at most one line per item and passes eve's StreamChecker", () => {
+  const { event, model, finish } = stream();
+  const lineOf = sessionLineTranslator("s", 0, { modelEvents: true });
+  const checker = createStreamChecker();
+  const lines: StoredLine[] = [];
+  const check = (line: StoredLine) => {
+    expect(checker.check(line, lines.length)).toEqual([]);
+    lines.push(line);
+  };
+  check({ at: new Date(1000).toISOString(), facts: [{ type: "session.started", data: {} }] });
+
+  const items: StreamItem[] = [
+    event({ type: "message.user", id: "m-1", text: "hi", at: 1000 }),
+    model({ type: "reasoning-start", id: "r0" }),
+    model({ type: "reasoning-delta", id: "r0", delta: "First " }),
+    model({ type: "text-start", id: "t0" }),
+    model({ type: "text-delta", id: "t0", delta: "Dead " }),
+    model({ type: MODEL_RESTART }),
+    // Fallback without *-start: first delta opens the run and is held onto the second delta with kind.
+    model({ type: "reasoning-delta", id: "r1", delta: "Second " }),
+    model({ type: "reasoning-delta", id: "r1", delta: "thought." }),
+    model({ type: "text-delta", id: "t1", delta: "Let me " }),
+    model({ type: "text-delta", id: "t1", delta: "check." }),
+    finish("tool-calls"),
+    event({ type: "tool.call", callId: "c-1", tool: "get_weather", input: { city: "Paris" }, at: 1100 }),
+    event({ type: "tool.result", callId: "c-1", output: { temp: 18 }, at: 1200 }),
+    // Fallback with only a single delta and no *-start: content.completed still holds the text.
+    model({ type: "text-delta", id: "t2", delta: "It is 18C." }),
+    finish("stop"),
+    event({ type: "turn.end", text: "It is 18C.", at: 1300 }),
+  ];
+
+  for (const item of items) {
+    const line = lineOf(item);
+    if (line !== undefined) check(line as StoredLine);
+  }
+
+  const progress = lines.flatMap((line) => ("progress" in line ? [line.progress] : []));
+  expect(progress).toEqual([
+    expect.objectContaining({ type: "content.delta", data: { partId: "turn_0:0:r:r0", delta: "First ", kind: "reasoning" } }),
+    expect.objectContaining({ type: "content.delta", data: { partId: "turn_0:0:t0", delta: "Dead ", kind: "text" } }),
+    expect.objectContaining({ type: "content.delta", data: { partId: "turn_0:1:r:r1", delta: "Second thought.", kind: "reasoning" } }),
+    expect.objectContaining({ type: "content.delta", data: { partId: "turn_0:1:t1", delta: "Let me ", kind: "text" } }),
+    expect.objectContaining({ type: "content.delta", data: { partId: "turn_0:1:t1", delta: "check." } }),
+  ]);
+  const facts = lines.flatMap((line) => ("facts" in line ? line.facts : [])) as { type: string; data: unknown }[];
+  expect(facts.filter((f) => f.type === "model.settled").map((f) => f.data)).toEqual([
+    { runId: "turn_0:run_0", outcome: "abandoned" },
+    { runId: "turn_0:run_1", outcome: "completed", finishReason: "tool-calls" },
+    { runId: "turn_0:run_2", outcome: "completed", finishReason: "stop" },
+  ]);
+  expect(facts.filter((f) => f.type === "content.completed").map((f) => f.data)).toEqual([
+    expect.objectContaining({ kind: "reasoning", value: "Second thought.", phase: "narration" }),
+    expect.objectContaining({ kind: "text", value: "Let me check.", phase: "narration" }),
+    expect.objectContaining({ kind: "text", value: "It is 18C.", phase: "reply" }),
+  ]);
 });

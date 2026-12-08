@@ -88,7 +88,7 @@ async function stream(sessionId, url, childWorkflowId) {
         .query(READ_FROM_QUERY, Math.max(0, from - 1));
     const abandoned = new AbortController();
     const items = readSessionStream(host.client, workflowId, [], start, abandoned.signal);
-    const lineOf = sessionLineTranslator(childWorkflowId === undefined ? workflowId : sessionId, turns);
+    const lineOf = sessionLineTranslator(childWorkflowId === undefined ? workflowId : sessionId, turns, { modelEvents: true });
     const follow = url.searchParams.get("follow") !== "false";
     const encoder = new TextEncoder();
     let heartbeat;

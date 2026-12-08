@@ -3,4 +3,8 @@ import type { StoredLine } from "../vendor/eve/protocol/session-events/envelope.
 import { type StreamItem } from "./deliver.js";
 export type SessionLine = StoredLine<EveEvent, EveEvent>;
 export declare const answerDeliveryId: (callId: string) => string;
-export declare function sessionLineTranslator(sessionId: string, turns?: number): (item: StreamItem) => SessionLine | undefined;
+export interface SessionLineOptions {
+    /** Emit model run lifecycle, reasoning, usage, structured results, and interrupted partial content. */
+    readonly modelEvents?: true;
+}
+export declare function sessionLineTranslator(sessionId: string, turns?: number, options?: SessionLineOptions): (item: StreamItem) => SessionLine | undefined;

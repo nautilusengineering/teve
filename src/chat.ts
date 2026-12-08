@@ -1,5 +1,5 @@
 import readline from "node:readline";
-import { styleText } from "node:util";
+import { stripVTControlCharacters, styleText } from "node:util";
 import type { Client } from "@temporalio/client";
 import {
   type AskedQuestion,
@@ -27,17 +27,60 @@ const preview = (value: unknown) => {
   return text.length > 160 ? `${text.slice(0, 160)}…` : text;
 };
 
+// What a terminal shows two columns wide: emoji, and East Asian wide and fullwidth characters such as ideographs, kana
+// and Hangul.
+const WIDE =
+  /\p{RGI_Emoji}|[\u1100-\u115f\u2329\u232a\u2e80-\u303e\u3041-\u3247\u3250-\u4dbf\u4e00-\ua4cf\ua960-\ua97f\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6\u{16fe0}-\u{1b2ff}\u{1f200}-\u{1f265}\u{20000}-\u{3fffd}]/v;
+const graphemes = new Intl.Segmenter();
+
+/**
+ * What to write to take a step's text off a terminal `width` columns wide. `shown` is the output since that text began
+ * at the start of a line, and `lines` are the lines among it that are not the step's text, which are printed again.
+ */
+export function eraseStep(shown: string, lines: readonly string[], width: number): string {
+  let rows = 0;
+  for (const row of shown.split("\n")) {
+    rows += 1;
+    let column = 0;
+    for (const { segment } of graphemes.segment(stripVTControlCharacters(row))) {
+      const cells = WIDE.test(segment) ? 2 : 1;
+      // A wide character that does not fit at the end of a row starts the next one.
+      if (column + cells > width) {
+        rows += 1;
+        column = 0;
+      }
+      column += cells;
+    }
+  }
+  return `${rows > 1 ? `\x1b[${rows - 1}A` : ""}\r\x1b[J${lines.map((line) => `${line}\n`).join("")}`;
+}
+
 export function createChat(client: Client, options: ChatOptions) {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout, prompt: "› " });
   const waiting: string[] = [];
   let busy = false;
   let midLine = false;
+  // The output since the text of the turn's current step began, and the lines among it that are not that text.
+  let step: { shown: string; lines: string[] } | undefined;
 
   const write = (text: string) => {
     process.stdout.write(text);
     midLine = !text.endsWith("\n");
+    if (step !== undefined) step.shown += text;
   };
-  const line = (text: string) => write(`${midLine ? "\n" : ""}${text}\n`);
+  const line = (text: string) => {
+    step?.lines.push(text);
+    write(`${midLine ? "\n" : ""}${text}\n`);
+  };
+  // Takes the step's text off the terminal, or notes the restart when the output is not a terminal.
+  const erase = () => {
+    const erased = step;
+    step = undefined;
+    if (erased === undefined) return;
+    if (!process.stdout.isTTY) return line(dim("(the model started over)"));
+    process.stdout.write(eraseStep(erased.shown, erased.lines, process.stdout.columns || 80));
+    midLine = false;
+  };
 
   const notify = (text: string) => {
     if (busy) {
@@ -59,19 +102,26 @@ export function createChat(client: Client, options: ChatOptions) {
 
   const play = async (outputs: AsyncIterable<SessionOutput>) => {
     let streamed = false;
+    step = undefined;
     for await (const output of outputs) {
       switch (output.type) {
         case "text.delta":
           streamed = true;
+          step ??= { shown: "", lines: [] };
           write(output.text);
+          break;
+        case "text.reset":
+          erase();
           break;
         case "tool.call":
           line(dim(`⚙ ${output.tool} ${preview(output.input)}`));
           break;
         case "tool.result":
+          step = undefined;
           line(dim(`  ↳ ${preview(output.output)}`));
           break;
         case "tool.error":
+          step = undefined;
           line(red(`  ✗ ${output.message}`));
           break;
         case "call.settled":

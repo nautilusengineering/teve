@@ -23,9 +23,13 @@ type ReasoningDelta = {
     type: "reasoning.delta";
     text: string;
 };
-type ModelOutput = TextDelta | ReasoningDelta | ModelSource;
+/** A model call started over. Drop text and reasoning since the last `tool.result` or `tool.error`, or since the turn began. */
+type TextReset = {
+    type: "text.reset";
+};
+type ModelOutput = TextDelta | ReasoningDelta | TextReset | ModelSource;
 /** A session event or streamed text. Includes provider sources and reasoning when requested. */
-export type SessionOutput<IncludeSources extends boolean = false> = SessionEvent | TextDelta | ReasoningDelta | (true extends IncludeSources ? ModelSource : never);
+export type SessionOutput<IncludeSources extends boolean = false> = SessionEvent | TextDelta | ReasoningDelta | TextReset | (true extends IncludeSources ? ModelSource : never);
 interface SourceOptions<IncludeSources extends boolean> {
     includeSources?: IncludeSources;
     /**

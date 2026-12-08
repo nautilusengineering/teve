@@ -55,6 +55,7 @@ import { fileURLToPath } from "node:url";
 import { Context } from "@temporalio/activity";
 import { ApplicationFailure } from "@temporalio/common";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
+import { MODEL_RESTART } from "./types.js";
 const HEARTBEAT_INTERVAL_MS = 2_000;
 const encoder = new TextEncoder();
 function mergeMetadata(existing, incoming) {
@@ -83,6 +84,9 @@ export function createModelActivities(provider) {
                 try {
                     const stream = __addDisposableResource(env_1, WorkflowStreamClient.fromWithinActivity({ batchInterval: "100 milliseconds" }), true);
                     const events = stream.topic(streamingTopic);
+                    // A retry streams the step again from its start. Readers drop what the earlier attempts streamed.
+                    if (context.info.attempt > 1)
+                        events.publish(encoder.encode(JSON.stringify({ type: MODEL_RESTART })));
                     const streamed = await provider.languageModel(modelId).doStream({ ...options, abortSignal: context.cancellationSignal });
                     const content = [];
                     const warnings = [];

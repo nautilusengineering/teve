@@ -12,7 +12,7 @@ import {
   runHookLinesSegment,
   runTurnHooksSegment,
 } from "../src/hooks/runtime.js";
-import { CLEAR_UPDATE, EVENTS_TOPIC, MODEL_TOPIC } from "../src/types.js";
+import { CLEAR_UPDATE, EVENTS_TOPIC, MODEL_RESTART, MODEL_TOPIC } from "../src/types.js";
 import { createStreamChecker, reply as replyParts, type StoredLine } from "../src/vendor/eve/public/events/index.js";
 import { defineHook, type HookContext } from "../src/vendor/eve/public/hooks/index.js";
 import { emptySessionView } from "../src/vendor/eve/protocol/session-projection/fold.js";
@@ -162,6 +162,70 @@ describe("hooks unit", () => {
     expect(facts.filter((fact) => (fact as { type: string }).type === "usage.recorded")).toHaveLength(2);
     expect(facts.some((fact) => (fact as { type: string }).type === "session.started")).toBe(true);
     expect(facts.some((fact) => (fact as { type: string }).type === "turn.settled")).toBe(true);
+  });
+
+  test("a model call that starts over abandons its run, and the retry runs anew with the next attempt", () => {
+    const tables = emptySessionView();
+    const translator = createHookLineTranslator({
+      agent: "weather",
+      sessionId: "teve:weather:s1",
+      turnId: "turn_0",
+      turns: 0,
+      model: "mock",
+      channel: { name: "eve", kind: "http", metadata: {} },
+      auth: { current: ALICE, initiator: ALICE },
+      tables,
+      sessionStarted: false,
+      cleared: false,
+    });
+    const checker = createStreamChecker();
+    const lines: StoredLine[] = [];
+    const model = (part: unknown) => ({ topic: MODEL_TOPIC, data: encodePart(part) });
+    const finish = (unified: string) => model({ type: "finish", finishReason: { unified }, usage: { inputTokens: { total: 10 }, outputTokens: { total: 5 } } });
+    const items = [
+      { topic: EVENTS_TOPIC, data: { type: "message.user", id: "m1", text: "weather in Paris", at: 1000 } },
+      model({ type: "reasoning-delta", id: "r1", delta: "checking" }),
+      model({ type: "text-delta", id: "t1", delta: "Let me " }),
+      model({ type: "text-delta", id: "t2", delta: "It is " }),
+      model({ type: MODEL_RESTART }),
+      model({ type: "reasoning-delta", id: "r9", delta: "looking" }),
+      model({ type: "text-delta", id: "t9", delta: "Looking it up." }),
+      finish("tool-calls"),
+      model({ type: "error", error: "The connection reset." }),
+      model({ type: MODEL_RESTART }),
+      model({ type: "reasoning-delta", id: "r9", delta: "looking again" }),
+      model({ type: "text-delta", id: "t9", delta: "Looking it up again." }),
+      finish("tool-calls"),
+      { topic: EVENTS_TOPIC, data: { type: "tool.call", callId: "c1", tool: "get_weather", input: { city: "Paris" }, at: 1100 } },
+      { topic: EVENTS_TOPIC, data: { type: "tool.result", callId: "c1", output: { temp: 18 }, at: 1200 } },
+      model({ type: "text-delta", id: "t1", delta: "It is 18C." }),
+      finish("stop"),
+      { topic: EVENTS_TOPIC, data: { type: "turn.end", text: "It is 18C.", at: 1300 } },
+    ];
+    for (const [offset, item] of items.entries()) {
+      for (const line of translator.translateItem({ ...item, offset }).lines) {
+        expect(checker.check(line as StoredLine, lines.length)).toEqual([]);
+        lines.push(line as StoredLine);
+      }
+    }
+
+    const facts = lines.flatMap((line) => ("facts" in line ? line.facts : [])) as { type: string; data: Record<string, unknown> }[];
+    const of = (type: string) => facts.filter((fact) => fact.type === type).map(({ data }) => data);
+    expect(of("model.started").map(({ runId, attempt }) => [runId, attempt])).toEqual([
+      ["turn_0:run_0", 0], ["turn_0:run_1", 1], ["turn_0:run_2", 2], ["turn_0:run_3", 0],
+    ]);
+    expect(of("model.settled").map(({ runId, outcome, finishReason }) => [runId, outcome, finishReason])).toEqual([
+      ["turn_0:run_0", "abandoned", undefined],
+      ["turn_0:run_1", "abandoned", undefined],
+      ["turn_0:run_2", "completed", "tool-calls"],
+      ["turn_0:run_3", "completed", "stop"],
+    ]);
+    expect(of("usage.recorded")).toHaveLength(2);
+    expect(of("content.completed").map(({ partId, kind, value }) => [partId, kind, value])).toEqual([
+      ["turn_0:2:r:r9", "reasoning", "looking again"],
+      ["turn_0:2:t9", "text", "Looking it up again."],
+      ["turn_0:3:t1", "text", "It is 18C."],
+    ]);
   });
 
   test("post-settlement guard, empty ctx.continue, throw-after-cancel, and cursor compaction", async () => {
