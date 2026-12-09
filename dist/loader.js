@@ -127,6 +127,15 @@ export function toSchema(input) {
     }
     return jsonSchema(input);
 }
+export function checkEndsTurn(definition, label, harness) {
+    if (definition.endsTurn !== undefined && typeof definition.endsTurn !== "boolean") {
+        throw new Error(`${label}: "endsTurn" must be a boolean. teve does not take eve's function form.`);
+    }
+    if (definition.endsTurn && (harness === "claude-code" || definition.execute === undefined || workflowToolKind(definition))) {
+        throw new Error(`${label}: "endsTurn" requires a tool that executes on the native harness.`);
+    }
+}
+export const endsTurnDescription = (description, endsTurn) => endsTurn ? `${description}\n\n${ENDS_TURN_NOTE}` : description;
 function skillTool(skills, inSandbox) {
     return {
         description: "Load a skill's full instructions by name.",
@@ -608,12 +617,7 @@ async function loadAgent(root, location, log, child, parentPolicy) {
         if (definition.toModelOutput !== undefined && typeof definition.toModelOutput !== "function") {
             throw new Error(`${logicalPath}: "toModelOutput" must be a function.`);
         }
-        if (definition.endsTurn !== undefined && typeof definition.endsTurn !== "boolean") {
-            throw new Error(`${logicalPath}: "endsTurn" must be a boolean. teve does not take eve's function form.`);
-        }
-        if (definition.endsTurn && (harness === "claude-code" || definition.execute === undefined || workflowToolKind(definition))) {
-            throw new Error(`${logicalPath}: "endsTurn" requires a tool that executes on the native harness.`);
-        }
+        checkEndsTurn(definition, logicalPath, harness);
         if (programOptions(definition) !== undefined && harness === "claude-code") {
             throw new Error(`${logicalPath}: workflow() requires the native harness.`);
         }
@@ -861,7 +865,7 @@ async function loadAgent(root, location, log, child, parentPolicy) {
                         const endsTurn = tool.definition.endsTurn === true && child === undefined;
                         return {
                             name,
-                            description: endsTurn ? `${tool.definition.description}\n\n${ENDS_TURN_NOTE}` : tool.definition.description,
+                            description: endsTurnDescription(tool.definition.description, endsTurn),
                             inputSchema,
                             timeout: tool.definition.timeout ?? "5 minutes",
                             retries: tool.definition.retries ?? 0,

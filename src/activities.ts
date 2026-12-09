@@ -44,7 +44,7 @@ import {
 import { PROGRAM_LIMITS } from "./execution/code-mode/limits.js";
 import { callableInProgram } from "./execution/code-mode/catalog.js";
 import type { ProgramStepInput } from "./execution/code-mode/types.js";
-import { type AgentRegistry, type LoadedAgent, type LoadedTool, type DynamicTurn, toSchema } from "./loader.js";
+import { type AgentRegistry, type LoadedAgent, type LoadedTool, type DynamicTurn, checkEndsTurn, endsTurnDescription, toSchema } from "./loader.js";
 import {
   type HookCheckpoint,
   runHookLinesSegment,
@@ -666,6 +666,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
         if (tool.approval !== undefined && agent.manifest.harness === "claude-code") {
           throw new Error(`${qualified}: tool approval requires the native harness.`);
         }
+        checkEndsTurn(tool, qualified, agent.manifest.harness);
         tools.set(qualified, { definition: tool, schema: toSchema(tool.inputSchema) });
       }
     }
@@ -680,14 +681,16 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
     const added = await Promise.all(
       [...tools].map(async ([toolName, tool]) => {
         const { $schema: _dialect, ...inputSchema } = (await tool.schema.jsonSchema) as Record<string, unknown>;
+        const endsTurn = tool.definition.endsTurn === true && agent.specialist === undefined;
         return {
           name: toolName,
-          description: tool.definition.description,
+          description: endsTurnDescription(tool.definition.description, endsTurn),
           inputSchema,
           timeout: tool.definition.timeout ?? "5 minutes",
           retries: tool.definition.retries ?? 0,
           ...(tool.definition.approval !== undefined && { approval: true as const }),
           ...(tool.definition.execute !== undefined && tool.definition.readOnly === true && { readOnly: true as const }),
+          ...(endsTurn && { endsTurn: true as const }),
           ...(tool.definition.toModelOutput && { outputMode: "views-v1" as const }),
         };
       })
