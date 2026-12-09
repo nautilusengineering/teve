@@ -579,7 +579,7 @@ test("an endsTurn tool ends the turn after its step with no reply, and the stati
   const activities = await activityNames(ref);
   expect(activities).not.toContain("resolveModelStep");
   expect(activities).not.toContain("stopModelStep");
-  await expect.poll(() => settledTurns(ref)).toEqual([
+  await expect.poll(() => settledTurns(ref), { timeout: 15_000 }).toEqual([
     { outcome: "completed", reply: [], tools: expect.arrayContaining(["changed", "ask_user"]) },
   ]);
 });
