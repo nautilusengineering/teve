@@ -43,7 +43,11 @@ function isIgnored(file) {
 }
 
 function commentLines(raw) {
-  const body = raw.startsWith("//") ? raw.slice(2) : raw.slice(2, -2);
+  const body = raw.startsWith("//")
+    ? raw.slice(2)
+    : raw.startsWith("/*!")
+      ? raw.slice(3, -2)
+      : raw.slice(2, -2);
   return body.split("\n").map((line) => line.replace(/^[\s*/]+/, "").trimEnd());
 }
 
@@ -330,14 +334,17 @@ function isSource(file) {
   return SOURCE_FILE.test(file) && !isIgnored(file);
 }
 
+export function matchesPrefix(file, prefix) {
+  return prefix === "" || file === prefix || file.startsWith(prefix.replace(/\/?$/, "/"));
+}
+
 function trackedSources(prefixes) {
   return git("ls-files")
     .split("\n")
     .filter(
       (file) =>
         isSource(file) &&
-        (prefixes.length === 0 ||
-          prefixes.some((prefix) => file === prefix || file.startsWith(prefix.replace(/\/?$/, "/")))) &&
+        (prefixes.length === 0 || prefixes.some((prefix) => matchesPrefix(file, prefix))) &&
         existsSync(path.join(ROOT, file))
     );
 }

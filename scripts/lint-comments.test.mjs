@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   findComments,
+  matchesPrefix,
   stripComments,
   violations,
 } from "./lint-comments.mjs";
@@ -200,10 +201,22 @@ test("allows a pragma on a later line of a comment and after three slashes", () 
   assert.deepEqual(texts("a.ts", source), []);
 });
 
-test("does not allow a pinned comment that holds prose", () => {
+test("allows pinned license and preserve directives while rejecting pinned prose", () => {
+  assert.deepEqual(
+    texts("a.ts", "/*! @license Apache-2.0 */\n/*!\n * @preserve\n */\nexport const a = 1;\n"),
+    []
+  );
   assert.deepEqual(texts("a.ts", "/*! just prose */\nexport const a = 1;\n"), [
     "/*! just prose */",
   ]);
+});
+
+test("matches repository root prefix and subdirectory prefixes cleanly", () => {
+  assert.equal(matchesPrefix("src/client.ts", ""), true);
+  assert.equal(matchesPrefix("src/client.ts", "src"), true);
+  assert.equal(matchesPrefix("src/client.ts", "src/"), true);
+  assert.equal(matchesPrefix("src/client.ts", "src/client.ts"), true);
+  assert.equal(matchesPrefix("src-extra/client.ts", "src"), false);
 });
 
 test("keeps a deprecation tag when it strips a doc comment", () => {
