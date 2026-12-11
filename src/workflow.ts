@@ -3244,12 +3244,15 @@ export async function agentSession(input: SessionInput): Promise<void> {
             if (!message.admissionOnly) waiting.push(id);
           } else queueUnsteered({ ...message, text, received: true });
         };
+        const read = (outcome: Awaited<typeof delivery>) =>
+          (outcome.type === "delivered" || outcome.reason === "removed-by-prepare-step") &&
+          (acceptedTurn?.cancelledBy === undefined || !wf.patched("requeue-unread-steer-on-cancel"));
         const receipt = message.admissionOnly ? admitted() : undefined;
         if (receipt !== undefined) {
           detached = true;
           void delivery.then((outcome) => {
             steeringIdentities.delete(steeredMessage);
-            if (outcome.type === "delivered" || outcome.reason === "removed-by-prepare-step") {
+            if (read(outcome)) {
               acceptedTurn?.joined.push({ step: outcome.type === "delivered" ? base + outcome.stepNumber : -1, message: steeredMessage });
               events.publish({ type: "message.user", text: message.text, id });
               if (delivering === undefined) startDelivery([id]);
@@ -3259,7 +3262,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         }
         const outcome = await delivery;
         steeringIdentities.delete(steeredMessage);
-        if (outcome.type === "delivered" || outcome.reason === "removed-by-prepare-step") {
+        if (read(outcome)) {
           // A message that a compaction took is in no step's own messages. Step -1 never finishes, so a cancelled turn keeps it.
           const step = outcome.type === "delivered" ? base + outcome.stepNumber : -1;
           acceptedTurn?.joined.push({ step, message: steeredMessage });
