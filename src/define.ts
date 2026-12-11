@@ -223,6 +223,7 @@ export interface ToolDefinition<INPUT = any, OUTPUT = unknown> {
   approval?: Approval<INPUT>;
   /** Set false to keep the tool in the root session. */
   availableInSubagents?: boolean;
+  deferred?: boolean;
   description: string;
   inputSchema: FlexibleSchema<INPUT> | Record<string, unknown>;
   /** Validates the raw result when a code-mode program calls this tool. */
@@ -248,6 +249,7 @@ export interface ToolDefinition<INPUT = any, OUTPUT = unknown> {
 /** A tool fulfilled by an identified client after any applicable approval. */
 export interface ClientToolDefinition<INPUT = any> extends Pick<ToolDefinition<INPUT>, "approval" | "description" | "inputSchema"> {
   execute?: never;
+  deferred?: never;
   outputSchema: FlexibleSchema<unknown> | Record<string, unknown>;
   toModelOutput?: never;
   timeout?: never;

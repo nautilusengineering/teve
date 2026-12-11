@@ -116,10 +116,12 @@ export function offeringVersion(
   sourceDigest: string | undefined,
   skills?: readonly { name: string; description: string; content: string }[],
   executable?: { bundleDigest?: string; policyDigest?: string },
+  deferred?: unknown,
 ): string {
   return digest(JSON.stringify([source, declaration, memos, skills?.map(({ name, description, content }) =>
     [name, description, content]
-  ), ...(sourceDigest === undefined ? [] : [sourceDigest]), ...(executable === undefined ? [] : [executable])]));
+  ), ...(sourceDigest === undefined ? [] : [sourceDigest]), ...(executable === undefined ? [] : [executable]),
+    ...(deferred === undefined ? [] : [deferred])]));
 }
 
 
