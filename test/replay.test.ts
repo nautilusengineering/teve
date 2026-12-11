@@ -18,6 +18,7 @@ test.each([
   ["session-with-approvals.json.gz", "teve:waiter:parallel-approval"],
   ["session-before-approvals-pending.json.gz", "teve:waiter:before-approvals"],
   ["session-before-approvals.json.gz", "teve:waiter:before-approvals"],
+  ["text-only-with-tools.json.gz", "teve:hooks:text-only"],
   ["session-with-dynamic-steps-1.json.gz", "teve:continued:dynamic-replay"],
   ["session-with-dynamic-steps-2.json.gz", "teve:continued:dynamic-replay"],
   ["session-before-dynamic-steps.json.gz", "teve:tenant:before-dynamic-steps"],

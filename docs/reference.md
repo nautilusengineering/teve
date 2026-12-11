@@ -1617,7 +1617,7 @@ defineAgent({
 	model: "anthropic/claude-sonnet-4.5",
 	maxSteps: 8,
 	prepareStep({ stepNumber }) {
-		if (stepNumber === 7) return { activeTools: [], toolChoice: "none" };
+		if (stepNumber === 7) return { toolChoice: "none" };
 	},
 	stopWhen({ steps }) {
 		const latest = steps.at(-1);
@@ -1627,7 +1627,7 @@ defineAgent({
 });
 ```
 
-`prepareStep` receives the current model settings, offered names, the upcoming conversation, and earlier completed steps. Its result can set `activeTools`, `toolChoice`, or `appendMessages`. Appended messages must be user text and apply to one request. A forced tool must be active. A structured turn that uses the reply tool must keep it available. `prepareStep` cannot use `promptCacheKeepWarm`.
+`prepareStep` sees settings, tools, messages and prior steps. `activeTools` selects schemas. `toolChoice: "none"` keeps them but blocks calls. A forced tool must be active. Keep the structured reply tool callable. `appendMessages` adds user text for one call. Incompatible with `promptCacheKeepWarm`.
 
 `stopWhen` receives completed step text, finish reasons, usage, and bounded tool results. It runs only at a boundary where the SDK can continue and the built-in stops allow it. A true result ends the turn with the last step's text. Structured turns and turns with a delegated reply skip this callback.
 
