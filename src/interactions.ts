@@ -6,7 +6,7 @@ import { RELAY_ID_PREFIX, type ChildAdmission } from "./execution/tasks/types.js
 import type { RunToolInput } from "./activities.js";
 import type { ApprovalResponse } from "./approval/definition.js";
 import type { ApprovalMemory, EvaluatedApproval } from "./approval/evaluation.js";
-import { CLIENT_TOOL_CLAIM_HEX, clientToolResultKind, utf8Length } from "./shared.js";
+import { CLIENT_TOOL_CLAIM_HEX, clientToolResultKind, utf8Length, validateEphemeralContext } from "./shared.js";
 import type { SessionAuthContext } from "./channels/shims/channel.js";
 import type { SessionEvent } from "./types.js";
 import type { InteractionOpenedData, InteractionOutcome } from "./vendor/eve/protocol/session-events/families/interaction.js";
@@ -26,6 +26,7 @@ export interface RespondInput {
   deliveryId: string;
   answers: readonly Answer[];
   auth: SessionAuthContext;
+  ephemeralContext?: readonly string[];
 }
 
 export interface RespondReceipt {
@@ -357,6 +358,10 @@ export class Interactions {
     }
     if (!identified(input.auth) || JSON.stringify(input.auth).length > 8 * 1024) {
       throw refusal("An identified responder is required.", "InteractionForbidden");
+    }
+    if (input.ephemeralContext !== undefined) {
+      const error = validateEphemeralContext(input.ephemeralContext);
+      if (error) throw refusal(error, "InteractionInvalid");
     }
     const ids = new Set<string>();
     for (const answer of input.answers) {

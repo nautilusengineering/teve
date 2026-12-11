@@ -141,6 +141,54 @@ test("eve's client starts a session, and reads the tool call and the reply of it
   expect(streamed).toContain('"city":"Paris"');
 });
 
+test("clientContext reaches every step of one eve turn without entering the transcript", async () => {
+  const before = mock.model.doStreamCalls.length;
+  const { session, delivery } = await eve.sessions.create({ message: "weather in Paris", clientContext: { route: "/weather" } });
+  await delivery.result();
+  const calls = mock.model.doStreamCalls.slice(before);
+  expect(calls).toHaveLength(2);
+  for (const { prompt } of calls) {
+    expect(prompt).toContainEqual(expect.objectContaining({
+      role: "user", content: [expect.objectContaining({ text: 'Client context:\n{"route":"/weather"}' })],
+    }));
+  }
+  await (await session.send("second", { clientContext: ["new page", "two tabs"] })).result();
+  const second = JSON.stringify(mock.model.doStreamCalls.at(-1)?.prompt);
+  expect(second).not.toContain("/weather");
+  expect(second).toContain("new page");
+  expect(second).toContain("two tabs");
+  await (await session.send("third")).result();
+  expect(JSON.stringify(mock.model.doStreamCalls.at(-1)?.prompt)).not.toContain("Client context:");
+  expect(JSON.stringify(await getMessages(environment.client, { agent: "weather", session: session.id }))).not.toContain("Client context:");
+});
+
+test("context sent with a question answer or approval applies to the resumed turn", async () => {
+  for (const message of ['call ask_question {"question":"Which city?"}', 'call gate {"draft":"review"}']) {
+    const { session, delivery } = await waiter.sessions.create({ message, clientContext: "before pause" });
+    const [open] = (await delivery.result()).interactions;
+    expect(open).toBeDefined();
+    const answer = open!.request.kind === "approval" ? { optionId: "approve" } : { text: "Paris" };
+    const response = await session.respond([{ interactionId: open!.interactionId, ...answer }], { clientContext: "resumed page" });
+    await response.result();
+    await waitForSessionEvent(environment.client, sessionWorkflowId({ agent: "waiter", session: session.id }), (event) => event.type === "turn.end");
+    const prompt = JSON.stringify(mock.model.doStreamCalls.at(-1)?.prompt);
+    expect(prompt).toContain("resumed page");
+    expect(prompt).toContain("before pause");
+    await (await session.send("another request")).result();
+    const users = mock.model.doStreamCalls.at(-1)?.prompt.filter(({ role }) => role === "user");
+    expect(JSON.stringify(users)).not.toContain("Client context:");
+  }
+});
+
+test.each([
+  { clientContext: true }, { clientContext: [""] }, { clientContext: ["ok", 2] },
+  { clientContext: "é".repeat(32768) }, { clientContext: Array(33).fill("ok") },
+  { clientContext: "test", ephemeralContext: ["duplicate"] },
+])("rejects invalid or ambiguous client context before session creation %#", async (context) => {
+  const response = await fetch(`${baseUrl}/eve/v1/session`, { method: "POST", body: JSON.stringify({ message: "test", ...context }) });
+  expect(response.status).toBe(400);
+});
+
 test("a second message continues the same session, and its result has the reply", async () => {
   const { session, delivery } = await eve.sessions.create({ message: "first" });
   expect(await delivery.result()).toMatchObject({ outcome: "handled", reply: "You said: first" });

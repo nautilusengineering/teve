@@ -2,7 +2,7 @@ import { ApplicationFailure } from "@temporalio/common";
 import { clientJson, clientToolValue, CLIENT_TOOL_TURN_BYTES } from "./client-tool-schema.js";
 import { taskOwner } from "./execution/tasks/table.js";
 import { RELAY_ID_PREFIX } from "./execution/tasks/types.js";
-import { CLIENT_TOOL_CLAIM_HEX, clientToolResultKind, utf8Length } from "./shared.js";
+import { CLIENT_TOOL_CLAIM_HEX, clientToolResultKind, utf8Length, validateEphemeralContext } from "./shared.js";
 export const CLIENT_TOOL_TIMEOUT_MS = 15 * 60 * 1000;
 export const APPROVAL_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 export const APPROVAL_ID_PREFIX = "approval_";
@@ -250,6 +250,11 @@ export class Interactions {
         }
         if (!identified(input.auth) || JSON.stringify(input.auth).length > 8 * 1024) {
             throw refusal("An identified responder is required.", "InteractionForbidden");
+        }
+        if (input.ephemeralContext !== undefined) {
+            const error = validateEphemeralContext(input.ephemeralContext);
+            if (error)
+                throw refusal(error, "InteractionInvalid");
         }
         const ids = new Set();
         for (const answer of input.answers) {

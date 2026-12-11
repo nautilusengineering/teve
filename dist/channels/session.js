@@ -107,6 +107,7 @@ export function sessionOperations(host) {
                     }
                     const receipt = await respond(client, {
                         agent: host.agent, session: sessionId, auth: options.auth, answers,
+                        ephemeralContext: options.ephemeralContext,
                         deliveryId: options.deliveryId ?? options.idempotencyKey ?? `delivery_${randomUUID()}`,
                     });
                     return { sessionId, deliveryId: receipt.deliveryId };
@@ -117,6 +118,7 @@ export function sessionOperations(host) {
                 const input = {
                     callId: answer.interactionId,
                     answer: answer.optionId ?? answer.text ?? "",
+                    ...(options.ephemeralContext !== undefined && { ephemeralContext: options.ephemeralContext }),
                     ...(options.auth !== undefined && { auth: options.auth }),
                     ...(options.deliveryId !== undefined && { id: options.deliveryId }),
                     admissionOnly: true,

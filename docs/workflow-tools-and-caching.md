@@ -69,6 +69,27 @@ Anthropic allows at most four cache breakpoints per request. teve uses one on th
 
 `defineInstructions({ content, role: "user" })` (static or dynamic) emits instructions as user messages instead of mutating the system prompt. teve tracks the last announced content per instruction key (carried across Continue-As-New and pruned on clear or compaction): unchanged instructions are not re-emitted, preserving prompt cache prefixes across turns, while changed values append cleanly before the turn's user message.
 
+### HTTP client context
+
+An eve client can send page state with `agent.send(message, { clientContext: { route: "/orders" } })` or `agent.respond(answers, { clientContext: "Viewing order 7" })`. A string, an array of non-empty strings or a JSON object becomes user-role context for the turn. Objects become one JSON string. The HTTP channel labels client entries with `Client context:`. These messages stay out of conversation history. They still reach the model and Temporal history, so omit secrets.
+
+Only message requests run `onMessage`. It can replace the context using trusted server data, drop it with `[]`, or omit the field to keep the request value. Derive authorization from the verified caller. A page or integration selection from a browser never grants permission.
+
+```ts
+import { defaultEveAuth, eveChannel } from "@nautilusengineering/teve/channels/eve";
+
+export default eveChannel({
+  auth: verifyRequest,
+  async onMessage(ctx, message) {
+    const auth = defaultEveAuth(ctx);
+    const page = await allowedPage(auth, ctx.eve.clientContext);
+    return { auth, clientContext: page ? { page } : [] };
+  },
+});
+```
+
+The channel still accepts `ephemeralContext` as an unlabeled list for existing callers. Supply only one field. Both forms use the same entry and byte limits after formatting. HTTP answers add context only to the resumed turn. Deploy workers before serving the updated HTTP channel.
+
 ### Per-turn `ephemeralContext`
 
 Pass `ephemeralContext: string[]` (up to 32 entries and 64 KiB total) to `sendMessage`, `submitMessage`, channel `send`, or the Eve HTTP channel (`POST /eve/v1/session` and `POST /eve/v1/session/:sessionId`). On the native harness, ephemeral context is sent to the model for that turn's steps only (like recalled memory) and is never written to persisted session `messages` or returned by `getMessages`. On the Claude Code harness, ephemeral context is sent inside the turn prompt and therefore enters the Claude Code transcript.

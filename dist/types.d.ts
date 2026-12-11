@@ -152,6 +152,7 @@ export interface FileRef {
 export interface AnswerInput {
     callId: string;
     answer: string;
+    ephemeralContext?: readonly string[];
     channel?: ChannelInput;
     /** Who sent the answer, when it does not carry a `channel` block. */
     auth?: SessionAuthContext | null;

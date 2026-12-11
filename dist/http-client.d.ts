@@ -4,8 +4,10 @@ import { createToolClaim } from "./shared.js";
 import { Client } from "./vendor/eve/client/client.js";
 import type { ClientOptions } from "./vendor/eve/client/types.js";
 import type { MessageContent } from "./vendor/eve/shared/message-content.js";
+import type { ClientContextValue } from "./channels/eve.js";
 export type { ClientToolDeclaration, ClientToolReceipt, ClientToolResult, PendingInteraction };
 export interface ClientToolMessageOptions {
+    clientContext?: ClientContextValue;
     signal?: AbortSignal;
     turnPolicy?: "steer" | "queue";
     idempotencyKey?: string;

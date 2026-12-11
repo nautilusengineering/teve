@@ -1760,7 +1760,8 @@ export async function agentSession(input) {
                 throw wf.ApplicationFailure.nonRetryable("Only the delegated task's requester can respond.", "InteractionForbidden");
             }
             const responseId = `response_${wf.uuid4()}`;
-            return interactions.respondRelay(response, row, signature, responseId, async () => {
+            const parent = running;
+            const receipt = await interactions.respondRelay(response, row, signature, responseId, async () => {
                 const trackLateAnswer = wf.patched("track-delegated-answer-after-timeout");
                 try {
                     const { admission, id } = row.route;
@@ -1778,6 +1779,9 @@ export async function agentSession(input) {
                     return trackLateAnswer ? "undelivered" : false;
                 }
             });
+            if (running === parent && !receipt.pending)
+                appendEphemeralContext(parent, response.ephemeralContext);
+            return receipt;
         }
         const turn = running;
         const auth = turn?.approval;
@@ -1798,6 +1802,8 @@ export async function agentSession(input) {
                 throw wf.ApplicationFailure.nonRetryable(wf.isCancellation(error) ? "The interaction no longer waits for this response." : "Approval authorization could not be completed.", wf.isCancellation(error) ? "InteractionStale" : "InteractionForbidden");
             }
         }, (row, decision) => {
+            if (!applied)
+                appendEphemeralContext(turn, response.ephemeralContext);
             applied = true;
             if (auth !== undefined && decision.decision === "approve" && row.generation === auth.generation &&
                 samePrincipal(row.requester, decision.principal)) {
@@ -3148,12 +3154,13 @@ export async function agentSession(input) {
     // An answer has no ID of its own, so the ID of its update names it. A second
     // answer to the same question is another update, and the session refuses it.
     const answerKey = () => `answer:${wf.currentUpdateInfo()?.id}`;
-    wf.setHandler(wf.defineUpdate(ANSWER_UPDATE), async ({ answer, channel: from, id, admissionOnly }) => {
+    wf.setHandler(wf.defineUpdate(ANSWER_UPDATE), async ({ answer, channel: from, id, admissionOnly, ephemeralContext }) => {
         const key = answerKey();
         const earlier = settled.get(key);
         if (earlier !== undefined)
             return earlier;
         Object.assign(asked, { answer }, from !== undefined && { from }, id !== undefined && { answerId: id });
+        appendEphemeralContext(running, ephemeralContext);
         if (admissionOnly) {
             const receipt = { type: "admitted" };
             settled.set(key, receipt);
@@ -3168,6 +3175,11 @@ export async function agentSession(input) {
         validator: (input) => {
             if (typeof input?.callId !== "string" || typeof input.answer !== "string") {
                 throw new Error("An answer needs a `callId` and an `answer`.");
+            }
+            if (input.ephemeralContext !== undefined) {
+                const error = validateEphemeralContext(input.ephemeralContext);
+                if (error)
+                    throw new Error(error);
             }
             const answerAuth = input.channel !== undefined ? (input.channel.auth ?? null) : (input.auth ?? null);
             if (running?.subscriptionEvent !== undefined &&

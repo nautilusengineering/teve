@@ -413,10 +413,13 @@ export function pendingInteractions(client: Client, ref: SessionRef, auth?: Sess
 
 /** Submits a batch using a verified backend identity, then returns after the decisions are recorded. */
 export async function respond(
-  client: Client, options: SessionRef & { answers: readonly Answer[]; auth: SessionAuthContext; deliveryId?: string }
+  client: Client, options: SessionRef & Omit<RespondInput, "deliveryId"> & { deliveryId?: string }
 ): Promise<RespondReceipt> {
   if (!identified(options.auth)) throw new Error("An identified responder is required.");
-  const input = { deliveryId: options.deliveryId ?? randomUUID(), answers: options.answers, auth: options.auth };
+  const input = {
+    deliveryId: options.deliveryId ?? randomUUID(), answers: options.answers, auth: options.auth,
+    ...(options.ephemeralContext !== undefined && { ephemeralContext: options.ephemeralContext }),
+  };
   const updateId = "respond_" + createHash("sha256").update(JSON.stringify([input.deliveryId, responseSignature(input)])).digest("hex");
   return client.workflow.getHandle(sessionWorkflowId(options))
     .executeUpdate<RespondReceipt, [RespondInput]>(RESPOND_UPDATE, { args: [input], updateId });

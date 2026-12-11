@@ -34,7 +34,8 @@ import {
   EVE_STREAM_TAIL_INDEX_HEADER,
   EVE_STREAM_VERSION_HEADER,
 } from "../vendor/eve/protocol/session-http.js";
-import { type AuthFn, routeAuth } from "../vendor/eve/public/channels/auth.js";
+import { type AuthFn, HttpError, routeAuth } from "../vendor/eve/public/channels/auth.js";
+import { type JsonObject, parseJsonObject } from "../vendor/eve/shared/json.js";
 import type { Answer } from "../vendor/eve/shared/input.js";
 import type { MessageContent } from "../vendor/eve/shared/message-content.js";
 import { readBoundedRequestBytes } from "./server.js";
@@ -54,8 +55,28 @@ import {
   type TurnPolicy,
 } from "./shims/channel.js";
 
-/** Configures authentication and message delivery for the eve HTTP channel. */
+export type ClientContextValue = string | readonly string[] | JsonObject;
+
+export interface EveMessageContext {
+  readonly eve: {
+    readonly caller: SessionAuthContext;
+    readonly clientContext?: ClientContextValue;
+    readonly request: Request;
+    readonly sessionId?: string;
+    readonly turnPolicy?: TurnPolicy;
+  };
+}
+
+export interface EveMessageResult {
+  readonly auth: SessionAuthContext | null;
+  readonly clientContext?: ClientContextValue;
+  readonly turnPolicy?: TurnPolicy;
+}
+
+export const defaultEveAuth = (ctx: EveMessageContext) => ctx.eve.caller;
+
 export interface EveChannelConfig {
+  readonly onMessage?: (ctx: EveMessageContext, message: MessageContent) => EveMessageResult | Promise<EveMessageResult>;
   /** The first policy that authenticates the caller wins. The health route is public. */
   readonly auth: AuthFn<Request> | readonly AuthFn<Request>[];
   /** A request can override the default turn policy. */
@@ -98,6 +119,20 @@ function interactionError(error: unknown): Response | undefined {
 }
 
 const isTurnPolicy = (value: unknown): value is TurnPolicy => value === "steer" || value === "queue";
+
+function parseClientContext(value: unknown): ClientContextValue | undefined {
+  if (value === undefined || value === "") return undefined;
+  if (typeof value === "string") return value;
+  if (!Array.isArray(value)) return parseJsonObject(value);
+  if (!value.every((entry) => typeof entry === "string" && entry.length > 0)) throw new TypeError();
+  return value.length ? value : undefined;
+}
+
+function contextEntries(value: ClientContextValue | undefined, fromClient: boolean): readonly string[] | undefined {
+  if (value === undefined) return undefined;
+  const entries = typeof value === "string" ? [value] : Array.isArray(value) ? value : [JSON.stringify(value)];
+  return fromClient ? entries.map((entry) => `Client context:\n${entry}`) : entries;
+}
 
 function isPart(value: unknown): boolean {
   if (typeof value !== "object" || value === null) return false;
@@ -260,7 +295,7 @@ export function eveChannel(input: EveChannelConfig): EveChannel {
       }
     };
 
-  const declarations = (body: Record<string, unknown>, auth: SessionAuthContext) => {
+  const declarations = (body: Record<string, unknown>, auth: SessionAuthContext | null) => {
     if (body.clientTools === undefined) return {};
     const host = currentSessionHost();
     if (host.claudeCode) return json({ ok: false, error: "Client tools require the native harness." }, 400);
@@ -316,25 +351,67 @@ export function eveChannel(input: EveChannelConfig): EveChannel {
     return json({ ok: true, ...receipt });
   });
 
-  const ephemeralContextOf = (body: Record<string, unknown>): readonly string[] | undefined | Response => {
-    if (body.ephemeralContext === undefined) return undefined;
-    const error = validateEphemeralContext(body.ephemeralContext);
-    if (error !== undefined) return json({ ok: false, code: "invalid_request", error }, 400);
-    return body.ephemeralContext as readonly string[];
+  const prepare = async (request: Request, body: Record<string, unknown>, caller: SessionAuthContext, sessionId?: string) => {
+    const invalid = (error: string) => json({ ok: false, code: "invalid_request", error }, 400);
+    if (body.clientContext !== undefined && body.ephemeralContext !== undefined) {
+      return invalid("Use either clientContext or ephemeralContext.");
+    }
+    const legacy = body.ephemeralContext !== undefined;
+    let clientContext: ClientContextValue | undefined;
+    let ephemeralContext: readonly string[] | undefined;
+    try {
+      if (legacy) {
+        const error = validateEphemeralContext(body.ephemeralContext);
+        if (error) return invalid(error);
+        ephemeralContext = clientContext = body.ephemeralContext as readonly string[];
+      } else {
+        clientContext = parseClientContext(body.clientContext);
+        ephemeralContext = contextEntries(clientContext, true);
+        if (ephemeralContext && validateEphemeralContext(ephemeralContext)) return invalid("clientContext exceeds the turn context limit.");
+      }
+    } catch {
+      return invalid("clientContext must be a string, an array of non-empty strings or a JSON object.");
+    }
+    if (!legacy && body.clientContext !== undefined && body.message === undefined && !(Array.isArray(body.answers) && body.answers.length)) {
+      return invalid("clientContext requires a message or answers.");
+    }
+    const requested = isTurnPolicy(body.turnPolicy) ? body.turnPolicy : undefined;
+    let turnPolicy = requested ?? input.turnPolicy;
+    let auth: SessionAuthContext | null = caller;
+    if (body.message !== undefined && input.onMessage) {
+      try {
+        const result = await input.onMessage({
+          eve: { caller, request, sessionId, clientContext, turnPolicy: requested },
+        }, body.message as MessageContent);
+        auth = result.auth === null ? null : sessionAuthFromResult(result.auth);
+        if (result.clientContext !== undefined) {
+          ephemeralContext = contextEntries(parseClientContext(result.clientContext), false);
+          if (ephemeralContext && validateEphemeralContext(ephemeralContext)) throw new TypeError();
+        }
+        turnPolicy = result.turnPolicy ?? turnPolicy;
+      } catch (error) {
+        if (HttpError.is(error)) return error.response;
+        return json({ ok: false, error: "onMessage handler failed." }, 500);
+      }
+    }
+    const clientTools = declarations(body, auth);
+    if (clientTools instanceof Response) return clientTools;
+    return { auth, clientTools, ephemeralContext, turnPolicy };
   };
 
   const create: Route = async (request, args, auth) => {
     const body = await readBody(request);
     if (body instanceof Response) return body;
-    const clientTools = declarations(body, auth);
-    if (clientTools instanceof Response) return clientTools;
-    const ephemeralContext = ephemeralContextOf(body);
-    if (ephemeralContext instanceof Response) return ephemeralContext;
+    if (body.clientContext !== undefined && body.message === undefined) {
+      return json({ ok: false, code: "invalid_request", error: "clientContext requires a message when creating a session." }, 400);
+    }
+    const prepared = await prepare(request, body, auth);
+    if (prepared instanceof Response) return prepared;
+    const { clientTools, ephemeralContext, turnPolicy } = prepared;
     const createSession = readRouteSessionCreator(args);
     if (createSession === undefined) throw new Error("This route works only inside teve's channel handler.");
-    const turnPolicy = isTurnPolicy(body.turnPolicy) ? body.turnPolicy : input.turnPolicy;
     const created = await createSession({
-      auth,
+      auth: prepared.auth,
       ...(body.message !== undefined && {
         ...deliveryTransport(body),
         input: {
@@ -351,16 +428,14 @@ export function eveChannel(input: EveChannelConfig): EveChannel {
   const send = forSession(async (sessionId, request, args, auth) => {
     const body = await readBody(request);
     if (body instanceof Response) return body;
-    const clientTools = declarations(body, auth);
-    if (clientTools instanceof Response) return clientTools;
-    const ephemeralContext = ephemeralContextOf(body);
-    if (ephemeralContext instanceof Response) return ephemeralContext;
+    const prepared = await prepare(request, body, auth, sessionId);
+    if (prepared instanceof Response) return prepared;
+    const { clientTools, ephemeralContext, turnPolicy } = prepared;
     const session = args.attachSession(sessionId);
     if (body.message !== undefined) {
-      const turnPolicy = isTurnPolicy(body.turnPolicy) ? body.turnPolicy : input.turnPolicy;
       const sent = await session.send(body.message as MessageContent, {
         ...clientTools,
-        auth,
+        auth: prepared.auth,
         ...deliveryTransport(body),
         ...(ephemeralContext !== undefined && { ephemeralContext }),
         ...(typeof body.idempotencyKey === "string" && { idempotencyKey: body.idempotencyKey }),
@@ -395,7 +470,7 @@ export function eveChannel(input: EveChannelConfig): EveChannel {
           (typeof idempotencyKey !== "string" || !idempotencyKey || idempotencyKey.length > 128)) {
         return json({ ok: false, code: "invalid_response", error: "The idempotency key must contain 1 to 128 characters." }, 400);
       }
-      const receipt = await session.respond(answers, { auth, interactionTransport: "http", idempotencyKey });
+      const receipt = await session.respond(answers, { auth, interactionTransport: "http", idempotencyKey, ephemeralContext });
       return accepted(sessionId, receipt.deliveryId);
     }
     return json({ ok: true, sessionId, status: (await session.active()) ? "ready" : "no_active_session" });

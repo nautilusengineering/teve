@@ -220,7 +220,10 @@ export function pendingInteractions(client, ref, auth) {
 export async function respond(client, options) {
     if (!identified(options.auth))
         throw new Error("An identified responder is required.");
-    const input = { deliveryId: options.deliveryId ?? randomUUID(), answers: options.answers, auth: options.auth };
+    const input = {
+        deliveryId: options.deliveryId ?? randomUUID(), answers: options.answers, auth: options.auth,
+        ...(options.ephemeralContext !== undefined && { ephemeralContext: options.ephemeralContext }),
+    };
     const updateId = "respond_" + createHash("sha256").update(JSON.stringify([input.deliveryId, responseSignature(input)])).digest("hex");
     return client.workflow.getHandle(sessionWorkflowId(options))
         .executeUpdate(RESPOND_UPDATE, { args: [input], updateId });
