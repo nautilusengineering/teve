@@ -42,7 +42,7 @@ teve executes authored workflow tools through a replay journal persisted in Temp
 - `ctx.ask(question, options?)` validates the question (`prompt`, optional `title`, `display: "confirmation" | "select" | "text"`, `allowFreeform`, `options`, `initialOptionId`), suspends the activity cleanly without holding a worker thread, and resumes with `{ status: "answered", optionId?, text? }`, `{ status: "cancelled" }`, or `{ status: "unavailable" }` (for scheduled/unattended runs). Suspension does not throw into user `try/catch` blocks.
 - `ctx.sleep(duration)` pauses durably in Temporal workflow time and wakes early if a steering message arrives (`{ interrupted: true }`) or returns `{ waitedSeconds }`.
 - Each `ctx.ask()` inside a tool call receives a distinct `interactionId` (`${callId}:ask:${index}`) with `subject: { callId }`. `interaction.settled` is emitted as soon as the user responds (or withdraws), before post-ask work runs, so multi-step wizards settle each prompt in order.
-- Authored workflow tools compose with `approval`, `toModelOutput`, `ctx.getSandbox()`, `ctx.getToken()` / `ctx.requireAuth()`, `defineDynamic`, and delegated subagent forwarding. They cannot set `deferred: true`.
+- Authored workflow tools compose with `approval`, `toModelOutput`, `ctx.getSandbox()`, `ctx.getToken()` / `ctx.requireAuth()`, `defineDynamic`, and delegated subagent forwarding. On the native harness they can set `deferred: true`.
 - Each invocation is bounded to 64 journal entries, 64 KiB of carried journal state, and 1 MiB of cumulative journal bytes across resumptions. The entry limit is checked before `ctx.ask()` or `ctx.sleep()` suspends.
 - Roll out updated workflow workers before deploying agents that adopt `defineWorkflowTool`; an old workflow worker invoking a workflow tool without journal state fails fast with `WorkflowToolUnsupported`.
 
@@ -113,7 +113,9 @@ export default defineTool({
 
 - Deferred tools named `<namespace>__<tool>` are grouped by `<namespace>__` in the system prompt's `## More tools` index; unprefixed deferred tools are searchable by keyword.
 - `toModelOutput` and `availableInSubagents: false` work on deferred authored tools.
-- Client tools, workflow tools, sandbox tools, tools with `approval`, and agents with an agent-wide `approval` policy cannot set `deferred: true`.
+- On the native harness, `defineWorkflowTool` can be deferred. Tool and agent approval policies see the target and its validated arguments. The session stream reports the target name and the tool’s result. The model keeps `teve__tool` in its history and receives any `toModelOutput` projection.
+- Approval runs before execution. Use `ctx.ask()` inside the workflow when a person needs to review a computed preview. Put side effects inside idempotent `ctx.step()` calls. Deferred client tools, built-in workflow tools, sandbox tools and code-mode programs remain unsupported.
+- Deploy all workers before enabling deferred approvals or workflow tools. Old histories without recorded targets retain their original dispatch path.
 
 ### Per-dynamic-model `modelOptions`
 

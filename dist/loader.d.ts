@@ -18,6 +18,10 @@ export interface Skill {
     dir?: string;
 }
 type AuthoredTool = ToolDefinition | WorkflowToolDefinition | ClientToolDefinition;
+type DeferredTool = LoadedTool & {
+    definition: ToolDefinition | WorkflowToolDefinition;
+    inputSchema: Record<string, unknown>;
+};
 export interface LoadedTool {
     definition: AuthoredTool;
     schema: Schema<unknown>;
@@ -35,10 +39,7 @@ export interface LoadedAgent {
     connections: ResolvedConnectionDefinition[];
     schedules: Map<string, LoadedSchedules>;
     fixedSchedules: Map<string, FixedSchedule>;
-    deferred: Map<string, LoadedTool & {
-        definition: ToolDefinition;
-        inputSchema: Record<string, unknown>;
-    }>;
+    deferred: Map<string, DeferredTool>;
     tools: Map<string, LoadedTool>;
     skills: Skill[];
     sandbox?: AgentSandbox;

@@ -5,7 +5,7 @@ export function approvalMemoryKey(call) {
     const name = call.programAgent?.target ?? call.tool;
     if (call.clientDeclaration !== undefined)
         return JSON.stringify(["declared-client", "message", name, "once"]);
-    const source = call.programAgent === undefined ? call.offering?.source ?? name : `task:${name}`;
+    const source = call.programAgent === undefined ? call.deferredSource ?? call.offering?.source ?? name : `task:${name}`;
     const kind = call.clientTool ? "authored-client"
         : source.startsWith("builtin:") ? "builtin"
             : source.startsWith("connection:") ? "connection"

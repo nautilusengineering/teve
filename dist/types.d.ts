@@ -410,7 +410,11 @@ export interface ToolOfferingReference {
 }
 export type ToolOutputMode = "views-v1";
 /** What the workflow knows about a tool. The `execute` function stays in the worker. */
+export type DeferredTarget = Pick<ToolManifest, "name" | "timeout" | "retries" | "approval" | "authoredWorkflow" | "outputMode" | "readOnly"> & {
+    source: string;
+};
 export interface ToolManifest {
+    deferredTargets?: DeferredTarget[];
     subscription?: true;
     clientOutputSchema?: Record<string, unknown>;
     clientToolFromMessage?: true;

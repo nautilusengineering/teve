@@ -794,15 +794,18 @@ export default defineDynamic((ctx) => defineTool({
 
     const calledDynamic = await run("acme", 'call teve__tool {"name":"tenant_export","input":{"format":"json"}}');
     expect(calledDynamic.find((output) => output.type === "tool.result")).toMatchObject({
-      tool: "teve__tool",
+      tool: "tenant_export",
       output: { tenant: "acme", format: "json" },
     });
 
     const calledStatic = await run("acme", 'call teve__tool {"name":"ops__restart","input":{"service":"billing"}}');
     expect(calledStatic.find((output) => output.type === "tool.result")).toMatchObject({
-      tool: "teve__tool",
-      output: "Restarted billing",
+      tool: "ops__restart",
+      output: { service: "billing", ok: true },
     });
+    expect(calledStatic.at(-1)).toMatchObject({ type: "turn.end", text: expect.stringContaining("Restarted billing") });
+    const history = await getMessages(client, { agent: "catalog-agent", session: "acme" });
+    expect(JSON.stringify(history)).toContain('"toolName":"teve__tool"');
   } finally {
     deferredWorker.shutdown();
     await deferredRunning;

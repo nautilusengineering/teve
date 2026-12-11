@@ -714,18 +714,18 @@ export default defineTool({
     expect([...copy.deferred.keys()]).toEqual(["ops__restart"]);
 
     writeFileSync(
-      path.join(toolsDir, "bad_approval.ts"),
+      path.join(toolsDir, "approved_tool.ts"),
       `import { defineTool } from "@nautilusengineering/teve";
 export default defineTool({
-  description: "Invalid.",
+  description: "Ask before calling.",
   deferred: true,
   approval: () => true,
   inputSchema: {},
   execute: () => "no",
 });`
     );
-    expect(await registry.load()).toEqual([expect.stringContaining("deferred tools cannot be used with tool or agent approval policies")]);
-    rmSync(path.join(toolsDir, "bad_approval.ts"));
+    expect(await registry.load()).toEqual([]);
+    rmSync(path.join(toolsDir, "approved_tool.ts"));
 
     const originalAgent = readFileSync(path.join(root, "agents/echo/agent.ts"), "utf8");
     writeFileSync(
@@ -736,13 +736,13 @@ export default defineTool({
       path.join(toolsDir, "agent_approved_deferred.ts"),
       `import { defineTool } from "@nautilusengineering/teve";
 export default defineTool({
-  description: "Invalid under agent approval.",
+  description: "Available under agent approval.",
   deferred: true,
   inputSchema: {},
   execute: () => "no",
 });`
     );
-    expect(await registry.load()).toEqual([expect.stringContaining("deferred tools cannot be used with tool or agent approval policies")]);
+    expect(await registry.load()).toEqual([]);
     rmSync(path.join(toolsDir, "agent_approved_deferred.ts"));
     writeFileSync(path.join(root, "agents/echo/agent.ts"), originalAgent);
 
@@ -763,7 +763,7 @@ export default defineTool({
       `import sleep from "@nautilusengineering/teve/tools/sleep";
 export default { ...sleep, deferred: true };`
     );
-    expect(await registry.load()).toEqual([expect.stringContaining('workflow tools cannot set "deferred"')]);
+    expect(await registry.load()).toEqual([expect.stringContaining('only authored workflow tools')]);
     rmSync(path.join(toolsDir, "bad_workflow.ts"));
   });
 });

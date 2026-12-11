@@ -338,13 +338,15 @@ function completedStep(step) {
         }),
     };
 }
+const deferredTarget = (manifest, input) => manifest.deferredTargets?.find((target) => target.name === catalogCallName(input));
 function toolRuns(agent, events, sandbox, session, turn) {
     const budget = toolResultBudget();
     const hasToolProgram = agent.tools.some(({ program }) => program?.tools === true);
     const catalog = hasToolProgram ? agent.tools.filter(callableInProgram) : [];
     const programCatalog = catalog.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
     const callable = new Map(catalog.map((tool) => [tool.name, tool]));
-    const runs = new Map(agent.tools.filter((manifest) => manifest.providerTool === undefined).map((manifest) => {
+    const runs = new Map();
+    const createRun = (manifest, deferredSource) => {
         const options = {
             startToCloseTimeout: manifest.timeout,
             retry: { maximumAttempts: manifest.retries + 1 },
@@ -482,8 +484,20 @@ function toolRuns(agent, events, sandbox, session, turn) {
             });
         };
         const run = async (input, callId, programOwner) => {
+            const target = deferredTarget(manifest, input);
+            if (target) {
+                const problem = schemaProblem(manifest.inputSchema, input, "input");
+                if (problem !== undefined)
+                    throw new Error(`Invalid input: ${problem}.`);
+                if (programOwner !== undefined && target.authoredWorkflow)
+                    throw new Error("Workflow tools cannot run inside a program.");
+                const resolved = createRun({
+                    ...target, description: "", inputSchema: {}, offering: manifest.offering,
+                }, target.source);
+                return resolved(input.input ?? {}, callId, programOwner);
+            }
             const clientSchema = manifest.clientOutputSchema;
-            const gated = !approvalExempt(manifest) && (agent.approval || manifest.approval) &&
+            const gated = !approvalExempt(manifest) && (agent.approval || (manifest.approval && !manifest.connection)) &&
                 (!manifest.connection || (manifest.name === CALL_TOOL_NAME &&
                     !agent.approvalExemptSignIns?.some((name) => name === catalogCallName(input))));
             const interactive = gated || clientSchema !== undefined || programOwner !== undefined;
@@ -524,6 +538,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
                     turn,
                     ...(manifest.outputMode && { outputMode: manifest.outputMode }),
                     ...(manifest.offering && { offering: manifest.offering }),
+                    ...(deferredSource && { deferredSource }),
                     ...(programOwner !== undefined && { programTool: true }),
                 };
                 if (clientSchema !== undefined) {
@@ -639,8 +654,12 @@ function toolRuns(agent, events, sandbox, session, turn) {
                 throw new Error(message);
             }
         };
-        return [manifest.name, run];
-    }));
+        return run;
+    };
+    for (const manifest of agent.tools) {
+        if (manifest.providerTool === undefined)
+            runs.set(manifest.name, createRun(manifest));
+    }
     return runs;
 }
 function buildTools(agent, events, sandbox, session, turn, textOnly) {
@@ -662,12 +681,15 @@ function buildTools(agent, events, sandbox, session, turn, textOnly) {
                     if (textOnly)
                         throw new Error("A text-only step cannot run tools.");
                     const output = await runs.get(manifest.name)(input, options.toolCallId);
-                    if (manifest.outputMode !== "views-v1")
+                    if ((deferredTarget(manifest, input) ?? manifest).outputMode !== "views-v1")
                         return output;
                     return isToolResultViews(output) ? output.modelOutput : defaultToolModelOutput(output);
                 },
                 ...(manifest.outputMode === "views-v1" && {
                     toModelOutput: ({ output }) => output,
+                }),
+                ...(manifest.deferredTargets?.some((entry) => entry.outputMode === "views-v1") && {
+                    toModelOutput: ({ input, output }) => (deferredTarget(manifest, input)?.outputMode === "views-v1" ? output : defaultToolModelOutput(output)),
                 }),
                 ...((manifest.workflow === "sleep" || manifest.workflow === "ask_question") && {
                     toModelOutput: ({ output }) => {

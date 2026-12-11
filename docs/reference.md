@@ -230,7 +230,7 @@ A direct stream keeps the usual `tool.call` and `tool.result` or `tool.error` fo
 
 The requester remains the tool's caller even when a separate reviewer approves the call. Use `ctx.approval.responder` to read the reviewer. If you define a `response` callback, it can authorize a different reviewer. `steered()` still requires the requester to respond when another person has steered the turn.
 
-Chat SDK, A2A, and scheduled turns return `APPROVAL_UNAVAILABLE` for calls that need a person. An agent-wide approval policy also refuses deferred catalog calls through `teve__tool` because the runtime cannot bind approval to the resolved target. Provider tools, framework controls, and explicit connection sign-in use their usual paths.
+Chat SDK, A2A, and scheduled turns return `APPROVAL_UNAVAILABLE` for calls that need a person. Deferred authored calls use the resolved tool’s policies and name. Agent-wide policies still refuse MCP operations. Provider tools, framework controls, and explicit connection sign-in use their usual paths.
 
 ### Client tools
 
@@ -814,7 +814,7 @@ The last part of the URL names the session and carries a random value that the s
 - teve has MCP connections only. eve's OpenAPI connections and dynamic connections are not in teve.
 - A connection file that sets `approval`, `experimental`, `forwardPrincipal`, `instanceKey`, or `toolCall` does not load.
 - eve announces an agent's connections in a message of their own. teve lists them in the system prompt.
-- eve's search also finds skills and tools that an agent defers. In teve, the search finds the tools of connections only.
+- teve searches connections, deferred tools and schedules. It does not search deferred skills.
 - eve checks a tool's input with a full JSON Schema validator. teve checks the types, the required fields, and the limits that its own validator knows, and the server checks the rest.
 - eve keeps a connection's client for a session. teve opens a client for each call and closes it after the call.
 - In eve, a second sign-in for the same grant waits on the first and shares its card. teve asks for one sign-in at a time. A second call that needs the same connection waits for the first sign-in.

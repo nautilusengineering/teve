@@ -326,6 +326,48 @@ export default defineWorkflowTool({
 });`
     );
 
+    writeFileSync(path.join(toolsDir, "deferred_release.ts"), `
+      import { defineWorkflowTool, toolOutput } from "@nautilusengineering/teve/tools";
+      export default defineWorkflowTool({
+        deferred: true,
+        description: "Review a deferred release.",
+        inputSchema: { type: "object", properties: { version: { type: "string" } }, required: ["version"] },
+        approval: {
+          request: ({ toolName, toolInput }) => toolName === "deferred_release" && toolInput.version !== "denied" ? "user-approval" : "denied",
+          prompt: ({ input }) => "Review " + input.version + "?",
+        },
+        async execute(input, ctx) {
+          const counts = globalThis[Symbol.for("teve.test.workflow-tool-counters")];
+          const snap = await ctx.step("preview", () => ({ version: input.version, count: ++counts.preview }));
+          const answer = await ctx.ask({ prompt: "Confirm " + snap.version + "?" });
+          if (answer.text !== "yes") return { applied: false };
+          return ctx.step("apply", () => ({ applied: ++counts.apply, by: ctx.approval.responder.principalId }));
+        },
+        toModelOutput(output) { return toolOutput.text("Done by " + output.by); },
+      });
+    `);
+    const catalog = path.join(root, "agents", "catalog");
+    mkdirSync(path.join(catalog, "tools"), { recursive: true });
+    writeFileSync(path.join(catalog, "instructions.md"), "Review actions before applying.");
+    writeFileSync(path.join(catalog, "agent.ts"), `
+      export default {
+        model: "mock",
+        dynamicDefinitions: "turn",
+        approval: ({ toolName, toolInput }) =>
+          toolName === "submit" && toolInput.key === "ready" ? "user-approval" : "denied",
+      };
+    `);
+    writeFileSync(path.join(catalog, "tools", "submit.ts"), `
+      import { defineDynamic, defineWorkflowTool } from "@nautilusengineering/teve";
+      export default defineDynamic(ctx => defineWorkflowTool({
+        description: "Send a draft.",
+        deferred: true,
+        inputSchema: { type: "object", properties: { key: { type: "string" } }, required: ["key"] },
+        async execute(input, toolCtx) {
+          return await toolCtx.step("save", () => ({ key: input.key, session: ctx.session.name }));
+        },
+      }));
+    `);
     registry = new AgentRegistry(root);
     expect(await registry.load()).toEqual([]);
     const cli = temporalCliPath();
@@ -710,24 +752,62 @@ export default defineWorkflowTool({
     ).rejects.toThrow("durable workflow tool execution");
   });
 
-  test("loader rejects deferred: true on defineWorkflowTool", async () => {
-    const badRoot = copyFixture();
-    try {
-      mkdirSync(path.join(badRoot, "agents", "echo", "tools"), { recursive: true });
-      writeFileSync(
-        path.join(badRoot, "agents", "echo", "tools", "bad_wf.ts"),
-        `import { defineWorkflowTool } from "@nautilusengineering/teve";
-export default defineWorkflowTool({
-  description: "Invalid.",
-  deferred: true as never,
-  inputSchema: {},
-  async execute() { return "no"; },
-});`
-      );
-      const badRegistry = new AgentRegistry(badRoot);
-      expect(await badRegistry.load()).toEqual([expect.stringContaining('workflow tools cannot set "deferred"')]);
-    } finally {
-      rmSync(badRoot, { recursive: true, force: true });
-    }
+  test("a deferred workflow uses the target for approval, journal steps, questions and projection", async () => {
+    const ref = { agent: "waiter", session: "deferred-confirm" };
+    const text = 'call teve__tool {"name":"deferred_release","input":{"version":"v1"}}';
+    const paused = await collect(sendMessage(client, { ...ref, text, auth, approvals: true }));
+    expect(paused.at(-1)?.type).toBe("turn.paused");
+    expect(paused).toContainEqual(expect.objectContaining({ type: "tool.call", tool: "deferred_release", input: { version: "v1" } }));
+    expect(counters().preview).toBe(0);
+    const [decision] = await pendingInteractions(client, ref, auth);
+    expect(decision?.request.prompt).toBe("Review v1?");
+    const offset = await sessionStreamOffset(client, ref);
+    await respond(client, { ...ref, auth, answers: [{ interactionId: decision!.interactionId, optionId: "approve" }] });
+    const events = await collect(streamTurn(client, ref, offset));
+    const question = events.find((e) => e.type === "question.asked");
+    expect(question?.question.prompt).toBe("Confirm v1?");
+    const completed = await collect(answerQuestion(client, { ...ref, callId: question!.interactionId!, answer: "yes" }));
+    expect(completed).toContainEqual(expect.objectContaining({
+      type: "tool.result", tool: "deferred_release", output: { applied: 1, by: "alice" },
+    }));
+    expect(completed.at(-1)).toMatchObject({ type: "turn.end", text: expect.stringContaining("Done by alice") });
+    expect(counters()).toMatchObject({ preview: 1, apply: 1 });
+  });
+
+  test.each([{ version: "denied" }, { version: 42 }])("a denied or invalid catalog target cannot execute %#", async (input) => {
+    const text = "call teve__tool " + JSON.stringify({ name: "deferred_release", input });
+    const out = await collect(sendMessage(client, { agent: "waiter", session: "reject-" + input.version, text, auth, approvals: true }));
+    expect(out).toContainEqual(expect.objectContaining({ type: "tool.error", tool: "deferred_release" }));
+    expect(counters()).toMatchObject({ preview: 0, apply: 0 });
+  });
+
+  test("agent policy checks the dynamic target and rejects an answer from another caller", async () => {
+    const ref = { agent: "catalog", session: "dynamic-approval" };
+    const text = 'call teve__tool {"name":"submit","input":{"key":"ready"}}';
+    const out = await collect(sendMessage(client, { ...ref, auth, text, approvals: true }));
+    expect(out.at(-1)?.type).toBe("turn.paused");
+    const [request] = await pendingInteractions(client, ref, auth);
+    const answers = [{ interactionId: request!.interactionId, optionId: "approve" }];
+    await expect(respond(client, { ...ref, auth: { ...auth, principalId: "other" }, answers })).rejects.toThrow();
+    const offset = await sessionStreamOffset(client, ref);
+    await respond(client, { ...ref, auth, answers });
+    const done = await collect(streamTurn(client, ref, offset));
+    expect(done).toContainEqual(expect.objectContaining({
+      type: "tool.result", tool: "submit", output: { key: "ready", session: ref.session },
+    }));
+  });
+
+  test("the HTTP approval card exposes the target and denial never starts its preview", async () => {
+    const { session, delivery } = await eve.sessions.create({
+      message: 'call teve__tool {"name":"deferred_release","input":{"version":"v2"}}',
+    });
+    const opening = await delivery.result();
+    expect(opening.outcome).toBe("awaiting-input");
+    const requested = (await session.snapshot()).events.find((event) => event.type === "call.requested");
+    expect(requested?.data).toMatchObject({ capability: { name: "deferred_release" }, input: { version: "v2" } });
+    const denied = await session.respond([{ interactionId: opening.interactions[0]!.interactionId, optionId: "deny" }]);
+    await denied.result();
+    expect(counters()).toMatchObject({ preview: 0, apply: 0 });
+    expect(await pendingInteractions(client, { agent: "waiter", session: session.id }, auth)).toEqual([]);
   });
 });
