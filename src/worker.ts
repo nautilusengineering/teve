@@ -6,8 +6,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { log } from "@temporalio/activity";
 import {
-  type BundleOptions,
   bundleWorkflowCode,
+  type Logger,
   type NativeConnection,
   Worker,
   type WorkerOptions,
@@ -120,10 +120,16 @@ export interface TeveWorkerOptions {
   claudeCredentials?: ActivityOptions["claudeCredentials"];
 }
 
-export type BundleTeveWorkflowsOptions = Omit<BundleOptions, "workflowsPath"> & {
-  workflowsPath?: string;
+export interface BundleTeveWorkflowsOptions {
   outputPath?: string;
-};
+  workflowsPath?: string;
+  ignoreModules?: string[];
+  logger?: Logger;
+  payloadConverterPath?: string;
+  failureConverterPath?: string;
+  workflowInterceptorModules?: string[];
+  webpackConfigHook?: NonNullable<WorkerOptions["bundlerOptions"]>["webpackConfigHook"];
+}
 
 function defaultWorkflowsPath(): string {
   const extension = import.meta.url.endsWith(".ts") ? "ts" : "js";
@@ -144,13 +150,14 @@ export async function bundleTeveWorkflows(
     throw new Error("bundleTeveWorkflows: outputPath must be a non-empty file path.");
   }
   const baseHook = workflowBundlerOptions.webpackConfigHook;
-  const combinedHook: BundleOptions["webpackConfigHook"] =
+  const combinedHook: BundleTeveWorkflowsOptions["webpackConfigHook"] =
     baseHook === undefined
       ? webpackConfigHook
       : webpackConfigHook === undefined
         ? baseHook
-        : (config) => webpackConfigHook(baseHook(config));
+        : (config) => baseHook(webpackConfigHook(config));
   const bundle = await bundleWorkflowCode({
+    ...workflowBundlerOptions,
     ...rest,
     workflowsPath: workflowsPath ?? defaultWorkflowsPath(),
     ...(combinedHook !== undefined ? { webpackConfigHook: combinedHook } : {}),

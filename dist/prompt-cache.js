@@ -26,11 +26,8 @@ export function promptCaching(profile) {
             const [base = "", ...own] = typeof instructions === "string" ? [instructions] : instructions;
             const note = extraSystemNote ?? "";
             const gatewayAnchorsFirstMessage = profile?.gateway === true && profile.provider === "anthropic";
-            if (cache === undefined && typeof instructions === "string" && note === "") {
-                return instructions;
-            }
             if (cache === undefined && !gatewayAnchorsFirstMessage) {
-                return systemMessage([base, ...own, note]);
+                return [base, ...own, note].filter((part) => part !== "").join("\n\n");
             }
             const baseMessage = systemMessage([base]);
             const ownMessage = systemMessage([...own, note]);
@@ -42,9 +39,7 @@ export function promptCaching(profile) {
                         : [baseMessage]),
                 ...(ownMessage === undefined ? [] : [ownMessage]),
             ];
-            if (messages.length === 0)
-                return typeof instructions === "string" ? "" : undefined;
-            return messages;
+            return messages.length === 0 ? "" : messages;
         },
         providerOptions: (own) => {
             if (profile?.gateway && cache === undefined) {

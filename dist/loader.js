@@ -621,8 +621,8 @@ async function loadAgent(root, location, log, child, parentPolicy) {
             if (programOptions(definition) !== undefined) {
                 throw new Error(`${logicalPath}: workflow() tools cannot set "deferred".`);
             }
-            if (definition.approval !== undefined) {
-                throw new Error(`${logicalPath}: deferred tools cannot set "approval".`);
+            if (definition.approval !== undefined || approval !== undefined || parentPolicy !== undefined) {
+                throw new Error(`${logicalPath}: deferred tools cannot be used with tool or agent approval policies.`);
             }
             if (requiresSandbox(definition)) {
                 throw new Error(`${logicalPath}: deferred tools cannot use a sandbox.`);

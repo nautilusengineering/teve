@@ -5,7 +5,7 @@ import { clientJson, clientToolDeclarations, CLIENT_TOOL_BYTES } from "../client
 import { identified, usesRespondUpdate } from "../interactions.js";
 import { readSessionStream } from "../session-stream.js";
 import { taskOwner } from "../execution/tasks/table.js";
-import { CLIENT_TOOL_CLAIM_HEX, clientToolResultKind } from "../shared.js";
+import { CLIENT_TOOL_CLAIM_HEX, clientToolResultKind, validateEphemeralContext } from "../shared.js";
 import { boundTask } from "../subagents/read.js";
 import { EVENTS_QUERY, READ_FROM_QUERY, type EventsPage, type ReadFrom } from "../types.js";
 import {
@@ -318,9 +318,8 @@ export function eveChannel(input: EveChannelConfig): EveChannel {
 
   const ephemeralContextOf = (body: Record<string, unknown>): readonly string[] | undefined | Response => {
     if (body.ephemeralContext === undefined) return undefined;
-    if (!Array.isArray(body.ephemeralContext) || !body.ephemeralContext.every((entry) => typeof entry === "string")) {
-      return json({ ok: false, code: "invalid_request", error: "ephemeralContext must be an array of strings." }, 400);
-    }
+    const error = validateEphemeralContext(body.ephemeralContext);
+    if (error !== undefined) return json({ ok: false, code: "invalid_request", error }, 400);
     return body.ephemeralContext as readonly string[];
   };
 

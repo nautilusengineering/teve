@@ -1,9 +1,11 @@
 import type { Approval } from "../../approval/definition.js";
+import type { ToolAnswer, ToolAskOptions, ToolQuestion, ToolQuestionOption } from "../../define.js";
 import type { SandboxSession } from "../../vendor/eve/shared/sandbox-session.js";
 
 import type { ToolModelOutput } from "../../vendor/eve/tools/model-output.js";
 export { toolOutput, toolOutputPart } from "../../vendor/eve/tools/model-output.js";
 export type { ToolModelOutput, ToolModelOutputPart } from "../../vendor/eve/tools/model-output.js";
+export type { ToolAnswer, ToolAskOptions, ToolQuestion, ToolQuestionOption };
 
 export interface ToolSchema<T> {
   readonly jsonSchema: Record<string, unknown>;
@@ -46,31 +48,6 @@ export const defineTool = <INPUT, OUTPUT>(definition: ToolDefinition<INPUT, OUTP
 export const frameworkTool = <T extends object>(definition: T): T => definition;
 
 export const interactionOnly = <T>(execute: T): T => execute;
-
-export interface ToolQuestionOption {
-  readonly id: string;
-  readonly label: string;
-  readonly description?: string;
-  readonly style?: "primary" | "danger" | "default";
-}
-
-export interface ToolQuestion {
-  readonly prompt: string;
-  readonly title?: string;
-  readonly display?: "confirmation" | "select" | "text";
-  readonly allowFreeform?: boolean;
-  readonly options?: readonly ToolQuestionOption[];
-  readonly initialOptionId?: string;
-}
-
-export interface ToolAskOptions {
-  readonly signal?: AbortSignal;
-}
-
-export type ToolAnswer =
-  | { readonly status: "answered"; readonly optionId?: string; readonly text?: string }
-  | { readonly status: "cancelled" }
-  | { readonly status: "unavailable" };
 
 export interface WorkflowToolContext {
   readonly abortSignal?: AbortSignal;

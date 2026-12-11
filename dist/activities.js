@@ -1,5 +1,5 @@
 import { clientToolValue } from "./client-tool-schema.js";
-import { APPROVAL_INPUT_BYTES, approvalMemoryKey, checkApprovalDefinition, evaluateApproval } from "./approval/evaluation.js";
+import { APPROVAL_INPUT_BYTES, approvalMemoryKey, checkApprovalDefinition, evaluateApproval, parsePositiveDuration } from "./approval/evaluation.js";
 import { catalogCallName, CALL_TOOL_NAME, SEARCH_TOOL_NAME } from "./connections/catalog-tools.js";
 import { subscriptionSources } from "./connections/catalog.js";
 import { flattenToolModelOutput } from "./sandbox/builtin-tools.js";
@@ -44,6 +44,92 @@ import { REPLY_TOOL_NAME } from "./vendor/eve/protocol/reply-tool.js";
 import { withModelCall } from "./vendor/eve/runtime/connections/identity-hold.js";
 import { ReadFileStateKey } from "./vendor/eve/execution/tools/file-state.js";
 const HEARTBEAT_INTERVAL_MS = 4_000;
+async function runWorkflowToolExecution(definition, value, baseCtx, recorded, cancellationSignal) {
+    let cursor = 0;
+    const appended = [];
+    let suspended;
+    const suspendReady = Promise.withResolvers();
+    const never = () => new Promise(() => { });
+    const recordEntry = (entry) => {
+        appended.push(entry);
+        assertWorkflowToolBudget([...recorded, ...appended]);
+    };
+    const replay = (kind, stepName) => {
+        if (cursor >= recorded.length)
+            return undefined;
+        const entry = recorded[cursor++];
+        if (entry.kind !== kind || (kind === "step" && entry.name !== stepName)) {
+            const expected = kind === "step" ? `step "${stepName}"` : kind;
+            const actual = entry.kind === "step" ? entry.name : entry.kind;
+            throw new Error(`Workflow tool replay mismatch at step ${cursor - 1}: expected ${expected}, recorded "${actual}". Make sure code before ctx.ask() or ctx.sleep() is deterministic or wrapped in ctx.step().`);
+        }
+        return entry;
+    };
+    const triggerSuspend = (request) => {
+        if (suspended === undefined) {
+            const placeholder = request.kind === "ask"
+                ? { kind: "ask", answer: { status: "cancelled" } }
+                : { kind: "sleep", result: { waitedSeconds: request.ms / 1_000 } };
+            assertWorkflowToolBudget([...recorded, ...appended, placeholder]);
+            suspended = { suspend: request, entries: appended };
+            suspendReady.resolve(suspended);
+        }
+        return never();
+    };
+    const workflowCtx = {
+        ...baseCtx,
+        async step(name, fn) {
+            if (suspended !== undefined)
+                return never();
+            if (typeof name !== "string" || name.trim() === "")
+                throw new Error("ctx.step(name, fn) requires a non-empty step name.");
+            if (typeof fn !== "function")
+                throw new Error("ctx.step(name, fn) requires a function.");
+            const previous = replay("step", name);
+            if (previous !== undefined)
+                return structuredClone(previous.output);
+            const stepOutput = await fn();
+            if (suspended !== undefined)
+                return never();
+            const normalized = normalizeJournalJson(stepOutput, `ctx.step("${name}") output`);
+            recordEntry({ kind: "step", name, output: normalized });
+            return structuredClone(normalized);
+        },
+        async ask(question, askOptions) {
+            if (suspended !== undefined)
+                return never();
+            const validated = validateToolQuestion(question);
+            const previous = replay("ask");
+            if (previous !== undefined)
+                return structuredClone(previous.answer);
+            if (askOptions?.signal?.aborted || cancellationSignal.aborted) {
+                const answer = { status: "cancelled" };
+                recordEntry({ kind: "ask", answer });
+                return answer;
+            }
+            return await triggerSuspend({ kind: "ask", question: validated });
+        },
+        async sleep(duration) {
+            if (suspended !== undefined)
+                return never();
+            const ms = parsePositiveDuration(duration, "ctx.sleep(duration)");
+            const previous = replay("sleep");
+            if (previous !== undefined)
+                return structuredClone(previous.result);
+            return await triggerSuspend({ kind: "sleep", ms });
+        },
+    };
+    const finished = Promise.resolve().then(() => definition.execute(value, workflowCtx));
+    const raced = await Promise.race([
+        finished.then((output) => ({ kind: "done", output })),
+        suspendReady.promise.then((workflowSuspend) => ({ kind: "suspend", workflowSuspend })),
+    ]);
+    if (raced.kind === "suspend" || suspended !== undefined) {
+        void finished.catch(() => undefined);
+        return { kind: "suspend", workflowSuspend: raced.kind === "suspend" ? raced.workflowSuspend : suspended };
+    }
+    return raced;
+}
 export function createActivities(registry, options = {}) {
     async function childFor(name, binding) {
         if (!isInternalAgent(name))
@@ -600,6 +686,9 @@ export function createActivities(registry, options = {}) {
         const executeTool = tool.definition.execute;
         if (executeTool === undefined)
             throw ApplicationFailure.nonRetryable("This tool must be completed by a client.", "ClientToolUnavailable");
+        if (isAuthoredWorkflowTool(tool.definition) && args.workflowTool === undefined) {
+            throw ApplicationFailure.nonRetryable("This workflow tool requires a worker that supports durable workflow tool execution.", "WorkflowToolUnsupported");
+        }
         const checked = tool.schema.validate ? await tool.schema.validate(args.input) : undefined;
         if (checked && !checked.success) {
             throw ApplicationFailure.nonRetryable(`Invalid input for ${args.tool}: ${checked.error.message}`);
@@ -701,98 +790,10 @@ export function createActivities(registry, options = {}) {
                     const definition = tool.definition;
                     let rawOutput;
                     if (isAuthoredWorkflowTool(definition)) {
-                        const recorded = args.workflowTool?.entries ?? [];
-                        let cursor = 0;
-                        const appended = [];
-                        let suspended;
-                        const suspendReady = Promise.withResolvers();
-                        const triggerSuspend = (request) => {
-                            if (suspended === undefined) {
-                                assertWorkflowToolBudget([...recorded, ...appended]);
-                                suspended = { suspend: request, entries: appended };
-                                suspendReady.resolve(suspended);
-                            }
-                            return new Promise(() => { });
-                        };
-                        const workflowCtx = {
-                            ...baseCtx,
-                            async step(name, fn) {
-                                if (suspended !== undefined)
-                                    return new Promise(() => { });
-                                if (typeof name !== "string" || name.trim() === "") {
-                                    throw new Error("ctx.step(name, fn) requires a non-empty step name.");
-                                }
-                                if (typeof fn !== "function") {
-                                    throw new Error("ctx.step(name, fn) requires a function.");
-                                }
-                                if (cursor < recorded.length) {
-                                    const entry = recorded[cursor++];
-                                    if (entry.kind !== "step" || entry.name !== name) {
-                                        throw new Error(`Workflow tool replay mismatch at step ${cursor - 1}: expected step "${name}", recorded "${entry.kind === "step" ? entry.name : entry.kind}". Make sure code before ctx.ask() is deterministic or wrapped in ctx.step().`);
-                                    }
-                                    return structuredClone(entry.output);
-                                }
-                                const stepOutput = await fn();
-                                if (suspended !== undefined)
-                                    return new Promise(() => { });
-                                const normalized = normalizeJournalJson(stepOutput, `ctx.step("${name}") output`);
-                                appended.push({ kind: "step", name, output: normalized });
-                                assertWorkflowToolBudget([...recorded, ...appended]);
-                                return structuredClone(normalized);
-                            },
-                            async ask(question, askOptions) {
-                                if (suspended !== undefined)
-                                    return new Promise(() => { });
-                                const validated = validateToolQuestion(question);
-                                if (cursor < recorded.length) {
-                                    const entry = recorded[cursor++];
-                                    if (entry.kind !== "ask") {
-                                        throw new Error(`Workflow tool replay mismatch at step ${cursor - 1}: expected ask, recorded "${entry.kind}". Make sure code before ctx.ask() is deterministic or wrapped in ctx.step().`);
-                                    }
-                                    return structuredClone(entry.answer);
-                                }
-                                if (askOptions?.signal?.aborted || context.cancellationSignal.aborted) {
-                                    const answer = { status: "cancelled" };
-                                    appended.push({ kind: "ask", answer });
-                                    assertWorkflowToolBudget([...recorded, ...appended]);
-                                    return answer;
-                                }
-                                return await triggerSuspend({ kind: "ask", question: validated });
-                            },
-                            async sleep(duration) {
-                                if (suspended !== undefined)
-                                    return new Promise(() => { });
-                                let ms = Number.NaN;
-                                if (typeof duration === "number" || typeof duration === "string") {
-                                    try {
-                                        ms = msToNumber(duration);
-                                    }
-                                    catch {
-                                    }
-                                }
-                                if (!Number.isFinite(ms) || !(ms > 0)) {
-                                    throw new Error(`ctx.sleep(duration) requires a positive duration; received ${JSON.stringify(duration)}.`);
-                                }
-                                if (cursor < recorded.length) {
-                                    const entry = recorded[cursor++];
-                                    if (entry.kind !== "sleep") {
-                                        throw new Error(`Workflow tool replay mismatch at step ${cursor - 1}: expected sleep, recorded "${entry.kind}". Make sure code before ctx.sleep() is deterministic or wrapped in ctx.step().`);
-                                    }
-                                    return structuredClone(entry.result);
-                                }
-                                return await triggerSuspend({ kind: "sleep", ms });
-                            },
-                        };
-                        const finished = Promise.resolve().then(() => definition.execute(value, workflowCtx));
-                        const raced = await Promise.race([
-                            finished.then((output) => ({ kind: "done", output })),
-                            suspendReady.promise.then((workflowSuspend) => ({ kind: "suspend", workflowSuspend })),
-                        ]);
-                        if (raced.kind === "suspend" || suspended !== undefined) {
-                            void finished.catch(() => undefined);
-                            return { workflowSuspend: raced.kind === "suspend" ? raced.workflowSuspend : suspended };
-                        }
-                        rawOutput = raced.output;
+                        const outcome = await runWorkflowToolExecution(definition, value, baseCtx, args.workflowTool.entries, context.cancellationSignal);
+                        if (outcome.kind === "suspend")
+                            return { workflowSuspend: outcome.workflowSuspend };
+                        rawOutput = outcome.output;
                     }
                     else {
                         rawOutput = await executeTool.call(definition, value, baseCtx);

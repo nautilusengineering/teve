@@ -35,6 +35,8 @@ import type { SessionStreamEvent } from "../src/vendor/eve/protocol/session-even
 import { createStreamChecker } from "../src/vendor/eve/protocol/session-events/checker.js";
 import type { StoredLine } from "../src/vendor/eve/protocol/session-events/envelope.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
+import { createActivities } from "../src/activities.js";
+import { MockActivityEnvironment } from "@temporalio/testing";
 import { assertWorkflowToolBudget, normalizeJournalJson, validateToolQuestion } from "../src/workflow-tool.js";
 import { copyFixture } from "./helpers.js";
 import { createMockProvider } from "./mock-model.js";
@@ -75,7 +77,7 @@ describe("workflow tool validation helpers", () => {
       ],
     });
 
-    expect(() => validateToolQuestion({ prompt: "   " })).toThrow("non-empty prompt");
+    expect(() => validateToolQuestion({ prompt: "   " })).toThrow("prompt");
     expect(() => validateToolQuestion({ prompt: "Pick", display: "grid" as never })).toThrow("display");
     expect(() => validateToolQuestion({ prompt: "Pick", options: [] })).toThrow("non-empty array");
     expect(() =>
@@ -113,8 +115,11 @@ describe("workflow tool validation helpers", () => {
       )
     ).toThrow("limit of 64");
     expect(() =>
-      assertWorkflowToolBudget([{ kind: "step", name: "huge", output: "x".repeat(300 * 1024) }])
+      assertWorkflowToolBudget([{ kind: "step", name: "huge", output: "x".repeat(70 * 1024) }])
     ).toThrow("state limit");
+    expect(() =>
+      assertWorkflowToolBudget([{ kind: "step", name: "ok", output: "x" }], 1025 * 1024)
+    ).toThrow("cumulative history limit");
   });
 });
 
@@ -282,6 +287,20 @@ export default defineDynamic((ctx) => defineWorkflowTool({
     return { snap, answer };
   },
 }));`
+    );
+
+    writeFileSync(
+      path.join(toolsDir, "at_cap_ask.ts"),
+      `import { defineWorkflowTool } from "@nautilusengineering/teve";
+
+export default defineWorkflowTool({
+  description: "Hits the 64-entry cap before calling ctx.ask().",
+  inputSchema: { type: "object" },
+  async execute(_input, ctx) {
+    for (let i = 0; i < 64; i++) await ctx.step("s" + i, () => i);
+    return await ctx.ask({ prompt: "Should never be shown." });
+  },
+});`
     );
 
     writeFileSync(path.join(childDir, "instructions.md"), "Specialist subagent.");
@@ -663,6 +682,32 @@ export default defineWorkflowTool({
     await collect(sendMessage(client, { ...cancelRef, text: 'call update_price {"sku":"STOP","price":1}' }));
     expect(await cancelTurn(client, cancelRef)).toEqual({ status: "accepted" });
     expect(await client.workflow.getHandle(sessionWorkflowId(cancelRef)).query(OPEN_QUESTION_QUERY)).toBeNull();
+  });
+
+  test("64-entry journal cap rejects before opening ctx.ask(), and missing workflowTool fails non-retryably", async () => {
+    const capRef = { agent: "waiter", session: "cap-before-ask" };
+    const events = await collect(sendMessage(client, { ...capRef, text: "call at_cap_ask {}" }));
+    expect(events.some((event) => event.type === "question.asked")).toBe(false);
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "tool.error",
+        tool: "at_cap_ask",
+        message: expect.stringContaining("limit of 64"),
+      })
+    );
+    expect(events.at(-1)?.type).toBe("turn.end");
+
+    const activities = createActivities(registry);
+    const actEnv = new MockActivityEnvironment();
+    await expect(
+      actEnv.run(activities.runTool, {
+        agent: "waiter",
+        tool: "update_price",
+        callId: "c-legacy",
+        input: { sku: "X", price: 1 },
+        session: { sessionId: "s", turnId: "t", turnSequence: 0, auth: null, initiator: null },
+      })
+    ).rejects.toThrow("durable workflow tool execution");
   });
 
   test("loader rejects deferred: true on defineWorkflowTool", async () => {

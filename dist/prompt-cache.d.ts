@@ -43,7 +43,7 @@ export type ModelCacheProfile = Pick<ModelProfile, "gateway" | "provider"> & {
 export declare function modelCacheProfile(model: LanguageModel, promptCache: AgentPromptCacheDefinition | undefined): ModelCacheProfile | undefined;
 export declare function promptCaching(profile: ModelCacheProfile | undefined): {
     tools: (tools: ToolSet) => ToolSet;
-    system: (instructions: string | readonly string[], extraSystemNote?: string) => string | SystemModelMessage | SystemModelMessage[] | undefined;
+    system: (instructions: string | readonly string[], extraSystemNote?: string) => string | SystemModelMessage[];
     providerOptions: (own?: ModelProviderOptions) => ModelProviderOptions | undefined;
     received: (messages: ModelMessage[]) => ModelMessage[];
     sent: (messages: ModelMessage[]) => ModelMessage[] | undefined;

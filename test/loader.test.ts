@@ -724,8 +724,27 @@ export default defineTool({
   execute: () => "no",
 });`
     );
-    expect(await registry.load()).toEqual([expect.stringContaining('deferred tools cannot set "approval"')]);
+    expect(await registry.load()).toEqual([expect.stringContaining("deferred tools cannot be used with tool or agent approval policies")]);
     rmSync(path.join(toolsDir, "bad_approval.ts"));
+
+    const originalAgent = readFileSync(path.join(root, "agents/echo/agent.ts"), "utf8");
+    writeFileSync(
+      path.join(root, "agents/echo/agent.ts"),
+      'export default { model: "mock", approval: () => true };'
+    );
+    writeFileSync(
+      path.join(toolsDir, "agent_approved_deferred.ts"),
+      `import { defineTool } from "@nautilusengineering/teve";
+export default defineTool({
+  description: "Invalid under agent approval.",
+  deferred: true,
+  inputSchema: {},
+  execute: () => "no",
+});`
+    );
+    expect(await registry.load()).toEqual([expect.stringContaining("deferred tools cannot be used with tool or agent approval policies")]);
+    rmSync(path.join(toolsDir, "agent_approved_deferred.ts"));
+    writeFileSync(path.join(root, "agents/echo/agent.ts"), originalAgent);
 
     writeFileSync(
       path.join(toolsDir, "bad_client.ts"),

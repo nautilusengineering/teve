@@ -1,6 +1,7 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Client } from "@temporalio/client";
+import { ApplicationFailure } from "@temporalio/common";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
@@ -246,10 +247,9 @@ test("promptCaching splits cached base system blocks from uncached volatile bloc
   ]);
 
   const plain = promptCaching(undefined);
-  expect(plain.system(["Base rules.", "Volatile tail."], "Task note.")).toEqual({
-    role: "system",
-    content: "Base rules.\n\nVolatile tail.\n\nTask note.",
-  });
+  expect(plain.system(["Base rules.", "Volatile tail."], "Task note.")).toBe(
+    "Base rules.\n\nVolatile tail.\n\nTask note."
+  );
 });
 
 test("split system blocks, role: user announcements, and ephemeralContext preserve the cached system prefix", async () => {
@@ -333,11 +333,120 @@ export default defineDynamic(() => defineInstructions({
     expect(JSON.stringify(thirdCall.prompt)).toContain("Org: Alpha");
     expect(JSON.stringify(thirdCall.prompt)).toContain("Org: Beta");
     expect(breakpoints(thirdCall).messages.length).toBeLessThanOrEqual(3);
+
+    await expect(
+      runSplitTurn("too many", Array.from({ length: 33 }, (_, i) => `item-${i}`))
+    ).rejects.toThrow("at most 32 entries");
+    await expect(
+      runSplitTurn("too big", ["x".repeat(65 * 1024)])
+    ).rejects.toThrow("64 KiB limit");
   } finally {
     splitWorker.shutdown();
     await splitRunning;
     rmSync(splitRoot, { recursive: true, force: true });
     Reflect.deleteProperty(globalThis, volatileKey);
     Reflect.deleteProperty(globalThis, orgKey);
+  }
+});
+
+test("step-level role: user instructions survive failed steps and re-announce immediately after mid-turn compaction", async () => {
+  const retryRoot = copyFixture("prompt-cache");
+  const retryDir = path.join(retryRoot, "agents", "step-user");
+  const compactDir = path.join(retryRoot, "agents", "compact-user");
+  mkdirSync(path.join(retryDir, "instructions"), { recursive: true });
+  mkdirSync(path.join(compactDir, "instructions"), { recursive: true });
+  mkdirSync(path.join(compactDir, "tools"), { recursive: true });
+
+  const stepOrgKey = Symbol.for("teve.test.step-org");
+  Object.assign(globalThis, { [stepOrgKey]: "Org: Step1" });
+  writeFileSync(
+    path.join(retryDir, "agent.ts"),
+    'export default { model: "claude", dynamicDefinitions: "step" };'
+  );
+  writeFileSync(path.join(retryDir, "instructions.md"), "Step agent.");
+  writeFileSync(
+    path.join(retryDir, "instructions", "10-org.ts"),
+    `import { defineDynamic, defineInstructions } from "@nautilusengineering/teve/instructions";
+export default defineDynamic((ctx) =>
+  ctx.stage === "opening"
+    ? null
+    : defineInstructions({ content: String(globalThis[Symbol.for("teve.test.step-org")]), role: "user" })
+);`
+  );
+
+  writeFileSync(
+    path.join(compactDir, "agent.ts"),
+    'export default { model: "claude", compaction: { contextWindow: 4_000, threshold: 0.5 } };'
+  );
+  writeFileSync(path.join(compactDir, "instructions.md"), "Compact agent.");
+  writeFileSync(
+    path.join(compactDir, "instructions", "10-org.ts"),
+    `import { defineInstructions } from "@nautilusengineering/teve/instructions";
+export default defineInstructions({ content: "Org: MustSurviveCompaction", role: "user" });`
+  );
+  writeFileSync(
+    path.join(compactDir, "tools", "big_note.ts"),
+    `import { defineTool } from "@nautilusengineering/teve";
+export default defineTool({
+  description: "Return a large payload to trigger mid-turn compaction.",
+  inputSchema: { type: "object" },
+  execute: () => ({ data: "payload ".repeat(1_200) }),
+});`
+  );
+
+  const retryRegistry = new AgentRegistry(retryRoot);
+  expect(await retryRegistry.load()).toEqual([]);
+  const retryMock = createMockProvider({ claude: { provider: "anthropic.messages" } });
+  let failStep = true;
+  const retryModel = retryMock.provider.languageModel("claude");
+  const origDoStream = retryModel.doStream.bind(retryModel);
+  retryModel.doStream = async (options) => {
+    if (failStep && JSON.stringify(options.prompt).includes("Org: Step1")) {
+      throw ApplicationFailure.nonRetryable("Simulated step failure after prepareStep.");
+    }
+    return origDoStream(options);
+  };
+  const retryWorker = await createTeveWorker({
+    root: retryRoot,
+    registry: retryRegistry,
+    connection: environment.nativeConnection,
+    provider: retryMock.provider,
+    taskQueue: "teve-user-inst-edge",
+  });
+  const retryRunning = retryWorker.run();
+  try {
+    const run = async (agent: string, session: string, text: string) => {
+      const outputs: SessionOutput[] = [];
+      for await (const output of sendMessage(client, { agent, session, taskQueue: "teve-user-inst-edge", text })) {
+        outputs.push(output);
+      }
+      return outputs;
+    };
+
+    const failEvents = await run("step-user", "fail-step", "trigger failure");
+    expect(failEvents.at(-1)?.type).toBe("turn.error");
+
+    failStep = false;
+    const beforeRetry = retryMock.models.claude!.doStreamCalls.length;
+    const okEvents = await run("step-user", "fail-step", "recovered");
+    expect(okEvents.at(-1)?.type).toBe("turn.end");
+    expect(JSON.stringify(retryMock.models.claude!.doStreamCalls[beforeRetry]!.prompt)).toContain("Org: Step1");
+
+    await run("compact-user", "mid-turn-compact", `one ${"word ".repeat(120)}`);
+    await run("compact-user", "mid-turn-compact", `two ${"word ".repeat(120)}`);
+    const beforeCompact = retryMock.models.claude!.doStreamCalls.length;
+    const compactEvents = await run("compact-user", "mid-turn-compact", "call big_note {}");
+    expect(compactEvents.at(-1)?.type).toBe("turn.end");
+    expect(compactEvents.some((event) => event.type === "context.settled" && event.outcome === "completed")).toBe(true);
+    const compactCalls = retryMock.models.claude!.doStreamCalls.slice(beforeCompact);
+    expect(compactCalls.length).toBeGreaterThanOrEqual(2);
+    expect(JSON.stringify(compactCalls.at(-1)!.prompt)).toContain("Org: MustSurviveCompaction");
+    const storedCompact = await getMessages(client, { agent: "compact-user", session: "mid-turn-compact" });
+    expect(JSON.stringify(storedCompact)).toContain("Org: MustSurviveCompaction");
+  } finally {
+    retryWorker.shutdown();
+    await retryRunning;
+    rmSync(retryRoot, { recursive: true, force: true });
+    Reflect.deleteProperty(globalThis, stepOrgKey);
   }
 });
