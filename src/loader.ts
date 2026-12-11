@@ -15,6 +15,7 @@ import {
   type DynamicContext,
   type DynamicModelSelection,
   type InstructionsDefinition,
+  isAuthoredWorkflowTool,
   isDisabledTool,
   isDynamic,
   MODEL_REASONING_LEVELS,
@@ -22,6 +23,7 @@ import {
   type TeveConfig,
   type ToolDefinition,
   type ClientToolDefinition,
+  type WorkflowToolDefinition,
 } from "./define.js";
 import { checkDynamicDefinition, digest, DynamicDefinitionError, plainJson } from "./dynamic-step.js";
 import { CACHE_TTL_MS, KEEP_WARM_INTERVAL_MS, KEEP_WARM_MAX_IDLE_MS, type KeepWarmSettings } from "./keep-warm.js";
@@ -87,7 +89,7 @@ export interface Skill {
   dir?: string;
 }
 
-type AuthoredTool = ToolDefinition | ClientToolDefinition;
+type AuthoredTool = ToolDefinition | WorkflowToolDefinition | ClientToolDefinition;
 
 export interface LoadedTool {
   definition: AuthoredTool;
@@ -776,7 +778,7 @@ async function loadAgent(
       }
     }
     if (definition.deferred === true) {
-      if (workflowToolKind(definition)) {
+      if (workflowToolKind(definition) || isAuthoredWorkflowTool(definition)) {
         throw new Error(`${logicalPath}: workflow tools cannot set "deferred".`);
       }
       if (programOptions(definition) !== undefined) {
@@ -1104,6 +1106,7 @@ async function loadAgent(
                 retries: tool.definition.retries ?? 0,
                 ...(tool.source === subscriptionToolSource(name) && { subscription: true as const }),
                 ...(workflow ? { workflow } : {}),
+                ...(isAuthoredWorkflowTool(tool.definition) && { authoredWorkflow: true as const }),
                 ...(tool.definition.approval !== undefined && { approval: true as const }),
                 ...(program !== undefined && { program }),
                 ...(isTaskRead(tool.definition) && { taskRead: true as const }),

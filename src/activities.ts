@@ -38,7 +38,27 @@ import {
   startConnectionSignIn,
 } from "./connections/runtime.js";
 import type { ModelMessage } from "ai";
-import type { DynamicChannel, DynamicContext, ModelStepSummary, ToolDefinition } from "./define.js";
+import {
+  isAuthoredWorkflowTool,
+  type DynamicChannel,
+  type DynamicContext,
+  type ModelStepSummary,
+  type ToolAnswer,
+  type ToolAskOptions,
+  type ToolContext,
+  type ToolDefinition,
+  type ToolQuestion,
+  type WorkflowToolContext,
+} from "./define.js";
+import {
+  assertWorkflowToolBudget,
+  normalizeJournalJson,
+  validateToolQuestion,
+  type WorkflowToolJournalEntry,
+  type WorkflowToolState,
+  type WorkflowToolSuspendRequest,
+  type WorkflowToolSuspendResult,
+} from "./workflow-tool.js";
 import { DYNAMIC_RESULT_BYTES, DYNAMIC_SNAPSHOT_LIMIT, DYNAMIC_SNAPSHOT_PAGED, stepDelta, type DynamicPage, type DynamicPageCursor } from "./dynamic-state.js";
 import {
   assertJsonBudget, digest, DynamicDefinitionError, dynamicMemos, MissingOfferingMemoError, offeringVersion, plainJson, readStepPreparation,
@@ -151,6 +171,7 @@ export interface RunToolInput {
   clientDeclaration?: { inputSchema: ToolManifest["inputSchema"]; policyRevision: string };
   inlineAuthMode?: "v1" | "v2";
   inlineAuthPhase?: InlineAuthPhase;
+  workflowTool?: WorkflowToolState;
 }
 
 export interface RecallMemoryInput {
@@ -198,6 +219,7 @@ export interface SandboxToolResult {
    */
   error?: string;
   sandbox?: SandboxPatch;
+  workflowSuspend?: WorkflowToolSuspendResult;
 }
 
 export interface RunConnectionToolInput extends RunToolInput {
@@ -948,7 +970,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
     try {
       return await withHeartbeat(async () => {
         const result = await contextStorage.run(container, () => withModelCall(async () => {
-          const rawOutput = await executeTool.call(tool.definition, value, {
+          const baseCtx: ToolContext = {
             agent: args.agent,
             sessionId,
             session: toolSession(sessionId, session, session.turnId),
@@ -959,7 +981,106 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
             getSandbox,
             getToken: authorization.getToken,
             requireAuth: authorization.requireAuth,
-          });
+          };
+          const definition = tool.definition;
+          let rawOutput: unknown;
+          if (isAuthoredWorkflowTool(definition)) {
+            const recorded = args.workflowTool?.entries ?? [];
+            let cursor = 0;
+            const appended: WorkflowToolJournalEntry[] = [];
+            let suspended: WorkflowToolSuspendResult | undefined;
+            const suspendReady = Promise.withResolvers<WorkflowToolSuspendResult>();
+            const triggerSuspend = (request: WorkflowToolSuspendRequest): Promise<never> => {
+              if (suspended === undefined) {
+                assertWorkflowToolBudget([...recorded, ...appended]);
+                suspended = { suspend: request, entries: appended };
+                suspendReady.resolve(suspended);
+              }
+              return new Promise<never>(() => {});
+            };
+            const workflowCtx: WorkflowToolContext = {
+              ...baseCtx,
+              async step<T>(name: string, fn: () => T | Promise<T>): Promise<T> {
+                if (suspended !== undefined) return new Promise<T>(() => {});
+                if (typeof name !== "string" || name.trim() === "") {
+                  throw new Error("ctx.step(name, fn) requires a non-empty step name.");
+                }
+                if (typeof fn !== "function") {
+                  throw new Error("ctx.step(name, fn) requires a function.");
+                }
+                if (cursor < recorded.length) {
+                  const entry = recorded[cursor++]!;
+                  if (entry.kind !== "step" || entry.name !== name) {
+                    throw new Error(
+                      `Workflow tool replay mismatch at step ${cursor - 1}: expected step "${name}", recorded "${entry.kind === "step" ? entry.name : entry.kind}". Make sure code before ctx.ask() is deterministic or wrapped in ctx.step().`
+                    );
+                  }
+                  return structuredClone(entry.output) as T;
+                }
+                const stepOutput = await fn();
+                if (suspended !== undefined) return new Promise<T>(() => {});
+                const normalized = normalizeJournalJson(stepOutput, `ctx.step("${name}") output`);
+                appended.push({ kind: "step", name, output: normalized });
+                assertWorkflowToolBudget([...recorded, ...appended]);
+                return structuredClone(normalized) as T;
+              },
+              async ask(question: ToolQuestion, askOptions?: ToolAskOptions): Promise<ToolAnswer> {
+                if (suspended !== undefined) return new Promise<ToolAnswer>(() => {});
+                const validated = validateToolQuestion(question);
+                if (cursor < recorded.length) {
+                  const entry = recorded[cursor++]!;
+                  if (entry.kind !== "ask") {
+                    throw new Error(
+                      `Workflow tool replay mismatch at step ${cursor - 1}: expected ask, recorded "${entry.kind}". Make sure code before ctx.ask() is deterministic or wrapped in ctx.step().`
+                    );
+                  }
+                  return structuredClone(entry.answer);
+                }
+                if (askOptions?.signal?.aborted || context.cancellationSignal.aborted) {
+                  const answer: ToolAnswer = { status: "cancelled" };
+                  appended.push({ kind: "ask", answer });
+                  assertWorkflowToolBudget([...recorded, ...appended]);
+                  return answer;
+                }
+                return await triggerSuspend({ kind: "ask", question: validated });
+              },
+              async sleep(duration): Promise<{ waitedSeconds?: number; interrupted?: boolean }> {
+                if (suspended !== undefined) return new Promise(() => {});
+                let ms = Number.NaN;
+                if (typeof duration === "number" || typeof duration === "string") {
+                  try {
+                    ms = msToNumber(duration);
+                  } catch {
+                  }
+                }
+                if (!Number.isFinite(ms) || !(ms > 0)) {
+                  throw new Error(`ctx.sleep(duration) requires a positive duration; received ${JSON.stringify(duration)}.`);
+                }
+                if (cursor < recorded.length) {
+                  const entry = recorded[cursor++]!;
+                  if (entry.kind !== "sleep") {
+                    throw new Error(
+                      `Workflow tool replay mismatch at step ${cursor - 1}: expected sleep, recorded "${entry.kind}". Make sure code before ctx.sleep() is deterministic or wrapped in ctx.step().`
+                    );
+                  }
+                  return structuredClone(entry.result);
+                }
+                return await triggerSuspend({ kind: "sleep", ms });
+              },
+            };
+            const finished = Promise.resolve().then(() => definition.execute(value, workflowCtx));
+            const raced = await Promise.race([
+              finished.then((output) => ({ kind: "done" as const, output })),
+              suspendReady.promise.then((workflowSuspend) => ({ kind: "suspend" as const, workflowSuspend })),
+            ]);
+            if (raced.kind === "suspend" || suspended !== undefined) {
+              void finished.catch(() => undefined);
+              return { workflowSuspend: raced.kind === "suspend" ? raced.workflowSuspend : suspended! };
+            }
+            rawOutput = raced.output;
+          } else {
+            rawOutput = await (executeTool as (input: unknown, ctx: ToolContext) => unknown).call(definition, value, baseCtx);
+          }
           const auth = await authorization.interrupted();
           if (auth.error !== undefined || auth.inlineAuth?.request || auth.inlineAuth?.started) return auth;
           if (!authorization.safeOutput(rawOutput)) {
@@ -1552,6 +1673,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
 
     async runTool(args: RunToolInput): Promise<unknown> {
       const result = await execute(args);
+      if (args.workflowTool !== undefined) return result;
       if (args.inlineAuthMode === "v2") return { ...result, inlineAuthResult: "v2" };
       if (args.inlineAuthMode === "v1") return result;
       if (args.inlineAuthPhase !== undefined) return result;

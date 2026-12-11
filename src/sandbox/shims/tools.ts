@@ -47,13 +47,24 @@ export const frameworkTool = <T extends object>(definition: T): T => definition;
 
 export const interactionOnly = <T>(execute: T): T => execute;
 
+export interface ToolQuestionOption {
+  readonly id: string;
+  readonly label: string;
+  readonly description?: string;
+  readonly style?: "primary" | "danger" | "default";
+}
+
 export interface ToolQuestion {
   readonly prompt: string;
   readonly title?: string;
-  readonly display?: "text" | "select";
+  readonly display?: "confirmation" | "select" | "text";
   readonly allowFreeform?: boolean;
-  readonly options?: readonly { readonly id: string; readonly label: string; readonly description?: string }[];
+  readonly options?: readonly ToolQuestionOption[];
   readonly initialOptionId?: string;
+}
+
+export interface ToolAskOptions {
+  readonly signal?: AbortSignal;
 }
 
 export type ToolAnswer =
@@ -63,7 +74,7 @@ export type ToolAnswer =
 
 export interface WorkflowToolContext {
   readonly abortSignal?: AbortSignal;
-  ask(question: ToolQuestion): Promise<ToolAnswer>;
+  ask(question: ToolQuestion, options?: ToolAskOptions): Promise<ToolAnswer>;
 }
 
 export type WorkflowExecuteToolDefinition<INPUT = unknown, OUTPUT = unknown> = ToolDefinition<

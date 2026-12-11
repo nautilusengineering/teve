@@ -179,7 +179,7 @@ export function createChat(client: Client, options: ChatOptions) {
     question = undefined;
     await play(
       asked
-        ? answerQuestion(client, { ...options, callId: asked.callId, answer: chosen(asked, text) })
+        ? answerQuestion(client, { ...options, callId: asked.interactionId ?? asked.callId, answer: chosen(asked, text) })
         : sendMessage(client, { ...options, text })
     );
   };

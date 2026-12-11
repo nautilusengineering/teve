@@ -213,6 +213,7 @@ export interface EventsPage {
 /** A question that the session waits on. */
 export interface AskedQuestion {
   callId: string;
+  interactionId?: string;
   tool: string;
   question: ToolQuestion;
 }
@@ -437,6 +438,7 @@ export interface ToolManifest {
   offering?: ToolOfferingReference;
   providerTool?: WebSearchSelection;
   workflow?: WorkflowToolKind;
+  authoredWorkflow?: true;
   program?: ProgramOptions;
   taskRead?: true;
   /** Hints that the tool is read-only and safe for Claude Code to run concurrently with other read-only calls. */

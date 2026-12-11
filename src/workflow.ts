@@ -1,4 +1,5 @@
 import { approvalMemoryKey } from "./approval/evaluation.js";
+import { assertWorkflowToolBudget, type WorkflowToolJournalEntry } from "./workflow-tool.js";
 import { FINAL_REPLY_TASK_SYSTEM_BLOCK, renderTaskWaitResult, TASK_SYSTEM_BLOCK } from "./execution/tasks/render.js";
 import { callableInProgram } from "./execution/code-mode/catalog.js";
 import { executeProgramTool, type ProgramTools } from "./execution/dynamic-workflow/execute.js";
@@ -404,7 +405,7 @@ function carryStream(
  */
 const CANCELLED_CALL_RESULT = "The turn was cancelled before this call finished.";
 
-type PromptCall = Pick<AskedQuestion, "callId" | "tool"> & { program?: true };
+type PromptCall = Pick<AskedQuestion, "callId" | "tool" | "interactionId"> & { program?: true };
 
 interface SessionTools {
   cancelled(): boolean;
@@ -425,6 +426,10 @@ interface SessionTools {
   workingTasks?(): boolean;
   runTaskTool?(manifest: ToolManifest, request: RunToolInput, startTask?: StartTaskCall, programTools?: ProgramTools): Promise<unknown>;
   retainToolArtifacts(): void;
+  runInlineStep(
+    call: PromptCall, caller: ToolSessionRef,
+    run: (phase?: InlineAuthPhase) => Promise<SandboxToolResult>,
+  ): Promise<SandboxToolResult>;
   callInlineTool(
     call: PromptCall, caller: ToolSessionRef,
     run: (phase?: InlineAuthPhase) => Promise<SandboxToolResult>,
@@ -640,6 +645,44 @@ function toolRuns(
         return pending;
       };
 
+      const runAuthoredWorkflowTool = async (request: RunToolInput, call: PromptCall) => {
+        const entries: WorkflowToolJournalEntry[] = [];
+        let askIndex = 0;
+        const caller = session.toolSession();
+        const invoke = !agent.sandbox && wf.patched("ws4-tool-heartbeats") ? runHeartbeatingTool : runTool;
+        while (true) {
+          const workflowTool = { entries: entries.slice() };
+          const result = await session.runInlineStep(call, caller, async (phase) => {
+            const args = {
+              ...request,
+              session: caller,
+              workflowTool,
+              ...(phase !== undefined && { inlineAuthPhase: phase }),
+            } satisfies RunToolInput;
+            if (agent.sandbox) return await runInSandbox(args);
+            const activity = phase === undefined ? invoke : runOnceWithoutSandbox;
+            return (await activity(args)) as SandboxToolResult;
+          });
+          if (result.workflowSuspend === undefined) return result.views ?? result.output;
+          const { suspend, entries: added } = result.workflowSuspend;
+          entries.push(...added);
+          assertWorkflowToolBudget(entries);
+          if (suspend.kind === "ask") {
+            const interactionId = `${call.callId}:ask:${askIndex++}`;
+            const answer = await session.ask({ ...call, interactionId }, suspend.question);
+            entries.push({ kind: "ask", answer });
+            assertWorkflowToolBudget(entries);
+          } else {
+            const interrupted = session.hasMessage() || (await wf.condition(session.hasMessage, suspend.ms));
+            entries.push({
+              kind: "sleep",
+              result: interrupted ? { interrupted: true } : { waitedSeconds: suspend.ms / 1_000 },
+            });
+            assertWorkflowToolBudget(entries);
+          }
+        }
+      };
+
       const runAuthoredTool = async (request: RunToolInput, call: PromptCall) => {
         const caller = session.toolSession();
         const invoke = !agent.sandbox && wf.patched("ws4-tool-heartbeats") ? runHeartbeatingTool : runTool;
@@ -779,10 +822,12 @@ function toolRuns(
           const output = manifest.subscription
             ? await session.runSubscriptionTool(request)
             : manifest.workflow
-            ? await runWorkflowTool(manifest, input, call.callId, session, request, startTask, programTools, promptCall.program)
-            : manifest.connection
-              ? await session.callConnection(promptCall, (extra) => runConnectionTool({ ...request, ...extra }))
-              : await runAuthoredTool(request, promptCall);
+              ? await runWorkflowTool(manifest, input, call.callId, session, request, startTask, programTools, promptCall.program)
+              : manifest.connection
+                ? await session.callConnection(promptCall, (extra) => runConnectionTool({ ...request, ...extra }))
+                : manifest.authoredWorkflow
+                  ? await runAuthoredWorkflowTool(request, promptCall)
+                  : await runAuthoredTool(request, promptCall);
           if (manifest.outputMode === "views-v1" && isToolResultViews(output)) {
             const raw = output;
             const views = budget(raw, !wf.patched("tool-result-budget-v2"));
@@ -1411,7 +1456,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
   };
   let asked: Asked | undefined;
   wf.setHandler(wf.defineQuery<string | null>(OPEN_QUESTION_QUERY), () =>
-    asked !== undefined && asked.answer === undefined ? asked.callId : null
+    asked !== undefined && asked.answer === undefined ? (asked.interactionId ?? asked.callId) : null
   );
   type OpenSignIn = Partial<AskedSignIn> &
     Pick<AskedSignIn, "name" | "attemptId"> & {
@@ -2480,7 +2525,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         accepted.add(name);
       }
     },
-    async callInlineTool(call, caller, run) {
+    async runInlineStep(call, caller, run) {
       const accepted = new Set<string>();
       let result = await run();
       while (result.error === undefined && result.inlineAuth?.request !== undefined) {
@@ -2534,6 +2579,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
         }
       }
       if (result.error !== undefined) throw new Error(result.error);
+      return result;
+    },
+    async callInlineTool(call, caller, run) {
+      const result = await tools.runInlineStep(call, caller, run);
       return result.views ?? result.output;
     },
     async ask({ program, ...call }, question, exclusive) {
@@ -2584,34 +2633,51 @@ export async function agentSession(input: SessionInput): Promise<void> {
           asked = undefined;
         }
       }
+      const questionId = open.interactionId ?? call.callId;
       events.publish({ type: "question.asked", ...call, question });
       settle({ type: "question", ...call, question });
       try {
         await finishDelivery();
         await wf.condition(() => open.answer !== undefined || hasMessage());
       } catch (error) {
-        if (asked === open && running?.cancelledBy === undefined && (program || exclusive)) {
+        if (asked === open && running?.cancelledBy === undefined && (program || exclusive || open.interactionId !== undefined)) {
           asked = undefined;
-          if (program) events.publish({ type: "interaction.settled", interactionId: call.callId, outcome: "withdrawn" });
+          if (program || open.interactionId !== undefined) {
+            events.publish({ type: "interaction.settled", interactionId: questionId, outcome: "withdrawn" });
+          }
           startDelivery();
         }
         throw error;
       }
       asked = undefined;
       const { answer } = open;
-      if (program && answer === undefined) {
-        events.publish({ type: "interaction.settled", interactionId: call.callId, outcome: "withdrawn" });
+      if ((program || open.interactionId !== undefined) && answer === undefined) {
+        events.publish({
+          type: "interaction.settled",
+          interactionId: questionId,
+          outcome: "withdrawn",
+          ...(open.interactionId !== undefined && { reason: "superseded-by-message" }),
+        });
       }
       if (open.typed !== undefined) {
-        events.publish({ type: "message.user", text: open.typed.text, id: open.typed.id, answers: call.callId });
+        events.publish({ type: "message.user", text: open.typed.text, id: open.typed.id, answers: questionId });
       }
       const option = question.options?.find((candidate) => candidate.id === answer || candidate.label === answer);
       const chosen = option ? { optionId: option.id } : { text: answer };
       if (answer !== undefined && open.answerId !== undefined) {
-        events.publish({ type: "message.user", text: option?.label ?? answer, id: open.answerId, answers: call.callId });
+        events.publish({ type: "message.user", text: option?.label ?? answer, id: open.answerId, answers: questionId });
+      }
+      if (answer !== undefined && open.interactionId !== undefined) {
+        const response: Record<string, ProtocolJson> = option ? { optionId: option.id } : { text: answer };
+        events.publish({
+          type: "interaction.settled",
+          interactionId: questionId,
+          outcome: "accepted",
+          response,
+        });
       }
       if (answer !== undefined && open.from !== undefined) {
-        await receive(open.from, { answers: [{ interactionId: call.callId, ...chosen }] });
+        await receive(open.from, { answers: [{ interactionId: questionId, ...chosen }] });
       }
       if (answer !== undefined && stepIdentity !== undefined && pinnedIdentity() === undefined) {
         const current = open.from !== undefined ? open.from.auth ?? null :
@@ -3046,7 +3112,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
 
       if (message.clientTools === undefined && asked !== undefined && asked.answer === undefined &&
           (!duringApproval || requester)) {
-        const typed = answerFromText(message.text, { interactionId: asked.callId, request: asked.question });
+        const typed = answerFromText(message.text, { interactionId: asked.interactionId ?? asked.callId, request: asked.question });
         if (typed !== undefined) {
           Object.assign(asked, { answer: typed.optionId ?? typed.text, typed: message });
           if (message.channel !== undefined) asked.from = message.channel;
@@ -3338,7 +3404,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
         if (input.channel !== undefined && !matchesTaskCaller({ channel: input.channel })) {
           throw wf.ApplicationFailure.nonRetryable("The question belongs to a different principal.", "InteractionForbidden");
         }
-        if (asked === undefined || asked.relayId !== undefined || asked.callId !== input.callId || asked.answer !== undefined) {
+        const askedId = asked?.interactionId ?? asked?.callId;
+        const matchesQuestion = input.callId === askedId || (asked?.interactionId !== undefined && input.callId === asked.callId);
+        if (asked === undefined || asked.relayId !== undefined || !matchesQuestion || asked.answer !== undefined) {
           throw new Error("No question with this ID waits for an answer.");
         }
       },
@@ -4347,7 +4415,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
           if (asked?.answer !== undefined) {
             const answered = asked.typed ?? (asked.answerId === undefined ? undefined : { id: asked.answerId, text: asked.answer });
             if (answered !== undefined) {
-              events.publish({ type: "message.user", text: answered.text, id: answered.id, answers: asked.callId });
+              events.publish({ type: "message.user", text: answered.text, id: answered.id, answers: asked.interactionId ?? asked.callId });
             }
           }
           asked = undefined;

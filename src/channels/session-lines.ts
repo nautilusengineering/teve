@@ -102,6 +102,17 @@ export function sessionLineTranslator(
         facts.push({ type: "delivery.admitted", data: { deliveryId, source: SOURCE } });
         turn.open.push(deliveryId);
       }
+      if (
+        event.type === "interaction.settled" &&
+        tables.interactions[event.interactionId]?.status === "open" &&
+        event.outcome === "accepted" &&
+        event.cause === undefined &&
+        !answeredByMessage.has(event.interactionId)
+      ) {
+        const deliveryId = answerDeliveryId(event.interactionId);
+        facts.push({ type: "delivery.admitted", data: { deliveryId, source: SOURCE } });
+        turn.open.push(deliveryId);
+      }
       if (event.type === "response.submitted" && tables.deliveries[event.deliveryId] === undefined) {
         const { deliveryId } = event;
         const turnId = turn.id;
