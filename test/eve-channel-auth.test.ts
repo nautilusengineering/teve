@@ -10,7 +10,7 @@ import { DEFAULT_TASK_QUEUE } from "../src/types.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
 import { copyFixture, waitForSessionEvent } from "./helpers.js";
 import { createMockProvider } from "./mock-model.js";
-import { eveChannel } from "../src/channels/eve.js";
+import { defaultEveAuth, eveChannel } from "../src/channels/eve.js";
 import { createToolClaim } from "../src/http-client.js";
 import { TooManyRequestsError } from "../src/vendor/eve/public/channels/auth.js";
 
@@ -44,6 +44,36 @@ test("an auth function's other error does not send the response that it carries 
     },
   });
   await expect(createRoute(channel).handler(post(), {} as never)).rejects.toBe(upstream);
+});
+
+test("onMessage sees the verified caller and may override or drop context before dispatch", async () => {
+  const caller = { authenticator: "app", principalId: "verified", principalType: "user", attributes: {} };
+  const channel = eveChannel({
+    auth: () => caller,
+    onMessage(ctx, message) {
+      expect(ctx.eve.caller).toEqual(caller);
+      expect(ctx.eve.clientContext).toEqual({ requested: "draft" });
+      if (message === "reject") throw new TooManyRequestsError({ retryAfter: 10 });
+      return { auth: defaultEveAuth(ctx), clientContext: message === "omit" ? [] : { trusted: true } };
+    },
+  });
+  const captured: unknown[] = [];
+  const route = createRoute(channel);
+  const args = attachRouteSessionCreator({} as RouteHandlerArgs, async (input) => {
+    captured.push(input);
+    return { sessionId: "eve-test" };
+  });
+  for (const message of ["replace", "omit", "reject"]) {
+    const req = new Request("http://localhost/eve/v1/session", {
+      method: "POST", body: JSON.stringify({ message, clientContext: { requested: "draft" } }),
+    });
+    const host = { agent: "test", channel: "eve", taskQueue: DEFAULT_TASK_QUEUE, client: {} as never };
+    const response = await withSessionHost(host, () => route.handler(req, args));
+    expect(response.status).toBe(message === "reject" ? 429 : 200);
+  }
+  expect(captured).toHaveLength(2);
+  expect(captured[0]).toMatchObject({ auth: caller, input: { ephemeralContext: ['{"trusted":true}'] } });
+  expect(captured[1]).not.toHaveProperty("input.ephemeralContext");
 });
 
 test("HTTP approval and turn controls use verified issuer and responder identities", async () => {

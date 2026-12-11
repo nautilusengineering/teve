@@ -436,7 +436,7 @@ To refuse a request with a status of your choice, a function of your own throws 
 
 The policy decides who may call the routes. It ties no session to its caller: a caller that the policy accepts can send a message to any session of the channel whose ID it knows.
 
-`eveChannel` also takes `turnPolicy`, which is `"steer"` or `"queue"` for every message. A request's own `turnPolicy` wins. [A message during a turn](#a-message-during-a-turn) describes both values.
+`eveChannel` accepts a default `turnPolicy`, plus [`clientContext` and `onMessage`](./workflow-tools-and-caching.md#http-client-context). A request can [steer or queue](#a-message-during-a-turn).
 
 ### Which agent has the channel
 

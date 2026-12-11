@@ -115,9 +115,7 @@ export declare function sessionStreamOffset(client: Client, ref: SessionRef): Pr
 /** Lists open interactions without using a Temporal Update slot. */
 export declare function pendingInteractions(client: Client, ref: SessionRef, auth?: SessionAuthContext | null): Promise<PendingInteraction[]>;
 /** Submits a batch using a verified backend identity, then returns after the decisions are recorded. */
-export declare function respond(client: Client, options: SessionRef & {
-    answers: readonly Answer[];
-    auth: SessionAuthContext;
+export declare function respond(client: Client, options: SessionRef & Omit<RespondInput, "deliveryId"> & {
     deliveryId?: string;
 }): Promise<RespondReceipt>;
 /** Generate and retain one claim per client instance and interaction. */

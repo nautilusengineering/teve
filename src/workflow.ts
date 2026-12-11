@@ -2050,7 +2050,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
         throw wf.ApplicationFailure.nonRetryable("Only the delegated task's requester can respond.", "InteractionForbidden");
       }
       const responseId = `response_${wf.uuid4()}`;
-      return interactions.respondRelay(response, row, signature, responseId, async () => {
+      const parent = running;
+      const receipt = await interactions.respondRelay(response, row, signature, responseId, async () => {
         const trackLateAnswer = wf.patched("track-delegated-answer-after-timeout");
         try {
           const { admission, id } = row.route;
@@ -2065,6 +2066,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
           return trackLateAnswer ? "undelivered" : false;
         }
       });
+      if (running === parent && !receipt.pending) appendEphemeralContext(parent, response.ephemeralContext);
+      return receipt;
     }
     const turn = running;
     const auth = turn?.approval;
@@ -2088,6 +2091,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         );
       }
     }, (row, decision) => {
+      if (!applied) appendEphemeralContext(turn, response.ephemeralContext);
       applied = true;
       if (auth !== undefined && decision.decision === "approve" && row.generation === auth.generation &&
           samePrincipal(row.requester, decision.principal)) {
@@ -3393,11 +3397,12 @@ export async function agentSession(input: SessionInput): Promise<void> {
 
   wf.setHandler(
     wf.defineUpdate<TurnOutcome, [AnswerInput]>(ANSWER_UPDATE),
-    async ({ answer, channel: from, id, admissionOnly }) => {
+    async ({ answer, channel: from, id, admissionOnly, ephemeralContext }) => {
       const key = answerKey();
       const earlier = settled.get(key);
       if (earlier !== undefined) return earlier;
       Object.assign(asked as Asked, { answer }, from !== undefined && { from }, id !== undefined && { answerId: id });
+      appendEphemeralContext(running, ephemeralContext);
       if (admissionOnly) {
         const receipt = { type: "admitted" } as const;
         settled.set(key, receipt);
@@ -3412,6 +3417,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
       validator: (input) => {
         if (typeof input?.callId !== "string" || typeof input.answer !== "string") {
           throw new Error("An answer needs a `callId` and an `answer`.");
+        }
+        if (input.ephemeralContext !== undefined) {
+          const error = validateEphemeralContext(input.ephemeralContext);
+          if (error) throw new Error(error);
         }
         const answerAuth = input.channel !== undefined ? (input.channel.auth ?? null) : (input.auth ?? null);
         if (running?.subscriptionEvent !== undefined &&

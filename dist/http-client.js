@@ -25,8 +25,8 @@ export function createTeveHttpClient(options) {
     return {
         async sendMessage(sessionId, message, declarations, options = {}) {
             const clientTools = clientToolDeclarations(declarations);
-            const { signal, turnPolicy, idempotencyKey } = options;
-            return request(sessionId === undefined ? EVE_SESSION_ROUTE_PATH : createEveSessionRoutePath(sessionId), { message, clientTools, turnPolicy, idempotencyKey }, signal);
+            const { signal, turnPolicy, idempotencyKey, clientContext } = options;
+            return request(sessionId === undefined ? EVE_SESSION_ROUTE_PATH : createEveSessionRoutePath(sessionId), { message, clientTools, turnPolicy, idempotencyKey, clientContext }, signal);
         },
         async pendingInteractions(sessionId, signal) {
             const { interactions } = await request(interactionPath(sessionId), undefined, signal);

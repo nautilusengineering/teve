@@ -170,7 +170,7 @@ export interface SessionSendOptions {
 }
 
 /** Options for `Session.respond`. */
-export type SessionRespondOptions = Pick<SessionSendOptions, "auth" | "deliveryId" | "idempotencyKey" | "interactionTransport">;
+export type SessionRespondOptions = Pick<SessionSendOptions, "auth" | "deliveryId" | "idempotencyKey" | "interactionTransport" | "ephemeralContext">;
 
 /**
  * A handle on one session, as a channel gets it. `send`, `respond`, `cancel`, and `clear` resolve to a

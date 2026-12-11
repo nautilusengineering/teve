@@ -5,10 +5,12 @@ import { Client } from "./vendor/eve/client/client.js";
 import type { ClientOptions } from "./vendor/eve/client/types.js";
 import { createEveSessionRoutePath, EVE_SESSION_ROUTE_PATH } from "./vendor/eve/protocol/routes.js";
 import type { MessageContent } from "./vendor/eve/shared/message-content.js";
+import type { ClientContextValue } from "./channels/eve.js";
 
 export type { ClientToolDeclaration, ClientToolReceipt, ClientToolResult, PendingInteraction };
 
 export interface ClientToolMessageOptions {
+  clientContext?: ClientContextValue;
   signal?: AbortSignal;
   turnPolicy?: "steer" | "queue";
   idempotencyKey?: string;
@@ -43,9 +45,9 @@ export function createTeveHttpClient(options: ClientOptions | Client) {
   return {
     async sendMessage(sessionId: string | undefined, message: MessageContent, declarations: readonly ClientToolDeclaration[], options: ClientToolMessageOptions = {}) {
       const clientTools = clientToolDeclarations(declarations);
-      const { signal, turnPolicy, idempotencyKey } = options;
+      const { signal, turnPolicy, idempotencyKey, clientContext } = options;
       return request<DeliveryReceipt>(sessionId === undefined ? EVE_SESSION_ROUTE_PATH : createEveSessionRoutePath(sessionId),
-        { message, clientTools, turnPolicy, idempotencyKey }, signal);
+        { message, clientTools, turnPolicy, idempotencyKey, clientContext }, signal);
     },
     async pendingInteractions(sessionId: string, signal?: AbortSignal) {
       const { interactions } = await request<{ interactions: PendingInteraction[] }>(interactionPath(sessionId), undefined, signal);

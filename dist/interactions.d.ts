@@ -25,6 +25,7 @@ export interface RespondInput {
     deliveryId: string;
     answers: readonly Answer[];
     auth: SessionAuthContext;
+    ephemeralContext?: readonly string[];
 }
 export interface RespondReceipt {
     deliveryId: string;
