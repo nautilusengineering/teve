@@ -1,6 +1,10 @@
 import type { Context } from "@temporalio/activity";
 import type { ToolArtifact } from "./tool-media-ref.js";
 export type { ToolArtifact } from "./tool-media-ref.js";
+export { ArtifactBlobPreconditionError, blobToolArtifactStore, type ArtifactBlobDriver, type ArtifactBlobObject, type BlobToolArtifactStoreOptions, } from "./blob-tool-artifacts.js";
+export { postgresToolArtifactStore, type ArtifactBlobBackend, type PostgresPoolLike, type PostgresQueryClient, type PostgresQueryResult, type PostgresToolArtifactStoreOptions, type PostgresTransactionClient, } from "./postgres-tool-artifacts.js";
+export { sandboxToolArtifactStore, type ResolvedArtifactSandbox, type SandboxToolArtifactStoreOptions, } from "./sandbox-tool-artifacts.js";
+export { verifyToolArtifactStore, type VerifyToolArtifactStoreOptions } from "./tool-artifacts-conformance.js";
 export declare const ARTIFACT_RETENTION_MS: number;
 export interface ToolArtifactQuota {
     maxObjects: number;

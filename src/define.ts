@@ -5,6 +5,7 @@ import type { Duration } from "@temporalio/common";
 import type { FlexibleSchema, JSONValue, ModelMessage } from "ai";
 import type { SessionAuthContext } from "./channels/shims/channel.js";
 import type { ModelProvider } from "./model-activity.js";
+import type { ToolArtifactStorage } from "./tool-artifacts.js";
 import type { AgentModelOptionsDefinition } from "./prompt-cache.js";
 import type { Harness, StructuredOutput } from "./types.js";
 import type { MessagePart } from "./vendor/eve/shared/message-content.js";
@@ -261,6 +262,7 @@ export interface TeveConfig {
    * uses the local server.
    */
   temporal?: string;
+  toolArtifacts?: ToolArtifactStorage;
 }
 
 export const defineAgent = (config: AgentConfig): AgentConfig => config;

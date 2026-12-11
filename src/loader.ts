@@ -1,7 +1,6 @@
 import type { ChildBinding } from "./execution/tasks/types.js";
 import { authoredClientSchema } from "./client-tool-schema.js";
 import { checkApprovalDefinition } from "./approval/evaluation.js";
-import { readFile } from "./tools/read_file.js";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
@@ -910,8 +909,7 @@ async function loadAgent(
       : explicitSearch ?? (defaultTools === true && harness !== "claude-code" ? defaultWebSearch : undefined);
     const builtin = [
       ...(skills.length > 0 ? [[SKILL_TOOL, skillTool(skills, sandbox !== undefined)] as const] : []),
-      ...(sandbox && defaultTools !== false ? SANDBOX_TOOLS.filter(([name]) => !taken.has(name)).map(([name, definition]) =>
-        [name, name === "read_file" && defaultTools === true ? readFile : definition] as const) : []),
+      ...(sandbox && defaultTools !== false ? SANDBOX_TOOLS.filter(([name]) => !taken.has(name)) : []),
       ...(defaultTools === true && !taken.has("web_fetch") ? [["web_fetch", webFetch] as const] : []),
     ].filter(([name]) => !disabled.has(name));
     const tools = new Map(

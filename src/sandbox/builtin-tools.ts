@@ -5,7 +5,8 @@ import bash from "../vendor/eve/tools/provided/bash.js";
 import editFile from "../vendor/eve/tools/provided/edit-file.js";
 import readFile from "../vendor/eve/tools/provided/read-file.js";
 import writeFile from "../vendor/eve/tools/provided/write-file.js";
-import { defaultToolModelOutput, type ToolModelOutput } from "../vendor/eve/tools/model-output.js";
+import { defaultToolModelOutput, toolOutput, type ToolModelOutput } from "../vendor/eve/tools/model-output.js";
+import { toolMediaEnabled } from "../tools/read-file-media.js";
 import type { ToolDefinition as EveToolDefinition, ToolSchema } from "./shims/tools.js";
 
 // An agent's files import teve from the built package while tests run teve
@@ -95,9 +96,20 @@ export function sandboxTool<INPUT, OUTPUT>(tool: EveToolDefinition<INPUT, OUTPUT
   return Object.assign(definition, { [EVE_TOOL]: true, [SANDBOX_REQUIRED]: true });
 }
 
+export const readFileTool = Object.assign(
+  sandboxTool({
+    ...readFile,
+    description: readFile.description.replace("are shown to you as files", "are shown to you as files when tool artifact storage is enabled"),
+    toModelOutput: (output) => output.file && !toolMediaEnabled()
+      ? toolOutput.text(output.content)
+      : readFile.toModelOutput!(output),
+  }),
+  { readOnly: true }
+);
+
 export const SANDBOX_TOOLS: ReadonlyArray<readonly [name: string, tool: ToolDefinition]> = [
   ["bash", adapt(bash)],
-  ["read_file", Object.assign(adapt(readFile), { readOnly: true })],
+  ["read_file", readFileTool],
   ["write_file", adapt(writeFile)],
   ["edit_file", adapt(editFile)],
 ];

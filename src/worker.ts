@@ -1,4 +1,5 @@
 import type { ToolArtifactStorage } from "./tool-artifacts.js";
+import { bindToolArtifactStorage } from "./sandbox-tool-artifacts.js";
 import { toolMediaMiddleware } from "./tool-media-middleware.js";
 import { fileURLToPath } from "node:url";
 import { log } from "@temporalio/activity";
@@ -38,8 +39,33 @@ export { createDevScheduleRoutes } from "./schedules/dev-route.js";
 export { type SyncedSchedules, type SyncSchedulesOptions, syncSchedules } from "./schedules/sync.js";
 
 export { localToolArtifactStore } from "./local-tool-artifacts.js";
-export { resolveToolArtifact } from "./tool-artifacts.js";
-export type { ToolArtifact, ToolArtifactObject, ToolArtifactQuota, ToolArtifactStorage, ToolArtifactStore } from "./tool-artifacts.js";
+export {
+  ArtifactBlobPreconditionError,
+  blobToolArtifactStore,
+  postgresToolArtifactStore,
+  resolveToolArtifact,
+  sandboxToolArtifactStore,
+  verifyToolArtifactStore,
+} from "./tool-artifacts.js";
+export type {
+  ArtifactBlobBackend,
+  ArtifactBlobDriver,
+  ArtifactBlobObject,
+  BlobToolArtifactStoreOptions,
+  PostgresPoolLike,
+  PostgresQueryClient,
+  PostgresQueryResult,
+  PostgresToolArtifactStoreOptions,
+  PostgresTransactionClient,
+  ResolvedArtifactSandbox,
+  SandboxToolArtifactStoreOptions,
+  ToolArtifact,
+  ToolArtifactObject,
+  ToolArtifactQuota,
+  ToolArtifactStorage,
+  ToolArtifactStore,
+  VerifyToolArtifactStoreOptions,
+} from "./tool-artifacts.js";
 
 export interface TeveWorkerOptions {
   root: string;
@@ -99,6 +125,7 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
     await registry.prepareSandboxes();
   }
 
+  const toolArtifacts = bindToolArtifactStorage(options.toolArtifacts ?? config.toolArtifacts, registry);
   const provider = options.provider ?? config.provider;
   const base = provider ?? gateway;
   const own = options.models;
@@ -136,7 +163,7 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
     maxHeartbeatThrottleInterval: "2 seconds",
     activities: {
       ...createActivities(registry, {
-        ...(options.toolArtifacts !== undefined && { toolArtifacts: options.toolArtifacts }),
+        ...(toolArtifacts !== undefined && { toolArtifacts }),
         modelProfile: (modelId, promptCache) => {
           let model: ReturnType<NonNullable<typeof provider>["languageModel"]>;
           try {
@@ -169,7 +196,7 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
           provider: models,
           languageModelMiddleware: [
             fileMiddleware(registry),
-            toolMediaMiddleware(options.toolArtifacts),
+            toolMediaMiddleware(toolArtifacts),
             providerToolMiddleware(),
             refusalMiddleware(),
             thinkingBindingMiddleware(),

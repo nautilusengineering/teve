@@ -15,8 +15,8 @@ export type { ClaudeApiCredential, ClaudeCredential, ClaudeCredentialCheck, Clau
 export { createDevScheduleRoutes } from "./schedules/dev-route.js";
 export { type SyncedSchedules, type SyncSchedulesOptions, syncSchedules } from "./schedules/sync.js";
 export { localToolArtifactStore } from "./local-tool-artifacts.js";
-export { resolveToolArtifact } from "./tool-artifacts.js";
-export type { ToolArtifact, ToolArtifactObject, ToolArtifactQuota, ToolArtifactStorage, ToolArtifactStore } from "./tool-artifacts.js";
+export { ArtifactBlobPreconditionError, blobToolArtifactStore, postgresToolArtifactStore, resolveToolArtifact, sandboxToolArtifactStore, verifyToolArtifactStore, } from "./tool-artifacts.js";
+export type { ArtifactBlobBackend, ArtifactBlobDriver, ArtifactBlobObject, BlobToolArtifactStoreOptions, PostgresPoolLike, PostgresQueryClient, PostgresQueryResult, PostgresToolArtifactStoreOptions, PostgresTransactionClient, ResolvedArtifactSandbox, SandboxToolArtifactStoreOptions, ToolArtifact, ToolArtifactObject, ToolArtifactQuota, ToolArtifactStorage, ToolArtifactStore, VerifyToolArtifactStoreOptions, } from "./tool-artifacts.js";
 export interface TeveWorkerOptions {
     root: string;
     toolArtifacts?: ToolArtifactStorage;

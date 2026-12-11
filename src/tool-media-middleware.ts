@@ -78,7 +78,8 @@ export function toolMediaMiddleware(storage: ToolArtifactStorage | undefined): L
     async transformParams(input) {
       const { params } = input;
       if (!params.prompt.some(hasReferences)) return params;
-      const target = storage && await toolArtifactTarget(storage, Context.current(), 0);
+      const activity = storage ? Context.current() : (() => { try { return Context.current(); } catch { return undefined; } })();
+      const target = storage && activity ? await toolArtifactTarget(storage, activity, 0) : undefined;
       const policy = mediaPolicy(input);
       const files: FilePart[] = [];
       let existingImages = 0;
@@ -109,10 +110,28 @@ export function toolMediaMiddleware(storage: ToolArtifactStorage | undefined): L
         if (limitReached) return overBudget();
         const isImage = part.mediaType.toLowerCase().startsWith("image/");
         if (isImage && images + 1 > policy.imageLimit) return overBudget();
+        const warnHydration = (reason: "no-store" | "missing-or-expired" | "store-error") => {
+          const execution = activity?.info.workflowExecution;
+          activity?.log.warn(
+            "teve could not hydrate a tool artifact; verify all workers share one ToolArtifactStore and the lease has not expired",
+            {
+              reason,
+              mediaType: part.mediaType,
+              ...(execution !== undefined && { workflowId: execution.workflowId, runId: execution.runId }),
+            },
+          );
+        };
         try {
-          const object = target && await readToolArtifact(target.store, target.scope, toolMediaHandle(part)!);
+          if (!target) {
+            warnHydration("no-store");
+            return note(part, "is missing or has expired.");
+          }
+          const object = await readToolArtifact(target.store, target.scope, toolMediaHandle(part)!);
           if (!object || object.descriptor.kind !== "media" || object.descriptor.mediaType !== part.mediaType ||
-            object.descriptor.filename !== part.filename) return note(part, "is missing or has expired.");
+            object.descriptor.filename !== part.filename) {
+            warnHydration("missing-or-expired");
+            return note(part, "is missing or has expired.");
+          }
           const size = object.bytes.byteLength;
           const encoded = 4 * Math.ceil(size / 3);
           const pdf = part.mediaType === "application/pdf" ? size : 0;
@@ -125,6 +144,7 @@ export function toolMediaMiddleware(storage: ToolArtifactStorage | undefined): L
           if (isImage) images += 1;
           return { ...part, data: { type: "data", data: object.bytes } };
         } catch {
+          warnHydration("store-error");
           return note(part, "could not be read from the artifact store.");
         }
       };

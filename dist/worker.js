@@ -1,3 +1,4 @@
+import { bindToolArtifactStorage } from "./sandbox-tool-artifacts.js";
 import { toolMediaMiddleware } from "./tool-media-middleware.js";
 import { fileURLToPath } from "node:url";
 import { log } from "@temporalio/activity";
@@ -25,7 +26,7 @@ export { checkClaudeCredential } from "./claude-code/check.js";
 export { createDevScheduleRoutes } from "./schedules/dev-route.js";
 export { syncSchedules } from "./schedules/sync.js";
 export { localToolArtifactStore } from "./local-tool-artifacts.js";
-export { resolveToolArtifact } from "./tool-artifacts.js";
+export { ArtifactBlobPreconditionError, blobToolArtifactStore, postgresToolArtifactStore, resolveToolArtifact, sandboxToolArtifactStore, verifyToolArtifactStore, } from "./tool-artifacts.js";
 /**
  * Creates a Temporal worker that serves every agent in a project. Call
  * `run()` on the result. Use this to host teve agents inside a worker process
@@ -40,6 +41,7 @@ export async function createTeveWorker(options) {
             throw new Error(errors.join("\n"));
         await registry.prepareSandboxes();
     }
+    const toolArtifacts = bindToolArtifactStorage(options.toolArtifacts ?? config.toolArtifacts, registry);
     const provider = options.provider ?? config.provider;
     const base = provider ?? gateway;
     const own = options.models;
@@ -73,7 +75,7 @@ export async function createTeveWorker(options) {
         maxHeartbeatThrottleInterval: "2 seconds",
         activities: {
             ...createActivities(registry, {
-                ...(options.toolArtifacts !== undefined && { toolArtifacts: options.toolArtifacts }),
+                ...(toolArtifacts !== undefined && { toolArtifacts }),
                 modelProfile: (modelId, promptCache) => {
                     let model;
                     try {
@@ -107,7 +109,7 @@ export async function createTeveWorker(options) {
                 provider: models,
                 languageModelMiddleware: [
                     fileMiddleware(registry),
-                    toolMediaMiddleware(options.toolArtifacts),
+                    toolMediaMiddleware(toolArtifacts),
                     providerToolMiddleware(),
                     refusalMiddleware(),
                     thinkingBindingMiddleware(),
