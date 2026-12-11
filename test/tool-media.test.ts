@@ -402,11 +402,33 @@ test("real adapters receive nested media or one user message after the full tool
       ? sonnetTool.content[0].output.value : [];
     expect(sonnetParts.filter((part) => part.type === "file")).toHaveLength(106);
 
+    const warnings: Array<{ message: string; meta?: Record<string, unknown> }> = [];
+    const loggingActivity = new MockActivityEnvironment(
+      { namespace: "default", workflowExecution: { workflowId, runId: "test" } },
+      {
+        logger: Object.assign(new DefaultLogger("ERROR"), {
+          warn(message: string, meta?: Record<string, unknown>) {
+            warnings.push({ message, meta });
+          },
+        }),
+        client,
+      },
+    );
     await store.lease(scope, Date.now() - 1, "close");
-    const expired = await request(anthropic("claude-sonnet-4-6"));
+    body = undefined;
+    await expect(
+      loggingActivity.run(async () => await wrapLanguageModel({ model: anthropic("claude-sonnet-4-6"), middleware }).doGenerate({ prompt }))
+    ).rejects.toMatchObject({ statusCode: 400 });
+    const expired = body!;
     const json = JSON.stringify(expired);
     expect(json).toContain("missing or has expired");
     expect(json).not.toContain(png);
+    expect(warnings).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        message: expect.stringContaining("share one ToolArtifactStore"),
+        meta: expect.objectContaining({ reason: "missing-or-expired", workflowId, runId: "test" }),
+      }),
+    ]));
   } finally {
     store.close();
     rmSync(directory, { recursive: true, force: true });
@@ -662,6 +684,99 @@ test("a session keeps more than 16 tool files in the model's view under the byte
       expect(freed.length).toBeGreaterThanOrEqual(12);
       const conversation = JSON.stringify(await getMessages(client, ref));
       for (const handle of freed) expect(conversation).not.toContain(handle);
+    });
+  } finally {
+    await environment.teardown();
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 120_000);
+
+test("automatic read_file without defaultTools returns images with toolArtifacts and metadata without it", async () => {
+  Runtime.install({ logger: new DefaultLogger("ERROR") });
+  const root = copyFixture("sandbox");
+  const dir = path.join(root, "agents/coder/agent");
+  writeFileSync(path.join(dir, "agent.ts"), 'import { defineAgent } from "@nautilusengineering/teve"; export default defineAgent({ model: "claude-sonnet-4-6" });');
+  writeFileSync(path.join(dir, "sandbox/workspace/auto.png"), bytes);
+  const store = localToolArtifactStore(path.join(root, "artifacts"));
+  const usage = {
+    inputTokens: { total: 100, noCache: 100, cacheRead: 0, cacheWrite: 0 },
+    outputTokens: { total: 1, text: 1, reasoning: 0 },
+  };
+  const makeModel = () => new MockLanguageModelV4({
+    provider: "anthropic.messages",
+    modelId: "claude-sonnet-4-6",
+    async doStream({ prompt }) {
+      const last = prompt.at(-1);
+      const read = last?.role === "user";
+      const body: Part[] = read
+        ? [{ type: "tool-call", toolName: "read_file", toolCallId: "auto-read", input: JSON.stringify({ filePath: "auto.png" }) }]
+        : [{ type: "text-start", id: "answer" }, { type: "text-delta", id: "answer", delta: "done" }, { type: "text-end", id: "answer" }];
+      return {
+        stream: convertArrayToReadableStream<Part>([
+          { type: "stream-start", warnings: [] },
+          ...body,
+          { type: "finish", finishReason: { unified: read ? "tool-calls" : "stop", raw: undefined }, usage },
+        ]),
+      };
+    },
+  });
+  const environment = await TestWorkflowEnvironment.createLocal({
+    server: { executable: { type: "existing-path", path: temporalCliPath()! } },
+  });
+  try {
+    const registry = new AgentRegistry(root);
+    expect(await registry.load()).toEqual([]);
+    const withStoreModel = makeModel();
+    const withStoreWorker = await createTeveWorker({
+      root, registry, connection: environment.nativeConnection, taskQueue: "auto-read-with-store",
+      toolArtifacts: { store, project: "auto-media" },
+      provider: new MockProviderV4({ languageModels: { [withStoreModel.modelId]: withStoreModel } }),
+    });
+    await withStoreWorker.runUntil(async () => {
+      const events = [];
+      for await (const event of sendMessage(environment.client, {
+        agent: "coder", session: "auto-with-store", taskQueue: "auto-read-with-store", text: "read auto.png",
+      })) {
+        events.push(event);
+      }
+      expect(JSON.stringify(events)).not.toContain(png);
+      expect(events.find((event) => event.type === "tool.result")?.output).toMatchObject({
+        type: "tool-artifact-result",
+        attachments: [{ mediaType: "image/png", filename: "auto.png" }],
+      });
+      const image = { type: "file", mediaType: "image/png", data: { type: "data", data: new Uint8Array(bytes) } };
+      expect(withStoreModel.doStreamCalls.at(-1)?.prompt).toContainEqual(expect.objectContaining({
+        role: "tool",
+        content: [expect.objectContaining({ output: { type: "content", value: expect.arrayContaining([expect.objectContaining(image)]) } })],
+      }));
+    });
+
+    const withoutStoreModel = makeModel();
+    const withoutStoreWorker = await createTeveWorker({
+      root, registry, connection: environment.nativeConnection, taskQueue: "auto-read-without-store",
+      provider: new MockProviderV4({ languageModels: { [withoutStoreModel.modelId]: withoutStoreModel } }),
+    });
+    await withoutStoreWorker.runUntil(async () => {
+      const events = [];
+      for await (const event of sendMessage(environment.client, {
+        agent: "coder", session: "auto-without-store", taskQueue: "auto-read-without-store", text: "read auto.png",
+      })) {
+        events.push(event);
+      }
+      const result = events.find((event) => event.type === "tool.result");
+      expect(result?.output).toMatchObject({
+        path: "/workspace/auto.png",
+        file: { mediaType: "image/png", size: bytes.byteLength },
+      });
+      const prompt = withoutStoreModel.doStreamCalls.at(-1)?.prompt;
+      expect(prompt).toContainEqual(expect.objectContaining({
+        role: "tool",
+        content: [expect.objectContaining({
+          output: { type: "text", value: expect.stringContaining("Image /workspace/auto.png (image/png") },
+        })],
+      }));
+      expect(JSON.stringify(prompt)).not.toContain("teve cannot show this file's content to the model.");
     });
   } finally {
     await environment.teardown();

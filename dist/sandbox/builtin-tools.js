@@ -3,7 +3,8 @@ import bash from "../vendor/eve/tools/provided/bash.js";
 import editFile from "../vendor/eve/tools/provided/edit-file.js";
 import readFile from "../vendor/eve/tools/provided/read-file.js";
 import writeFile from "../vendor/eve/tools/provided/write-file.js";
-import { defaultToolModelOutput } from "../vendor/eve/tools/model-output.js";
+import { defaultToolModelOutput, toolOutput } from "../vendor/eve/tools/model-output.js";
+import { toolMediaEnabled } from "../tools/read-file-media.js";
 // An agent's files import teve from the built package while tests run teve
 // from source. Both copies must read the same mark.
 const EVE_TOOL = Symbol.for("teve.eve-tool");
@@ -73,9 +74,16 @@ export function sandboxTool(tool) {
     definition.toModelOutput = tool.toModelOutput ?? defaultToolModelOutput;
     return Object.assign(definition, { [EVE_TOOL]: true, [SANDBOX_REQUIRED]: true });
 }
+export const readFileTool = Object.assign(sandboxTool({
+    ...readFile,
+    description: readFile.description.replace("are shown to you as files", "are shown to you as files when tool artifact storage is enabled"),
+    toModelOutput: (output) => output.file && !toolMediaEnabled()
+        ? toolOutput.text(output.content)
+        : readFile.toModelOutput(output),
+}), { readOnly: true });
 export const SANDBOX_TOOLS = [
     ["bash", adapt(bash)],
-    ["read_file", Object.assign(adapt(readFile), { readOnly: true })],
+    ["read_file", readFileTool],
     ["write_file", adapt(writeFile)],
     ["edit_file", adapt(editFile)],
 ];

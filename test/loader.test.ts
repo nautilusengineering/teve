@@ -407,6 +407,14 @@ describe("optional default tools", () => {
     const agent = await optionalTools(value, sandbox);
     expect(agent.manifest.tools.map(({ name }) => name)).toEqual(expected);
     expect(agent.manifest.sandbox).toBe(sandbox || value === true ? true : undefined);
+    const readFile = agent.manifest.tools.find(({ name }) => name === "read_file");
+    if ((expected as readonly string[]).includes("read_file")) {
+      expect(readFile).toMatchObject({
+        outputMode: "views-v1",
+        readOnly: true,
+        description: expect.stringContaining("when tool artifact storage is enabled"),
+      });
+    }
   });
 
   test("a wrapped import uses a default sandbox and the same projection on the Claude Code harness", async () => {

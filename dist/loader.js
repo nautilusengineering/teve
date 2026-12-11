@@ -1,6 +1,5 @@
 import { authoredClientSchema } from "./client-tool-schema.js";
 import { checkApprovalDefinition } from "./approval/evaluation.js";
-import { readFile } from "./tools/read_file.js";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
@@ -756,7 +755,7 @@ async function loadAgent(root, location, log, child, parentPolicy) {
             : explicitSearch ?? (defaultTools === true && harness !== "claude-code" ? defaultWebSearch : undefined);
         const builtin = [
             ...(skills.length > 0 ? [[SKILL_TOOL, skillTool(skills, sandbox !== undefined)]] : []),
-            ...(sandbox && defaultTools !== false ? SANDBOX_TOOLS.filter(([name]) => !taken.has(name)).map(([name, definition]) => [name, name === "read_file" && defaultTools === true ? readFile : definition]) : []),
+            ...(sandbox && defaultTools !== false ? SANDBOX_TOOLS.filter(([name]) => !taken.has(name)) : []),
             ...(defaultTools === true && !taken.has("web_fetch") ? [["web_fetch", webFetch]] : []),
         ].filter(([name]) => !disabled.has(name));
         const tools = new Map([

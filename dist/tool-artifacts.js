@@ -1,4 +1,8 @@
 import { createHash } from "node:crypto";
+export { ArtifactBlobPreconditionError, blobToolArtifactStore, } from "./blob-tool-artifacts.js";
+export { postgresToolArtifactStore, } from "./postgres-tool-artifacts.js";
+export { sandboxToolArtifactStore, } from "./sandbox-tool-artifacts.js";
+export { verifyToolArtifactStore } from "./tool-artifacts-conformance.js";
 export const ARTIFACT_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
 // Media has no object limit, as in eve; compaction and clear free it.
 const QUOTAS = {

@@ -294,7 +294,7 @@ The change has no `patched()` marker. A session sends an answer only for a messa
 
 The loader keeps the automatic sandbox tools when an agent omits `defaultTools` and has a sandbox. When `defaultTools` is `true`, the loader adds `web_fetch` and uses `DefaultSandbox` if there is no sandbox configuration. When it is `false`, the loader skips automatic sandbox tools. A same-name definition replaces an optional default, and `disableTool()` removes it.
 
-The four sandbox exports carry a symbol that survives spreading the definition. The loader uses the symbol to select the default sandbox when the agent has no sandbox configuration. The explicit definitions return the raw result and project it separately inside the activity. Automatic sandbox tools use the legacy adapter.
+The four sandbox exports carry a symbol that survives spreading the definition. The loader uses the symbol to select the default sandbox when the agent has no sandbox configuration. The explicit definitions return the raw result and project it separately inside the activity. Automatic `bash`, `write_file`, and `edit_file` use the legacy adapter; automatic `read_file` uses the same media-aware projector as `@nautilusengineering/teve/tools/read_file`.
 
 A provider-managed `web_search` appears in the turn manifest as a descriptor. The model activity replaces the descriptor with the selected provider's search tool or removes it for an unsupported route. When a provider rejects search before the activity publishes output, the activity discards that attempt and calls the model without search. The SDK receives provider results and citations on its normal model stream. Search schedules no local tool activity.
 
@@ -668,7 +668,7 @@ The AI SDK needs Web APIs that the workflow sandbox lacks: `Headers`, `structure
 - **A sign-in on Vercel needs routes elsewhere.** A Daemon accepts no inbound traffic, so no provider can reach the callback route of a worker that `teve deploy` deployed.
 - **Each connection call opens the server again.** A call connects to the MCP server, lists its tools, and closes. A server with many tools pays for the list on every call.
 - **No test runs the Docker provider or the Vercel provider.** The tests run real sessions on just-bash and on a test provider that records its calls. One manual run on 2026-11-18 used `DefaultSandbox` with Docker: the container started, stopped after the idle time, resumed with its files, and was gone after `endSession`. The Vercel code is eve's and passes the type check, and nothing here has started a Vercel Sandbox with it.
-- **Sandbox media reads use the worker's artifact store.** The media-aware `read_file` can return an image or PDF to a supported model on the native harness. The legacy tool and workers without an artifact store return file metadata. [Tool media reference](reference.md#return-an-image-or-pdf-from-a-tool)
+- **Sandbox media reads use the worker's artifact store.** `read_file` returns an image or PDF to a supported model on the native harness when the worker has an artifact store, and file metadata without one. [Tool media reference](reference.md#return-an-image-or-pdf-from-a-tool)
 - **The AI Gateway path is tested only up to the gateway's key check.** The example and the tests set a provider. Without one, teve resolves each model ID with the AI SDK's `gateway` provider, and no run here had a gateway key.
 
 ## How teve loads subagents
