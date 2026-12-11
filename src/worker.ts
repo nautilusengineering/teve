@@ -1,9 +1,17 @@
 import type { ToolArtifactStorage } from "./tool-artifacts.js";
 import { bindToolArtifactStorage } from "./sandbox-tool-artifacts.js";
 import { toolMediaMiddleware } from "./tool-media-middleware.js";
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { log } from "@temporalio/activity";
-import { type NativeConnection, Worker, type WorkerOptions } from "@temporalio/worker";
+import {
+  type BundleOptions,
+  bundleWorkflowCode,
+  type NativeConnection,
+  Worker,
+  type WorkerOptions,
+} from "@temporalio/worker";
 import { gateway, wrapProvider } from "ai";
 import { type ActivityOptions, createActivities } from "./activities.js";
 import { fileMiddleware } from "./files.js";
@@ -24,6 +32,7 @@ export { serveChannels } from "./channels/server.js";
 export { connectionIndex } from "./connections/catalog.js";
 export { createConnectionCallbackRoutes } from "./connections/callback-route.js";
 export { AgentRegistry, loadConfig } from "./loader.js";
+export { workflowBundlerOptions } from "./model-activity.js";
 export { checkClaudeCredential } from "./claude-code/check.js";
 export type {
   ClaudeApiCredential,
@@ -99,7 +108,7 @@ export interface TeveWorkerOptions {
    */
   shutdownGraceTime?: WorkerOptions["shutdownGraceTime"];
   /**
-   * Pre-built workflow bundle from `bundleWorkflowCode`. Avoids running webpack at worker startup.
+   * Pre-built workflow bundle from `bundleTeveWorkflows` or `bundleWorkflowCode`. Avoids running webpack at worker startup.
    */
   workflowBundle?: WorkerOptions["workflowBundle"];
   claudeSdk?: ActivityOptions["claudeSdk"];
@@ -109,6 +118,50 @@ export interface TeveWorkerOptions {
    * credential in the worker's environment.
    */
   claudeCredentials?: ActivityOptions["claudeCredentials"];
+}
+
+export type BundleTeveWorkflowsOptions = Omit<BundleOptions, "workflowsPath"> & {
+  workflowsPath?: string;
+  outputPath?: string;
+};
+
+function defaultWorkflowsPath(): string {
+  const extension = import.meta.url.endsWith(".ts") ? "ts" : "js";
+  return fileURLToPath(new URL(`./workflow.${extension}`, import.meta.url));
+}
+
+export async function bundleTeveWorkflows(
+  options: BundleTeveWorkflowsOptions & { outputPath: string }
+): Promise<{ codePath: string }>;
+export async function bundleTeveWorkflows(
+  options?: BundleTeveWorkflowsOptions & { outputPath?: undefined }
+): Promise<{ code: string }>;
+export async function bundleTeveWorkflows(
+  options: BundleTeveWorkflowsOptions = {}
+): Promise<{ codePath: string } | { code: string }> {
+  const { outputPath, workflowsPath, webpackConfigHook, ...rest } = options;
+  if (outputPath !== undefined && outputPath.trim() === "") {
+    throw new Error("bundleTeveWorkflows: outputPath must be a non-empty file path.");
+  }
+  const baseHook = workflowBundlerOptions.webpackConfigHook;
+  const combinedHook: BundleOptions["webpackConfigHook"] =
+    baseHook === undefined
+      ? webpackConfigHook
+      : webpackConfigHook === undefined
+        ? baseHook
+        : (config) => webpackConfigHook(baseHook(config));
+  const bundle = await bundleWorkflowCode({
+    ...rest,
+    workflowsPath: workflowsPath ?? defaultWorkflowsPath(),
+    ...(combinedHook !== undefined ? { webpackConfigHook: combinedHook } : {}),
+  });
+  if (outputPath !== undefined) {
+    const codePath = path.resolve(outputPath);
+    await mkdir(path.dirname(codePath), { recursive: true });
+    await writeFile(codePath, bundle.code, "utf8");
+    return { codePath };
+  }
+  return { code: bundle.code };
 }
 
 /**
@@ -144,7 +197,6 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
         reason,
       })
     );
-  const extension = import.meta.url.endsWith(".ts") ? "ts" : "js";
   return Worker.create({
     connection: options.connection,
     namespace: options.namespace ?? "default",
@@ -154,7 +206,7 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
     ...(options.workflowBundle !== undefined
       ? { workflowBundle: options.workflowBundle }
       : {
-          workflowsPath: fileURLToPath(new URL(`./workflow.${extension}`, import.meta.url)),
+          workflowsPath: defaultWorkflowsPath(),
           bundlerOptions: workflowBundlerOptions,
         }),
     // Temporal delivers cancellation on heartbeat responses. Short throttle intervals keep model and tool
