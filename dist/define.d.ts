@@ -243,6 +243,7 @@ export interface ToolDefinition<INPUT = any, OUTPUT = unknown> {
      * non-interactive tools.
      */
     readOnly?: boolean;
+    endsTurn?: boolean;
     /** Longest one attempt may run. Default 5 minutes. */
     timeout?: Duration;
     /**
@@ -254,6 +255,7 @@ export interface ToolDefinition<INPUT = any, OUTPUT = unknown> {
 /** A tool fulfilled by an identified client after any applicable approval. */
 export interface ClientToolDefinition<INPUT = any> extends Pick<ToolDefinition<INPUT>, "approval" | "description" | "inputSchema"> {
     execute?: never;
+    endsTurn?: never;
     outputSchema: FlexibleSchema<unknown> | Record<string, unknown>;
     toModelOutput?: never;
     timeout?: never;

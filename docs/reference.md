@@ -66,8 +66,9 @@ A file in `tools/`, `skills/`, or `instructions/`, and `instructions.ts`, can de
 | `toModelOutput(output, ctx)` | None | Projects the tool result for the model. The client receives the original result in `tool.result`. |
 | `timeout` | `"5 minutes"` | The longest that one attempt runs. |
 | `retries` | `0` | How many times Temporal runs the tool again after a failure. |
+| `endsTurn` | `false` | A successful call ends the turn with no reply after the step's other calls, and `description` gets eve's note on it. Subagents ignore it. |
 
-teve validates the input before `execute` runs, except for a plain JSON Schema object, which has no validator. When `execute` throws, the model receives the error message as the result of the call.
+teve validates the input before `execute` runs, except a plain JSON Schema object, which has no validator. When `execute` throws, the model gets the error message as the call's result.
 
 ### Project a tool result
 
@@ -87,9 +88,9 @@ export default defineTool({
 });
 ```
 
-`toModelOutput` receives the typed result of `execute` and can return a promise. Its context has `callId`, `toolName`, `getSandbox()`, and `defaultModelOutput(value)`. The projection context's `getSandbox()` resolves to `undefined` for agents without a sandbox. `defaultModelOutput(value)` uses text for a string and JSON for other values.
+`toModelOutput` receives the typed result of `execute` and can return a promise. Its context has `callId`, `toolName`, `getSandbox()` (`undefined` for an agent without a sandbox), and `defaultModelOutput(value)` (text for a string, JSON for other values).
 
-`toolOutput.text`, `toolOutput.json`, and `toolOutput.errorText` set what the model reads. An error projection still publishes a completed `tool.result` with the client output. Claude Code receives text or serialized JSON through its MCP bridge and marks error text as an MCP error.
+`toolOutput.text`, `toolOutput.json`, and `toolOutput.errorText` set what the model reads. An error projection still publishes a completed `tool.result` with the client output. Claude Code gets text or serialized JSON through its MCP bridge, with error text as an MCP error.
 
 `offloadContent({ maxBytes, fallback, toModelOutput })` builds a projector. Above 20,000 UTF-8 bytes by default, it tries to save the projected text or JSON under `/tmp/.eve/tool-results/` in the session's sandbox. The model gets the path and a short description. Each file is limited to 10 MiB. The helper retains at most 100 MiB and 100 files. When the result cannot be saved, `fallback: "summary"` gives the model a description. The default `"inline"` is subject to the model output limits.
 
@@ -124,7 +125,7 @@ See the [Anthropic request limits](https://platform.claude.com/docs/en/api/overv
 
 When a tool stores media or a large JSON result, `tool.result.output` carries a `tool-artifact-result` object with `result`, optional `attachments`, and optional `fullResult`. The eve channel uses the same object as `call.settled.data.output`. The descriptor has an opaque handle, MIME type, size, kind, and optional filename. A host can use `resolveToolArtifact` after its session access check.
 
-**Differences from eve.** teve snapshots HTTPS files and keeps the snapshots in a private, shared store. The store retains the files beyond compaction and across workflow runs. Oversized client JSON can refer to a stored result. Claude Code receives text and JSON projections and refuses tool media.
+**Differences from eve.** teve snapshots HTTPS files into a private, shared store, which keeps them beyond compaction and across workflow runs. Oversized client JSON can refer to a stored result. Claude Code receives text and JSON projections and refuses tool media.
 
 ### Authorize a tool call
 
@@ -263,6 +264,7 @@ The input and output schemas accept objects, arrays, strings, numbers, integers,
 - When `defaultTools` is omitted, teve supplies the four sandbox tools only when the agent has a sandbox. Eve enables its optional defaults when the setting is omitted.
 - When a tool opts into projection, each result has a 768 KiB limit per view. A turn can use up to 2 MiB of inline client output and 1.5 MiB of model output, measured as UTF-8 JSON. If a result exceeds the client limits, `tool.result` carries a stored result descriptor when available. Otherwise it carries a `result-unavailable` marker. Large model text is shortened with the number of bytes omitted. Model results that exceed the remaining turn budget produce an error for that call. Later results can still use the remaining budget.
 - An invalid projection or a projector that throws gives the model an error after execution completes.
+- `endsTurn` is `true` or `false`. As with `no_reply`, its call fails while a task works, and a structured turn it ends fails. Claude Code refuses it.
 
 - A delegated tool reads its parent from `ctx.session.parent`. Teve's tool session has no `predecessor` or `schedule` field.
 - eve starts a turn of its own for a message from another caller. In teve, such a message [joins the turn that runs](#a-message-during-a-turn). `session.auth.current` is the new sender from the moment that the message arrives. On turns that pin the requester for approvals, client tools, or tasks, tool calls keep the pinned identity. `session.turn.id` and `session.turn.sequence` stay the same.
@@ -1565,7 +1567,7 @@ The function receives `ctx`.
 
 When cadence is omitted, the functions run at turn opening in `loadAgent`. The worker caches what it built for the turn. A tool call that reaches a cold worker runs the functions again on that worker.
 
-The opening activity has a 30-second timeout per attempt. A step activity has a 30-second timeout per attempt and a one-minute total timeout. An invalid opted-in definition or payload limit fails the turn with its error message. Query failures and errors thrown by a callback follow the activity retry policy. Keep slow lookups in a `memo`.
+The opening activity and each step activity have a 30-second timeout per attempt. A step activity also has a one-minute total timeout. An invalid opted-in definition or payload limit fails the turn with its error message. Query failures and errors thrown by a callback follow the activity retry policy. Keep slow lookups in a `memo`.
 
 A name belongs to one definition:
 
@@ -1596,13 +1598,13 @@ defineAgent({
 });
 ```
 
-The configured provider resolves the model ID. A selection can also set `modelOptions.providerOptions` and `modelOptions.promptCache`. Provider options inherit the agent's values by provider and top-level option key. A selected context window takes precedence over the agent's compaction setting and the worker's model metadata.
+The configured provider resolves the model ID. A selection can also set `modelOptions.providerOptions` and `modelOptions.promptCache`. Provider options inherit the agent's values by provider and top-level option key. A selected context window overrides the agent's compaction setting and the worker's model metadata.
 
-Each call carries the recorded tool offering. After a deploy, a pending tool call can still run if its name, schema, execution settings, output mode, and authored source file digest match. The check also covers the source's recorded memo values and, for `load_skill`, the skill catalog. A changed offering returns a tool error before execution. Failed lookups follow the tool activity's retry policy and report the lookup error if the retries run out. Values that a tool closure needs after a restart must come from the frozen context, a memo, or the deployed code.
+Each call carries the recorded tool offering. After a deploy, a pending tool call can still run if its name, schema, execution settings, output mode, and authored source file digest match. The check also covers the source's recorded memo values and, for `load_skill`, the skill catalog. A changed offering returns a tool error before execution. Failed lookups follow the tool activity's retry policy and report their error when the retries run out. Values that a tool closure needs after a restart must come from the frozen context, a memo, or the deployed code.
 
-When a deploy changes the agent revision during a turn, the next step evaluation uses the new revision and discards memos from the old revision. Definitions with turn cadence still resolve once per turn. Step callbacks use the code currently loaded by the worker.
+When a deploy changes the agent revision during a turn, the next step evaluation uses the new revision and drops the old revision's memos. Definitions with turn cadence still resolve once per turn. Step callbacks use the code currently loaded by the worker.
 
-The agent revision hashes the agent bundles, static instructions, skill content, and the project lockfile when present. It also includes `TEVE_DEPLOYMENT_REVISION` when set. A project without a lockfile must set this variable to a shared immutable release identifier.
+The agent revision hashes the agent bundles, static instructions, skill content, the project lockfile when present, and `TEVE_DEPLOYMENT_REVISION` when set. A project without a lockfile must set this variable to a shared immutable release identifier.
 
 A registry that renames a template agent in `get()` must also apply the new name in `resolve()`. Both cadences use `AgentRegistry.resolve()` for dynamic evaluation.
 
@@ -1610,7 +1612,7 @@ Step cadence cannot use `modelOptions.promptCacheKeepWarm`. The selected window 
 
 ### Model step callbacks
 
-`prepareStep` and `stopWhen` are teve options in `agent.ts`. Static agents can use either callback independently. Agents with dynamic definitions must also set `dynamicDefinitions`. Claude Code rejects both callbacks.
+`prepareStep` and `stopWhen` are teve options in `agent.ts`. Static agents can use either callback alone. Agents with dynamic definitions must also set `dynamicDefinitions`. Claude Code rejects both callbacks.
 
 ```ts
 defineAgent({
@@ -1629,7 +1631,7 @@ defineAgent({
 
 `prepareStep` receives the current model settings, offered names, the upcoming conversation, and earlier completed steps. Its result can set `activeTools`, `toolChoice`, or `appendMessages`. Appended messages must be user text and apply to one request. A forced tool must be active. A structured turn that uses the reply tool must keep it available. `prepareStep` cannot use `promptCacheKeepWarm`.
 
-`stopWhen` receives completed step text, finish reasons, usage, and bounded tool results. It runs only at a boundary where the SDK can continue and the built-in stops allow it. A true result ends the turn with the last step's text. Structured turns and turns with a delegated reply skip this callback.
+`stopWhen` receives completed step text, finish reasons, usage, and bounded tool results. It runs only at a boundary where the SDK can continue and the built-in stops allow it. A true result ends the turn with the last step's text. Structured turns and turns with a delegated reply skip it. A tool's `endsTurn` ends the turn with no reply and no activity.
 
 ### `ctx.memo`
 
@@ -1644,14 +1646,14 @@ defineAgent({
 - The key and the result must be plain JSON.
 - One run of a function uses each key once. Give two memos two keys, such as `["plan", id]` and `["flags", id]`.
 - With omitted cadence, the worker keeps results in memory. A restart, another worker, or a reload can run the memo again.
-- With explicit cadence, a successful evaluation retains the keys it used. Each value is limited to 128 KiB, and a session's memo bank is limited to 256 KiB. A new revision invalidates the bank. A failed evaluation leaves the previous bank intact.
+- With explicit cadence, a successful evaluation keeps the keys it used. Each value holds up to 128 KiB, and a session's memo bank up to 256 KiB. A new revision invalidates the bank. A failed evaluation keeps the previous bank.
 - A durable memo callback receives the cancellation signal and an idempotency key. A retry before the result is recorded can repeat a lookup. Keep memo callbacks free of side effects.
 
 ### Payload limits
 
-The worker reads frozen conversations and completed steps in query pages of up to 1 MiB. Large manifests also use pages when read from the snapshot. The opening dynamic metadata and each step activity result are capped at 512 KiB. The 8 MiB per-turn budget counts the recorded step activity results and their estimated event overhead. A turn that exceeds this budget reports an error. If the run estimate reaches 40 MiB, the session continues as new at the next idle boundary.
+The worker reads frozen conversations and completed steps in query pages of up to 1 MiB. Large manifests read from the snapshot also use pages. The opening dynamic metadata and each step activity result are capped at 512 KiB. The 8 MiB per-turn budget counts the recorded step activity results and their estimated event overhead. A turn that exceeds this budget reports an error. If the run estimate reaches 40 MiB, the session continues as new at the next idle boundary.
 
-Continue-as-new caps the memo bank and its revision at 1.5 MiB, dropping the oldest entries first if needed.
+Continue-as-new caps the memo bank and its revision at 1.5 MiB, dropping the oldest entries first.
 
 ### Differences from eve
 

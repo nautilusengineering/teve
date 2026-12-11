@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
+import { callableInProgram } from "../src/execution/code-mode/catalog.js";
 import { AgentRegistry } from "../src/loader.js";
 import { findProject } from "../src/project.js";
 import type { SandboxDefinition } from "../src/sandbox/runtime.js";
@@ -467,6 +468,56 @@ test.each([
   const root = fixture();
   writeFileSync(path.join(root, "agents", "echo", "agent.ts"), `export default { model: "mock", ${options} };`);
   expect(await new AgentRegistry(root).load()).toEqual([expect.stringMatching(error)]);
+});
+
+test.each([
+  ["a value that is not a boolean", 'execute: () => "asked", endsTurn: "yes"', "", /"endsTurn" must be a boolean/],
+  ["a client tool", "outputSchema: {}, endsTurn: true", "", /"endsTurn" requires a tool that executes on the native harness/],
+  ["Claude Code", 'execute: () => "asked", endsTurn: true', ', harness: "claude-code"', /"endsTurn" requires a tool that executes on the native harness/],
+])("the loader rejects endsTurn on %s", async (_case, fields, harness, error) => {
+  const root = fixture();
+  writeFileSync(path.join(root, "agents/echo/agent.ts"), `export default { model: "mock"${harness} };`);
+  mkdirSync(path.join(root, "agents/echo/tools"));
+  writeFileSync(path.join(root, "agents/echo/tools/ask.ts"), `export default { description: "Ask.", inputSchema: {}, ${fields} };`);
+  expect(await new AgentRegistry(root).load()).toEqual([expect.stringMatching(error)]);
+});
+
+test("endsTurn marks static and dynamic tools without making the agent dynamic or the tool callable in programs", async () => {
+  const root = fixture();
+  const tools = path.join(root, "agents/weather/agent/tools");
+  const source = '({ description: "Ask.", inputSchema: {}, execute: () => "asked", endsTurn: true })';
+  writeFileSync(path.join(tools, "ask.ts"), `export default ${source};`);
+  writeFileSync(path.join(tools, "ask_later.ts"),
+    `import { defineDynamic } from "@nautilusengineering/teve"; export default defineDynamic(() => ${source});`);
+  const registry = new AgentRegistry(root);
+  expect(await registry.load()).toEqual([]);
+  const fixed = registry.get("weather");
+  expect(fixed.dynamic).toBeUndefined();
+  const ask = fixed.manifest.tools.find(({ name }) => name === "ask")!;
+  const getTime = fixed.manifest.tools.find(({ name }) => name === "get_time")!;
+  expect(ask.endsTurn).toBe(true);
+  expect(ask.description).toMatch(/^Ask\.\n\nCalling this tool ends your turn once it succeeds/);
+  expect(getTime).not.toHaveProperty("endsTurn");
+  expect([callableInProgram(ask), callableInProgram(getTime)]).toEqual([false, true]);
+  const resolved = await registry.resolve("weather", {
+    sessionId: "session", turn: { id: "turn", auth: null, now: 0 },
+    messages: async () => [], abortSignal: new AbortController().signal,
+  });
+  expect(resolved.manifest.tools.find(({ name }) => name === "ask_later")?.endsTurn).toBe(true);
+});
+
+test("a subagent that copies the agent ignores endsTurn", async () => {
+  const root = fixture();
+  const tools = path.join(root, "agents/echo/tools");
+  mkdirSync(tools, { recursive: true });
+  writeFileSync(path.join(tools, "agent.ts"), 'export { default } from "@nautilusengineering/teve/tools/agent";');
+  writeFileSync(path.join(tools, "ask.ts"), 'export default { description: "Ask.", inputSchema: {}, execute: () => "asked", endsTurn: true };');
+  const registry = new AgentRegistry(root);
+  expect(await registry.load()).toEqual([]);
+  const copy = registry.get(registry.get("echo").manifest.tasks!.targets[0]!.agent);
+  const ask = copy.manifest.tools.find(({ name }) => name === "ask");
+  expect(ask?.description).toBe("Ask.");
+  expect(ask).not.toHaveProperty("endsTurn");
 });
 
 test("a hook on a dynamic agent requires an explicit cadence", async () => {

@@ -20,7 +20,7 @@ import { DYNAMIC_RESULT_BYTES, DYNAMIC_SNAPSHOT_LIMIT, DYNAMIC_SNAPSHOT_PAGED, s
 import { assertJsonBudget, digest, DynamicDefinitionError, dynamicMemos, MissingOfferingMemoError, offeringVersion, plainJson, readStepPreparation, } from "./dynamic-step.js";
 import { PROGRAM_LIMITS } from "./execution/code-mode/limits.js";
 import { callableInProgram } from "./execution/code-mode/catalog.js";
-import { toSchema } from "./loader.js";
+import { checkEndsTurn, endsTurnDescription, toSchema } from "./loader.js";
 import { runHookLinesSegment, runTurnHooksSegment, } from "./hooks/runtime.js";
 import { HOOK_ACTION_SIGNAL, } from "./hooks/types.js";
 import { memoryOperationId, qualifyMemoryTools, readRecall, recalledMessage, resolveMemoryScope, } from "./memory.js";
@@ -419,6 +419,7 @@ export function createActivities(registry, options = {}) {
                 if (tool.approval !== undefined && agent.manifest.harness === "claude-code") {
                     throw new Error(`${qualified}: tool approval requires the native harness.`);
                 }
+                checkEndsTurn(tool, qualified, agent.manifest.harness);
                 tools.set(qualified, { definition: tool, schema: toSchema(tool.inputSchema) });
             }
         }
@@ -430,14 +431,16 @@ export function createActivities(registry, options = {}) {
         const tools = scoped ?? await memoryTools(agent, name, turn);
         const added = await Promise.all([...tools].map(async ([toolName, tool]) => {
             const { $schema: _dialect, ...inputSchema } = (await tool.schema.jsonSchema);
+            const endsTurn = tool.definition.endsTurn === true && agent.specialist === undefined;
             return {
                 name: toolName,
-                description: tool.definition.description,
+                description: endsTurnDescription(tool.definition.description, endsTurn),
                 inputSchema,
                 timeout: tool.definition.timeout ?? "5 minutes",
                 retries: tool.definition.retries ?? 0,
                 ...(tool.definition.approval !== undefined && { approval: true }),
                 ...(tool.definition.execute !== undefined && tool.definition.readOnly === true && { readOnly: true }),
+                ...(endsTurn && { endsTurn: true }),
                 ...(tool.definition.toModelOutput && { outputMode: "views-v1" }),
             };
         }));

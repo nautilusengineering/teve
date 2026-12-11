@@ -226,6 +226,10 @@ describe("managed tasks on a native session", () => {
           });
           calls.push(call("eve__task_cancel", { taskId: taskIds[0] }));
         }
+      } else if (command === "ask-working" && taskIds.length === 0) {
+        calls.push(call("reviewer", { message: "hold-ask-working" }));
+      } else if (command === "ask-working" && !prompt.includes('"toolName":"ask"')) {
+        calls.push(call("ask", {}));
       } else if (command === "short" && taskIds.length === 0) {
         calls.push(call("short", { message: "say short child" }));
       } else if (command === "isolated" && !prompt.includes("touch root-only")) {
@@ -336,6 +340,8 @@ describe("managed tasks on a native session", () => {
       export default defineSandbox(() => environment.open());
     `);
     writeFileSync(path.join(main, "tools", "agent.ts"), 'export { default } from "@nautilusengineering/teve/tools/agent";');
+    writeFileSync(path.join(main, "tools", "ask.ts"),
+      'export default { description: "Ask the person.", inputSchema: { type: "object" }, endsTurn: true, execute: () => "asked" };');
     const child = path.join(main, "subagents", "reviewer");
     mkdirSync(path.join(child, "tools"), { recursive: true });
     writeFileSync(path.join(child, "agent.ts"), 'export default { model: "task-child", description: "Review work" };');
@@ -1141,6 +1147,19 @@ describe("managed tasks on a native session", () => {
       failingLease.mockRestore();
     }
   }, 30_000);
+
+  test("an endsTurn tool refuses to run while a task works, and the turn waits for the task", async () => {
+    const observed: SessionOutput[] = [];
+    const sent = send("ask-working", "root:ask-working", alice, (event) => observed.push(event));
+    await waitForChild("hold-ask-working");
+    await expect.poll(() => observed.some((event) => event.type === "tool.error" && event.tool === "ask"), { timeout: 10_000 }).toBe(true);
+    childReleases.get("hold-ask-working")!();
+    const output = await sent;
+    expect(output.find((event) => event.type === "tool.error" && event.tool === "ask"))
+      .toMatchObject({ message: "Wait for working tasks before ending the turn." });
+    expect(output.some((event) => event.type === "tool.result" && event.tool === "ask")).toBe(false);
+    expect(output.at(-1)).toMatchObject({ type: "turn.end", text: expect.stringContaining("<task_result") });
+  }, 20_000);
 
   test("the model can stop a working task", async () => {
     const observed: SessionOutput[] = [];

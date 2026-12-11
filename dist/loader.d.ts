@@ -86,6 +86,8 @@ export interface ResolveTurn {
     dynamic?: DynamicTurn;
 }
 export declare function toSchema(input: ToolDefinition["inputSchema"]): Schema<unknown>;
+export declare function checkEndsTurn(definition: AuthoredTool, label: string, harness: AgentConfig["harness"]): void;
+export declare const endsTurnDescription: (description: string, endsTurn: boolean) => string;
 /** Loads the optional `teve.config.ts` from the project root. */
 export declare function loadConfig(root: string): Promise<TeveConfig>;
 /**

@@ -74,6 +74,8 @@ const SKILL_TOOL = "load_skill";
 const SANDBOX_FILE = /^sandbox\.(ts|mts|js|mjs)$/;
 const INSTRUCTIONS_FILE = /^instructions\.(md|ts|mts|js|mjs)$/;
 const DYNAMIC_MODEL = "(dynamic)";
+const ENDS_TURN_NOTE =
+  "Calling this tool ends your turn once it succeeds, after any other tool calls in the same step finish: do not write a reply, and you will not see those calls' results. If it fails, you will see the error and can continue.";
 const RESOLVED_KEPT = 256;
 const MEMOS_KEPT = 1_024;
 const SANDBOX_SELECTOR = Symbol.for("eve.sandbox-selector");
@@ -235,6 +237,18 @@ export function toSchema(input: ToolDefinition["inputSchema"]): Schema<unknown> 
   }
   return jsonSchema(input as Parameters<typeof jsonSchema>[0]);
 }
+
+export function checkEndsTurn(definition: AuthoredTool, label: string, harness: AgentConfig["harness"]): void {
+  if (definition.endsTurn !== undefined && typeof definition.endsTurn !== "boolean") {
+    throw new Error(`${label}: "endsTurn" must be a boolean. teve does not take eve's function form.`);
+  }
+  if (definition.endsTurn && (harness === "claude-code" || definition.execute === undefined || workflowToolKind(definition))) {
+    throw new Error(`${label}: "endsTurn" requires a tool that executes on the native harness.`);
+  }
+}
+
+export const endsTurnDescription = (description: string, endsTurn: boolean) =>
+  endsTurn ? `${description}\n\n${ENDS_TURN_NOTE}` : description;
 
 function skillTool(skills: Skill[], inSandbox: boolean): ToolDefinition<{ name: string }> {
   return {
@@ -758,6 +772,7 @@ async function loadAgent(
     if (definition.toModelOutput !== undefined && typeof definition.toModelOutput !== "function") {
       throw new Error(`${logicalPath}: "toModelOutput" must be a function.`);
     }
+    checkEndsTurn(definition, logicalPath, harness);
     if (programOptions(definition) !== undefined && harness === "claude-code") {
       throw new Error(`${logicalPath}: workflow() requires the native harness.`);
     }
@@ -1014,9 +1029,10 @@ async function loadAgent(
               }
               const { $schema: _dialect, ...inputSchema } = schema as Record<string, unknown>;
               const program = programOptions(tool.definition);
+              const endsTurn = tool.definition.endsTurn === true && child === undefined;
               return {
                 name,
-                description: tool.definition.description,
+                description: endsTurnDescription(tool.definition.description, endsTurn),
                 inputSchema,
                 timeout: tool.definition.timeout ?? "5 minutes",
                 retries: tool.definition.retries ?? 0,
@@ -1026,6 +1042,7 @@ async function loadAgent(
                 ...(program !== undefined && { program }),
                 ...(isTaskRead(tool.definition) && { taskRead: true as const }),
                 ...(tool.definition.readOnly === true && { readOnly: true as const }),
+                ...(endsTurn && { endsTurn: true as const }),
                 ...(tool.definition.toModelOutput && { outputMode: "views-v1" as const }),
               };
             })
