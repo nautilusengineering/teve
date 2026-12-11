@@ -199,6 +199,7 @@ export function channelFrom(
           ...messageParts(message, { agent, channel }),
           channel: { name: channel, state: sent.state, auth: sent.auth ?? null },
           ...(sent.context !== undefined && { context: sent.context }),
+          ...(sent.ephemeralContext !== undefined && { ephemeralContext: sent.ephemeralContext }),
           ...(policy !== undefined && { turnPolicy: policy }),
           ...(schedule !== undefined && { schedule }),
           ...(history !== undefined && history.length > 0 && { history }),

@@ -1,3 +1,5 @@
+import type { Duration } from "@temporalio/common";
+import { msToNumber } from "@temporalio/common/lib/time.js";
 import type { RunToolInput } from "../activities.js";
 import type { Approval, ApprovalContext, ApprovalPolicy, ApprovalStatus } from "./definition.js";
 
@@ -12,6 +14,7 @@ export type ApprovalDecision = {
   customResponse?: true;
   callerOnly?: true;
   remember?: string;
+  timeoutMs?: number | null;
 };
 
 const precedence = { "not-applicable": 0, approved: 1, "user-approval": 2, denied: 3 } as const;
@@ -64,12 +67,33 @@ function normalize(value: ApprovalStatus): ApprovalDecision {
   return { status, ...(reason && { reason: reason.slice(0, 1024) }) };
 }
 
+export function parseApprovalTimeout(value: unknown, label: string): number | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  let ms = Number.NaN;
+  if (typeof value === "number" || typeof value === "string") {
+    try {
+      ms = msToNumber(value as Duration);
+    } catch {
+    }
+  }
+  if (!Number.isFinite(ms) || !(ms > 0)) {
+    throw new Error(
+      `${label} must be a positive duration (such as "48 hours") or null for no expiry; received ${JSON.stringify(value)}.`
+    );
+  }
+  return ms;
+}
+
 export function checkApprovalDefinition(value: unknown, file: string, agent = false): void {
   if (value === undefined || typeof value === "function") return;
   if (!agent && value !== null && typeof value === "object" &&
     "request" in value && typeof value.request === "function" &&
     (!("prompt" in value) || value.prompt === undefined || typeof value.prompt === "function") &&
-    (!("response" in value) || value.response === undefined || typeof value.response === "function")) return;
+    (!("response" in value) || value.response === undefined || typeof value.response === "function")) {
+    if ("timeout" in value) parseApprovalTimeout(value.timeout, `${file}: "approval.timeout"`);
+    return;
+  }
   throw new Error(`${file}: "approval" must be ${agent ? "a policy function" : "a policy function or a valid request configuration"}.`);
 }
 
@@ -106,11 +130,13 @@ export async function evaluateApproval(
     input: context.toolInput, toolName: context.toolName, callId: context.callId,
   }) ?? `Approve ${context.toolName}?`;
   if (typeof prompt !== "string" || !prompt.trim()) throw new Error("Invalid approval prompt.");
+  const timeoutMs = parseApprovalTimeout(configuration?.timeout, '"approval.timeout"');
   return {
     ...chosen, prompt: prompt.slice(0, 4096),
     ...(configuration?.response && { customResponse: true }),
     ...(active.steered && { callerOnly: true }),
     ...(remember && { remember }),
+    ...(timeoutMs !== undefined && { timeoutMs }),
   };
 }
 

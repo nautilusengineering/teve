@@ -3,6 +3,8 @@ import type { ApprovalContext, ApprovalResponse, ApprovalResponseDecision } from
 import { APPROVAL_INPUT_BYTES, approvalMemoryKey, checkApprovalDefinition, evaluateApproval, type ApprovalClearance, type ApprovalMemory, type EvaluatedApproval } from "./approval/evaluation.js";
 import { catalogCallName, CALL_TOOL_NAME, SEARCH_TOOL_NAME } from "./connections/catalog-tools.js";
 import { subscriptionSources } from "./connections/catalog.js";
+import { flattenToolModelOutput } from "./sandbox/builtin-tools.js";
+import { defaultToolModelOutput } from "./vendor/eve/tools/model-output.js";
 import { fromJSONSchema } from "zod";
 import { approvalExempt, isManagedTaskTool, isTaskRead } from "./execution/tasks/tools.js";
 import { delegatedActivities } from "./subagents/session.js";
@@ -36,7 +38,27 @@ import {
   startConnectionSignIn,
 } from "./connections/runtime.js";
 import type { ModelMessage } from "ai";
-import type { DynamicChannel, DynamicContext, ModelStepSummary, ToolDefinition } from "./define.js";
+import {
+  isAuthoredWorkflowTool,
+  type DynamicChannel,
+  type DynamicContext,
+  type ModelStepSummary,
+  type ToolAnswer,
+  type ToolAskOptions,
+  type ToolContext,
+  type ToolDefinition,
+  type ToolQuestion,
+  type WorkflowToolContext,
+} from "./define.js";
+import {
+  assertWorkflowToolBudget,
+  normalizeJournalJson,
+  validateToolQuestion,
+  type WorkflowToolJournalEntry,
+  type WorkflowToolState,
+  type WorkflowToolSuspendRequest,
+  type WorkflowToolSuspendResult,
+} from "./workflow-tool.js";
 import { DYNAMIC_RESULT_BYTES, DYNAMIC_SNAPSHOT_LIMIT, DYNAMIC_SNAPSHOT_PAGED, stepDelta, type DynamicPage, type DynamicPageCursor } from "./dynamic-state.js";
 import {
   assertJsonBudget, digest, DynamicDefinitionError, dynamicMemos, MissingOfferingMemoError, offeringVersion, plainJson, readStepPreparation,
@@ -149,6 +171,7 @@ export interface RunToolInput {
   clientDeclaration?: { inputSchema: ToolManifest["inputSchema"]; policyRevision: string };
   inlineAuthMode?: "v1" | "v2";
   inlineAuthPhase?: InlineAuthPhase;
+  workflowTool?: WorkflowToolState;
 }
 
 export interface RecallMemoryInput {
@@ -196,6 +219,7 @@ export interface SandboxToolResult {
    */
   error?: string;
   sandbox?: SandboxPatch;
+  workflowSuspend?: WorkflowToolSuspendResult;
 }
 
 export interface RunConnectionToolInput extends RunToolInput {
@@ -454,6 +478,21 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       ...(bundleDigest !== undefined && { bundleDigest }),
       ...(policyDigest !== undefined && { policyDigest }),
     };
+    const isCatalog = source === `connection:${SEARCH_TOOL_NAME}` || source === `connection:${CALL_TOOL_NAME}`;
+    const deferredEntries = isCatalog && agent.deferred.size > 0
+      ? [...agent.deferred]
+          .filter(([, entry]) => entry.source !== undefined)
+          .map(([name, entry]) => ({
+            name,
+            description: entry.definition.description,
+            inputSchema: entry.inputSchema,
+            source: entry.source,
+            sourceDigest: entry.source !== undefined ? agent.toolSourceDigest?.(entry.source) : undefined,
+            bundleDigest: entry.source !== undefined ? agent.toolBundleDigest?.(entry.source) : undefined,
+            memos: entry.source !== undefined ? memos?.forSource(entry.source) : undefined,
+          }))
+      : undefined;
+    const deferredMeta = deferredEntries !== undefined && deferredEntries.length > 0 ? deferredEntries : undefined;
     return {
       snapshotId,
       revision,
@@ -464,6 +503,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       version: offeringVersion(
         declaration, source, memos?.forSource(source), sourceDigest, skills,
         bundleDigest === undefined && policyDigest === undefined ? undefined : executable,
+        deferredMeta,
       ),
     };
   }
@@ -572,7 +612,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
   }
 
   async function resolveDynamic(
-    name: string, fixed: LoadedAgent, snapshot: string, stage: "opening" | "step", historyBytes?: number, binding?: ChildBinding,
+    name: string, fixed: LoadedAgent, snapshot: string, stage: "opening" | "step", historyBytes?: number, binding?: ChildBinding, clientTools?: boolean,
   ): Promise<AgentManifest> {
     const dynamic = fixed.dynamic;
     if (dynamic === undefined) {
@@ -597,6 +637,13 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
         const profiled = baseline ? fixed.manifest : await profileManifest(agent, name, frame.turn, scoped);
         const manifest: AgentManifest = {
           ...profiled,
+          ...(clientTools && {
+            clientToolCatalog: {
+              deferred: [...agent.deferred.keys()],
+              connectionPrefixes: agent.connections.map(({ connectionName }) => `${connectionName}__`),
+              ...(agent.approval && { policyRevision: agent.approvalRevision() }),
+            },
+          }),
           tools: profiled.tools.map((tool) => ({
             ...tool,
             offering: referenceOf(tool, agent, snapshot, dynamic.revision, memos),
@@ -923,7 +970,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
     try {
       return await withHeartbeat(async () => {
         const result = await contextStorage.run(container, () => withModelCall(async () => {
-          const rawOutput = await executeTool.call(tool.definition, value, {
+          const baseCtx: ToolContext = {
             agent: args.agent,
             sessionId,
             session: toolSession(sessionId, session, session.turnId),
@@ -934,7 +981,106 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
             getSandbox,
             getToken: authorization.getToken,
             requireAuth: authorization.requireAuth,
-          });
+          };
+          const definition = tool.definition;
+          let rawOutput: unknown;
+          if (isAuthoredWorkflowTool(definition)) {
+            const recorded = args.workflowTool?.entries ?? [];
+            let cursor = 0;
+            const appended: WorkflowToolJournalEntry[] = [];
+            let suspended: WorkflowToolSuspendResult | undefined;
+            const suspendReady = Promise.withResolvers<WorkflowToolSuspendResult>();
+            const triggerSuspend = (request: WorkflowToolSuspendRequest): Promise<never> => {
+              if (suspended === undefined) {
+                assertWorkflowToolBudget([...recorded, ...appended]);
+                suspended = { suspend: request, entries: appended };
+                suspendReady.resolve(suspended);
+              }
+              return new Promise<never>(() => {});
+            };
+            const workflowCtx: WorkflowToolContext = {
+              ...baseCtx,
+              async step<T>(name: string, fn: () => T | Promise<T>): Promise<T> {
+                if (suspended !== undefined) return new Promise<T>(() => {});
+                if (typeof name !== "string" || name.trim() === "") {
+                  throw new Error("ctx.step(name, fn) requires a non-empty step name.");
+                }
+                if (typeof fn !== "function") {
+                  throw new Error("ctx.step(name, fn) requires a function.");
+                }
+                if (cursor < recorded.length) {
+                  const entry = recorded[cursor++]!;
+                  if (entry.kind !== "step" || entry.name !== name) {
+                    throw new Error(
+                      `Workflow tool replay mismatch at step ${cursor - 1}: expected step "${name}", recorded "${entry.kind === "step" ? entry.name : entry.kind}". Make sure code before ctx.ask() is deterministic or wrapped in ctx.step().`
+                    );
+                  }
+                  return structuredClone(entry.output) as T;
+                }
+                const stepOutput = await fn();
+                if (suspended !== undefined) return new Promise<T>(() => {});
+                const normalized = normalizeJournalJson(stepOutput, `ctx.step("${name}") output`);
+                appended.push({ kind: "step", name, output: normalized });
+                assertWorkflowToolBudget([...recorded, ...appended]);
+                return structuredClone(normalized) as T;
+              },
+              async ask(question: ToolQuestion, askOptions?: ToolAskOptions): Promise<ToolAnswer> {
+                if (suspended !== undefined) return new Promise<ToolAnswer>(() => {});
+                const validated = validateToolQuestion(question);
+                if (cursor < recorded.length) {
+                  const entry = recorded[cursor++]!;
+                  if (entry.kind !== "ask") {
+                    throw new Error(
+                      `Workflow tool replay mismatch at step ${cursor - 1}: expected ask, recorded "${entry.kind}". Make sure code before ctx.ask() is deterministic or wrapped in ctx.step().`
+                    );
+                  }
+                  return structuredClone(entry.answer);
+                }
+                if (askOptions?.signal?.aborted || context.cancellationSignal.aborted) {
+                  const answer: ToolAnswer = { status: "cancelled" };
+                  appended.push({ kind: "ask", answer });
+                  assertWorkflowToolBudget([...recorded, ...appended]);
+                  return answer;
+                }
+                return await triggerSuspend({ kind: "ask", question: validated });
+              },
+              async sleep(duration): Promise<{ waitedSeconds?: number; interrupted?: boolean }> {
+                if (suspended !== undefined) return new Promise(() => {});
+                let ms = Number.NaN;
+                if (typeof duration === "number" || typeof duration === "string") {
+                  try {
+                    ms = msToNumber(duration);
+                  } catch {
+                  }
+                }
+                if (!Number.isFinite(ms) || !(ms > 0)) {
+                  throw new Error(`ctx.sleep(duration) requires a positive duration; received ${JSON.stringify(duration)}.`);
+                }
+                if (cursor < recorded.length) {
+                  const entry = recorded[cursor++]!;
+                  if (entry.kind !== "sleep") {
+                    throw new Error(
+                      `Workflow tool replay mismatch at step ${cursor - 1}: expected sleep, recorded "${entry.kind}". Make sure code before ctx.sleep() is deterministic or wrapped in ctx.step().`
+                    );
+                  }
+                  return structuredClone(entry.result);
+                }
+                return await triggerSuspend({ kind: "sleep", ms });
+              },
+            };
+            const finished = Promise.resolve().then(() => definition.execute(value, workflowCtx));
+            const raced = await Promise.race([
+              finished.then((output) => ({ kind: "done" as const, output })),
+              suspendReady.promise.then((workflowSuspend) => ({ kind: "suspend" as const, workflowSuspend })),
+            ]);
+            if (raced.kind === "suspend" || suspended !== undefined) {
+              void finished.catch(() => undefined);
+              return { workflowSuspend: raced.kind === "suspend" ? raced.workflowSuspend : suspended! };
+            }
+            rawOutput = raced.output;
+          } else {
+            rawOutput = await (executeTool as (input: unknown, ctx: ToolContext) => unknown).call(definition, value, baseCtx);
+          }
           const auth = await authorization.interrupted();
           if (auth.error !== undefined || auth.inlineAuth?.request || auth.inlineAuth?.started) return auth;
           if (!authorization.safeOutput(rawOutput)) {
@@ -1144,7 +1290,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       return await withHeartbeat(async (context) => {
         const sessionId = context.info.workflowExecution?.workflowId ?? "";
         if (args.programTool) requireOffering(args);
-        const agent = args.offering === undefined ? registry.get(args.agent) : await checkedOffering(args);
+        const agent = args.offering === undefined ? await agentFor(args.agent, args.turn) : await checkedOffering(args);
         if ((agent.approval || agent.rootApproval) && args.tool === CALL_TOOL_NAME &&
             !agent.connections.some(({ connectionName }) => connectionName === catalogCallName(args.input))) {
           throw ApplicationFailure.nonRetryable("Approval is unavailable for a deferred connection or tool call.", "ApprovalUnavailable");
@@ -1195,10 +1341,23 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
                   const auth = await authorization.interrupted();
                   if (auth.error !== undefined) throw new Error(auth.error);
                   if (!authorization.safeOutput(output)) throw new Error("The tool returned a credential in its result.");
-                  if (!args.programTool) return output;
-                  const validated = await validatedProgramOutput(output, tool.definition);
-                  if (!authorization.safeOutput(validated)) throw new Error("The tool returned a credential in its result.");
-                  return validated;
+                  if (args.programTool) {
+                    const validated = await validatedProgramOutput(output, tool.definition);
+                    if (!authorization.safeOutput(validated)) throw new Error("The tool returned a credential in its result.");
+                    return validated;
+                  }
+                  if (tool.definition.toModelOutput !== undefined) {
+                    const projected = await tool.definition.toModelOutput(output, {
+                      callId: args.callId,
+                      toolName: name,
+                      getSandbox: async () => undefined,
+                      defaultModelOutput: defaultToolModelOutput,
+                    });
+                    const flattened = flattenToolModelOutput(projected);
+                    if (!authorization.safeOutput(flattened)) throw new Error("The tool returned a credential in its result.");
+                    return flattened;
+                  }
+                  return output;
                 } catch (error) {
                   throw authorization.redactError(error);
                 }
@@ -1255,15 +1414,16 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
         agent.tasks === undefined || historyBytes === undefined ? agent :
           { ...agent, tasks: { ...agent.tasks, historyBytes } };
       const fixed = registry.get(name);
-      const clientToolCatalog = clientTools ? {
-        deferred: [...fixed.deferred.keys()],
-        connectionPrefixes: fixed.connections.map(({ connectionName }) => `${connectionName}__`),
-        ...(fixed.approval && { policyRevision: fixed.approvalRevision() }),
+      const catalogFor = (loaded: LoadedAgent) => clientTools ? {
+        deferred: [...loaded.deferred.keys()],
+        connectionPrefixes: loaded.connections.map(({ connectionName }) => `${connectionName}__`),
+        ...(loaded.approval && { policyRevision: loaded.approvalRevision() }),
       } : undefined;
       if (fixed.dynamic === undefined || turn === undefined || snapshot === undefined) {
         const agent = await agentFor(name, turn, child, fixed);
         const scoped = turn === undefined ? undefined : await memoryTools(agent, name, turn);
         const profile = withTaskBudget(await profileManifest(agent, name, turn, scoped));
+        const clientToolCatalog = catalogFor(agent);
         const manifest = clientToolCatalog === undefined ? profile : { ...profile, clientToolCatalog };
         const toolProgram = manifest.tools.some(({ program }) => program?.tools === true);
         if (snapshot === undefined || turn === undefined ||
@@ -1279,8 +1439,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
         return offered;
       }
       return await withHeartbeat(async () => {
-        const manifest = withTaskBudget(await resolveDynamic(name, fixed, snapshot, "opening", historyBytes, child));
-        return clientToolCatalog === undefined ? manifest : { ...manifest, clientToolCatalog };
+        return withTaskBudget(await resolveDynamic(name, fixed, snapshot, "opening", historyBytes, child, clientTools));
       });
     },
 
@@ -1310,7 +1469,12 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
                 reasoning: next.reasoning,
                 maxOutputTokens: next.maxOutputTokens,
                 modelContextWindowTokens: next.compaction?.contextWindow,
-                modelOptions: { providerOptions: next.providerOptions },
+                modelOptions: {
+                  providerOptions: next.providerOptions,
+                  ...(next.modelProfile?.anthropicCache !== undefined && {
+                    promptCache: { anthropic: { ttl: next.modelProfile.anthropicCache.ttl } },
+                  }),
+                },
               },
               steps,
               tools,
@@ -1509,6 +1673,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
 
     async runTool(args: RunToolInput): Promise<unknown> {
       const result = await execute(args);
+      if (args.workflowTool !== undefined) return result;
       if (args.inlineAuthMode === "v2") return { ...result, inlineAuthResult: "v2" };
       if (args.inlineAuthMode === "v1") return result;
       if (args.inlineAuthPhase !== undefined) return result;

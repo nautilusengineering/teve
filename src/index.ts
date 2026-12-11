@@ -15,10 +15,16 @@ export type {
   ModelContext,
   SkillDefinition,
   TeveConfig,
+  ToolAnswer,
+  ToolAskOptions,
   ToolContext,
   ToolDefinition,
+  ToolQuestion,
+  ToolQuestionOption,
   ClientToolDefinition,
   ToolSession,
+  WorkflowToolContext,
+  WorkflowToolDefinition,
 } from "./define.js";
 export {
   defineAgent,
@@ -27,6 +33,7 @@ export {
   defineInstructions,
   defineSkill,
   defineTool,
+  defineWorkflowTool,
   disableTool,
 } from "./define.js";
 export type { AgentManifest, Harness, SessionEvent, SessionInput, StructuredOutput, ToolManifest, ToolOfferingReference, TurnIdentity } from "./types.js";

@@ -105,16 +105,27 @@ export interface CatalogCall {
   readonly abortSignal: AbortSignal;
 }
 
-export function deferredToolIndex(groups: readonly { prefix: string; description?: string }[]): string {
-  if (groups.length === 0) return "";
-  return [
+export function deferredToolIndex(
+  groups: readonly { prefix: string; description?: string }[],
+  unprefixedCount = 0
+): string {
+  if (groups.length === 0 && unprefixedCount === 0) return "";
+  const lines = [
     "\n\n## More tools\n",
     `You have more tools than are loaded here. Before saying you have no tool for a task, look for one with ${SEARCH_TOOL_NAME}, which searches your own catalog, not the web. Call them with ${CALL_TOOL_NAME}({ name, input }).`,
-    'Tools, by the start of their names; search one set with "<start>":',
-    ...groups
-      .toSorted((a, b) => a.prefix.localeCompare(b.prefix))
-      .map(({ prefix, description }) => (description === undefined ? `- ${prefix}` : `- ${prefix}: ${description}`)),
-  ].join("\n");
+  ];
+  if (groups.length > 0) {
+    lines.push(
+      'Tools, by the start of their names; search one set with "<start>":',
+      ...groups
+        .toSorted((a, b) => a.prefix.localeCompare(b.prefix))
+        .map(({ prefix, description }) => (description === undefined ? `- ${prefix}` : `- ${prefix}: ${description}`))
+    );
+  }
+  if (unprefixedCount > 0 && groups.length > 0) {
+    lines.push(`Additional tools are also available; search for them by keyword with ${SEARCH_TOOL_NAME}.`);
+  }
+  return lines.join("\n");
 }
 
 export async function runCatalogTool(

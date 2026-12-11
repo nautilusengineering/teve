@@ -16,6 +16,7 @@ export interface AgentConfig {
     allowClientTools?: boolean;
     /** Applies an approval policy across the native agent’s tools. */
     approval?: ApprovalPolicy<unknown>;
+    approvalTimeout?: Duration | null;
     /** Required on a declared subagent. */
     description?: string;
     tool?: false | "deferred";
@@ -189,7 +190,8 @@ export interface SkillDefinition {
 }
 export interface InstructionsDefinition {
     content: string;
-    role?: "system";
+    role?: "system" | "user";
+    cache?: boolean;
 }
 /** What a tool knows about its session and the turn that called it. It has eve's names. */
 export interface ToolSession {
@@ -226,10 +228,51 @@ export interface ToolContext {
     getToken(provider: ToolAuthProvider, options?: ToolAuthOptions): Promise<TokenResult>;
     requireAuth(provider: ToolAuthProvider, options?: ToolAuthOptions): never;
 }
+export interface ToolQuestionOption {
+    readonly id: string;
+    readonly label: string;
+    readonly description?: string;
+    readonly style?: "primary" | "danger" | "default";
+}
+export interface ToolQuestion {
+    readonly prompt: string;
+    readonly title?: string;
+    readonly display?: "confirmation" | "select" | "text";
+    readonly allowFreeform?: boolean;
+    readonly options?: readonly ToolQuestionOption[];
+    readonly initialOptionId?: string;
+}
+export interface ToolAskOptions {
+    readonly signal?: AbortSignal;
+}
+export type ToolAnswer = {
+    readonly status: "answered";
+    readonly optionId?: string;
+    readonly text?: string;
+} | {
+    readonly status: "cancelled";
+} | {
+    readonly status: "unavailable";
+};
+export interface WorkflowToolContext extends ToolContext {
+    ask(question: ToolQuestion, options?: ToolAskOptions): Promise<ToolAnswer>;
+    step<T>(name: string, fn: () => T | Promise<T>): Promise<T>;
+    sleep(duration: Duration): Promise<{
+        waitedSeconds?: number;
+        interrupted?: boolean;
+    }>;
+}
+declare const AUTHORED_WORKFLOW_TOOL: unique symbol;
+export interface WorkflowToolDefinition<INPUT = any, OUTPUT = unknown> extends Omit<ToolDefinition<INPUT, OUTPUT>, "execute" | "deferred"> {
+    readonly [AUTHORED_WORKFLOW_TOOL]: true;
+    deferred?: never;
+    execute(input: INPUT, ctx: WorkflowToolContext): OUTPUT | Promise<OUTPUT>;
+}
 export interface ToolDefinition<INPUT = any, OUTPUT = unknown> {
     approval?: Approval<INPUT>;
     /** Set false to keep the tool in the root session. */
     availableInSubagents?: boolean;
+    deferred?: boolean;
     description: string;
     inputSchema: FlexibleSchema<INPUT> | Record<string, unknown>;
     /** Validates the raw result when a code-mode program calls this tool. */
@@ -254,6 +297,7 @@ export interface ToolDefinition<INPUT = any, OUTPUT = unknown> {
 /** A tool fulfilled by an identified client after any applicable approval. */
 export interface ClientToolDefinition<INPUT = any> extends Pick<ToolDefinition<INPUT>, "approval" | "description" | "inputSchema"> {
     execute?: never;
+    deferred?: never;
     outputSchema: FlexibleSchema<unknown> | Record<string, unknown>;
     toModelOutput?: never;
     timeout?: never;
@@ -282,6 +326,8 @@ export declare const disableTool: () => DisabledTool;
 export declare const isDisabledTool: (value: unknown) => value is DisabledTool;
 export declare function defineTool<INPUT, OUTPUT = unknown>(tool: ToolDefinition<INPUT, OUTPUT>): ToolDefinition<INPUT, OUTPUT>;
 export declare function defineTool<INPUT>(tool: ClientToolDefinition<INPUT>): ClientToolDefinition<INPUT>;
+export declare function defineWorkflowTool<INPUT = any, OUTPUT = unknown>(tool: Omit<WorkflowToolDefinition<INPUT, OUTPUT>, typeof AUTHORED_WORKFLOW_TOOL>): WorkflowToolDefinition<INPUT, OUTPUT>;
+export declare const isAuthoredWorkflowTool: (value: unknown) => value is WorkflowToolDefinition;
 /** A skill as a module: `skills/<name>.ts` default-exports one, or a `defineDynamic` that returns one. */
 export declare const defineSkill: (skill: SkillDefinition) => SkillDefinition;
 /** Instructions as a module: `instructions.ts` or a file in `instructions/` default-exports them. */

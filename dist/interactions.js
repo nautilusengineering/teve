@@ -92,7 +92,8 @@ export class Interactions {
         const { call, evaluation, requester } = args;
         const toolName = call.programAgent?.target ?? call.tool;
         const pending = {
-            interactionId: args.id, turnId: args.turnId, toolName, expiresAt: args.expiresAt,
+            interactionId: args.id, turnId: args.turnId, toolName,
+            ...(args.expiresAt !== undefined && { expiresAt: args.expiresAt }),
             input: evaluation.input,
             request: {
                 kind: "approval", prompt: evaluation.prompt ?? `Approve ${toolName}?`,
@@ -277,7 +278,8 @@ export class Interactions {
         }
         const rows = input.answers.map(({ interactionId }) => {
             const row = this.rows.get(interactionId);
-            if (row === undefined || row.kind === "client-tool" || (row.kind === "relay" && row.response?.result === "applied") || row.pending.expiresAt <= now)
+            if (row === undefined || row.kind === "client-tool" || (row.kind === "relay" && row.response?.result === "applied") ||
+                (row.pending.expiresAt !== undefined && row.pending.expiresAt <= now))
                 throw stale();
             if (row.kind === "relay" && row.response?.pending) {
                 throw refusal("An answer to this delegated request is still pending.", "InteractionConflict");
@@ -376,7 +378,8 @@ export class Interactions {
                 if (check.status === "rejected")
                     throw check.reason;
             for (const row of rows) {
-                if (this.rows.get(row.pending.interactionId) !== row || row.pending.expiresAt <= now())
+                if (this.rows.get(row.pending.interactionId) !== row ||
+                    (row.pending.expiresAt !== undefined && row.pending.expiresAt <= now()))
                     throw stale();
             }
             const responseIds = rows.map((row, index) => {

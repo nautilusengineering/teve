@@ -258,6 +258,14 @@ export function eveChannel(input) {
         }
         return json({ ok: true, ...receipt });
     });
+    const ephemeralContextOf = (body) => {
+        if (body.ephemeralContext === undefined)
+            return undefined;
+        if (!Array.isArray(body.ephemeralContext) || !body.ephemeralContext.every((entry) => typeof entry === "string")) {
+            return json({ ok: false, code: "invalid_request", error: "ephemeralContext must be an array of strings." }, 400);
+        }
+        return body.ephemeralContext;
+    };
     const create = async (request, args, auth) => {
         const body = await readBody(request);
         if (body instanceof Response)
@@ -265,6 +273,9 @@ export function eveChannel(input) {
         const clientTools = declarations(body, auth);
         if (clientTools instanceof Response)
             return clientTools;
+        const ephemeralContext = ephemeralContextOf(body);
+        if (ephemeralContext instanceof Response)
+            return ephemeralContext;
         const createSession = readRouteSessionCreator(args);
         if (createSession === undefined)
             throw new Error("This route works only inside teve's channel handler.");
@@ -273,7 +284,12 @@ export function eveChannel(input) {
             auth,
             ...(body.message !== undefined && {
                 ...deliveryTransport(body),
-                input: { message: body.message, ...clientTools, ...(turnPolicy !== undefined && { turnPolicy }) },
+                input: {
+                    message: body.message,
+                    ...clientTools,
+                    ...(ephemeralContext !== undefined && { ephemeralContext }),
+                    ...(turnPolicy !== undefined && { turnPolicy }),
+                },
             }),
         });
         return accepted(created.sessionId, created.deliveryId);
@@ -285,6 +301,9 @@ export function eveChannel(input) {
         const clientTools = declarations(body, auth);
         if (clientTools instanceof Response)
             return clientTools;
+        const ephemeralContext = ephemeralContextOf(body);
+        if (ephemeralContext instanceof Response)
+            return ephemeralContext;
         const session = args.attachSession(sessionId);
         if (body.message !== undefined) {
             const turnPolicy = isTurnPolicy(body.turnPolicy) ? body.turnPolicy : input.turnPolicy;
@@ -292,6 +311,7 @@ export function eveChannel(input) {
                 ...clientTools,
                 auth,
                 ...deliveryTransport(body),
+                ...(ephemeralContext !== undefined && { ephemeralContext }),
                 ...(typeof body.idempotencyKey === "string" && { idempotencyKey: body.idempotencyKey }),
                 ...(turnPolicy !== undefined && { turnPolicy }),
             });

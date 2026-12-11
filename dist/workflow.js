@@ -1,4 +1,5 @@
 import { approvalMemoryKey } from "./approval/evaluation.js";
+import { assertWorkflowToolBudget } from "./workflow-tool.js";
 import { FINAL_REPLY_TASK_SYSTEM_BLOCK, renderTaskWaitResult, TASK_SYSTEM_BLOCK } from "./execution/tasks/render.js";
 import { callableInProgram } from "./execution/code-mode/catalog.js";
 import { executeProgramTool } from "./execution/dynamic-workflow/execute.js";
@@ -394,6 +395,46 @@ function toolRuns(agent, events, sandbox, session, turn) {
             sandbox.toolQueue = pending.then(() => undefined, () => undefined);
             return pending;
         };
+        const runAuthoredWorkflowTool = async (request, call) => {
+            const entries = [];
+            let askIndex = 0;
+            const caller = session.toolSession();
+            const invoke = !agent.sandbox && wf.patched("ws4-tool-heartbeats") ? runHeartbeatingTool : runTool;
+            while (true) {
+                const workflowTool = { entries: entries.slice() };
+                const result = await session.runInlineStep(call, caller, async (phase) => {
+                    const args = {
+                        ...request,
+                        session: caller,
+                        workflowTool,
+                        ...(phase !== undefined && { inlineAuthPhase: phase }),
+                    };
+                    if (agent.sandbox)
+                        return await runInSandbox(args);
+                    const activity = phase === undefined ? invoke : runOnceWithoutSandbox;
+                    return (await activity(args));
+                });
+                if (result.workflowSuspend === undefined)
+                    return result.views ?? result.output;
+                const { suspend, entries: added } = result.workflowSuspend;
+                entries.push(...added);
+                assertWorkflowToolBudget(entries);
+                if (suspend.kind === "ask") {
+                    const interactionId = `${call.callId}:ask:${askIndex++}`;
+                    const answer = await session.ask({ ...call, interactionId }, suspend.question);
+                    entries.push({ kind: "ask", answer });
+                    assertWorkflowToolBudget(entries);
+                }
+                else {
+                    const interrupted = session.hasMessage() || (await wf.condition(session.hasMessage, suspend.ms));
+                    entries.push({
+                        kind: "sleep",
+                        result: interrupted ? { interrupted: true } : { waitedSeconds: suspend.ms / 1_000 },
+                    });
+                    assertWorkflowToolBudget(entries);
+                }
+            }
+        };
         const runAuthoredTool = async (request, call) => {
             const caller = session.toolSession();
             const invoke = !agent.sandbox && wf.patched("ws4-tool-heartbeats") ? runHeartbeatingTool : runTool;
@@ -551,7 +592,9 @@ function toolRuns(agent, events, sandbox, session, turn) {
                         ? await runWorkflowTool(manifest, input, call.callId, session, request, startTask, programTools, promptCall.program)
                         : manifest.connection
                             ? await session.callConnection(promptCall, (extra) => runConnectionTool({ ...request, ...extra }))
-                            : await runAuthoredTool(request, promptCall);
+                            : manifest.authoredWorkflow
+                                ? await runAuthoredWorkflowTool(request, promptCall)
+                                : await runAuthoredTool(request, promptCall);
                 if (manifest.outputMode === "views-v1" && isToolResultViews(output)) {
                     const raw = output;
                     const views = budget(raw, !wf.patched("tool-result-budget-v2"));
@@ -721,6 +764,36 @@ export async function agentSession(input) {
         return { subscriptions: { active, pending, queue: subscriptionQueue.slice(), receipts: [...subscriptionReceipts] } };
     };
     let warm = input.carried?.keepWarm;
+    const announcedInstructions = new Map(Object.entries(input.carried?.announcedInstructions ?? {}));
+    const carryAnnouncements = () => {
+        if (announcedInstructions.size === 0)
+            return {};
+        const entries = [...announcedInstructions];
+        while (entries.length > 0 && utf8Length(JSON.stringify(entries)) > 64 * 1024)
+            entries.shift();
+        return entries.length === 0 ? {} : { announcedInstructions: Object.fromEntries(entries) };
+    };
+    const emitUserInstructions = (list) => {
+        if (list === undefined || list.length === 0)
+            return [];
+        const added = [];
+        for (const { key, content } of list) {
+            if (announcedInstructions.get(key) === content)
+                continue;
+            announcedInstructions.set(key, content);
+            added.push({ role: "user", content });
+        }
+        return added;
+    };
+    const pruneAnnouncementsAfterCompaction = (base) => {
+        if (announcedInstructions.size === 0)
+            return;
+        const kept = new Set(base.flatMap((message) => (message.role === "user" && typeof message.content === "string" ? [message.content] : [])));
+        for (const [key, content] of announcedInstructions) {
+            if (!kept.has(content))
+                announcedInstructions.delete(key);
+        }
+    };
     const cache = stream.topic(CACHE_TOPIC);
     let hasToolArtifacts = input.carried?.hasToolArtifacts === true;
     let releasingMedia;
@@ -859,7 +932,7 @@ export async function agentSession(input) {
             const deadline = relayDeadlines.get(event.interactionId);
             if (deadline !== undefined) {
                 relayDeadlines.delete(event.interactionId);
-                deadline.scope.cancel();
+                deadline.scope?.cancel();
                 tasks?.resumeDeadline(deadline.admission, event.interactionId);
             }
         }
@@ -1097,7 +1170,7 @@ export async function agentSession(input) {
         return { known: true, ...(call.outcome !== undefined && { outcome: call.outcome }) };
     });
     let asked;
-    wf.setHandler(wf.defineQuery(OPEN_QUESTION_QUERY), () => asked !== undefined && asked.answer === undefined ? asked.callId : null);
+    wf.setHandler(wf.defineQuery(OPEN_QUESTION_QUERY), () => asked !== undefined && asked.answer === undefined ? (asked.interactionId ?? asked.callId) : null);
     const signIns = new Map();
     let signingIn = false;
     const promptFree = () => asked === undefined && !signingIn;
@@ -1573,9 +1646,13 @@ export async function agentSession(input) {
             closeInteractionOnChild({ ...route, outcome: "withdrawn" });
     });
     const watchRelayDeadline = (id, command, expiresAt) => {
+        tasks?.pauseDeadline(command.admission, id);
+        if (expiresAt === undefined) {
+            relayDeadlines.set(id, { admission: command.admission });
+            return;
+        }
         const scope = new wf.CancellationScope();
         relayDeadlines.set(id, { scope, admission: command.admission });
-        tasks?.pauseDeadline(command.admission, id);
         void scope.run(async () => {
             await wf.sleep(Math.max(1, expiresAt - Date.now()));
             const row = interactions.relay(id);
@@ -1599,14 +1676,19 @@ export async function agentSession(input) {
             const pending = notice.pending;
             if (pending?.interactionId !== notice.id || pending.subject == null || !("callId" in pending.subject) ||
                 pending.request?.kind === "client-tool" || !["approval", "question", "sign-in"].includes(pending.request?.kind) ||
-                utf8Length(JSON.stringify(pending)) > 16 * 1024 || pending.expiresAt <= Date.now())
+                utf8Length(JSON.stringify(pending)) > 16 * 1024 ||
+                (pending.expiresAt !== undefined && pending.expiresAt <= Date.now()))
                 return;
             const pauseDeadline = wf.patched("pause-call-for-forwarded-interaction");
             const route = { admission: childCallOf(notice.admission), id: notice.id };
+            const { expiresAt: childExpiresAt, ...pendingWithoutExpiry } = pending;
+            const relayExpiresAt = childExpiresAt === undefined ? undefined
+                : pauseDeadline ? childExpiresAt : Math.min(call.deadline, childExpiresAt);
             if (interactions.openRelay({
                 kind: "relay", requester, route,
                 pending: {
-                    ...pending, interactionId: id, turnId: turn.id, expiresAt: pauseDeadline ? pending.expiresAt : Math.min(call.deadline, pending.expiresAt),
+                    ...pendingWithoutExpiry, interactionId: id, turnId: turn.id,
+                    ...(relayExpiresAt !== undefined && { expiresAt: relayExpiresAt }),
                     subject: { turnId: turn.id },
                     audience: { principalIds: [requester.principalId] },
                     request: { ...pending.request, title: call.name },
@@ -1617,7 +1699,7 @@ export async function agentSession(input) {
                 },
             })) {
                 if (pauseDeadline)
-                    watchRelayDeadline(id, route, pending.expiresAt);
+                    watchRelayDeadline(id, route, childExpiresAt);
                 pauseForInteractions();
             }
             else if (wf.patched("notify-child-when-relay-is-full")) {
@@ -1742,7 +1824,8 @@ export async function agentSession(input) {
             running?.cancelledBy !== undefined || hasMessage())
             return false;
         const question = asked;
-        if (question?.relayId === answer.interactionId && question.relayEnding === undefined && question.deadline > Date.now()) {
+        if (question?.relayId === answer.interactionId && question.relayEnding === undefined &&
+            (question.deadline === undefined || question.deadline > Date.now())) {
             if (question.responseId === responseId)
                 return true;
             if (question.forwardedAnswer !== undefined)
@@ -2057,19 +2140,27 @@ export async function agentSession(input) {
             if (turn.cancelledBy !== undefined)
                 throw new Error(CANCELLED_CALL_RESULT);
             const interactionId = `${APPROVAL_ID_PREFIX}${info.runId}_${wf.uuid4()}`;
+            const configuredTimeout = result.timeoutMs !== undefined ? result.timeoutMs : turn.approvalTimeoutMs;
+            const expiresAt = configuredTimeout === null ? undefined : Date.now() + (configuredTimeout ?? APPROVAL_TIMEOUT_MS);
             const row = interactions.open({
                 id: interactionId, call, evaluation: result, requester,
                 generation: held.unreadSteering?.size ? -1 : generation, turnId: turn.id,
-                expiresAt: Date.now() + APPROVAL_TIMEOUT_MS,
+                ...(expiresAt !== undefined && { expiresAt }),
             });
             pauseForInteractions();
             try {
                 if (child !== undefined)
                     await openChildInteraction(row.pending);
-                const limit = child !== undefined && wf.patched("bound-child-interaction-deadline")
-                    ? Math.max(1, row.pending.expiresAt - Date.now()) : APPROVAL_TIMEOUT_MS;
-                if (!(await wf.condition(() => row.resolution !== undefined, limit))) {
-                    interactions.settle(row, "expired");
+                if (expiresAt === undefined) {
+                    await wf.condition(() => row.resolution !== undefined);
+                }
+                else {
+                    const fallbackLimit = configuredTimeout ?? APPROVAL_TIMEOUT_MS;
+                    const limit = child !== undefined && wf.patched("bound-child-interaction-deadline")
+                        ? Math.max(1, expiresAt - Date.now()) : fallbackLimit;
+                    if (!(await wf.condition(() => row.resolution !== undefined, limit))) {
+                        interactions.settle(row, "expired");
+                    }
                 }
             }
             catch (error) {
@@ -2202,7 +2293,7 @@ export async function agentSession(input) {
                 accepted.add(name);
             }
         },
-        async callInlineTool(call, caller, run) {
+        async runInlineStep(call, caller, run) {
             const accepted = new Set();
             let result = await run();
             while (result.error === undefined && result.inlineAuth?.request !== undefined) {
@@ -2268,6 +2359,10 @@ export async function agentSession(input) {
             }
             if (result.error !== undefined)
                 throw new Error(result.error);
+            return result;
+        },
+        async callInlineTool(call, caller, run) {
+            const result = await tools.runInlineStep(call, caller, run);
             return result.views ?? result.output;
         },
         async ask({ program, ...call }, question, exclusive) {
@@ -2294,16 +2389,25 @@ export async function agentSession(input) {
             asked = open;
             if (child !== undefined) {
                 const interactionId = open.relayId = wf.uuid4();
-                open.deadline = Date.now() + APPROVAL_TIMEOUT_MS;
+                const configuredTimeout = running?.approvalTimeoutMs;
+                const expiresAt = configuredTimeout === null ? undefined : Date.now() + (configuredTimeout ?? APPROVAL_TIMEOUT_MS);
+                open.deadline = expiresAt;
                 try {
                     await openChildInteraction({
                         interactionId, subject: { callId: call.callId }, input: null, toolName: call.tool,
-                        expiresAt: open.deadline, turnId: running.id, request: { kind: "question", ...question },
+                        ...(expiresAt !== undefined && { expiresAt }), turnId: running.id, request: { kind: "question", ...question },
                     });
-                    const limit = wf.patched("bound-child-interaction-deadline")
-                        ? Math.max(1, open.deadline - Date.now()) : APPROVAL_TIMEOUT_MS;
-                    const resolved = await wf.condition(() => open.forwardedAnswer !== undefined || open.relayEnding !== undefined || hasMessage(), limit);
-                    closeChildInteraction(interactionId, open.forwardedAnswer ? "accepted" : open.relayEnding ?? (resolved ? "withdrawn" : "expired"), open.responseId);
+                    if (expiresAt === undefined) {
+                        await wf.condition(() => open.forwardedAnswer !== undefined || open.relayEnding !== undefined || hasMessage());
+                        closeChildInteraction(interactionId, open.forwardedAnswer ? "accepted" : open.relayEnding ?? "withdrawn", open.responseId);
+                    }
+                    else {
+                        const fallbackLimit = configuredTimeout ?? APPROVAL_TIMEOUT_MS;
+                        const limit = wf.patched("bound-child-interaction-deadline")
+                            ? Math.max(1, expiresAt - Date.now()) : fallbackLimit;
+                        const resolved = await wf.condition(() => open.forwardedAnswer !== undefined || open.relayEnding !== undefined || hasMessage(), limit);
+                        closeChildInteraction(interactionId, open.forwardedAnswer ? "accepted" : open.relayEnding ?? (resolved ? "withdrawn" : "expired"), open.responseId);
+                    }
                     return open.forwardedAnswer ?? { status: "cancelled" };
                 }
                 catch (error) {
@@ -2314,6 +2418,7 @@ export async function agentSession(input) {
                     asked = undefined;
                 }
             }
+            const questionId = open.interactionId ?? call.callId;
             events.publish({ type: "question.asked", ...call, question });
             settle({ type: "question", ...call, question });
             try {
@@ -2321,29 +2426,44 @@ export async function agentSession(input) {
                 await wf.condition(() => open.answer !== undefined || hasMessage());
             }
             catch (error) {
-                if (asked === open && running?.cancelledBy === undefined && (program || exclusive)) {
+                if (asked === open && running?.cancelledBy === undefined && (program || exclusive || open.interactionId !== undefined)) {
                     asked = undefined;
-                    if (program)
-                        events.publish({ type: "interaction.settled", interactionId: call.callId, outcome: "withdrawn" });
+                    if (program || open.interactionId !== undefined) {
+                        events.publish({ type: "interaction.settled", interactionId: questionId, outcome: "withdrawn" });
+                    }
                     startDelivery();
                 }
                 throw error;
             }
             asked = undefined;
             const { answer } = open;
-            if (program && answer === undefined) {
-                events.publish({ type: "interaction.settled", interactionId: call.callId, outcome: "withdrawn" });
+            if ((program || open.interactionId !== undefined) && answer === undefined) {
+                events.publish({
+                    type: "interaction.settled",
+                    interactionId: questionId,
+                    outcome: "withdrawn",
+                    ...(open.interactionId !== undefined && { reason: "superseded-by-message" }),
+                });
             }
             if (open.typed !== undefined) {
-                events.publish({ type: "message.user", text: open.typed.text, id: open.typed.id, answers: call.callId });
+                events.publish({ type: "message.user", text: open.typed.text, id: open.typed.id, answers: questionId });
             }
             const option = question.options?.find((candidate) => candidate.id === answer || candidate.label === answer);
             const chosen = option ? { optionId: option.id } : { text: answer };
             if (answer !== undefined && open.answerId !== undefined) {
-                events.publish({ type: "message.user", text: option?.label ?? answer, id: open.answerId, answers: call.callId });
+                events.publish({ type: "message.user", text: option?.label ?? answer, id: open.answerId, answers: questionId });
+            }
+            if (answer !== undefined && open.interactionId !== undefined) {
+                const response = option ? { optionId: option.id } : { text: answer };
+                events.publish({
+                    type: "interaction.settled",
+                    interactionId: questionId,
+                    outcome: "accepted",
+                    response,
+                });
             }
             if (answer !== undefined && open.from !== undefined) {
-                await receive(open.from, { answers: [{ interactionId: call.callId, ...chosen }] });
+                await receive(open.from, { answers: [{ interactionId: questionId, ...chosen }] });
             }
             if (answer !== undefined && stepIdentity !== undefined && pinnedIdentity() === undefined) {
                 const current = open.from !== undefined ? open.from.auth ?? null :
@@ -2437,7 +2557,7 @@ export async function agentSession(input) {
     const withTaskTools = (agent) => agent.tasks !== undefined && taskIdentity === undefined
         ? { ...agent, tools: agent.tools.filter((manifest) => !isManagedTaskTool(manifest)) }
         : agent;
-    const modelCall = (agent, ref, outputSchema) => {
+    const modelCall = (agent, ref, outputSchema, extraSystemNote) => {
         const caching = promptCaching(agent.modelProfile);
         // The recorded loadAgent result selects structured output on replay, so this path needs no additional
         // patch marker.
@@ -2447,7 +2567,7 @@ export async function agentSession(input) {
             caching,
             fromProvider,
             replies,
-            system: caching.system(agent.instructions),
+            system: caching.system(agent.systemBlocks ?? agent.instructions, extraSystemNote),
             tools: caching.tools({
                 ...buildTools(agent, events, sandbox, tools, ref),
                 ...(replies && { [REPLY_TOOL_NAME]: replyTool(outputSchema, tools.workingTasks) }),
@@ -2576,6 +2696,7 @@ export async function agentSession(input) {
             initiator: initiator ?? null,
             ...(includeApprovals && interactions.carry() !== undefined && { interactions: interactions.carry() }),
             ...(memos !== undefined && { dynamicMemos: memos }),
+            ...carryAnnouncements(),
             ...(tasks !== undefined && { tasks: tasks.carry(trimTasks) }),
             ...carrySubscriptions(),
             ...(child !== undefined && { childSequence }),
@@ -2750,7 +2871,7 @@ export async function agentSession(input) {
         }
         if (message.clientTools === undefined && asked !== undefined && asked.answer === undefined &&
             (!duringApproval || requester)) {
-            const typed = answerFromText(message.text, { interactionId: asked.callId, request: asked.question });
+            const typed = answerFromText(message.text, { interactionId: asked.interactionId ?? asked.callId, request: asked.question });
             if (typed !== undefined) {
                 Object.assign(asked, { answer: typed.optionId ?? typed.text, typed: message });
                 if (message.channel !== undefined)
@@ -2810,6 +2931,9 @@ export async function agentSession(input) {
                 if (forceSteer)
                     withdrawInteractions();
                 const steeredMessage = { role: "user", content: userContent([...(message.context ?? []), text], message.files) };
+                if (waitingTurn !== undefined && message.ephemeralContext !== undefined && message.ephemeralContext.length > 0) {
+                    (waitingTurn.ephemeralContext ??= []).push(...message.ephemeralContext.map((entry) => ({ role: "user", content: entry })));
+                }
                 if (waitingTurn !== undefined && waitingTurn.subscriptionSteeredBy === undefined)
                     waitingTurn.subscriptionSteeredBy = auth ?? null;
                 recordSteering(waitingTurn?.approval ?? waitingTurn?.prospectiveApproval, auth, steeredMessage);
@@ -2854,6 +2978,9 @@ export async function agentSession(input) {
             const content = userContent([...(message.context ?? []), text], message.files);
             const steeredMessage = { role: "user", content };
             if (running === acceptedTurn) {
+                if (acceptedTurn !== undefined && message.ephemeralContext !== undefined && message.ephemeralContext.length > 0) {
+                    (acceptedTurn.ephemeralContext ??= []).push(...message.ephemeralContext.map((entry) => ({ role: "user", content: entry })));
+                }
                 if (acceptedTurn !== undefined && acceptedTurn.subscriptionSteeredBy === undefined)
                     acceptedTurn.subscriptionSteeredBy = auth ?? null;
                 recordSteering(acceptedTurn?.approval ?? acceptedTurn?.prospectiveApproval, auth, steeredMessage);
@@ -2943,6 +3070,10 @@ export async function agentSession(input) {
                 if (!settled.has(message.id))
                     checkDeclarationQueue();
             }
+            const strings = (list) => Array.isArray(list) && list.every((entry) => typeof entry === "string");
+            if (message.ephemeralContext !== undefined && !strings(message.ephemeralContext)) {
+                throw new Error("The `ephemeralContext` of a message is a list of strings.");
+            }
             const { replyTo } = message;
             if (replyTo === undefined)
                 return;
@@ -2953,7 +3084,6 @@ export async function agentSession(input) {
             if (workflowIdOfSession(replyTo.agent, replyTo.session) === info.workflowId) {
                 throw new Error("The `replyTo` of a message names another session, and this is the session that got the message.");
             }
-            const strings = (list) => Array.isArray(list) && list.every((entry) => typeof entry === "string");
             if (replyTo.context !== undefined && !strings(replyTo.context)) {
                 throw new Error("The `context` of a `replyTo` is a list of strings.");
             }
@@ -3048,7 +3178,9 @@ export async function agentSession(input) {
             if (input.channel !== undefined && !matchesTaskCaller({ channel: input.channel })) {
                 throw wf.ApplicationFailure.nonRetryable("The question belongs to a different principal.", "InteractionForbidden");
             }
-            if (asked === undefined || asked.relayId !== undefined || asked.callId !== input.callId || asked.answer !== undefined) {
+            const askedId = asked?.interactionId ?? asked?.callId;
+            const matchesQuestion = input.callId === askedId || (asked?.interactionId !== undefined && input.callId === asked.callId);
+            if (asked === undefined || asked.relayId !== undefined || !matchesQuestion || asked.answer !== undefined) {
                 throw new Error("No question with this ID waits for an answer.");
             }
         },
@@ -3235,6 +3367,7 @@ export async function agentSession(input) {
         if (tracksMediaReferences())
             releaseMedia([...toolMediaHandles(messages)]);
         messages.splice(0);
+        announcedInstructions.clear();
         compaction = {};
         claude = undefined;
         warm = undefined;
@@ -3345,7 +3478,7 @@ export async function agentSession(input) {
             interactions.resetTurn();
             const said = [];
             const openingParts = [];
-            const heard = messages.length;
+            let heard = messages.length;
             const turnStartOffset = streamEnd();
             const batchCallers = [];
             const hookDeliveries = [];
@@ -3463,6 +3596,7 @@ export async function agentSession(input) {
                         return held;
                     };
                     const protect = (manifest) => {
+                        turn.approvalTimeoutMs = manifest.approvalTimeoutMs;
                         if (turn.approval !== undefined || !approvalEnabled(manifest))
                             return;
                         turn.approval = turn.prospectiveApproval ?? approvalState();
@@ -3560,12 +3694,22 @@ export async function agentSession(input) {
                             startTurnHooks(hookDeliveries);
                         }
                     }
+                    const announced = emitUserInstructions(agent.userInstructions);
+                    if (announced.length > 0) {
+                        messages.splice(heard, 0, ...announced);
+                        heard += announced.length;
+                    }
                     const recalled = (agent.memory?.length ?? 0) > 0 ? await recallMemory({ agent: input.agent, turn: ref, sequence, input: turnInput }) : [];
+                    const ephemeralContext = batch.flatMap((message) => (message.ephemeralContext ?? []).map((content) => ({ role: "user", content })));
+                    const turnEphemeral = [...recalled, ...ephemeralContext];
                     const captures = agent.memory?.filter((slot) => slot.capture.includes("turn.completed")).length ?? 0;
                     // What memory recalled is in the turn's model calls and never in the conversation. `own` are the
                     // conversation's messages of a model call.
                     const recalledTexts = new Set(recalled.map((message) => message.content));
-                    const own = (list) => recalled.length === 0 ? list : list.filter((message) => !(message.role === "user" && recalledTexts.has(message.content)));
+                    const ephemeralSet = new Set(ephemeralContext);
+                    const own = (list) => turnEphemeral.length === 0
+                        ? list
+                        : list.filter((message) => !ephemeralSet.has(message) && !(message.role === "user" && recalledTexts.has(message.content)));
                     if (harness === undefined) {
                         harness = agent.harness ?? null;
                         if (harness === "claude-code")
@@ -3583,11 +3727,12 @@ export async function agentSession(input) {
                         if (outputSchema !== undefined) {
                             throw new Error("An agent on the Claude Code harness cannot answer a message that has an `outputSchema`.");
                         }
-                        const recalledParts = recalled.map((message) => ({ type: "text", text: String(message.content) }));
-                        const prompt = [...recalledParts, ...said];
+                        const announcedParts = announced.map((message) => ({ type: "text", text: String(message.content) }));
+                        const ephemeralParts = turnEphemeral.map((message) => ({ type: "text", text: String(message.content) }));
+                        const prompt = [...announcedParts, ...ephemeralParts, ...said];
                         if (legacyBudget)
                             charge([agent, prompt], "The Claude Code turn request");
-                        const reply = await runInClaudeCode(agent, ref, turn.scope, prompt, messages.length - heard);
+                        const reply = await runInClaudeCode(agent, ref, turn.scope, prompt, messages.length - (heard - announced.length));
                         const text = reply.silent ? "" : reply.text;
                         if (text !== "")
                             messages.push({ role: "assistant", content: text });
@@ -3645,13 +3790,12 @@ export async function agentSession(input) {
                     let suffix = new Set();
                     const cacheKeepWarm = clientDeclarations === undefined ? agent.cacheKeepWarm : undefined;
                     let calledAt = 0;
-                    let taskInstructions;
-                    const withTaskInstructions = (instructions) => {
-                        if (taskIdentity === undefined || tasks?.hasStarted !== true)
-                            return undefined;
-                        const block = asker === undefined && outputSchema === undefined ? TASK_SYSTEM_BLOCK : FINAL_REPLY_TASK_SYSTEM_BLOCK;
-                        return instructions === "" ? block : `${instructions}\n\n${block}`;
-                    };
+                    let activeTaskNote;
+                    const taskSystemNote = () => taskIdentity === undefined || tasks?.hasStarted !== true
+                        ? undefined
+                        : asker === undefined && outputSchema === undefined
+                            ? TASK_SYSTEM_BLOCK
+                            : FINAL_REPLY_TASK_SYSTEM_BLOCK;
                     const injected = new Map();
                     const capturedSegments = [];
                     let recallAt = heard;
@@ -3679,9 +3823,9 @@ export async function agentSession(input) {
                             ...(!perStep && agent.reasoning !== undefined && { reasoning: agent.reasoning }),
                             ...(!perStep && agent.maxOutputTokens !== undefined && { maxOutputTokens: agent.maxOutputTokens }),
                             system: call.system,
-                            messages: recalled.length === 0 ? messages : stepBase === 0
-                                ? [...messages.slice(0, heard), ...recalled, ...turnInput]
-                                : [...messages.slice(0, recallAt), ...recalled, ...messages.slice(recallAt)],
+                            messages: turnEphemeral.length === 0 ? messages : stepBase === 0
+                                ? [...messages.slice(0, heard), ...turnEphemeral, ...turnInput]
+                                : [...messages.slice(0, recallAt), ...turnEphemeral, ...messages.slice(recallAt)],
                             tools: call.tools,
                             ...(call.output !== undefined && { output: call.output }),
                             ...(!perStep && call.providerOptions !== undefined && { providerOptions: call.providerOptions }),
@@ -3763,8 +3907,14 @@ export async function agentSession(input) {
                                         })),
                                     };
                                     protect(effective);
-                                    taskInstructions = withTaskInstructions(effective.instructions);
-                                    const current = modelCall(withTaskTools(taskInstructions === undefined ? effective : { ...effective, instructions: taskInstructions }), ref, outputSchema);
+                                    const stepAnnounced = emitUserInstructions(effective.userInstructions);
+                                    if (stepAnnounced.length > 0) {
+                                        const existing = injected.get(stepNumber) ?? [];
+                                        injected.set(stepNumber, [...existing, ...stepAnnounced]);
+                                        next = [...next, ...stepAnnounced];
+                                    }
+                                    activeTaskNote = taskSystemNote();
+                                    const current = modelCall(withTaskTools(effective), ref, outputSchema, activeTaskNote);
                                     const envelope = {
                                         system: current.system,
                                         tools: effective.tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
@@ -3811,13 +3961,17 @@ export async function agentSession(input) {
                                     };
                                 }
                                 else {
-                                    taskInstructions = withTaskInstructions(agent.instructions);
-                                    if (taskInstructions !== undefined)
-                                        settings = { instructions: caching.system(taskInstructions) };
+                                    activeTaskNote = taskSystemNote();
+                                    if (activeTaskNote !== undefined) {
+                                        settings = { instructions: caching.system(agent.systemBlocks ?? agent.instructions, activeTaskNote) };
+                                    }
                                 }
                                 prompt = next;
                                 // The breakpoints go on the messages of this call only. The session keeps none of them.
-                                const append = directive?.appendMessages?.map(({ content }) => ({ role: "user", content })) ?? [];
+                                const append = [
+                                    ...(directive?.appendMessages?.map(({ content }) => ({ role: "user", content })) ?? []),
+                                    ...(turn.ephemeralContext ?? []),
+                                ];
                                 const taskNote = taskIdentity === undefined ? undefined : tasks?.note(taskIdentity);
                                 if (taskNote !== undefined)
                                     append.push(taskNote);
@@ -3843,7 +3997,10 @@ export async function agentSession(input) {
                                 if (limits === undefined || !shouldCompact(withSuffix, compaction, limits, overhead)) {
                                     for (const message of readSteers)
                                         unread?.delete(message);
-                                    return descriptor === undefined && agent.modelProfile?.anthropicCache === undefined && taskIdentity === undefined ? undefined : sent(next);
+                                    return descriptor === undefined && agent.modelProfile?.anthropicCache === undefined &&
+                                        taskIdentity === undefined && append.length === 0 && settings === undefined && !hadSuffix
+                                        ? undefined
+                                        : sent(next);
                                 }
                                 if (tracksMediaReferences()) {
                                     compactedMedia ??= new Set();
@@ -3856,8 +4013,9 @@ export async function agentSession(input) {
                                     input: turnInput,
                                     step: stepNumber,
                                 });
+                                pruneAnnouncementsAfterCompaction(base);
                                 rebased = { base, step: localStep };
-                                prompt = recalled.length === 0 ? base : [...base.slice(0, 2), ...recalled, ...base.slice(2)];
+                                prompt = turnEphemeral.length === 0 ? base : [...base.slice(0, 2), ...turnEphemeral, ...base.slice(2)];
                                 for (const message of readSteers)
                                     unread?.delete(message);
                                 return sent(prompt);
@@ -3905,7 +4063,9 @@ export async function agentSession(input) {
                                     warm = {
                                         agent: {
                                             ...withTaskTools(agent), cacheKeepWarm,
-                                            ...(taskInstructions !== undefined && { instructions: taskInstructions }),
+                                            ...(activeTaskNote !== undefined && {
+                                                systemBlocks: [...(agent.systemBlocks ?? [agent.instructions]), activeTaskNote],
+                                            }),
                                         },
                                         turn: ref,
                                         ...(outputSchema !== undefined && { outputSchema }),
@@ -4042,7 +4202,7 @@ export async function agentSession(input) {
                     if (asked?.answer !== undefined) {
                         const answered = asked.typed ?? (asked.answerId === undefined ? undefined : { id: asked.answerId, text: asked.answer });
                         if (answered !== undefined) {
-                            events.publish({ type: "message.user", text: answered.text, id: answered.id, answers: asked.callId });
+                            events.publish({ type: "message.user", text: answered.text, id: answered.id, answers: asked.interactionId ?? asked.callId });
                         }
                     }
                     asked = undefined;

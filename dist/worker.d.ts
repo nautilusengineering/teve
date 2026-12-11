@@ -1,5 +1,5 @@
 import type { ToolArtifactStorage } from "./tool-artifacts.js";
-import { type NativeConnection, Worker, type WorkerOptions } from "@temporalio/worker";
+import { type BundleOptions, type NativeConnection, Worker, type WorkerOptions } from "@temporalio/worker";
 import { type ActivityOptions } from "./activities.js";
 import { AgentRegistry } from "./loader.js";
 import { type Model, type ModelProvider } from "./model-activity.js";
@@ -10,6 +10,7 @@ export { serveChannels } from "./channels/server.js";
 export { connectionIndex } from "./connections/catalog.js";
 export { createConnectionCallbackRoutes } from "./connections/callback-route.js";
 export { AgentRegistry, loadConfig } from "./loader.js";
+export { workflowBundlerOptions } from "./model-activity.js";
 export { checkClaudeCredential } from "./claude-code/check.js";
 export type { ClaudeApiCredential, ClaudeCredential, ClaudeCredentialCheck, ClaudeCredentialRequest, ClaudeCredentials, ClaudeLimitReport, ClaudeLimitWindow, ClaudePlanCredential, } from "./claude-code/credentials.js";
 export { createDevScheduleRoutes } from "./schedules/dev-route.js";
@@ -49,7 +50,7 @@ export interface TeveWorkerOptions {
      */
     shutdownGraceTime?: WorkerOptions["shutdownGraceTime"];
     /**
-     * Pre-built workflow bundle from `bundleWorkflowCode`. Avoids running webpack at worker startup.
+     * Pre-built workflow bundle from `bundleTeveWorkflows` or `bundleWorkflowCode`. Avoids running webpack at worker startup.
      */
     workflowBundle?: WorkerOptions["workflowBundle"];
     claudeSdk?: ActivityOptions["claudeSdk"];
@@ -60,6 +61,20 @@ export interface TeveWorkerOptions {
      */
     claudeCredentials?: ActivityOptions["claudeCredentials"];
 }
+export type BundleTeveWorkflowsOptions = Omit<BundleOptions, "workflowsPath"> & {
+    workflowsPath?: string;
+    outputPath?: string;
+};
+export declare function bundleTeveWorkflows(options: BundleTeveWorkflowsOptions & {
+    outputPath: string;
+}): Promise<{
+    codePath: string;
+}>;
+export declare function bundleTeveWorkflows(options?: BundleTeveWorkflowsOptions & {
+    outputPath?: undefined;
+}): Promise<{
+    code: string;
+}>;
 /**
  * Creates a Temporal worker that serves every agent in a project. Call
  * `run()` on the result. Use this to host teve agents inside a worker process

@@ -44,7 +44,7 @@ export type PendingInteraction = TeveInteractionOpenedData & {
   outputSchema?: Record<string, unknown>;
   /** Requester-only metadata. The claim secret and digest stay private. */
   claimed?: boolean;
-  expiresAt: number;
+  expiresAt?: number;
   turnId: string;
   toolName: string;
   input: JSONValue;
@@ -75,7 +75,7 @@ export interface ClientToolReceipt { interactionId: string }
 
 interface ClientToolRecord {
   kind: "client-tool";
-  pending: PendingInteraction & { outputSchema: Record<string, unknown> };
+  pending: PendingInteraction & { outputSchema: Record<string, unknown>; expiresAt: number };
   requester: SessionAuthContext;
   claim?: string;
   result?: ClientToolResult;
@@ -182,13 +182,14 @@ export class Interactions {
 
   open(args: {
     id: string; turnId: string; call: RunToolInput; requester: SessionAuthContext;
-    evaluation: EvaluatedApproval; generation: number; expiresAt: number;
+    evaluation: EvaluatedApproval; generation: number; expiresAt?: number;
   }): ApprovalRecord {
     if (this.rows.size >= 16) throw refusal("Too many tool approvals are pending.", "ApprovalUnavailable");
     const { call, evaluation, requester } = args;
     const toolName = call.programAgent?.target ?? call.tool;
     const pending: PendingInteraction = {
-      interactionId: args.id, turnId: args.turnId, toolName, expiresAt: args.expiresAt,
+      interactionId: args.id, turnId: args.turnId, toolName,
+      ...(args.expiresAt !== undefined && { expiresAt: args.expiresAt }),
       input: evaluation.input,
       request: {
         kind: "approval", prompt: evaluation.prompt ?? `Approve ${toolName}?`,
@@ -382,7 +383,8 @@ export class Interactions {
     }
     const rows = input.answers.map(({ interactionId }) => {
       const row = this.rows.get(interactionId);
-      if (row === undefined || row.kind === "client-tool" || (row.kind === "relay" && row.response?.result === "applied") || row.pending.expiresAt <= now) throw stale();
+      if (row === undefined || row.kind === "client-tool" || (row.kind === "relay" && row.response?.result === "applied") ||
+          (row.pending.expiresAt !== undefined && row.pending.expiresAt <= now)) throw stale();
       if (row.kind === "relay" && row.response?.pending) {
         throw refusal("An answer to this delegated request is still pending.", "InteractionConflict");
       }
@@ -484,7 +486,8 @@ export class Interactions {
         row.evaluation.customResponse ? [authorize(row, decisions[index]!.response)] : []));
       for (const check of checks) if (check.status === "rejected") throw check.reason;
       for (const row of rows) {
-        if (this.rows.get(row.pending.interactionId) !== row || row.pending.expiresAt <= now()) throw stale();
+        if (this.rows.get(row.pending.interactionId) !== row ||
+            (row.pending.expiresAt !== undefined && row.pending.expiresAt <= now())) throw stale();
       }
       const responseIds = rows.map((row, index) => {
         const { interactionId } = row.pending;

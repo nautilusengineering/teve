@@ -17,6 +17,7 @@ export interface AgentConfig {
   allowClientTools?: boolean;
   /** Applies an approval policy across the native agent’s tools. */
   approval?: ApprovalPolicy<unknown>;
+  approvalTimeout?: Duration | null;
   /** Required on a declared subagent. */
   description?: string;
   tool?: false | "deferred";
@@ -179,7 +180,8 @@ export interface SkillDefinition {
 
 export interface InstructionsDefinition {
   content: string;
-  role?: "system";
+  role?: "system" | "user";
+  cache?: boolean;
 }
 
 /** What a tool knows about its session and the turn that called it. It has eve's names. */
@@ -217,10 +219,51 @@ export interface ToolContext {
   requireAuth(provider: ToolAuthProvider, options?: ToolAuthOptions): never;
 }
 
+export interface ToolQuestionOption {
+  readonly id: string;
+  readonly label: string;
+  readonly description?: string;
+  readonly style?: "primary" | "danger" | "default";
+}
+
+export interface ToolQuestion {
+  readonly prompt: string;
+  readonly title?: string;
+  readonly display?: "confirmation" | "select" | "text";
+  readonly allowFreeform?: boolean;
+  readonly options?: readonly ToolQuestionOption[];
+  readonly initialOptionId?: string;
+}
+
+export interface ToolAskOptions {
+  readonly signal?: AbortSignal;
+}
+
+export type ToolAnswer =
+  | { readonly status: "answered"; readonly optionId?: string; readonly text?: string }
+  | { readonly status: "cancelled" }
+  | { readonly status: "unavailable" };
+
+export interface WorkflowToolContext extends ToolContext {
+  ask(question: ToolQuestion, options?: ToolAskOptions): Promise<ToolAnswer>;
+  step<T>(name: string, fn: () => T | Promise<T>): Promise<T>;
+  sleep(duration: Duration): Promise<{ waitedSeconds?: number; interrupted?: boolean }>;
+}
+
+const AUTHORED_WORKFLOW_TOOL = Symbol.for("teve.authored-workflow-tool");
+
+export interface WorkflowToolDefinition<INPUT = any, OUTPUT = unknown>
+  extends Omit<ToolDefinition<INPUT, OUTPUT>, "execute" | "deferred"> {
+  readonly [AUTHORED_WORKFLOW_TOOL]: true;
+  deferred?: never;
+  execute(input: INPUT, ctx: WorkflowToolContext): OUTPUT | Promise<OUTPUT>;
+}
+
 export interface ToolDefinition<INPUT = any, OUTPUT = unknown> {
   approval?: Approval<INPUT>;
   /** Set false to keep the tool in the root session. */
   availableInSubagents?: boolean;
+  deferred?: boolean;
   description: string;
   inputSchema: FlexibleSchema<INPUT> | Record<string, unknown>;
   /** Validates the raw result when a code-mode program calls this tool. */
@@ -246,6 +289,7 @@ export interface ToolDefinition<INPUT = any, OUTPUT = unknown> {
 /** A tool fulfilled by an identified client after any applicable approval. */
 export interface ClientToolDefinition<INPUT = any> extends Pick<ToolDefinition<INPUT>, "approval" | "description" | "inputSchema"> {
   execute?: never;
+  deferred?: never;
   outputSchema: FlexibleSchema<unknown> | Record<string, unknown>;
   toModelOutput?: never;
   timeout?: never;
@@ -287,6 +331,15 @@ export function defineTool<INPUT>(tool: ClientToolDefinition<INPUT>): ClientTool
 export function defineTool(tool: ToolDefinition | ClientToolDefinition): ToolDefinition | ClientToolDefinition {
   return tool;
 }
+
+export function defineWorkflowTool<INPUT = any, OUTPUT = unknown>(
+  tool: Omit<WorkflowToolDefinition<INPUT, OUTPUT>, typeof AUTHORED_WORKFLOW_TOOL>
+): WorkflowToolDefinition<INPUT, OUTPUT> {
+  return Object.assign(tool, { [AUTHORED_WORKFLOW_TOOL]: true as const });
+}
+
+export const isAuthoredWorkflowTool = (value: unknown): value is WorkflowToolDefinition =>
+  typeof value === "object" && value !== null && Reflect.get(value, AUTHORED_WORKFLOW_TOOL) === true;
 
 /** A skill as a module: `skills/<name>.ts` default-exports one, or a `defineDynamic` that returns one. */
 export const defineSkill = (skill: SkillDefinition): SkillDefinition => skill;

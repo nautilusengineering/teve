@@ -1,4 +1,5 @@
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import { type Client, WorkflowUpdateStage } from "@temporalio/client";
 import { MockActivityEnvironment, TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
@@ -711,4 +712,158 @@ test("compaction uses the selected step window and the summary model's own setti
     maxOutputTokens: 31, providerOptions: { mock: { base: true, selected: true } },
   });
   expect((await activityNames(ref)).filter((name) => name === "resolveModelStep")).toHaveLength(1);
+});
+
+test("deferred authored tools are discoverable via teve__search and callable via teve__tool across static and dynamic agents", async () => {
+  const deferredRoot = copyFixture("dynamic");
+  const dir = path.join(deferredRoot, "agents", "catalog-agent");
+  mkdirSync(path.join(dir, "tools"), { recursive: true });
+  writeFileSync(path.join(dir, "instructions.md"), "You can search deferred tools.");
+  writeFileSync(path.join(dir, "agent.ts"), 'export default { model: "mock" };');
+  writeFileSync(
+    path.join(dir, "tools", "ops__restart.ts"),
+    `import { defineTool } from "@nautilusengineering/teve";
+export default defineTool({
+  description: "Restart a named backend service.",
+  deferred: true,
+  inputSchema: { type: "object", properties: { service: { type: "string" } }, required: ["service"] },
+  execute: ({ service }) => ({ service, ok: true }),
+  toModelOutput: (output) => ({ type: "text", value: "Restarted " + (output as { service: string }).service }),
+});`
+  );
+  writeFileSync(
+    path.join(dir, "tools", "tenant_export.ts"),
+    `import { defineDynamic, defineTool } from "@nautilusengineering/teve";
+export default defineDynamic((ctx) => defineTool({
+  description: "Export data for tenant " + ctx.session.name + ".",
+  deferred: true,
+  inputSchema: { type: "object", properties: { format: { type: "string" } } },
+  execute: ({ format }) => ({ tenant: ctx.session.name, format: format ?? "csv" }),
+}));`
+  );
+
+  const deferredRegistry = new AgentRegistry(deferredRoot);
+  expect(await deferredRegistry.load()).toEqual([]);
+  const deferredWorker = await createTeveWorker({
+    root: deferredRoot,
+    registry: deferredRegistry,
+    connection: environment.nativeConnection,
+    provider: mock.provider,
+    taskQueue: "teve-deferred-tools",
+  });
+  const deferredRunning = deferredWorker.run();
+  try {
+    const run = async (session: string, text: string) => {
+      const outputs: SessionOutput[] = [];
+      for await (const output of sendMessage(client, {
+        agent: "catalog-agent",
+        session,
+        taskQueue: "teve-deferred-tools",
+        text,
+      })) outputs.push(output);
+      return outputs;
+    };
+
+    const searched = await run("acme", 'call teve__search {"query":"export"}');
+    const searchResult = searched.find((output) => output.type === "tool.result");
+    expect(JSON.stringify(searchResult?.output)).toContain("tenant_export");
+    expect(JSON.stringify(searchResult?.output)).toContain("Export data for tenant acme");
+
+    const callModel = mock.model.doStreamCalls.at(-1);
+    expect(toolsOf(callModel)).toEqual(["teve__search", "teve__tool"]);
+    expect(systemOf(callModel)).toContain("## More tools");
+    expect(systemOf(callModel)).toContain("- ops__");
+
+    const calledDynamic = await run("acme", 'call teve__tool {"name":"tenant_export","input":{"format":"json"}}');
+    expect(calledDynamic.find((output) => output.type === "tool.result")).toMatchObject({
+      tool: "teve__tool",
+      output: { tenant: "acme", format: "json" },
+    });
+
+    const calledStatic = await run("acme", 'call teve__tool {"name":"ops__restart","input":{"service":"billing"}}');
+    expect(calledStatic.find((output) => output.type === "tool.result")).toMatchObject({
+      tool: "teve__tool",
+      output: "Restarted billing",
+    });
+  } finally {
+    deferredWorker.shutdown();
+    await deferredRunning;
+    rmSync(deferredRoot, { recursive: true, force: true });
+  }
+});
+
+test("dynamic model resolver supplies per-model modelOptions without requiring dynamicDefinitions", async () => {
+  const modelRoot = copyFixture("dynamic");
+  const dir = path.join(modelRoot, "agents", "model-router");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, "instructions.md"), "Route models dynamically.");
+  writeFileSync(
+    path.join(dir, "agent.ts"),
+    `import { defineAgent, defineDynamic } from "@nautilusengineering/teve";
+export default defineAgent({
+  model: defineDynamic((ctx) => {
+    if (ctx.session.name === "fast") {
+      return {
+        model: "claude-fast",
+        maxOutputTokens: 256,
+        modelOptions: {
+          promptCache: { anthropic: { ttl: "1h" } },
+          providerOptions: { anthropic: { speed: "fast" } },
+        },
+      };
+    }
+    return {
+      model: "openai-alt",
+      reasoning: "high",
+      modelOptions: {
+        providerOptions: { openai: { reasoningEffort: "high" } },
+      },
+    };
+  }),
+});`
+  );
+
+  const routerMock = createMockProvider({
+    "claude-fast": { provider: "anthropic.messages" },
+    "openai-alt": { provider: "openai.responses" },
+  });
+  const routerRegistry = new AgentRegistry(modelRoot);
+  expect(await routerRegistry.load()).toEqual([]);
+  const routerWorker = await createTeveWorker({
+    root: modelRoot,
+    registry: routerRegistry,
+    connection: environment.nativeConnection,
+    provider: routerMock.provider,
+    taskQueue: "teve-model-router",
+  });
+  const routerRunning = routerWorker.run();
+  try {
+    for await (const _ of sendMessage(client, {
+      agent: "model-router",
+      session: "fast",
+      taskQueue: "teve-model-router",
+      text: "say fast reply",
+    })) {}
+    const fastCall = routerMock.models["claude-fast"]!.doStreamCalls.at(-1)!;
+    expect(fastCall.maxOutputTokens).toBe(256);
+    expect(fastCall.providerOptions).toEqual({ anthropic: { speed: "fast" } });
+    expect(fastCall.prompt[0]).toMatchObject({
+      role: "system",
+      providerOptions: { anthropic: { cacheControl: { type: "ephemeral", ttl: "1h" } } },
+    });
+
+    for await (const _ of sendMessage(client, {
+      agent: "model-router",
+      session: "alt",
+      taskQueue: "teve-model-router",
+      text: "say alt reply",
+    })) {}
+    const altCall = routerMock.models["openai-alt"]!.doStreamCalls.at(-1)!;
+    expect(altCall.providerOptions).toEqual({ openai: { reasoningEffort: "high" } });
+    expect(altCall.prompt[0]?.providerOptions).toBeUndefined();
+  } finally {
+    routerWorker.shutdown();
+    await routerRunning;
+    rmSync(modelRoot, { recursive: true, force: true });
+  }
 });

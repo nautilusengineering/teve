@@ -122,6 +122,7 @@ export interface SendMessageOptions<IncludeSources extends boolean = false>
   /** Advertise this backend's ability to answer approvals and complete client tools. */
   approvals?: boolean;
   context?: readonly string[];
+  ephemeralContext?: readonly string[];
   /**
    * What happens when a turn runs. `steer`, the default, adds the message to
    * that turn before its next model call. `queue` keeps it for the next turn.
@@ -313,6 +314,7 @@ function messageInput(options: SendMessageOptions<boolean>): MessageInput {
     ...((options.approvals || clientTools !== undefined) && { interactionTransport: "direct" as const }),
     ...(clientTools !== undefined && { clientTools }),
     ...(options.context !== undefined && { context: options.context }),
+    ...(options.ephemeralContext !== undefined && { ephemeralContext: options.ephemeralContext }),
     ...(options.turnPolicy !== undefined && { turnPolicy: options.turnPolicy }),
     ...(options.files !== undefined && { files: options.files }),
     ...(options.auth != null && { auth: options.auth }),

@@ -343,10 +343,27 @@ describe("reloading", () => {
     expect(registry.get("echo").manifest.instructions).toBe("From a module.");
     expect(registry.get("echo").resolve).toBeUndefined();
 
-    instructions('{ content: "For the conversation.", role: "user" as never }');
-    expect(await registry.load()).toEqual([
-      'echo: agents/echo/instructions.ts sets `role: "user"`. teve supports system instructions only.',
+    instructions('{ content: "For the conversation.", role: "user" }');
+    expect(await registry.load()).toEqual([]);
+    expect(registry.get("echo").manifest.instructions).toBe("");
+    expect(registry.get("echo").manifest.userInstructions).toEqual([
+      { key: "agents/echo/instructions.ts", content: "For the conversation." },
     ]);
+
+    instructions('{ content: "Invalid role.", role: "assistant" as never }');
+    expect(await registry.load()).toEqual([
+      'echo: agents/echo/instructions.ts sets `role: "assistant"`. Instructions role must be "system" or "user".',
+    ]);
+
+    instructions('{ content: "No cache on user.", role: "user", cache: false }');
+    expect(await registry.load()).toEqual([
+      'echo: agents/echo/instructions.ts: "cache" only applies to system instructions.',
+    ]);
+
+    instructions('{ content: "Uncached system.", cache: false }');
+    expect(await registry.load()).toEqual([]);
+    expect(registry.get("echo").manifest.systemBlocks).toEqual(["", "Uncached system."]);
+    expect(registry.get("echo").manifest.instructions).toBe("Uncached system.");
     instructions('{ content: "From a module." }');
 
     mkdirSync(path.join(dir, "skills"));
@@ -592,5 +609,142 @@ describe("managed subagent definitions", () => {
     rmSync(path.join(dir, "reviewer.ts"));
     writeFileSync(path.join(reviewer, "agent.ts"), 'export default { model: "mock", description: "Reviews changes", harness: "claude-code" };');
     expect(await registry.load()).toEqual([expect.stringContaining("require the native harness")]);
+  });
+});
+
+describe("approval timeout configuration", () => {
+  test("parses positive durations and null on agent.ts and tool approval config, and rejects invalid values", async () => {
+    const root = fixture();
+    const dir = path.join(root, "agents", "echo");
+    const toolsDir = path.join(dir, "tools");
+    mkdirSync(toolsDir, { recursive: true });
+    writeFileSync(
+      path.join(toolsDir, "deploy.ts"),
+      `import { defineTool } from "@nautilusengineering/teve";
+export default defineTool({
+  description: "Deploy.",
+  inputSchema: {},
+  approval: { request: () => true, timeout: null },
+  execute: () => "ok",
+});`
+    );
+
+    writeFileSync(path.join(dir, "agent.ts"), 'export default { model: "mock", approvalTimeout: "48 hours" };');
+    const registry = new AgentRegistry(root);
+    expect(await registry.load()).toEqual([]);
+    expect(registry.get("echo").manifest.approvalTimeoutMs).toBe(48 * 60 * 60 * 1000);
+
+    writeFileSync(path.join(dir, "agent.ts"), 'export default { model: "mock", approvalTimeout: null };');
+    expect(await registry.load()).toEqual([]);
+    expect(registry.get("echo").manifest.approvalTimeoutMs).toBeNull();
+
+    writeFileSync(path.join(dir, "agent.ts"), 'export default { model: "mock", approvalTimeout: 0 };');
+    expect(await registry.load()).toEqual([expect.stringContaining('"approvalTimeout" must be a positive duration')]);
+
+    writeFileSync(path.join(dir, "agent.ts"), 'export default { model: "mock", approvalTimeout: "bogus" };');
+    expect(await registry.load()).toEqual([expect.stringContaining('"approvalTimeout" must be a positive duration')]);
+
+    writeFileSync(path.join(dir, "agent.ts"), 'export default { model: "mock" };');
+    writeFileSync(
+      path.join(toolsDir, "deploy.ts"),
+      `import { defineTool } from "@nautilusengineering/teve";
+export default defineTool({
+  description: "Deploy.",
+  inputSchema: {},
+  approval: { request: () => true, timeout: "-5 seconds" },
+  execute: () => "ok",
+});`
+    );
+    expect(await registry.load()).toEqual([expect.stringContaining('"approval.timeout" must be a positive duration')]);
+  });
+});
+
+describe("deferred authored tools", () => {
+  test("moves deferred authored tools into the catalog index and rejects invalid combinations", async () => {
+    const root = fixture();
+    const dir = path.join(root, "agents", "echo");
+    const toolsDir = path.join(dir, "tools");
+    mkdirSync(toolsDir, { recursive: true });
+    writeFileSync(
+      path.join(toolsDir, "ops__restart.ts"),
+      `import { defineTool } from "@nautilusengineering/teve";
+export default defineTool({
+  description: "Restart a service.",
+  deferred: true,
+  inputSchema: { type: "object", properties: { service: { type: "string" } } },
+  execute: ({ service }) => ({ restarted: service }),
+});`
+    );
+    writeFileSync(
+      path.join(toolsDir, "archive_order.ts"),
+      `import { defineTool } from "@nautilusengineering/teve";
+export default defineTool({
+  description: "Archive an order.",
+  deferred: true,
+  availableInSubagents: false,
+  inputSchema: { type: "object" },
+  execute: () => ({ archived: true }),
+});`
+    );
+    writeFileSync(
+      path.join(toolsDir, "ping.ts"),
+      `import { defineTool } from "@nautilusengineering/teve";
+export default defineTool({
+  description: "Ping immediately.",
+  inputSchema: { type: "object" },
+  execute: () => "pong",
+});`
+    );
+    writeFileSync(path.join(toolsDir, "agent.ts"), 'export { default } from "@nautilusengineering/teve/tools/agent";');
+
+    const registry = new AgentRegistry(root);
+    expect(await registry.load()).toEqual([]);
+    const loaded = registry.get("echo");
+    expect(loaded.manifest.tools.map((tool) => tool.name)).toContain("ping");
+    expect(loaded.manifest.tools.map((tool) => tool.name)).toContain("teve__search");
+    expect(loaded.manifest.tools.map((tool) => tool.name)).toContain("teve__tool");
+    expect(loaded.manifest.tools.map((tool) => tool.name)).not.toContain("ops__restart");
+    expect(loaded.manifest.tools.map((tool) => tool.name)).not.toContain("archive_order");
+    expect([...loaded.deferred.keys()].sort()).toEqual(["archive_order", "ops__restart"]);
+    expect(loaded.manifest.instructions).toContain("## More tools");
+    expect(loaded.manifest.instructions).toContain("- ops__");
+
+    const copyName = loaded.manifest.tasks!.targets[0]!.agent;
+    const copy = registry.get(copyName);
+    expect([...copy.deferred.keys()]).toEqual(["ops__restart"]);
+
+    writeFileSync(
+      path.join(toolsDir, "bad_approval.ts"),
+      `import { defineTool } from "@nautilusengineering/teve";
+export default defineTool({
+  description: "Invalid.",
+  deferred: true,
+  approval: () => true,
+  inputSchema: {},
+  execute: () => "no",
+});`
+    );
+    expect(await registry.load()).toEqual([expect.stringContaining('deferred tools cannot set "approval"')]);
+    rmSync(path.join(toolsDir, "bad_approval.ts"));
+
+    writeFileSync(
+      path.join(toolsDir, "bad_client.ts"),
+      `export default {
+  description: "Client tool.",
+  deferred: true,
+  inputSchema: {},
+  outputSchema: {},
+};`
+    );
+    expect(await registry.load()).toEqual([expect.stringContaining('client tools cannot set "deferred"')]);
+    rmSync(path.join(toolsDir, "bad_client.ts"));
+
+    writeFileSync(
+      path.join(toolsDir, "bad_workflow.ts"),
+      `import sleep from "@nautilusengineering/teve/tools/sleep";
+export default { ...sleep, deferred: true };`
+    );
+    expect(await registry.load()).toEqual([expect.stringContaining('workflow tools cannot set "deferred"')]);
+    rmSync(path.join(toolsDir, "bad_workflow.ts"));
   });
 });

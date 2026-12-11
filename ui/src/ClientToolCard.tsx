@@ -112,9 +112,11 @@ export function ClientToolCard({ interaction, agent }: { interaction: Interactio
         setBlocked("closed");
         return;
       }
-      const remaining = match.expiresAt - Date.now();
-      if (remaining <= 0) return expire();
-      expiration = setTimeout(expire, remaining);
+      if (match.expiresAt !== undefined) {
+        const remaining = match.expiresAt - Date.now();
+        if (remaining <= 0) return expire();
+        expiration = setTimeout(expire, remaining);
+      }
       setPending(match);
       if (match.claimed && !claim.current) setBlocked("claimed");
     }).catch((cause: unknown) => {
@@ -153,7 +155,10 @@ export function ClientToolCard({ interaction, agent }: { interaction: Interactio
       if ((!claimed && code === "interaction_conflict") || code === "stale_interaction") {
         claim.current = undefined;
         writeSessionStorage(claimKey);
-        setBlocked(code === "interaction_conflict" ? "claimed" : Date.now() >= pending.expiresAt ? "expired" : "closed");
+        setBlocked(
+          code === "interaction_conflict" ? "claimed"
+            : pending.expiresAt !== undefined && Date.now() >= pending.expiresAt ? "expired" : "closed"
+        );
       } else {
         setError(cause instanceof Error ? cause.message : "The client tool result could not be sent.");
       }

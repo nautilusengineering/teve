@@ -51,6 +51,7 @@ export interface SendMessageOptions<IncludeSources extends boolean = false> exte
     /** Advertise this backend's ability to answer approvals and complete client tools. */
     approvals?: boolean;
     context?: readonly string[];
+    ephemeralContext?: readonly string[];
     /**
      * What happens when a turn runs. `steer`, the default, adds the message to
      * that turn before its next model call. `queue` keeps it for the next turn.

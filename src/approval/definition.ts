@@ -1,3 +1,4 @@
+import type { Duration } from "@temporalio/common";
 import type { SessionAuthContext } from "../channels/shims/channel.js";
 import type { ToolSession } from "../define.js";
 
@@ -73,6 +74,7 @@ export interface ApprovalConfiguration<T = Record<string, unknown>> {
   readonly prompt?: ApprovalPrompt<T>;
   readonly request: ApprovalPolicy<T>;
   readonly response?: ApprovalResponsePolicy<T>;
+  readonly timeout?: Duration | null;
 }
 
 export type Approval<T = Record<string, unknown>> = ApprovalPolicy<T> | ApprovalConfiguration<T>;

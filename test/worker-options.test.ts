@@ -1,11 +1,12 @@
-import { rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime } from "@temporalio/worker";
 import { afterAll, beforeAll, expect, test } from "vitest";
-import { submitMessage } from "../src/client.js";
+import { sendMessage, submitMessage } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
-import { AgentRegistry, createTeveWorker } from "../src/worker.js";
+import { AgentRegistry, bundleTeveWorkflows, createTeveWorker } from "../src/worker.js";
 import { copyFixture } from "./helpers.js";
 import { createMockProvider } from "./mock-model.js";
 
@@ -70,4 +71,93 @@ test("a stopping worker lets a running tool call finish within its shutdown grac
 
   expect(await gate.outcome.promise).toBe("finished");
   expect(Date.now() - stopping).toBeLessThan(30_000);
+});
+
+test("bundleTeveWorkflows writes a runnable workflow bundle to disk and composes webpackConfigHook", async () => {
+  const bundleDir = mkdtempSync(path.join(tmpdir(), "teve-bundle-test-"));
+  let hookEntries: unknown;
+  try {
+    const outputPath = path.join(bundleDir, "nested", "workflow-bundle.js");
+    const workflowBundle = await bundleTeveWorkflows({
+      outputPath,
+      logger: new DefaultLogger("ERROR"),
+      webpackConfigHook: (config) => {
+        hookEntries = config.entry;
+        return config;
+      },
+    });
+    expect(workflowBundle).toEqual({ codePath: path.resolve(outputPath) });
+    expect(existsSync(workflowBundle.codePath)).toBe(true);
+    expect(readFileSync(workflowBundle.codePath, "utf8").length).toBeGreaterThan(1_000);
+    expect(Array.isArray(hookEntries)).toBe(true);
+    expect(String((hookEntries as unknown[])[0])).toContain("polyfills-workflow");
+
+    const registry = new AgentRegistry(root);
+    expect(await registry.load()).toEqual([]);
+    const worker = await createTeveWorker({
+      root,
+      registry,
+      connection: environment.nativeConnection,
+      provider: createMockProvider().provider,
+      taskQueue: "teve-prebuilt-disk",
+      workflowBundle,
+    });
+    const running = worker.run();
+    try {
+      let text = "";
+      for await (const event of sendMessage(environment.client, {
+        agent: "waiter",
+        session: "prebuilt-disk",
+        text: "say hello from disk bundle",
+        taskQueue: "teve-prebuilt-disk",
+      })) {
+        if (event.type === "turn.end") text = event.text;
+      }
+      expect(text).toBe("hello from disk bundle");
+    } finally {
+      worker.shutdown();
+      await running;
+    }
+  } finally {
+    rmSync(bundleDir, { recursive: true, force: true });
+  }
+});
+
+test("bundleTeveWorkflows returns an in-memory workflow bundle when outputPath is omitted", async () => {
+  const workflowBundle = await bundleTeveWorkflows({
+    logger: new DefaultLogger("ERROR"),
+  });
+  expect(typeof workflowBundle.code).toBe("string");
+  expect(workflowBundle.code.length).toBeGreaterThan(1_000);
+
+  const registry = new AgentRegistry(root);
+  expect(await registry.load()).toEqual([]);
+  const worker = await createTeveWorker({
+    root,
+    registry,
+    connection: environment.nativeConnection,
+    provider: createMockProvider().provider,
+    taskQueue: "teve-prebuilt-memory",
+    workflowBundle,
+  });
+  const running = worker.run();
+  try {
+    let text = "";
+    for await (const event of sendMessage(environment.client, {
+      agent: "waiter",
+      session: "prebuilt-memory",
+      text: "say hello from memory bundle",
+      taskQueue: "teve-prebuilt-memory",
+    })) {
+      if (event.type === "turn.end") text = event.text;
+    }
+    expect(text).toBe("hello from memory bundle");
+  } finally {
+    worker.shutdown();
+    await running;
+  }
+});
+
+test("bundleTeveWorkflows rejects an empty outputPath", async () => {
+  await expect(bundleTeveWorkflows({ outputPath: "   " })).rejects.toThrow("outputPath");
 });
