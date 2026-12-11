@@ -594,3 +594,50 @@ describe("managed subagent definitions", () => {
     expect(await registry.load()).toEqual([expect.stringContaining("require the native harness")]);
   });
 });
+
+describe("approval timeout configuration", () => {
+  test("parses positive durations and null on agent.ts and tool approval config, and rejects invalid values", async () => {
+    const root = fixture();
+    const dir = path.join(root, "agents", "echo");
+    const toolsDir = path.join(dir, "tools");
+    mkdirSync(toolsDir, { recursive: true });
+    writeFileSync(
+      path.join(toolsDir, "deploy.ts"),
+      `import { defineTool } from "@nautilusengineering/teve";
+export default defineTool({
+  description: "Deploy.",
+  inputSchema: {},
+  approval: { request: () => true, timeout: null },
+  execute: () => "ok",
+});`
+    );
+
+    writeFileSync(path.join(dir, "agent.ts"), 'export default { model: "mock", approvalTimeout: "48 hours" };');
+    const registry = new AgentRegistry(root);
+    expect(await registry.load()).toEqual([]);
+    expect(registry.get("echo").manifest.approvalTimeoutMs).toBe(48 * 60 * 60 * 1000);
+
+    writeFileSync(path.join(dir, "agent.ts"), 'export default { model: "mock", approvalTimeout: null };');
+    expect(await registry.load()).toEqual([]);
+    expect(registry.get("echo").manifest.approvalTimeoutMs).toBeNull();
+
+    writeFileSync(path.join(dir, "agent.ts"), 'export default { model: "mock", approvalTimeout: 0 };');
+    expect(await registry.load()).toEqual([expect.stringContaining('"approvalTimeout" must be a positive duration')]);
+
+    writeFileSync(path.join(dir, "agent.ts"), 'export default { model: "mock", approvalTimeout: "bogus" };');
+    expect(await registry.load()).toEqual([expect.stringContaining('"approvalTimeout" must be a positive duration')]);
+
+    writeFileSync(path.join(dir, "agent.ts"), 'export default { model: "mock" };');
+    writeFileSync(
+      path.join(toolsDir, "deploy.ts"),
+      `import { defineTool } from "@nautilusengineering/teve";
+export default defineTool({
+  description: "Deploy.",
+  inputSchema: {},
+  approval: { request: () => true, timeout: "-5 seconds" },
+  execute: () => "ok",
+});`
+    );
+    expect(await registry.load()).toEqual([expect.stringContaining('"approval.timeout" must be a positive duration')]);
+  });
+});

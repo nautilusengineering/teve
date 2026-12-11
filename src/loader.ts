@@ -1,6 +1,6 @@
 import type { ChildBinding } from "./execution/tasks/types.js";
 import { authoredClientSchema } from "./client-tool-schema.js";
-import { checkApprovalDefinition } from "./approval/evaluation.js";
+import { checkApprovalDefinition, parseApprovalTimeout } from "./approval/evaluation.js";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
@@ -600,6 +600,7 @@ async function loadAgent(
     throw new Error(`${relative}/${agentFile}: client tools require the native harness.`);
   }
   checkApprovalDefinition(approval, `${relative}/${agentFile}`, true);
+  const approvalTimeoutMs = parseApprovalTimeout(config.approvalTimeout, `${relative}/${agentFile}: "approvalTimeout"`);
   if (approval !== undefined && harness === "claude-code") {
     throw new Error(`${relative}/${agentFile}: tool approval requires the native harness.`);
   }
@@ -962,6 +963,7 @@ async function loadAgent(
         name: location.name,
         ...(child === undefined && config.allowClientTools && { allowClientTools: true as const }),
         ...((approval !== undefined || parentPolicy !== undefined) && { approval: true as const }),
+        ...(approvalTimeoutMs !== undefined && { approvalTimeoutMs }),
         ...((approval !== undefined || parentPolicy !== undefined) && connections.length > 0 && {
           approvalExemptSignIns: connections.map(({ connectionName }) => connectionName),
         }),

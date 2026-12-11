@@ -1106,6 +1106,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         clears: string[];
         approval?: TurnApproval;
         prospectiveApproval?: TurnApproval;
+        approvalTimeoutMs?: number | null;
         subscriptionEvent?: SessionSubscriptionDelivery;
         deferredCaller?: { auth: SessionAuthContext | null };
         subscriptionSteeredBy?: SessionAuthContext | null;
@@ -1142,13 +1143,13 @@ export async function agentSession(input: SessionInput): Promise<void> {
       };
     });
 
-  const relayDeadlines = new Map<string, { scope: wf.CancellationScope; admission: ChildCall }>();
+  const relayDeadlines = new Map<string, { scope?: wf.CancellationScope; admission: ChildCall }>();
   const interactions = new Interactions((event) => {
     if (event.type === "interaction.settled") {
       const deadline = relayDeadlines.get(event.interactionId);
       if (deadline !== undefined) {
         relayDeadlines.delete(event.interactionId);
-        deadline.scope.cancel();
+        deadline.scope?.cancel();
         tasks?.resumeDeadline(deadline.admission, event.interactionId);
       }
     }
@@ -1860,10 +1861,14 @@ export async function agentSession(input: SessionInput): Promise<void> {
     if (wf.patched("withdraw-forwarded-interaction")) closeInteractionOnChild({ ...route, outcome: "withdrawn" });
   });
 
-  const watchRelayDeadline = (id: string, command: Omit<ChildInteractionClose, "outcome">, expiresAt: number) => {
+  const watchRelayDeadline = (id: string, command: Omit<ChildInteractionClose, "outcome">, expiresAt?: number) => {
+    tasks?.pauseDeadline(command.admission, id);
+    if (expiresAt === undefined) {
+      relayDeadlines.set(id, { admission: command.admission });
+      return;
+    }
     const scope = new wf.CancellationScope();
     relayDeadlines.set(id, { scope, admission: command.admission });
-    tasks?.pauseDeadline(command.admission, id);
     void scope.run(async () => {
       await wf.sleep(Math.max(1, expiresAt - Date.now()));
       const row = interactions.relay(id);
@@ -1885,13 +1890,18 @@ export async function agentSession(input: SessionInput): Promise<void> {
       const pending = notice.pending;
       if (pending?.interactionId !== notice.id || pending.subject == null || !("callId" in pending.subject) ||
           pending.request?.kind === "client-tool" || !["approval", "question", "sign-in"].includes(pending.request?.kind) ||
-          utf8Length(JSON.stringify(pending)) > 16 * 1024 || pending.expiresAt <= Date.now()) return;
+          utf8Length(JSON.stringify(pending)) > 16 * 1024 ||
+          (pending.expiresAt !== undefined && pending.expiresAt <= Date.now())) return;
       const pauseDeadline = wf.patched("pause-call-for-forwarded-interaction");
       const route = { admission: childCallOf(notice.admission), id: notice.id };
+      const { expiresAt: childExpiresAt, ...pendingWithoutExpiry } = pending;
+      const relayExpiresAt = childExpiresAt === undefined ? undefined
+        : pauseDeadline ? childExpiresAt : Math.min(call.deadline, childExpiresAt);
       if (interactions.openRelay({
         kind: "relay", requester, route,
         pending: {
-          ...pending, interactionId: id, turnId: turn.id, expiresAt: pauseDeadline ? pending.expiresAt : Math.min(call.deadline, pending.expiresAt),
+          ...pendingWithoutExpiry, interactionId: id, turnId: turn.id,
+          ...(relayExpiresAt !== undefined && { expiresAt: relayExpiresAt }),
           subject: { turnId: turn.id },
           audience: { principalIds: [requester.principalId] },
           request: { ...pending.request, title: call.name },
@@ -1901,7 +1911,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
           },
         },
       })) {
-        if (pauseDeadline) watchRelayDeadline(id, route, pending.expiresAt);
+        if (pauseDeadline) watchRelayDeadline(id, route, childExpiresAt);
         pauseForInteractions();
       } else if (wf.patched("notify-child-when-relay-is-full")) {
         const existing = interactions.relay(id);
@@ -2018,7 +2028,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
         !samePrincipal(auth, activeChild.auth) || taskOwner(auth) !== taskOwner(activeChild.auth) ||
         running?.cancelledBy !== undefined || hasMessage()) return false;
     const question = asked;
-    if (question?.relayId === answer.interactionId && question.relayEnding === undefined && question.deadline! > Date.now()) {
+    if (question?.relayId === answer.interactionId && question.relayEnding === undefined &&
+        (question.deadline === undefined || question.deadline > Date.now())) {
       if (question.responseId === responseId) return true;
       if (question.forwardedAnswer !== undefined) return false;
       const option = question.question.options?.find(({ id }) => id === answer.optionId);
@@ -2312,18 +2323,25 @@ export async function agentSession(input: SessionInput): Promise<void> {
       if (held.messageEpoch !== messageEpoch) throw approvalError("Tool approval was withdrawn by a newer message.");
       if (turn.cancelledBy !== undefined) throw new Error(CANCELLED_CALL_RESULT);
       const interactionId = `${APPROVAL_ID_PREFIX}${info.runId}_${wf.uuid4()}`;
+      const configuredTimeout = result.timeoutMs !== undefined ? result.timeoutMs : turn.approvalTimeoutMs;
+      const expiresAt = configuredTimeout === null ? undefined : Date.now() + (configuredTimeout ?? APPROVAL_TIMEOUT_MS);
       const row = interactions.open({
         id: interactionId, call, evaluation: result, requester,
         generation: held.unreadSteering?.size ? -1 : generation, turnId: turn.id,
-        expiresAt: Date.now() + APPROVAL_TIMEOUT_MS,
+        ...(expiresAt !== undefined && { expiresAt }),
       });
       pauseForInteractions();
       try {
         if (child !== undefined) await openChildInteraction(row.pending);
-        const limit = child !== undefined && wf.patched("bound-child-interaction-deadline")
-          ? Math.max(1, row.pending.expiresAt - Date.now()) : APPROVAL_TIMEOUT_MS;
-        if (!(await wf.condition(() => row.resolution !== undefined, limit))) {
-          interactions.settle(row, "expired");
+        if (expiresAt === undefined) {
+          await wf.condition(() => row.resolution !== undefined);
+        } else {
+          const fallbackLimit = configuredTimeout ?? APPROVAL_TIMEOUT_MS;
+          const limit = child !== undefined && wf.patched("bound-child-interaction-deadline")
+            ? Math.max(1, expiresAt - Date.now()) : fallbackLimit;
+          if (!(await wf.condition(() => row.resolution !== undefined, limit))) {
+            interactions.settle(row, "expired");
+          }
         }
       } catch (error) {
         interactions.settle(row, "interrupted");
@@ -2509,19 +2527,30 @@ export async function agentSession(input: SessionInput): Promise<void> {
       asked = open;
       if (child !== undefined) {
         const interactionId = open.relayId = wf.uuid4();
-        open.deadline = Date.now() + APPROVAL_TIMEOUT_MS;
+        const configuredTimeout = running?.approvalTimeoutMs;
+        const expiresAt = configuredTimeout === null ? undefined : Date.now() + (configuredTimeout ?? APPROVAL_TIMEOUT_MS);
+        open.deadline = expiresAt;
         try {
           await openChildInteraction({
             interactionId, subject: { callId: call.callId }, input: null, toolName: call.tool,
-            expiresAt: open.deadline, turnId: running!.id, request: { kind: "question", ...question },
+            ...(expiresAt !== undefined && { expiresAt }), turnId: running!.id, request: { kind: "question", ...question },
           });
-          const limit = wf.patched("bound-child-interaction-deadline")
-            ? Math.max(1, open.deadline - Date.now()) : APPROVAL_TIMEOUT_MS;
-          const resolved = await wf.condition(
-            () => open.forwardedAnswer !== undefined || open.relayEnding !== undefined || hasMessage(), limit,
-          );
-          closeChildInteraction(interactionId,
-            open.forwardedAnswer ? "accepted" : open.relayEnding ?? (resolved ? "withdrawn" : "expired"), open.responseId);
+          if (expiresAt === undefined) {
+            await wf.condition(
+              () => open.forwardedAnswer !== undefined || open.relayEnding !== undefined || hasMessage(),
+            );
+            closeChildInteraction(interactionId,
+              open.forwardedAnswer ? "accepted" : open.relayEnding ?? "withdrawn", open.responseId);
+          } else {
+            const fallbackLimit = configuredTimeout ?? APPROVAL_TIMEOUT_MS;
+            const limit = wf.patched("bound-child-interaction-deadline")
+              ? Math.max(1, expiresAt - Date.now()) : fallbackLimit;
+            const resolved = await wf.condition(
+              () => open.forwardedAnswer !== undefined || open.relayEnding !== undefined || hasMessage(), limit,
+            );
+            closeChildInteraction(interactionId,
+              open.forwardedAnswer ? "accepted" : open.relayEnding ?? (resolved ? "withdrawn" : "expired"), open.responseId);
+          }
           return open.forwardedAnswer ?? { status: "cancelled" };
         } catch (error) {
           closeChildInteraction(interactionId, "interrupted");
@@ -3702,6 +3731,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
             return held;
           };
           const protect = (manifest: AgentManifest) => {
+            turn.approvalTimeoutMs = manifest.approvalTimeoutMs;
             if (turn.approval !== undefined || !approvalEnabled(manifest)) return;
             turn.approval = turn.prospectiveApproval ?? approvalState();
             delete turn.prospectiveApproval;

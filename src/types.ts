@@ -387,7 +387,7 @@ export interface DynamicDefinitionsManifest {
 
 export type DynamicStepSettings = Pick<AgentManifest,
   "model" | "instructions" | "sandbox" | "reasoning" | "maxOutputTokens" | "inlineToolAuth" |
-  "compaction" | "modelProfile" | "providerOptions" | "summaryProviderOptions">;
+  "compaction" | "modelProfile" | "providerOptions" | "summaryProviderOptions" | "approvalTimeoutMs">;
 
 export interface DynamicStepDelta {
   revision?: string;
@@ -452,6 +452,7 @@ export interface AgentManifest {
   allowClientTools?: true;
   clientToolCatalog?: { deferred: string[]; connectionPrefixes: string[]; policyRevision?: string };
   approval?: true;
+  approvalTimeoutMs?: number | null;
   approvalExemptSignIns?: string[];
   name: string;
   model: string;

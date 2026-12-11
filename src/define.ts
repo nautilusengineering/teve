@@ -17,6 +17,7 @@ export interface AgentConfig {
   allowClientTools?: boolean;
   /** Applies an approval policy across the native agent’s tools. */
   approval?: ApprovalPolicy<unknown>;
+  approvalTimeout?: Duration | null;
   /** Required on a declared subagent. */
   description?: string;
   tool?: false | "deferred";
