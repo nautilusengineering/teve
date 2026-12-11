@@ -1,5 +1,5 @@
 import type { ToolArtifactStorage } from "./tool-artifacts.js";
-import { type BundleOptions, type NativeConnection, Worker, type WorkerOptions } from "@temporalio/worker";
+import { type Logger, type NativeConnection, Worker, type WorkerOptions } from "@temporalio/worker";
 import { type ActivityOptions } from "./activities.js";
 import { AgentRegistry } from "./loader.js";
 import { type Model, type ModelProvider } from "./model-activity.js";
@@ -61,10 +61,16 @@ export interface TeveWorkerOptions {
      */
     claudeCredentials?: ActivityOptions["claudeCredentials"];
 }
-export type BundleTeveWorkflowsOptions = Omit<BundleOptions, "workflowsPath"> & {
-    workflowsPath?: string;
+export interface BundleTeveWorkflowsOptions {
     outputPath?: string;
-};
+    workflowsPath?: string;
+    ignoreModules?: string[];
+    logger?: Logger;
+    payloadConverterPath?: string;
+    failureConverterPath?: string;
+    workflowInterceptorModules?: string[];
+    webpackConfigHook?: NonNullable<WorkerOptions["bundlerOptions"]>["webpackConfigHook"];
+}
 export declare function bundleTeveWorkflows(options: BundleTeveWorkflowsOptions & {
     outputPath: string;
 }): Promise<{

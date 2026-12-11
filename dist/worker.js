@@ -44,8 +44,9 @@ export async function bundleTeveWorkflows(options = {}) {
         ? webpackConfigHook
         : webpackConfigHook === undefined
             ? baseHook
-            : (config) => webpackConfigHook(baseHook(config));
+            : (config) => baseHook(webpackConfigHook(config));
     const bundle = await bundleWorkflowCode({
+        ...workflowBundlerOptions,
         ...rest,
         workflowsPath: workflowsPath ?? defaultWorkflowsPath(),
         ...(combinedHook !== undefined ? { webpackConfigHook: combinedHook } : {}),

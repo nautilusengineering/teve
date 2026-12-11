@@ -2,6 +2,7 @@ import type { JSONValue } from "ai";
 import type { ToolAnswer, ToolQuestion } from "./define.js";
 export declare const WORKFLOW_TOOL_MAX_ENTRIES = 64;
 export declare const WORKFLOW_TOOL_MAX_BYTES: number;
+export declare const WORKFLOW_TOOL_MAX_HISTORY_BYTES: number;
 export type WorkflowToolJournalEntry = {
     kind: "step";
     name: string;
@@ -32,4 +33,5 @@ export interface WorkflowToolSuspendResult {
 }
 export declare function validateToolQuestion(value: ToolQuestion): ToolQuestion;
 export declare function normalizeJournalJson(value: unknown, label: string): JSONValue;
-export declare function assertWorkflowToolBudget(entries: readonly WorkflowToolJournalEntry[]): void;
+export declare function workflowToolJournalBytes(entries: readonly WorkflowToolJournalEntry[]): number;
+export declare function assertWorkflowToolBudget(entries: readonly WorkflowToolJournalEntry[], cumulativeBytes?: number): number;

@@ -41,11 +41,7 @@ function normalize(value) {
         throw new Error("Invalid approval reason.");
     return { status, ...(reason && { reason: reason.slice(0, 1024) }) };
 }
-export function parseApprovalTimeout(value, label) {
-    if (value === undefined)
-        return undefined;
-    if (value === null)
-        return null;
+export function parsePositiveDuration(value, label, orNull = false) {
     let ms = Number.NaN;
     if (typeof value === "number" || typeof value === "string") {
         try {
@@ -55,9 +51,16 @@ export function parseApprovalTimeout(value, label) {
         }
     }
     if (!Number.isFinite(ms) || !(ms > 0)) {
-        throw new Error(`${label} must be a positive duration (such as "48 hours") or null for no expiry; received ${JSON.stringify(value)}.`);
+        throw new Error(`${label} must be a positive duration (such as "48 hours")${orNull ? " or null for no expiry" : ""}; received ${JSON.stringify(value)}.`);
     }
     return ms;
+}
+export function parseApprovalTimeout(value, label) {
+    if (value === undefined)
+        return undefined;
+    if (value === null)
+        return null;
+    return parsePositiveDuration(value, label, true);
 }
 export function checkApprovalDefinition(value, file, agent = false) {
     if (value === undefined || typeof value === "function")

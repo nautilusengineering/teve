@@ -19,3 +19,6 @@ export declare function clientToolResultKind(value: {
     output?: unknown;
     error?: unknown;
 }): "output" | "error" | undefined;
+export declare const EPHEMERAL_CONTEXT_MAX_ITEMS = 32;
+export declare const EPHEMERAL_CONTEXT_MAX_BYTES: number;
+export declare function validateEphemeralContext(value: unknown): string | undefined;

@@ -1,5 +1,5 @@
 import { approvalMemoryKey } from "./approval/evaluation.js";
-import { assertWorkflowToolBudget, type WorkflowToolJournalEntry } from "./workflow-tool.js";
+import { assertWorkflowToolBudget, workflowToolJournalBytes, type WorkflowToolJournalEntry } from "./workflow-tool.js";
 import { FINAL_REPLY_TASK_SYSTEM_BLOCK, renderTaskWaitResult, TASK_SYSTEM_BLOCK } from "./execution/tasks/render.js";
 import { callableInProgram } from "./execution/code-mode/catalog.js";
 import { executeProgramTool, type ProgramTools } from "./execution/dynamic-workflow/execute.js";
@@ -55,7 +55,13 @@ import {
   shouldCompact,
   withMeasurement,
 } from "./compaction.js";
-import { rootMessage, utf8Length } from "./shared.js";
+import {
+  EPHEMERAL_CONTEXT_MAX_BYTES,
+  EPHEMERAL_CONTEXT_MAX_ITEMS,
+  rootMessage,
+  utf8Length,
+  validateEphemeralContext,
+} from "./shared.js";
 import { clientToolDeclarations, clientToolValue } from "./client-tool-schema.js";
 import { withClientTools } from "./client-tool-turn.js";
 import { activityModels } from "./workflow-model.js";
@@ -648,9 +654,12 @@ function toolRuns(
       const runAuthoredWorkflowTool = async (request: RunToolInput, call: PromptCall) => {
         const entries: WorkflowToolJournalEntry[] = [];
         let askIndex = 0;
+        let cumulativeBytes = 0;
         const caller = session.toolSession();
         const invoke = !agent.sandbox && wf.patched("ws4-tool-heartbeats") ? runHeartbeatingTool : runTool;
         while (true) {
+          cumulativeBytes += workflowToolJournalBytes(entries);
+          assertWorkflowToolBudget(entries, cumulativeBytes);
           const workflowTool = { entries: entries.slice() };
           const result = await session.runInlineStep(call, caller, async (phase) => {
             const args = {
@@ -666,20 +675,19 @@ function toolRuns(
           if (result.workflowSuspend === undefined) return result.views ?? result.output;
           const { suspend, entries: added } = result.workflowSuspend;
           entries.push(...added);
-          assertWorkflowToolBudget(entries);
+          assertWorkflowToolBudget(entries, cumulativeBytes);
           if (suspend.kind === "ask") {
             const interactionId = `${call.callId}:ask:${askIndex++}`;
             const answer = await session.ask({ ...call, interactionId }, suspend.question);
             entries.push({ kind: "ask", answer });
-            assertWorkflowToolBudget(entries);
           } else {
             const interrupted = session.hasMessage() || (await wf.condition(session.hasMessage, suspend.ms));
             entries.push({
               kind: "sleep",
               result: interrupted ? { interrupted: true } : { waitedSeconds: suspend.ms / 1_000 },
             });
-            assertWorkflowToolBudget(entries);
           }
+          assertWorkflowToolBudget(entries, cumulativeBytes);
         }
       };
 
@@ -1012,21 +1020,45 @@ export async function agentSession(input: SessionInput): Promise<void> {
     while (entries.length > 0 && utf8Length(JSON.stringify(entries)) > 64 * 1024) entries.shift();
     return entries.length === 0 ? {} : { announcedInstructions: Object.fromEntries(entries) };
   };
-  const emitUserInstructions = (list: AgentManifest["userInstructions"]): ModelMessage[] => {
-    if (list === undefined || list.length === 0) return [];
-    const added: ModelMessage[] = [];
-    for (const { key, content } of list) {
-      if (announcedInstructions.get(key) === content) continue;
-      announcedInstructions.set(key, content);
-      added.push({ role: "user", content });
-    }
-    return added;
+  const userMessageTexts = (list: readonly ModelMessage[]) =>
+    new Set(list.flatMap((message) => (message.role === "user" && typeof message.content === "string" ? [message.content] : [])));
+  const pendingUserInstructions = (list: AgentManifest["userInstructions"], existing?: ReadonlySet<string>) =>
+    (list ?? [])
+      .filter(({ key, content }) =>
+        existing !== undefined ? !existing.has(content) : announcedInstructions.get(key) !== content
+      )
+      .map(({ key, content }) => ({ key, content, message: { role: "user" as const, content } }));
+  const commitUserInstructions = (entries: readonly { key: string; content: string }[]) => {
+    for (const { key, content } of entries) announcedInstructions.set(key, content);
   };
   const pruneAnnouncementsAfterCompaction = (base: readonly ModelMessage[]) => {
     if (announcedInstructions.size === 0) return;
-    const kept = new Set(base.flatMap((message) => (message.role === "user" && typeof message.content === "string" ? [message.content] : [])));
+    const kept = userMessageTexts(base);
     for (const [key, content] of announcedInstructions) {
       if (!kept.has(content)) announcedInstructions.delete(key);
+    }
+  };
+  const waitWithExpiry = async (
+    predicate: () => boolean,
+    configuredTimeout: number | null | undefined,
+    expiresAt: number | undefined,
+    boundChild: boolean,
+  ): Promise<boolean> => {
+    if (expiresAt === undefined) {
+      await wf.condition(predicate);
+      return true;
+    }
+    const limit = boundChild ? Math.max(1, expiresAt - Date.now()) : (configuredTimeout ?? APPROVAL_TIMEOUT_MS);
+    return await wf.condition(predicate, limit);
+  };
+  const appendEphemeralContext = (target: { ephemeralContext?: ModelMessage[] } | undefined, entries: readonly string[] | undefined) => {
+    if (target === undefined || entries === undefined || entries.length === 0) return;
+    const list = (target.ephemeralContext ??= []);
+    for (const content of entries) list.push({ role: "user", content });
+    let bytes = list.reduce((total, message) => total + (typeof message.content === "string" ? utf8Length(message.content) : 0), 0);
+    while (list.length > EPHEMERAL_CONTEXT_MAX_ITEMS || (list.length > 1 && bytes > EPHEMERAL_CONTEXT_MAX_BYTES)) {
+      const removed = list.shift();
+      if (removed && typeof removed.content === "string") bytes -= utf8Length(removed.content);
     }
   };
   const cache = stream.topic<CacheEvent>(CACHE_TOPIC);
@@ -1965,8 +1997,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       const pauseDeadline = wf.patched("pause-call-for-forwarded-interaction");
       const route = { admission: childCallOf(notice.admission), id: notice.id };
       const { expiresAt: childExpiresAt, ...pendingWithoutExpiry } = pending;
-      const relayExpiresAt = childExpiresAt === undefined ? undefined
-        : pauseDeadline ? childExpiresAt : Math.min(call.deadline, childExpiresAt);
+      const relayExpiresAt = pauseDeadline ? childExpiresAt : Math.min(call.deadline, childExpiresAt ?? Infinity);
       if (interactions.openRelay({
         kind: "relay", requester, route,
         pending: {
@@ -2403,15 +2434,13 @@ export async function agentSession(input: SessionInput): Promise<void> {
       pauseForInteractions();
       try {
         if (child !== undefined) await openChildInteraction(row.pending);
-        if (expiresAt === undefined) {
-          await wf.condition(() => row.resolution !== undefined);
-        } else {
-          const fallbackLimit = configuredTimeout ?? APPROVAL_TIMEOUT_MS;
-          const limit = child !== undefined && wf.patched("bound-child-interaction-deadline")
-            ? Math.max(1, expiresAt - Date.now()) : fallbackLimit;
-          if (!(await wf.condition(() => row.resolution !== undefined, limit))) {
-            interactions.settle(row, "expired");
-          }
+        if (!(await waitWithExpiry(
+          () => row.resolution !== undefined,
+          configuredTimeout,
+          expiresAt,
+          child !== undefined && wf.patched("bound-child-interaction-deadline"),
+        ))) {
+          interactions.settle(row, "expired");
         }
       } catch (error) {
         interactions.settle(row, "interrupted");
@@ -2609,22 +2638,14 @@ export async function agentSession(input: SessionInput): Promise<void> {
             interactionId, subject: { callId: call.callId }, input: null, toolName: call.tool,
             ...(expiresAt !== undefined && { expiresAt }), turnId: running!.id, request: { kind: "question", ...question },
           });
-          if (expiresAt === undefined) {
-            await wf.condition(
-              () => open.forwardedAnswer !== undefined || open.relayEnding !== undefined || hasMessage(),
-            );
-            closeChildInteraction(interactionId,
-              open.forwardedAnswer ? "accepted" : open.relayEnding ?? "withdrawn", open.responseId);
-          } else {
-            const fallbackLimit = configuredTimeout ?? APPROVAL_TIMEOUT_MS;
-            const limit = wf.patched("bound-child-interaction-deadline")
-              ? Math.max(1, expiresAt - Date.now()) : fallbackLimit;
-            const resolved = await wf.condition(
-              () => open.forwardedAnswer !== undefined || open.relayEnding !== undefined || hasMessage(), limit,
-            );
-            closeChildInteraction(interactionId,
-              open.forwardedAnswer ? "accepted" : open.relayEnding ?? (resolved ? "withdrawn" : "expired"), open.responseId);
-          }
+          const resolved = await waitWithExpiry(
+            () => open.forwardedAnswer !== undefined || open.relayEnding !== undefined || hasMessage(),
+            configuredTimeout,
+            expiresAt,
+            wf.patched("bound-child-interaction-deadline"),
+          );
+          closeChildInteraction(interactionId,
+            open.forwardedAnswer ? "accepted" : open.relayEnding ?? (resolved ? "withdrawn" : "expired"), open.responseId);
           return open.forwardedAnswer ?? { status: "cancelled" };
         } catch (error) {
           closeChildInteraction(interactionId, "interrupted");
@@ -3165,9 +3186,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
           tasks?.programs.stopForeground();
           if (forceSteer) withdrawInteractions();
           const steeredMessage = { role: "user" as const, content: userContent([...(message.context ?? []), text], message.files) };
-          if (waitingTurn !== undefined && message.ephemeralContext !== undefined && message.ephemeralContext.length > 0) {
-            (waitingTurn.ephemeralContext ??= []).push(...message.ephemeralContext.map((entry) => ({ role: "user" as const, content: entry })));
-          }
+          appendEphemeralContext(waitingTurn, message.ephemeralContext);
           if (waitingTurn !== undefined && waitingTurn.subscriptionSteeredBy === undefined) waitingTurn.subscriptionSteeredBy = auth ?? null;
           recordSteering(waitingTurn?.approval ?? waitingTurn?.prospectiveApproval, auth, steeredMessage);
           joinHeldTurn(steeredMessage);
@@ -3207,9 +3226,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         const content = userContent([...(message.context ?? []), text], message.files);
         const steeredMessage = { role: "user" as const, content };
         if (running === acceptedTurn) {
-          if (acceptedTurn !== undefined && message.ephemeralContext !== undefined && message.ephemeralContext.length > 0) {
-            (acceptedTurn.ephemeralContext ??= []).push(...message.ephemeralContext.map((entry) => ({ role: "user" as const, content: entry })));
-          }
+          appendEphemeralContext(acceptedTurn, message.ephemeralContext);
           if (acceptedTurn !== undefined && acceptedTurn.subscriptionSteeredBy === undefined) acceptedTurn.subscriptionSteeredBy = auth ?? null;
           recordSteering(acceptedTurn?.approval ?? acceptedTurn?.prospectiveApproval, auth, steeredMessage);
         }
@@ -3285,10 +3302,11 @@ export async function agentSession(input: SessionInput): Promise<void> {
           parseDeclarations(message);
           if (!settled.has(message.id)) checkDeclarationQueue();
         }
-        const strings = (list: unknown) => Array.isArray(list) && list.every((entry) => typeof entry === "string");
-        if (message.ephemeralContext !== undefined && !strings(message.ephemeralContext)) {
-          throw new Error("The `ephemeralContext` of a message is a list of strings.");
+        if (message.ephemeralContext !== undefined) {
+          const error = validateEphemeralContext(message.ephemeralContext);
+          if (error !== undefined) throw new Error(error);
         }
+        const strings = (list: unknown) => Array.isArray(list) && list.every((entry) => typeof entry === "string");
         const { replyTo } = message;
         if (replyTo === undefined) return;
         const filled = (value: unknown) => typeof value === "string" && value !== "";
@@ -3512,6 +3530,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       if (text.trim() === "") throw new Error("The model returned an empty summary of the conversation.");
       const fresh = (claude = claudeKept(wf.uuid4(), [], text));
       messages.splice(0, messages.length - recent, { role: "user", content: CHECKPOINT_MARKER }, { role: "assistant", content: text });
+      pruneAnnouncementsAfterCompaction(messages);
       events.publish({ type: "context.settled", changeId, kind: "compaction", outcome: "completed", stage: "summary-only" });
       return fresh;
     } catch (error) {
@@ -3925,10 +3944,12 @@ export async function agentSession(input: SessionInput): Promise<void> {
               startTurnHooks(hookDeliveries);
             }
           }
-          const announced = emitUserInstructions(agent.userInstructions);
+          const openingAnnouncements = pendingUserInstructions(agent.userInstructions);
+          const announced = openingAnnouncements.map(({ message }) => message);
           if (announced.length > 0) {
             messages.splice(heard, 0, ...announced);
             heard += announced.length;
+            commitUserInstructions(openingAnnouncements);
           }
           const recalled =
             (agent.memory?.length ?? 0) > 0 ? await recallMemory({ agent: input.agent, turn: ref, sequence, input: turnInput }) : [];
@@ -4032,6 +4053,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 : FINAL_REPLY_TASK_SYSTEM_BLOCK;
 
           const injected = new Map<number, ModelMessage[]>();
+          const pendingAnnouncements = new Map<
+            number,
+            { entries: readonly { key: string; content: string }[]; compactedBase?: readonly ModelMessage[] }
+          >();
           const capturedSegments: ModelMessage[] = [];
           let recallAt = heard;
           const checkTaskTurnCancellation = () => {
@@ -4137,11 +4162,13 @@ export async function agentSession(input: SessionInput): Promise<void> {
                       })),
                   };
                   protect(effective);
-                  const stepAnnounced = emitUserInstructions(effective.userInstructions);
-                  if (stepAnnounced.length > 0) {
+                  const stepAnnouncements = pendingUserInstructions(effective.userInstructions);
+                  if (stepAnnouncements.length > 0) {
+                    const stepMessages = stepAnnouncements.map(({ message }) => message);
                     const existing = injected.get(stepNumber) ?? [];
-                    injected.set(stepNumber, [...existing, ...stepAnnounced]);
-                    next = [...next, ...stepAnnounced];
+                    injected.set(stepNumber, [...existing, ...stepMessages]);
+                    pendingAnnouncements.set(stepNumber, { entries: stepAnnouncements });
+                    next = [...next, ...stepMessages];
                   }
                   activeTaskNote = taskSystemNote();
                   const current = modelCall(withTaskTools(effective), ref, outputSchema, activeTaskNote);
@@ -4233,9 +4260,17 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   input: turnInput,
                   step: stepNumber,
                 });
-                pruneAnnouncementsAfterCompaction(base);
-                rebased = { base, step: localStep };
-                prompt = turnEphemeral.length === 0 ? base : [...base.slice(0, 2), ...turnEphemeral, ...base.slice(2)];
+                const activeUserInstructions = effective.userInstructions ?? [];
+                const reannounced = pendingUserInstructions(activeUserInstructions, userMessageTexts(base));
+                const rebasedBase =
+                  reannounced.length === 0
+                    ? base
+                    : [...base.slice(0, 2), ...reannounced.map(({ message }) => message), ...base.slice(2)];
+                if (announcedInstructions.size > 0 || activeUserInstructions.length > 0) {
+                  pendingAnnouncements.set(stepNumber, { entries: activeUserInstructions, compactedBase: rebasedBase });
+                }
+                rebased = { base: rebasedBase, step: localStep };
+                prompt = turnEphemeral.length === 0 ? rebasedBase : [...rebasedBase.slice(0, 2), ...turnEphemeral, ...rebasedBase.slice(2)];
                 for (const message of readSteers) unread?.delete(message);
                 return sent(prompt);
               },
@@ -4271,6 +4306,12 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 const globalStep = stepBase + step.stepNumber;
                 if (descriptor?.prepare || descriptor?.stop) summaries.push({ ...completedStep(step), stepNumber: globalStep });
                 finishedSteps.add(globalStep);
+                const announcement = pendingAnnouncements.get(globalStep);
+                if (announcement !== undefined) {
+                  if (announcement.compactedBase !== undefined) pruneAnnouncementsAfterCompaction(announcement.compactedBase);
+                  commitUserInstructions(announcement.entries);
+                  pendingAnnouncements.delete(globalStep);
+                }
                 finished.push(...(step.experimental_steeringMessages ?? []), ...(injected.get(globalStep) ?? []), ...step.response.messages);
                 const { cacheReadTokens = 0, cacheWriteTokens = 0 } = step.usage.inputTokenDetails;
                 if (cacheKeepWarm !== undefined && cacheReadTokens + cacheWriteTokens > 0) {
@@ -4358,6 +4399,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
               }
               finished.length = 0;
               injected.clear();
+              pendingAnnouncements.clear();
               if (heldSteers.length === 0) await waitForTask();
               return steps.length;
             }

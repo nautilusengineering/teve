@@ -431,3 +431,28 @@ test("sessionLineTranslator with modelEvents emits at most one line per item and
     expect.objectContaining({ kind: "text", value: "It is 18C.", phase: "reply" }),
   ]);
 });
+
+test("sessionLineTranslator does not emit an answer delivery when a client-tool interaction settles", () => {
+  const { event } = stream();
+  const lineOf = sessionLineTranslator("s");
+  const lines = [
+    event({ type: "message.user", text: "run client tool", id: "m-1" }),
+    event({
+      type: "interaction.opened",
+      interactionId: "client_tool_1",
+      subject: { callId: "call-1" },
+      request: { kind: "client-tool", prompt: "Run local tool" },
+    }),
+    event({
+      type: "interaction.settled",
+      interactionId: "client_tool_1",
+      outcome: "accepted",
+    }),
+    event({ type: "turn.end", text: "Done." }),
+  ].map((item) => lineOf(item));
+  const facts = lines.flatMap((line) => (line !== undefined && "facts" in line ? line.facts : [])) as {
+    type: string;
+    data: Record<string, unknown>;
+  }[];
+  expect(facts.filter((f) => f.type === "delivery.admitted").map((f) => f.data.deliveryId)).toEqual(["m-1"]);
+});

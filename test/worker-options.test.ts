@@ -73,24 +73,36 @@ test("a stopping worker lets a running tool call finish within its shutdown grac
   expect(Date.now() - stopping).toBeLessThan(30_000);
 });
 
-test("bundleTeveWorkflows writes a runnable workflow bundle to disk and composes webpackConfigHook", async () => {
+test("bundleTeveWorkflows writes a runnable workflow bundle to disk and keeps polyfills first with webpackConfigHook", async () => {
   const bundleDir = mkdtempSync(path.join(tmpdir(), "teve-bundle-test-"));
-  let hookEntries: unknown;
+  const customEntry = path.join(bundleDir, "custom-entry.js");
+  writeFileSync(customEntry, "export const customEntryLoaded = true;\n");
+  let finalEntry: string[] = [];
   try {
     const outputPath = path.join(bundleDir, "nested", "workflow-bundle.js");
     const workflowBundle = await bundleTeveWorkflows({
       outputPath,
       logger: new DefaultLogger("ERROR"),
-      webpackConfigHook: (config) => {
-        hookEntries = config.entry;
-        return config;
-      },
+      webpackConfigHook: (config) => ({
+        ...config,
+        entry: [customEntry, ...(Array.isArray(config.entry) ? config.entry : [])],
+        plugins: [
+          ...(config.plugins ?? []),
+          {
+            apply(compiler) {
+              const main = compiler.options.entry as { main?: { import?: string[] } };
+              finalEntry = main.main?.import ?? [];
+            },
+          },
+        ],
+      }),
     });
     expect(workflowBundle).toEqual({ codePath: path.resolve(outputPath) });
     expect(existsSync(workflowBundle.codePath)).toBe(true);
     expect(readFileSync(workflowBundle.codePath, "utf8").length).toBeGreaterThan(1_000);
-    expect(Array.isArray(hookEntries)).toBe(true);
-    expect(String((hookEntries as unknown[])[0])).toContain("polyfills-workflow");
+    expect(finalEntry.length).toBeGreaterThanOrEqual(2);
+    expect(finalEntry[0]).toContain("polyfills-workflow");
+    expect(finalEntry[1]).toBe(customEntry);
 
     const registry = new AgentRegistry(root);
     expect(await registry.load()).toEqual([]);

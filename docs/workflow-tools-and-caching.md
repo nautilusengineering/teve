@@ -38,12 +38,13 @@ export default defineWorkflowTool({
 
 teve executes authored workflow tools through a replay journal persisted in Temporal workflow history:
 
-- `ctx.step(name, fn)` runs `fn()` once and memoizes its JSON-serializable result in the call's journal. When the tool resumes after `ctx.ask()` or `ctx.sleep()`, prior `ctx.step()` calls replay their recorded output without re-running side effects. Wrap non-deterministic or side-effecting work before `ctx.ask()` in `ctx.step()`.
+- `ctx.step(name, fn)` runs `fn()` once and memoizes its JSON-serializable result in the call's journal. When the tool resumes after `ctx.ask()` or `ctx.sleep()`, prior `ctx.step()` calls replay their recorded output without re-running side effects. Wrap non-deterministic or side-effecting work before `ctx.ask()` in `ctx.step()`, and execute `ctx.step()` calls sequentially (not concurrently via `Promise.all`) so replay order stays deterministic.
 - `ctx.ask(question, options?)` validates the question (`prompt`, optional `title`, `display: "confirmation" | "select" | "text"`, `allowFreeform`, `options`, `initialOptionId`), suspends the activity cleanly without holding a worker thread, and resumes with `{ status: "answered", optionId?, text? }`, `{ status: "cancelled" }`, or `{ status: "unavailable" }` (for scheduled/unattended runs). Suspension does not throw into user `try/catch` blocks.
 - `ctx.sleep(duration)` pauses durably in Temporal workflow time and wakes early if a steering message arrives (`{ interrupted: true }`) or returns `{ waitedSeconds }`.
 - Each `ctx.ask()` inside a tool call receives a distinct `interactionId` (`${callId}:ask:${index}`) with `subject: { callId }`. `interaction.settled` is emitted as soon as the user responds (or withdraws), before post-ask work runs, so multi-step wizards settle each prompt in order.
 - Authored workflow tools compose with `approval`, `toModelOutput`, `ctx.getSandbox()`, `ctx.getToken()` / `ctx.requireAuth()`, `defineDynamic`, and delegated subagent forwarding. They cannot set `deferred: true`.
-- Each invocation is bounded to 64 journal entries and 256 KiB of carried journal state.
+- Each invocation is bounded to 64 journal entries, 64 KiB of carried journal state, and 1 MiB of cumulative journal bytes across resumptions. The entry limit is checked before `ctx.ask()` or `ctx.sleep()` suspends.
+- Roll out updated workflow workers before deploying agents that adopt `defineWorkflowTool`; an old workflow worker invoking a workflow tool without journal state fails fast with `WorkflowToolUnsupported`.
 
 ## Configurable and indefinite approval expiry
 
@@ -52,7 +53,7 @@ Approvals default to a 24-hour expiry (`APPROVAL_TIMEOUT_MS`). Override the expi
 - `defineAgent({ model, approvalTimeout })`: set a positive Temporal `Duration` (such as `"48 hours"` or `"30 minutes"`) or `null` to wait indefinitely without expiring.
 - `approval: { request, prompt?, response?, timeout? }` on a tool: overrides the agent's `approvalTimeout` for that tool (positive `Duration` or `null`).
 
-When an approval has no expiry (`null`), `PendingInteraction.expiresAt` is omitted and no Temporal expiry timer is scheduled. Delegated child relays pause the parent's task call deadline until the interaction settles.
+When an approval has no expiry (`null`), `PendingInteraction.expiresAt` is omitted and no Temporal expiry timer is scheduled. Because the approval waits inside the active turn, `sessionTimeout` and Continue-As-New do not fire until the approval settles, is withdrawn by a newer message, or is cancelled. Delegated child relays pause the parent's task call deadline until the interaction settles.
 
 ## Split cached system prompts, user instructions, and `ephemeralContext`
 
@@ -60,7 +61,7 @@ Anthropic allows at most four cache breakpoints per request. teve uses one on th
 
 ### Split system prompt blocks
 
-- Mark volatile system instructions with `cache: false` in `defineInstructions({ content, cache: false })`. teve places cached system instructions (plus skill/connection/tool indexes) in `system[0]` with the cache breakpoint and leaves uncached blocks (along with dynamic task instructions) in an unmarked `system[1]` block.
+- Mark volatile system instructions with `cache: false` in `defineInstructions({ content, cache: false })`. teve places cached system instructions (plus skill/connection/tool indexes) in `system[0]` with the cache breakpoint and moves all `cache: false` blocks (along with dynamic task instructions) into an unmarked `system[1]` block after cached blocks regardless of filename order.
 - On AI Gateway Anthropic auto-caching, teve emits the split system messages unmarked so the gateway anchors caching on `system[0]`. On non-Anthropic providers, blocks are joined into a single system message.
 - Custom `AgentRegistry` subclasses can also populate `manifest.systemBlocks = [cachedBase, volatileTail]` directly.
 
@@ -70,7 +71,7 @@ Anthropic allows at most four cache breakpoints per request. teve uses one on th
 
 ### Per-turn `ephemeralContext`
 
-Pass `ephemeralContext: string[]` to `sendMessage`, `submitMessage`, channel `send`, or the Eve HTTP channel (`POST /eve/v1/session` and `POST /eve/v1/session/:sessionId`). Ephemeral context is sent to the model for that turn's steps only (like recalled memory) and is never written to persisted session `messages` or returned by `getMessages`.
+Pass `ephemeralContext: string[]` (up to 32 entries and 64 KiB total) to `sendMessage`, `submitMessage`, channel `send`, or the Eve HTTP channel (`POST /eve/v1/session` and `POST /eve/v1/session/:sessionId`). On the native harness, ephemeral context is sent to the model for that turn's steps only (like recalled memory) and is never written to persisted session `messages` or returned by `getMessages`. On the Claude Code harness, ephemeral context is sent inside the turn prompt and therefore enters the Claude Code transcript.
 
 ## Deferred authored tools and dynamic `modelOptions`
 
@@ -91,7 +92,7 @@ export default defineTool({
 
 - Deferred tools named `<namespace>__<tool>` are grouped by `<namespace>__` in the system prompt's `## More tools` index; unprefixed deferred tools are searchable by keyword.
 - `toModelOutput` and `availableInSubagents: false` work on deferred authored tools.
-- Client tools, workflow tools, sandbox tools, and tools with `approval` cannot set `deferred: true`.
+- Client tools, workflow tools, sandbox tools, tools with `approval`, and agents with an agent-wide `approval` policy cannot set `deferred: true`.
 
 ### Per-dynamic-model `modelOptions`
 
@@ -115,4 +116,4 @@ const worker = await createTeveWorker({
 });
 ```
 
-Omit `outputPath` to receive an in-memory `{ code: string }` bundle. Any custom `webpackConfigHook` runs after teve's polyfill entry hook so workflow sandbox polyfills always stay first.
+Omit `outputPath` to receive an in-memory `{ code: string }` bundle. Any custom `webpackConfigHook` runs before teve's polyfill entry hook so workflow sandbox polyfills always stay first.

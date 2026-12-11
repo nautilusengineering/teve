@@ -105,6 +105,7 @@ export function sessionLineTranslator(
       if (
         event.type === "interaction.settled" &&
         tables.interactions[event.interactionId]?.status === "open" &&
+        tables.interactions[event.interactionId]?.request.kind === "question" &&
         event.outcome === "accepted" &&
         event.cause === undefined &&
         !answeredByMessage.has(event.interactionId)
