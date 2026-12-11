@@ -884,7 +884,8 @@ function buildTools(
   events: Events,
   sandbox: SessionSandbox,
   session: SessionTools,
-  turn: TurnRef
+  turn: TurnRef,
+  textOnly: boolean
 ): ToolSet {
   const runs = toolRuns(agent, events, sandbox, session, turn);
   return Object.fromEntries(
@@ -902,6 +903,7 @@ function buildTools(
             description: manifest.description,
             inputSchema: jsonSchema(manifest.inputSchema),
             execute: async (input: unknown, options: { toolCallId: string }) => {
+              if (textOnly) throw new Error("A text-only step cannot run tools.");
               const output = await (runs.get(manifest.name) as ToolRun)(input, options.toolCallId);
               if (manifest.outputMode !== "views-v1") return output;
               return isToolResultViews(output) ? output.modelOutput : defaultToolModelOutput(output);
@@ -2804,7 +2806,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
 
   const modelCall = (
     agent: AgentManifest, ref: TurnRef, outputSchema: Record<string, unknown> | undefined,
-    extraSystemNote?: string,
+    extraSystemNote?: string, textOnly = false,
   ) => {
     const caching = promptCaching(agent.modelProfile);
     // The recorded loadAgent result selects structured output on replay, so this path needs no additional
@@ -2817,7 +2819,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       replies,
       system: caching.system(agent.systemBlocks ?? agent.instructions, extraSystemNote),
       tools: caching.tools({
-        ...buildTools(agent, events, sandbox, tools, ref),
+        ...buildTools(agent, events, sandbox, tools, ref, textOnly),
         ...(replies && { [REPLY_TOOL_NAME]: replyTool(outputSchema, tools.workingTasks) }),
       }),
       output: fromProvider ? Output.object({ schema: jsonSchema(outputSchema) }) : undefined,
@@ -4147,7 +4149,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   const resolved = prepared.delta === undefined ? offered : applyStepDelta(offered, snapshot, prepared.delta);
                   directive = prepared.directive;
                   const changedModel = profileOf(resolved) !== profileOf(offered);
-                  const active = directive?.toolChoice === "none" ? [] : directive?.activeTools;
+                  const textOnly = directive?.toolChoice === "none";
+                  const active = textOnly && !wf.patched("retain-text-only-tools") ? [] : directive?.activeTools;
                   const catalog = withClientTools(resolved, clientDeclarations, agent.clientToolCatalog);
                   effective = {
                     ...catalog,
@@ -4171,7 +4174,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
                     next = [...next, ...stepMessages];
                   }
                   activeTaskNote = taskSystemNote();
-                  const current = modelCall(withTaskTools(effective), ref, outputSchema, activeTaskNote);
+                  const current = modelCall(withTaskTools(effective), ref, outputSchema, activeTaskNote, textOnly);
                   const envelope = {
                     system: current.system,
                     tools: effective.tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),

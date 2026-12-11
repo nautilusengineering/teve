@@ -468,6 +468,24 @@ test("prepareStep filters before cache marking and appends one request's text", 
   expect(activities.filter((name) => name === "stopModelStep")).toHaveLength(1);
 });
 
+test.each([
+  ["text-only", ["echo", "unused"]],
+  ["text-subset", ["echo"]],
+] as const)("prepareStep keeps the selected schemas after a tool result in %s", async (session, names) => {
+  const before = hookModel.doStreamCalls.length;
+  expect((await turn(session, "shape", "hooks")).at(-1)).toEqual({ type: "turn.end", text: "finished" });
+  const second = hookModel.doStreamCalls[before + 1];
+  expect(JSON.stringify(second?.prompt)).toContain('"toolName":"echo"');
+  expect(second?.toolChoice).toEqual({ type: "none" });
+  expect(toolsOf(second)).toEqual(names);
+  expect(JSON.stringify(second?.tools)).toContain("cacheControl");
+});
+
+test("a model cannot execute a tool on a text-only step", async () => {
+  const output = await turn("text-blocked", "hard cap", "hooks");
+  expect(output.filter((item) => item.type === "tool.call").map((item) => item.callId)).toEqual(["hook-first"]);
+});
+
 test("stopWhen reads a completed result and the hard cap wins at the next boundary", async () => {
   const stop = { agent: "hooks", session: "early" };
   expect((await turn(stop.session, "stop early", stop.agent)).at(-1)).toEqual({
