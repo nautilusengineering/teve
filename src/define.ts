@@ -180,7 +180,8 @@ export interface SkillDefinition {
 
 export interface InstructionsDefinition {
   content: string;
-  role?: "system";
+  role?: "system" | "user";
+  cache?: boolean;
 }
 
 /** What a tool knows about its session and the turn that called it. It has eve's names. */

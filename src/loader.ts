@@ -340,15 +340,29 @@ function findInstructionFiles(dir: string, relative: string, optional = false): 
   return files;
 }
 
-function readInstructions(logicalPath: string, value: unknown): string {
+interface InstructionEntry {
+  key: string;
+  content: string;
+  role: "system" | "user";
+  cache: boolean;
+}
+
+function readInstructions(logicalPath: string, value: unknown): InstructionEntry {
   const definition = value as Partial<InstructionsDefinition> | null | undefined;
   if (typeof definition?.content !== "string") {
     throw new Error(`${logicalPath} must give defineInstructions({ content }).`);
   }
-  if (definition.role !== undefined && definition.role !== "system") {
-    throw new Error(`${logicalPath} sets \`role: "${String(definition.role)}"\`. teve supports system instructions only.`);
+  if (definition.role !== undefined && definition.role !== "system" && definition.role !== "user") {
+    throw new Error(`${logicalPath} sets \`role: "${String(definition.role)}"\`. Instructions role must be "system" or "user".`);
   }
-  return definition.content.trim();
+  if (definition.cache !== undefined && typeof definition.cache !== "boolean") {
+    throw new Error(`${logicalPath}: "cache" must be a boolean.`);
+  }
+  const role = definition.role ?? "system";
+  if (role === "user" && definition.cache !== undefined) {
+    throw new Error(`${logicalPath}: "cache" only applies to system instructions.`);
+  }
+  return { key: logicalPath, content: definition.content.trim(), role, cache: definition.cache ?? true };
 }
 
 const isSkillDefinition = (value: unknown): value is SkillDefinition =>
@@ -635,9 +649,11 @@ async function loadAgent(
     throw new Error(`${relative}/${agentFile}: \`harness\` must be "claude-code" when it is set.`);
   }
 
-  const instructionSources = instructionFiles.map((file) => {
-    if (file.endsWith(".md")) return readFileSync(file, "utf8").trim();
+  const instructionSources: (InstructionEntry | DynamicFile<InstructionsDefinition>)[] = instructionFiles.map((file) => {
     const logicalPath = path.relative(root, file);
+    if (file.endsWith(".md")) {
+      return { key: logicalPath, content: readFileSync(file, "utf8").trim(), role: "system", cache: true };
+    }
     const exported = modules.get(file)?.exports.default;
     if (!isDynamic(exported)) return readInstructions(logicalPath, exported);
     return { file: logicalPath, slug: "", dynamic: exported } as DynamicFile<InstructionsDefinition>;
@@ -892,7 +908,7 @@ async function loadAgent(
 
   const assemble = async (parts: {
     model: string;
-    instructions: string[];
+    instructions: InstructionEntry[];
     skills: Skill[];
     tools: (readonly [string, AuthoredTool, string])[];
     restoreSandbox?: boolean;
@@ -936,6 +952,24 @@ async function loadAgent(
             ...skills.map((skill) => `- ${skill.name}: ${skill.description}`),
           ].join("\n");
 
+    const indexes =
+      skillIndex +
+      connectionIndex(connections) +
+      deferredToolIndex(schedules.deferredSets) +
+      subscriptionIndex(sources);
+    const systemEntries = parts.instructions.filter((entry) => entry.role === "system" && entry.content !== "");
+    const userInstructions = parts.instructions
+      .filter((entry) => entry.role === "user" && entry.content !== "")
+      .map(({ key, content }) => ({ key, content }));
+    const hasUncachedSystem = systemEntries.some((entry) => !entry.cache);
+    const cachedPrefix = systemEntries.filter((entry) => entry.cache).map((entry) => entry.content).join("\n\n");
+    const cachedBase = cachedPrefix === "" ? indexes.trimStart() : cachedPrefix + indexes;
+    const uncachedTail = systemEntries.filter((entry) => !entry.cache).map((entry) => entry.content);
+    const systemBlocks = hasUncachedSystem ? [cachedBase, ...uncachedTail] : undefined;
+    const instructionsText = systemBlocks !== undefined
+      ? systemBlocks.filter((text) => text !== "").join("\n\n")
+      : systemEntries.map((entry) => entry.content).join("\n\n") + indexes;
+
     return {
       skills,
       tools,
@@ -969,12 +1003,9 @@ async function loadAgent(
         }),
         ...((hasProgram || targets.length > 0) && { tasks: { version: 1 as const, targets } }),
         model: parts.model,
-        instructions:
-          parts.instructions.filter((text) => text !== "").join("\n\n") +
-          skillIndex +
-          connectionIndex(connections) +
-          deferredToolIndex(schedules.deferredSets) +
-          subscriptionIndex(sources),
+        instructions: instructionsText,
+        ...(systemBlocks !== undefined && { systemBlocks }),
+        ...(userInstructions.length > 0 && { userInstructions }),
         maxSteps: config.maxSteps ?? 20,
         sessionTimeout: config.sessionTimeout ?? "30 days",
         ...(config.eventHistoryBytes !== undefined &&
@@ -1054,8 +1085,10 @@ async function loadAgent(
     };
   };
 
+  const isStaticInstruction = (source: InstructionEntry | DynamicFile<InstructionsDefinition>): source is InstructionEntry =>
+    !("dynamic" in source);
   const { model } = config;
-  const dynamicInstructions = instructionSources.some((source) => typeof source !== "string");
+  const dynamicInstructions = instructionSources.some((source) => !isStaticInstruction(source));
   const hasDynamic = typeof model !== "string" || dynamicInstructions || dynamicSkills.length > 0 || dynamicTools.length > 0;
   if (hasDynamic && dynamicDefinitions === undefined && (prepareStep !== undefined || stopWhen !== undefined)) {
     throw new Error(`${relative}/${agentFile}: step callbacks on a dynamic agent require explicit "dynamicDefinitions".`);
@@ -1067,7 +1100,7 @@ async function loadAgent(
     ...(dynamicDefinitions === "step" && hasDynamic && { perStep: true }),
     revision: digest(JSON.stringify([
       ...bundledFiles,
-      instructionSources.filter((source) => typeof source === "string"),
+      instructionSources.filter(isStaticInstruction),
       staticSkills.map(({ name, description, content }) => [name, description, content]),
       deploymentRevision(root),
       ...(parentPolicy === undefined ? [] : [parentPolicy.revision()]),
@@ -1075,7 +1108,7 @@ async function loadAgent(
   };
   const fixed = await assemble({
     model: typeof model === "string" ? model : DYNAMIC_MODEL,
-    instructions: instructionSources.filter((source) => typeof source === "string"),
+    instructions: instructionSources.filter(isStaticInstruction),
     skills: staticSkills,
     tools: authored,
   });
@@ -1114,9 +1147,11 @@ async function loadAgent(
       const [instructions, skillResults, toolResults] = await Promise.all([
         Promise.all(
           (restore === undefined ? instructionSources : []).map(async (source) => {
-            if (typeof source === "string") return source;
+            if (isStaticInstruction(source)) return source;
             const result = await source.dynamic.resolve(context(source.file));
-            return result === null || result === undefined ? "" : validate(() => readInstructions(source.file, result));
+            return result === null || result === undefined
+              ? { key: source.file, content: "", role: "system" as const, cache: true }
+              : validate(() => readInstructions(source.file, result));
           })
         ),
         Promise.all(

@@ -79,6 +79,7 @@ export interface MessageInput {
   text: string;
   channel?: ChannelInput;
   context?: readonly string[];
+  ephemeralContext?: readonly string[];
   /**
    * "steer" joins the current turn. "queue" starts a later turn. "idle" waits for all other messages and
    * work.
@@ -386,7 +387,7 @@ export interface DynamicDefinitionsManifest {
 }
 
 export type DynamicStepSettings = Pick<AgentManifest,
-  "model" | "instructions" | "sandbox" | "reasoning" | "maxOutputTokens" | "inlineToolAuth" |
+  "model" | "instructions" | "systemBlocks" | "userInstructions" | "sandbox" | "reasoning" | "maxOutputTokens" | "inlineToolAuth" |
   "compaction" | "modelProfile" | "providerOptions" | "summaryProviderOptions" | "approvalTimeoutMs">;
 
 export interface DynamicStepDelta {
@@ -460,6 +461,8 @@ export interface AgentManifest {
   maxOutputTokens?: number;
   dynamicDefinitions?: DynamicDefinitionsManifest;
   instructions: string;
+  systemBlocks?: string[];
+  userInstructions?: { key: string; content: string }[];
   maxSteps: number;
   sessionTimeout: Duration;
   tools: ToolManifest[];
@@ -659,6 +662,7 @@ export interface CarriedState {
   dynamicCompactionProfile?: string;
   initiator?: SessionAuthContext | null;
   dynamicMemos?: DynamicMemoBank;
+  announcedInstructions?: Record<string, string>;
   interactions?: InteractionCarry;
   tasks?: TaskCarry;
   subscriptions?: CarriedSessionSubscriptions;

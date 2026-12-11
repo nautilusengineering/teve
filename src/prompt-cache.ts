@@ -73,6 +73,11 @@ export function modelCacheProfile(
   return { gateway, provider, ...(anthropicCache !== undefined && { anthropicCache }) };
 }
 
+function systemMessage(parts: readonly string[]): SystemModelMessage | undefined {
+  const content = parts.filter((part) => part !== "").join("\n\n");
+  return content === "" ? undefined : { role: "system", content };
+}
+
 export function promptCaching(profile: ModelCacheProfile | undefined) {
   const cache = profile?.anthropicCache;
   // Anthropic accepts at most four breakpoints per request. Strip the previous call's breakpoints before
@@ -80,10 +85,32 @@ export function promptCaching(profile: ModelCacheProfile | undefined) {
   const unmarked = new Map<ModelMessage, ModelMessage>();
   return {
     tools: (tools: ToolSet): ToolSet => (cache === undefined ? tools : applyLastToolCacheBreakpoint(tools, cache)),
-    system: (instructions: string): string | SystemModelMessage[] =>
-      cache === undefined || instructions === ""
-        ? instructions
-        : applySystemCacheBreakpoint([{ role: "system", content: instructions }], cache),
+    system: (
+      instructions: string | readonly string[],
+      extraSystemNote?: string
+    ): string | SystemModelMessage | SystemModelMessage[] | undefined => {
+      const [base = "", ...own] = typeof instructions === "string" ? [instructions] : instructions;
+      const note = extraSystemNote ?? "";
+      const gatewayAnchorsFirstMessage = profile?.gateway === true && profile.provider === "anthropic";
+      if (cache === undefined && typeof instructions === "string" && note === "") {
+        return instructions;
+      }
+      if (cache === undefined && !gatewayAnchorsFirstMessage) {
+        return systemMessage([base, ...own, note]);
+      }
+      const baseMessage = systemMessage([base]);
+      const ownMessage = systemMessage([...own, note]);
+      const messages = [
+        ...(baseMessage === undefined
+          ? []
+          : cache !== undefined
+            ? applySystemCacheBreakpoint([baseMessage], cache)
+            : [baseMessage]),
+        ...(ownMessage === undefined ? [] : [ownMessage]),
+      ];
+      if (messages.length === 0) return typeof instructions === "string" ? "" : undefined;
+      return messages;
+    },
     providerOptions: (own?: ModelProviderOptions): ModelProviderOptions | undefined => {
       if (profile?.gateway && cache === undefined) {
         return mergeGatewayAutoCaching(own, profile.provider) as ModelProviderOptions;

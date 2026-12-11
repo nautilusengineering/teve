@@ -98,6 +98,7 @@ export interface ChannelSendOptions<TState = undefined> {
   readonly auth?: SessionAuthContext | null;
   readonly idempotencyKey?: string;
   readonly context?: readonly string[];
+  readonly ephemeralContext?: readonly string[];
   readonly turnPolicy?: TurnPolicy;
   readonly answerText?: string;
   readonly state?: Partial<TState>;
@@ -153,6 +154,7 @@ export interface SessionSendOptions {
   readonly admissionOnly?: false;
   readonly auth?: SessionAuthContext | null;
   readonly context?: readonly string[];
+  readonly ephemeralContext?: readonly string[];
   /** Names the delivery. The session answers each name once, so a second send with it starts no second turn. */
   readonly deliveryId?: string;
   readonly idempotencyKey?: string;
@@ -204,6 +206,7 @@ export interface RunInput {
     readonly clientToolsAllowedByChannel?: true;
     readonly message?: MessageContent;
     readonly context?: readonly string[];
+    readonly ephemeralContext?: readonly string[];
     readonly turnPolicy?: TurnPolicy;
   };
 }

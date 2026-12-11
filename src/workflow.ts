@@ -960,6 +960,30 @@ export async function agentSession(input: SessionInput): Promise<void> {
     return { subscriptions: { active, pending, queue: subscriptionQueue.slice(), receipts: [...subscriptionReceipts] } };
   };
   let warm: KeepWarmState | undefined = input.carried?.keepWarm;
+  const announcedInstructions = new Map<string, string>(Object.entries(input.carried?.announcedInstructions ?? {}));
+  const carryAnnouncements = (): { announcedInstructions?: Record<string, string> } => {
+    if (announcedInstructions.size === 0) return {};
+    const entries = [...announcedInstructions];
+    while (entries.length > 0 && utf8Length(JSON.stringify(entries)) > 64 * 1024) entries.shift();
+    return entries.length === 0 ? {} : { announcedInstructions: Object.fromEntries(entries) };
+  };
+  const emitUserInstructions = (list: AgentManifest["userInstructions"]): ModelMessage[] => {
+    if (list === undefined || list.length === 0) return [];
+    const added: ModelMessage[] = [];
+    for (const { key, content } of list) {
+      if (announcedInstructions.get(key) === content) continue;
+      announcedInstructions.set(key, content);
+      added.push({ role: "user", content });
+    }
+    return added;
+  };
+  const pruneAnnouncementsAfterCompaction = (base: readonly ModelMessage[]) => {
+    if (announcedInstructions.size === 0) return;
+    const kept = new Set(base.flatMap((message) => (message.role === "user" && typeof message.content === "string" ? [message.content] : [])));
+    for (const [key, content] of announcedInstructions) {
+      if (!kept.has(content)) announcedInstructions.delete(key);
+    }
+  };
   const cache = stream.topic<CacheEvent>(CACHE_TOPIC);
   let hasToolArtifacts = input.carried?.hasToolArtifacts === true;
   let releasingMedia: Promise<void> | undefined;
@@ -1107,6 +1131,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         approval?: TurnApproval;
         prospectiveApproval?: TurnApproval;
         approvalTimeoutMs?: number | null;
+        ephemeralContext?: ModelMessage[];
         subscriptionEvent?: SessionSubscriptionDelivery;
         deferredCaller?: { auth: SessionAuthContext | null };
         subscriptionSteeredBy?: SessionAuthContext | null;
@@ -2692,6 +2717,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
 
   const modelCall = (
     agent: AgentManifest, ref: TurnRef, outputSchema: Record<string, unknown> | undefined,
+    extraSystemNote?: string,
   ) => {
     const caching = promptCaching(agent.modelProfile);
     // The recorded loadAgent result selects structured output on replay, so this path needs no additional
@@ -2702,7 +2728,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       caching,
       fromProvider,
       replies,
-      system: caching.system(agent.instructions),
+      system: caching.system(agent.systemBlocks ?? agent.instructions, extraSystemNote),
       tools: caching.tools({
         ...buildTools(agent, events, sandbox, tools, ref),
         ...(replies && { [REPLY_TOOL_NAME]: replyTool(outputSchema, tools.workingTasks) }),
@@ -2836,6 +2862,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       initiator: initiator ?? null,
       ...(includeApprovals && interactions.carry() !== undefined && { interactions: interactions.carry() }),
       ...(memos !== undefined && { dynamicMemos: memos }),
+      ...carryAnnouncements(),
       ...(tasks !== undefined && { tasks: tasks.carry(trimTasks) }),
       ...carrySubscriptions(),
       ...(child !== undefined && { childSequence }),
@@ -3072,6 +3099,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
           tasks?.programs.stopForeground();
           if (forceSteer) withdrawInteractions();
           const steeredMessage = { role: "user" as const, content: userContent([...(message.context ?? []), text], message.files) };
+          if (waitingTurn !== undefined && message.ephemeralContext !== undefined && message.ephemeralContext.length > 0) {
+            (waitingTurn.ephemeralContext ??= []).push(...message.ephemeralContext.map((entry) => ({ role: "user" as const, content: entry })));
+          }
           if (waitingTurn !== undefined && waitingTurn.subscriptionSteeredBy === undefined) waitingTurn.subscriptionSteeredBy = auth ?? null;
           recordSteering(waitingTurn?.approval ?? waitingTurn?.prospectiveApproval, auth, steeredMessage);
           joinHeldTurn(steeredMessage);
@@ -3111,6 +3141,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
         const content = userContent([...(message.context ?? []), text], message.files);
         const steeredMessage = { role: "user" as const, content };
         if (running === acceptedTurn) {
+          if (acceptedTurn !== undefined && message.ephemeralContext !== undefined && message.ephemeralContext.length > 0) {
+            (acceptedTurn.ephemeralContext ??= []).push(...message.ephemeralContext.map((entry) => ({ role: "user" as const, content: entry })));
+          }
           if (acceptedTurn !== undefined && acceptedTurn.subscriptionSteeredBy === undefined) acceptedTurn.subscriptionSteeredBy = auth ?? null;
           recordSteering(acceptedTurn?.approval ?? acceptedTurn?.prospectiveApproval, auth, steeredMessage);
         }
@@ -3186,6 +3219,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
           parseDeclarations(message);
           if (!settled.has(message.id)) checkDeclarationQueue();
         }
+        const strings = (list: unknown) => Array.isArray(list) && list.every((entry) => typeof entry === "string");
+        if (message.ephemeralContext !== undefined && !strings(message.ephemeralContext)) {
+          throw new Error("The `ephemeralContext` of a message is a list of strings.");
+        }
         const { replyTo } = message;
         if (replyTo === undefined) return;
         const filled = (value: unknown) => typeof value === "string" && value !== "";
@@ -3195,7 +3232,6 @@ export async function agentSession(input: SessionInput): Promise<void> {
         if (workflowIdOfSession(replyTo.agent, replyTo.session) === info.workflowId) {
           throw new Error("The `replyTo` of a message names another session, and this is the session that got the message.");
         }
-        const strings = (list: unknown) => Array.isArray(list) && list.every((entry) => typeof entry === "string");
         if (replyTo.context !== undefined && !strings(replyTo.context)) {
           throw new Error("The `context` of a `replyTo` is a list of strings.");
         }
@@ -3505,6 +3541,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     tasks?.clear("parent conversation cleared");
     if (tracksMediaReferences()) releaseMedia([...toolMediaHandles(messages)]);
     messages.splice(0);
+    announcedInstructions.clear();
     compaction = {};
     claude = undefined;
     warm = undefined;
@@ -3613,7 +3650,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       interactions.resetTurn();
       const said: ClaudePromptPart[] = [];
       const openingParts: DynamicFrame["input"] = [];
-      const heard = messages.length;
+      let heard = messages.length;
       const turnStartOffset = streamEnd();
       const batchCallers: (SessionAuthContext | null)[] = [];
       const hookDeliveries: HookDelivery[] = [];
@@ -3820,14 +3857,26 @@ export async function agentSession(input: SessionInput): Promise<void> {
               startTurnHooks(hookDeliveries);
             }
           }
+          const announced = emitUserInstructions(agent.userInstructions);
+          if (announced.length > 0) {
+            messages.splice(heard, 0, ...announced);
+            heard += announced.length;
+          }
           const recalled =
             (agent.memory?.length ?? 0) > 0 ? await recallMemory({ agent: input.agent, turn: ref, sequence, input: turnInput }) : [];
+          const ephemeralContext: ModelMessage[] = batch.flatMap((message) =>
+            (message.ephemeralContext ?? []).map((content) => ({ role: "user" as const, content }))
+          );
+          const turnEphemeral = [...recalled, ...ephemeralContext];
           const captures = agent.memory?.filter((slot) => slot.capture.includes("turn.completed")).length ?? 0;
           // What memory recalled is in the turn's model calls and never in the conversation. `own` are the
           // conversation's messages of a model call.
           const recalledTexts = new Set(recalled.map((message) => message.content));
+          const ephemeralSet = new Set(ephemeralContext);
           const own = (list: ModelMessage[]) =>
-            recalled.length === 0 ? list : list.filter((message) => !(message.role === "user" && recalledTexts.has(message.content)));
+            turnEphemeral.length === 0
+              ? list
+              : list.filter((message) => !ephemeralSet.has(message) && !(message.role === "user" && recalledTexts.has(message.content)));
 
           if (harness === undefined) {
             harness = agent.harness ?? null;
@@ -3843,10 +3892,11 @@ export async function agentSession(input: SessionInput): Promise<void> {
             if (outputSchema !== undefined) {
               throw new Error("An agent on the Claude Code harness cannot answer a message that has an `outputSchema`.");
             }
-            const recalledParts = recalled.map((message) => ({ type: "text" as const, text: String(message.content) }));
-            const prompt = [...recalledParts, ...said];
+            const announcedParts = announced.map((message) => ({ type: "text" as const, text: String(message.content) }));
+            const ephemeralParts = turnEphemeral.map((message) => ({ type: "text" as const, text: String(message.content) }));
+            const prompt = [...announcedParts, ...ephemeralParts, ...said];
             if (legacyBudget) charge([agent, prompt], "The Claude Code turn request");
-            const reply = await runInClaudeCode(agent, ref, turn.scope, prompt, messages.length - heard);
+            const reply = await runInClaudeCode(agent, ref, turn.scope, prompt, messages.length - (heard - announced.length));
             const text = reply.silent ? "" : reply.text;
             if (text !== "") messages.push({ role: "assistant", content: text });
             if (measuresClaude && claude !== undefined && reply.contextTokens !== undefined) {
@@ -3905,12 +3955,13 @@ export async function agentSession(input: SessionInput): Promise<void> {
           let suffix = new Set<ModelMessage>();
           const cacheKeepWarm = clientDeclarations === undefined ? agent.cacheKeepWarm : undefined;
           let calledAt = 0;
-          let taskInstructions: string | undefined;
-          const withTaskInstructions = (instructions: string) => {
-            if (taskIdentity === undefined || tasks?.hasStarted !== true) return undefined;
-            const block = asker === undefined && outputSchema === undefined ? TASK_SYSTEM_BLOCK : FINAL_REPLY_TASK_SYSTEM_BLOCK;
-            return instructions === "" ? block : `${instructions}\n\n${block}`;
-          };
+          let activeTaskNote: string | undefined;
+          const taskSystemNote = () =>
+            taskIdentity === undefined || tasks?.hasStarted !== true
+              ? undefined
+              : asker === undefined && outputSchema === undefined
+                ? TASK_SYSTEM_BLOCK
+                : FINAL_REPLY_TASK_SYSTEM_BLOCK;
 
           const injected = new Map<number, ModelMessage[]>();
           const capturedSegments: ModelMessage[] = [];
@@ -3938,9 +3989,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
               ...(!perStep && agent.reasoning !== undefined && { reasoning: agent.reasoning }),
               ...(!perStep && agent.maxOutputTokens !== undefined && { maxOutputTokens: agent.maxOutputTokens }),
               system: call.system,
-              messages: recalled.length === 0 ? messages : stepBase === 0
-                ? [...messages.slice(0, heard), ...recalled, ...turnInput]
-                : [...messages.slice(0, recallAt), ...recalled, ...messages.slice(recallAt)],
+              messages: turnEphemeral.length === 0 ? messages : stepBase === 0
+                ? [...messages.slice(0, heard), ...turnEphemeral, ...turnInput]
+                : [...messages.slice(0, recallAt), ...turnEphemeral, ...messages.slice(recallAt)],
               tools: call.tools,
               ...(call.output !== undefined && { output: call.output }),
               ...(!perStep && call.providerOptions !== undefined && { providerOptions: call.providerOptions }),
@@ -4018,10 +4069,14 @@ export async function agentSession(input: SessionInput): Promise<void> {
                       })),
                   };
                   protect(effective);
-                  taskInstructions = withTaskInstructions(effective.instructions);
-                  const current = modelCall(withTaskTools(
-                    taskInstructions === undefined ? effective : { ...effective, instructions: taskInstructions }
-                  ), ref, outputSchema);
+                  const stepAnnounced = emitUserInstructions(effective.userInstructions);
+                  if (stepAnnounced.length > 0) {
+                    const existing = injected.get(stepNumber) ?? [];
+                    injected.set(stepNumber, [...existing, ...stepAnnounced]);
+                    next = [...next, ...stepAnnounced];
+                  }
+                  activeTaskNote = taskSystemNote();
+                  const current = modelCall(withTaskTools(effective), ref, outputSchema, activeTaskNote);
                   const envelope = {
                     system: current.system,
                     tools: effective.tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
@@ -4061,12 +4116,17 @@ export async function agentSession(input: SessionInput): Promise<void> {
                     toolChoice: directive?.toolChoice,
                   };
                 } else {
-                  taskInstructions = withTaskInstructions(agent.instructions);
-                  if (taskInstructions !== undefined) settings = { instructions: caching.system(taskInstructions) };
+                  activeTaskNote = taskSystemNote();
+                  if (activeTaskNote !== undefined) {
+                    settings = { instructions: caching.system(agent.systemBlocks ?? agent.instructions, activeTaskNote) };
+                  }
                 }
                 prompt = next;
                 // The breakpoints go on the messages of this call only. The session keeps none of them.
-                const append = directive?.appendMessages?.map(({ content }) => ({ role: "user" as const, content })) ?? [];
+                const append = [
+                  ...(directive?.appendMessages?.map(({ content }) => ({ role: "user" as const, content })) ?? []),
+                  ...(turn.ephemeralContext ?? []),
+                ];
                 const taskNote = taskIdentity === undefined ? undefined : tasks?.note(taskIdentity);
                 if (taskNote !== undefined) append.push(taskNote);
                 suffix = new Set(append);
@@ -4090,7 +4150,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 const withSuffix = append.length === 0 ? next : [...next, ...append];
                 if (limits === undefined || !shouldCompact(withSuffix, compaction, limits, overhead)) {
                   for (const message of readSteers) unread?.delete(message);
-                  return descriptor === undefined && agent.modelProfile?.anthropicCache === undefined && taskIdentity === undefined ? undefined : sent(next);
+                  return descriptor === undefined && agent.modelProfile?.anthropicCache === undefined &&
+                    taskIdentity === undefined && append.length === 0 && settings === undefined && !hadSuffix
+                    ? undefined
+                    : sent(next);
                 }
                 if (tracksMediaReferences()) {
                   compactedMedia ??= new Set();
@@ -4102,8 +4165,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   input: turnInput,
                   step: stepNumber,
                 });
+                pruneAnnouncementsAfterCompaction(base);
                 rebased = { base, step: localStep };
-                prompt = recalled.length === 0 ? base : [...base.slice(0, 2), ...recalled, ...base.slice(2)];
+                prompt = turnEphemeral.length === 0 ? base : [...base.slice(0, 2), ...turnEphemeral, ...base.slice(2)];
                 for (const message of readSteers) unread?.delete(message);
                 return sent(prompt);
               },
@@ -4145,7 +4209,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   warm = {
                     agent: {
                       ...withTaskTools(agent), cacheKeepWarm,
-                      ...(taskInstructions !== undefined && { instructions: taskInstructions }),
+                      ...(activeTaskNote !== undefined && {
+                        systemBlocks: [...(agent.systemBlocks ?? [agent.instructions]), activeTaskNote],
+                      }),
                     },
                     turn: ref,
                     ...(outputSchema !== undefined && { outputSchema }),

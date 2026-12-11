@@ -343,10 +343,27 @@ describe("reloading", () => {
     expect(registry.get("echo").manifest.instructions).toBe("From a module.");
     expect(registry.get("echo").resolve).toBeUndefined();
 
-    instructions('{ content: "For the conversation.", role: "user" as never }');
-    expect(await registry.load()).toEqual([
-      'echo: agents/echo/instructions.ts sets `role: "user"`. teve supports system instructions only.',
+    instructions('{ content: "For the conversation.", role: "user" }');
+    expect(await registry.load()).toEqual([]);
+    expect(registry.get("echo").manifest.instructions).toBe("");
+    expect(registry.get("echo").manifest.userInstructions).toEqual([
+      { key: "agents/echo/instructions.ts", content: "For the conversation." },
     ]);
+
+    instructions('{ content: "Invalid role.", role: "assistant" as never }');
+    expect(await registry.load()).toEqual([
+      'echo: agents/echo/instructions.ts sets `role: "assistant"`. Instructions role must be "system" or "user".',
+    ]);
+
+    instructions('{ content: "No cache on user.", role: "user", cache: false }');
+    expect(await registry.load()).toEqual([
+      'echo: agents/echo/instructions.ts: "cache" only applies to system instructions.',
+    ]);
+
+    instructions('{ content: "Uncached system.", cache: false }');
+    expect(await registry.load()).toEqual([]);
+    expect(registry.get("echo").manifest.systemBlocks).toEqual(["", "Uncached system."]);
+    expect(registry.get("echo").manifest.instructions).toBe("Uncached system.");
     instructions('{ content: "From a module." }');
 
     mkdirSync(path.join(dir, "skills"));
