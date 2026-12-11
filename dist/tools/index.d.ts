@@ -1,5 +1,5 @@
-export type { Dynamic, DynamicContext, ToolContext, ToolDefinition } from "../define.js";
-export { defineDynamic, defineTool, disableTool } from "../define.js";
+export type { Dynamic, DynamicContext, ToolAnswer, ToolAskOptions, ToolContext, ToolDefinition, ToolQuestion, ToolQuestionOption, WorkflowToolContext, WorkflowToolDefinition, } from "../define.js";
+export { defineDynamic, defineTool, defineWorkflowTool, disableTool } from "../define.js";
 export type { ToolModelOutput, ToolModelOutputContext, ToolModelOutputPart } from "../vendor/eve/tools/model-output.js";
 export { offloadContent, type OffloadContentOptions } from "../vendor/eve/tools/offload-content.js";
 import { toolOutputPart as eveToolOutputPart } from "../vendor/eve/tools/model-output.js";

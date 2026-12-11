@@ -72,6 +72,7 @@ export interface MessageInput {
     text: string;
     channel?: ChannelInput;
     context?: readonly string[];
+    ephemeralContext?: readonly string[];
     /**
      * "steer" joins the current turn. "queue" starts a later turn. "idle" waits for all other messages and
      * work.
@@ -188,6 +189,7 @@ export interface EventsPage {
 /** A question that the session waits on. */
 export interface AskedQuestion {
     callId: string;
+    interactionId?: string;
     tool: string;
     question: ToolQuestion;
 }
@@ -370,7 +372,7 @@ export interface DynamicDefinitionsManifest {
     channel?: DynamicChannel;
     memos?: DynamicMemoBank;
 }
-export type DynamicStepSettings = Pick<AgentManifest, "model" | "instructions" | "sandbox" | "reasoning" | "maxOutputTokens" | "inlineToolAuth" | "compaction" | "modelProfile" | "providerOptions" | "summaryProviderOptions">;
+export type DynamicStepSettings = Pick<AgentManifest, "model" | "instructions" | "systemBlocks" | "userInstructions" | "sandbox" | "reasoning" | "maxOutputTokens" | "inlineToolAuth" | "compaction" | "modelProfile" | "providerOptions" | "summaryProviderOptions" | "approvalTimeoutMs">;
 export interface DynamicStepDelta {
     revision?: string;
     settings?: Partial<DynamicStepSettings>;
@@ -421,6 +423,7 @@ export interface ToolManifest {
     offering?: ToolOfferingReference;
     providerTool?: WebSearchSelection;
     workflow?: WorkflowToolKind;
+    authoredWorkflow?: true;
     program?: ProgramOptions;
     taskRead?: true;
     /** Hints that the tool is read-only and safe for Claude Code to run concurrently with other read-only calls. */
@@ -440,6 +443,7 @@ export interface AgentManifest {
         policyRevision?: string;
     };
     approval?: true;
+    approvalTimeoutMs?: number | null;
     approvalExemptSignIns?: string[];
     name: string;
     model: string;
@@ -447,6 +451,11 @@ export interface AgentManifest {
     maxOutputTokens?: number;
     dynamicDefinitions?: DynamicDefinitionsManifest;
     instructions: string;
+    systemBlocks?: string[];
+    userInstructions?: {
+        key: string;
+        content: string;
+    }[];
     maxSteps: number;
     sessionTimeout: Duration;
     tools: ToolManifest[];
@@ -683,6 +692,7 @@ export interface CarriedState {
     dynamicCompactionProfile?: string;
     initiator?: SessionAuthContext | null;
     dynamicMemos?: DynamicMemoBank;
+    announcedInstructions?: Record<string, string>;
     interactions?: InteractionCarry;
     tasks?: TaskCarry;
     subscriptions?: CarriedSessionSubscriptions;

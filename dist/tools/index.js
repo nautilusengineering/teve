@@ -1,4 +1,4 @@
-export { defineDynamic, defineTool, disableTool } from "../define.js";
+export { defineDynamic, defineTool, defineWorkflowTool, disableTool } from "../define.js";
 export { offloadContent } from "../vendor/eve/tools/offload-content.js";
 import { declareToolFile } from "./media-declarations.js";
 import { toolOutput as eveToolOutput, toolOutputPart as eveToolOutputPart } from "../vendor/eve/tools/model-output.js";

@@ -143,6 +143,7 @@ function messageInput(options) {
         ...((options.approvals || clientTools !== undefined) && { interactionTransport: "direct" }),
         ...(clientTools !== undefined && { clientTools }),
         ...(options.context !== undefined && { context: options.context }),
+        ...(options.ephemeralContext !== undefined && { ephemeralContext: options.ephemeralContext }),
         ...(options.turnPolicy !== undefined && { turnPolicy: options.turnPolicy }),
         ...(options.files !== undefined && { files: options.files }),
         ...(options.auth != null && { auth: options.auth }),

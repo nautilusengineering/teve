@@ -1,6 +1,6 @@
 import type { ChildBinding } from "./execution/tasks/types.js";
 import { type ModelMessage, type Schema } from "ai";
-import { type AgentConfig, type DynamicContext, type TeveConfig, type ToolDefinition, type ClientToolDefinition } from "./define.js";
+import { type AgentConfig, type DynamicContext, type TeveConfig, type ToolDefinition, type ClientToolDefinition, type WorkflowToolDefinition } from "./define.js";
 import { type KeepWarmSettings } from "./keep-warm.js";
 import { type AgentPromptCacheDefinition } from "./prompt-cache.js";
 import { type ChannelDefinition } from "./channels/shims/channel.js";
@@ -17,7 +17,7 @@ export interface Skill {
     content: string;
     dir?: string;
 }
-type AuthoredTool = ToolDefinition | ClientToolDefinition;
+type AuthoredTool = ToolDefinition | WorkflowToolDefinition | ClientToolDefinition;
 export interface LoadedTool {
     definition: AuthoredTool;
     schema: Schema<unknown>;

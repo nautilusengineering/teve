@@ -374,21 +374,23 @@ export function translator(input, tables, options) {
                     ],
                     ends: false,
                 };
-            case "question.asked":
+            case "question.asked": {
+                const interactionId = event.interactionId ?? event.callId;
                 return {
                     lines: [
                         commit({
                             type: "interaction.opened",
                             scope,
                             data: {
-                                interactionId: event.callId,
+                                interactionId,
                                 subject: { callId: event.callId },
                                 request: { kind: "question", ...event.question },
                             },
-                        }, ...retire(), { type: "turn.paused", scope, data: { turnId, awaiting: [{ interactionId: event.callId }] } }),
+                        }, ...retire(), { type: "turn.paused", scope, data: { turnId, awaiting: [{ interactionId }] } }),
                     ],
                     ends: true,
                 };
+            }
             case "signin.asked": {
                 const { type: _type, attemptId, name, callId: _call, tool: _tool, principalId, ...challenge } = event;
                 return {

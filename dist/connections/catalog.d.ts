@@ -30,5 +30,5 @@ export interface CatalogCall {
 export declare function deferredToolIndex(groups: readonly {
     prefix: string;
     description?: string;
-}[]): string;
+}[], unprefixedCount?: number): string;
 export declare function runCatalogTool(registry: ConnectionRegistry, tool: string, input: unknown, call: CatalogCall, deferred?: DeferredTools, subscriptions?: readonly SubscriptionSource[]): Promise<unknown>;

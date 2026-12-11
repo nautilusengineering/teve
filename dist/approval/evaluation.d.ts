@@ -9,10 +9,12 @@ export type ApprovalDecision = {
     customResponse?: true;
     callerOnly?: true;
     remember?: string;
+    timeoutMs?: number | null;
 };
 export declare function approvalMemoryKey(call: Pick<RunToolInput, "tool" | "offering" | "clientDeclaration" | "clientTool" | "programAgent">): string;
 export declare function rememberOnce(context: ApprovalContext<unknown>): ApprovalStatus;
 export declare function markSteered(context: ApprovalContext<unknown>): void;
+export declare function parseApprovalTimeout(value: unknown, label: string): number | null | undefined;
 export declare function checkApprovalDefinition(value: unknown, file: string, agent?: boolean): void;
 export declare function evaluateApproval(agent: ApprovalPolicy<unknown> | readonly ApprovalPolicy<unknown>[] | undefined, own: Approval<any> | undefined, context: ApprovalContext<unknown>, options?: {
     memory?: ApprovalMemory;

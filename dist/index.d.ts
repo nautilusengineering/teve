@@ -1,5 +1,5 @@
-export type { AgentConfig, CompactionConfig, DisabledTool, Dynamic, DynamicChannel, DynamicContext, DynamicModelSelection, ModelReasoning, ModelStepSummary, StepPreparation, StepPreparationContext, StepStopContext, InstructionsDefinition, ModelContext, SkillDefinition, TeveConfig, ToolContext, ToolDefinition, ClientToolDefinition, ToolSession, } from "./define.js";
-export { defineAgent, defineConfig, defineDynamic, defineInstructions, defineSkill, defineTool, disableTool, } from "./define.js";
+export type { AgentConfig, CompactionConfig, DisabledTool, Dynamic, DynamicChannel, DynamicContext, DynamicModelSelection, ModelReasoning, ModelStepSummary, StepPreparation, StepPreparationContext, StepStopContext, InstructionsDefinition, ModelContext, SkillDefinition, TeveConfig, ToolAnswer, ToolAskOptions, ToolContext, ToolDefinition, ToolQuestion, ToolQuestionOption, ClientToolDefinition, ToolSession, WorkflowToolContext, WorkflowToolDefinition, } from "./define.js";
+export { defineAgent, defineConfig, defineDynamic, defineInstructions, defineSkill, defineTool, defineWorkflowTool, disableTool, } from "./define.js";
 export type { AgentManifest, Harness, SessionEvent, SessionInput, StructuredOutput, ToolManifest, ToolOfferingReference, TurnIdentity } from "./types.js";
 export type { MemoryDefinition, MemoryOperationContext, MemoryProvider, MemoryRecallResult, MemoryScope, MemoryScopeContext, MemoryScopeValue, MemoryToolsContext, RecalledMessage, } from "./memory.js";
 export { defineMemory, defineMemoryProvider } from "./memory.js";

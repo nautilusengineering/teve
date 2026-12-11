@@ -224,7 +224,7 @@ A policy can return `true` or `"user-approval"` to ask, `false`, `undefined` or 
 
 The native harness runs approval policies. Claude Code rejects them when loading the agent or resolving a dynamic tool. Approval callbacks have a cancellation signal and session and tool context. Response authorizers receive requester and responder identities. Credential and sandbox access are unavailable to policies.
 
-An approval that asks a person stays open for 24 hours. An expired, denied, or withdrawn request produces an error for that call. Sibling calls can continue while the person decides. `once()` remembers decisions by tool kind, source, and name across turns and clears. Approving a tool declared for one message never clears an authored tool. The session keeps up to 128 decisions and carries at most 64 KiB of decisions and 128 KiB of response receipts, evicting the oldest entries first.
+An approval stays open for 24 hours by default, or use `approvalTimeout` on `defineAgent` and `approval.timeout` on a tool (`Duration` or `null` for no expiry). See [Workflow tools, approvals, and caching](./workflow-tools-and-caching.md). An expired, denied, or withdrawn request produces an error for that call. Sibling calls can continue while the person decides. `once()` remembers decisions by tool kind, source, and name across turns and clears. Approving a tool declared for one message never clears an authored tool. The session keeps up to 128 decisions and carries at most 64 KiB of decisions and 128 KiB of response receipts, evicting the oldest entries first.
 
 A direct stream keeps the usual `tool.call` and `tool.result` or `tool.error` for covered calls. `tool.call` carries the model's input. `call.requested` carries the validated input when available. Denied and expired calls publish `tool.error`. Use the interaction events to show approval state.
 
@@ -1281,7 +1281,7 @@ An agent on the [Claude Code harness](#claude-code-harness) gets none of these G
 ### Differences from eve
 
 - eve adds three options of its own to a model call: the sender as `anthropic.metadata.userId` or `openai.safetyIdentifier`, the session as the Gateway's session ID, and a prompt cache key for an OpenAI model. teve adds none of them.
-- In eve, a dynamic model returns its `modelOptions` with the model. In teve, `modelOptions` is in `agent.ts` and applies to every model that the agent chooses.
+- A dynamic `model` resolver can return `{ model, modelOptions, reasoning, maxOutputTokens, modelContextWindowTokens }` to override `agent.ts` per turn or step.
 
 ## A structured answer from the provider
 
@@ -1541,10 +1541,10 @@ export default defineDynamic(async (ctx) => {
 
 | Where | The function returns |
 | --- | --- |
-| `model` in `defineAgent` | A model ID. With explicit cadence, this may be a model selection object. |
-| `instructions.ts`, `instructions/<name>.ts` | `defineInstructions({ content })`, or `null` for no text. |
+| `model` in `defineAgent` | A model ID or a `DynamicModelSelection` object (`{ model, modelOptions?, reasoning?, maxOutputTokens?, modelContextWindowTokens? }`). |
+| `instructions.ts`, `instructions/<name>.ts` | `defineInstructions({ content, role?, cache? })`, or `null` for no text. |
 | `skills/<name>.ts` | `defineSkill(...)` for a skill named `<name>`, an object of skills by name, or `null`. |
-| `tools/<name>.ts` | `defineTool(...)` for a tool named `<name>`, an object of tools by name, or `null`. |
+| `tools/<name>.ts` | `defineTool(...)` or `defineWorkflowTool(...)` for a tool named `<name>`, an object of tools by name, or `null`. |
 
 Import `defineDynamic` from `teve`, or from `@nautilusengineering/teve/instructions`, `@nautilusengineering/teve/skills`, or `@nautilusengineering/teve/tools` together with the definition that the function returns.
 

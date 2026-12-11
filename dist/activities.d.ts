@@ -8,6 +8,7 @@ import type { ClaudeCredentials } from "./claude-code/credentials.js";
 import { type ClaudeSdk, type ClaudeTurnInput, type ClaudeTurnResult } from "./claude-code/turn.js";
 import { type CompletedSignIn, type ConnectionToolResult, type StartedSignIn } from "./connections/runtime.js";
 import type { ModelMessage } from "ai";
+import { type WorkflowToolState, type WorkflowToolSuspendResult } from "./workflow-tool.js";
 import type { ProgramStepInput } from "./execution/code-mode/types.js";
 import { type AgentRegistry } from "./loader.js";
 import { type HookLinesInput, type HookLinesResult, type HookTurnInput, type HookTurnResult } from "./hooks/types.js";
@@ -42,6 +43,7 @@ export interface RunToolInput {
     };
     inlineAuthMode?: "v1" | "v2";
     inlineAuthPhase?: InlineAuthPhase;
+    workflowTool?: WorkflowToolState;
 }
 export interface RecallMemoryInput {
     agent: string;
@@ -87,6 +89,7 @@ export interface SandboxToolResult {
      */
     error?: string;
     sandbox?: SandboxPatch;
+    workflowSuspend?: WorkflowToolSuspendResult;
 }
 export interface RunConnectionToolInput extends RunToolInput {
     turnId: string;

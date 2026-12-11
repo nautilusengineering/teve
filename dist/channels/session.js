@@ -78,6 +78,7 @@ export function sessionOperations(host) {
                     ...(options.clientTools !== undefined && { clientTools: options.clientTools }),
                     ...(options.clientToolsAllowedByChannel && { clientToolsAllowedByChannel: true }),
                     ...(options.context !== undefined && { context: options.context }),
+                    ...(options.ephemeralContext !== undefined && { ephemeralContext: options.ephemeralContext }),
                     ...(options.turnPolicy !== undefined && { turnPolicy: options.turnPolicy }),
                     ...(options.interactionTransport === "http" && {
                         interactionTransport: "http",
@@ -194,6 +195,7 @@ export function sessionOperations(host) {
                 ...(input.input?.clientTools !== undefined && { clientTools: input.input.clientTools }),
                 ...(input.input?.clientToolsAllowedByChannel && { clientToolsAllowedByChannel: true }),
                 ...(input.input?.context !== undefined && { context: input.input.context }),
+                ...(input.input?.ephemeralContext !== undefined && { ephemeralContext: input.input.ephemeralContext }),
                 ...(input.input?.turnPolicy !== undefined && { turnPolicy: input.input.turnPolicy }),
                 ...(input.interactionTransport === "http" && {
                     interactionTransport: "http",

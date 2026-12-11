@@ -8,6 +8,7 @@ export function defineDynamic(resolve) {
     return { [DYNAMIC]: true, resolve };
 }
 export const isDynamic = (value) => typeof value === "object" && value !== null && Reflect.get(value, DYNAMIC) === true;
+const AUTHORED_WORKFLOW_TOOL = Symbol.for("teve.authored-workflow-tool");
 export const defineAgent = (config) => config;
 // eve's mark for a disabled tool. An agent's files import teve from the built package while tests
 // run teve from source, and both copies must read the same mark.
@@ -18,6 +19,10 @@ export const isDisabledTool = (value) => typeof value === "object" && value !== 
 export function defineTool(tool) {
     return tool;
 }
+export function defineWorkflowTool(tool) {
+    return Object.assign(tool, { [AUTHORED_WORKFLOW_TOOL]: true });
+}
+export const isAuthoredWorkflowTool = (value) => typeof value === "object" && value !== null && Reflect.get(value, AUTHORED_WORKFLOW_TOOL) === true;
 /** A skill as a module: `skills/<name>.ts` default-exports one, or a `defineDynamic` that returns one. */
 export const defineSkill = (skill) => skill;
 /** Instructions as a module: `instructions.ts` or a file in `instructions/` default-exports them. */
