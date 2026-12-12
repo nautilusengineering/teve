@@ -1,8 +1,11 @@
-import { Runtime } from "@temporalio/worker";
+let sink = () => console;
+export function setLogSink(logger) {
+    sink = logger;
+}
 export function createLogger(namespace) {
     const write = (level) => (message, fields = {}) => {
         const meta = Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, value instanceof Error ? value.message : value]));
-        Runtime.instance().logger[level](`[teve:${namespace}] ${message}`, meta);
+        sink()[level](`[teve:${namespace}] ${message}`, meta);
     };
     return { debug: write("debug"), info: write("info"), warn: write("warn"), error: write("error") };
 }

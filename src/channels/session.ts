@@ -3,7 +3,7 @@ import { type Client, WithStartWorkflowOperation, WorkflowNotFoundError } from "
 import { ApplicationFailure, type Workflow } from "@temporalio/common";
 import { endSession, respond, sessionWorkflowId } from "../client.js";
 import { identified, usesRespondUpdate } from "../interactions.js";
-import { channelFileUrl } from "../files.js";
+import { channelFileUrl } from "../file-ref.js";
 import {
   ANSWER_UPDATE,
   type AnswerInput,
@@ -42,6 +42,7 @@ export interface SessionHost {
   claudeCode?: boolean;
   protectedInteractions?: boolean;
   runtimeInteractions?: boolean;
+  beforeSessionStart?: (sessionId: string) => Promise<void>;
 }
 
 // Share the route's async context between the compiled package and modules loaded directly from source.
@@ -230,6 +231,7 @@ export function sessionOperations(host: SessionHost): SessionOperations {
     async createSession(input) {
       const sessionId =
         input.continuationToken === undefined ? `${host.channel}-${randomUUID()}` : named(input.continuationToken);
+      if (host.beforeSessionStart) await host.beforeSessionStart(sessionId);
       const start = {
         workflowId: workflowIdOf(sessionId),
         taskQueue: host.taskQueue,

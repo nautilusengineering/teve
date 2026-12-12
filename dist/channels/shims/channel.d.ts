@@ -224,8 +224,9 @@ export interface RouteHandlerArgs<TState = undefined> {
         };
     };
 }
-export declare function attachRouteSessionCreator<TArgs extends RouteHandlerArgs<any>>(args: TArgs, createSession: RouteSessionCreator): TArgs;
-export declare const readRouteSessionCreator: (args: RouteHandlerArgs<any>) => RouteSessionCreator | undefined;
+export type SessionRouteArgs = Pick<RouteHandlerArgs, "attachSession" | "params">;
+export declare function attachRouteSessionCreator<TArgs extends SessionRouteArgs>(args: TArgs, createSession: RouteSessionCreator): TArgs;
+export declare const readRouteSessionCreator: (args: SessionRouteArgs) => RouteSessionCreator | undefined;
 export interface RouteDefinition<TState = undefined> {
     readonly method: "GET" | "HEAD" | "OPTIONS" | "POST";
     readonly path: string;

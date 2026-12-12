@@ -7,7 +7,7 @@ import { readSessionStream } from "../session-stream.js";
 import { taskOwner } from "../execution/tasks/table.js";
 import { CLIENT_TOOL_CLAIM_HEX, clientToolResultKind, validateEphemeralContext } from "../shared.js";
 import { boundTask } from "../subagents/read.js";
-import { EVENTS_QUERY, READ_FROM_QUERY } from "../types.js";
+import { DEFAULT_TASK_QUEUE, EVENTS_QUERY, READ_FROM_QUERY } from "../types.js";
 import { EVE_OBSERVATION_KEY_HEADER, localObservationKey, } from "../vendor/eve/protocol/descendant-observation.js";
 import { sessionAuthFromResult } from "../vendor/eve/channel/auth/result.js";
 import { EVE_DESCENDANT_STREAM_ROUTE_PATTERN, EVE_HEALTH_ROUTE_PATH, EVE_SESSION_CANCEL_ROUTE_PATTERN, EVE_SESSION_CLEAR_ROUTE_PATTERN, EVE_SESSION_COMPACT_ROUTE_PATTERN, EVE_SESSION_END_ROUTE_PATTERN, EVE_SESSION_RESET_ROUTE_PATTERN, EVE_SESSION_ROUTE_PATH, EVE_SESSION_ROUTE_PATTERN, EVE_SESSION_STREAM_ROUTE_PATTERN, EVE_SUBAGENT_STREAM_ROUTE_PATTERN, } from "../vendor/eve/protocol/routes.js";
@@ -15,9 +15,10 @@ import { EVE_MESSAGE_STREAM_CONTENT_TYPE, EVE_MESSAGE_STREAM_FORMAT, EVE_MESSAGE
 import { HttpError, routeAuth } from "../vendor/eve/public/channels/auth.js";
 import { parseJsonObject } from "../vendor/eve/shared/json.js";
 import { readBoundedRequestBytes } from "./server.js";
-import { currentSessionHost, isOwnSession, sessionOperations } from "./session.js";
+import { matchPath, scoped } from "./routing.js";
+import { currentSessionHost, isOwnSession, sessionOperations, withSessionHost } from "./session.js";
 import { sessionLineTranslator } from "./session-lines.js";
-import { defineChannel, GET, HEAD, POST, readRouteSessionCreator, SessionNotActiveError, } from "./shims/channel.js";
+import { attachRouteSessionCreator, defineChannel, readRouteSessionCreator, SessionNotActiveError, } from "./shims/channel.js";
 export const defaultEveAuth = (ctx) => ctx.eve.caller;
 const HEARTBEAT_MS = 15_000;
 const json = (body, status = 200, headers = {}) => Response.json(body, { status, headers: { "cache-control": "no-store", ...headers } });
@@ -90,7 +91,8 @@ async function readBody(request, limit) {
     }
     return json({ ok: false, error: "The request body must be a JSON object." }, 400);
 }
-async function stream(sessionId, url, childWorkflowId) {
+async function stream(sessionId, request, childWorkflowId) {
+    const url = new URL(request.url);
     const host = currentSessionHost();
     const workflowId = childWorkflowId ?? sessionOperations(host).workflowIdOf(sessionId);
     const reader = WorkflowStreamClient.create(host.client, workflowId);
@@ -106,7 +108,8 @@ async function stream(sessionId, url, childWorkflowId) {
         .getHandle(workflowId)
         .query(READ_FROM_QUERY, Math.max(0, from - 1));
     const abandoned = new AbortController();
-    const items = readSessionStream(host.client, workflowId, [], start, abandoned.signal);
+    const signal = AbortSignal.any([abandoned.signal, request.signal]);
+    const items = readSessionStream(host.client, workflowId, [], start, signal);
     const lineOf = sessionLineTranslator(childWorkflowId === undefined ? workflowId : sessionId, turns, { modelEvents: true });
     const follow = url.searchParams.get("follow") !== "false";
     const encoder = new TextEncoder();
@@ -155,7 +158,7 @@ async function stream(sessionId, url, childWorkflowId) {
                         }
                     }
                 }
-                if (!reached) {
+                if (!reached && !signal.aborted) {
                     write({ at: new Date().toISOString(), facts: [{ type: "session.ended", data: { outcome: "completed" } }] });
                     write({ $eve: "stream.ended" });
                 }
@@ -194,27 +197,46 @@ const forSession = (route) => async (request, args, caller) => {
     const sessionId = args.params.sessionId;
     return isOwnSession(currentSessionHost(), sessionId) ? route(sessionId, request, args, caller) : notActive();
 };
+function serverError(error) {
+    console.error("[teve] HTTP channel request failed", { type: error instanceof Error ? error.name : typeof error });
+    return json({ ok: false, error: "Internal server error." }, 500);
+}
+async function runRoute(route, request, args, caller) {
+    try {
+        return await route(request, args, caller);
+    }
+    catch (error) {
+        if (SessionNotActiveError.is(error) || error instanceof WorkflowNotFoundError)
+            return notActive();
+        if (HttpError.is(error))
+            return error.response;
+        const handled = interactionError(error);
+        return handled ?? serverError(error);
+    }
+}
+const health = async () => json({ ok: true, status: "ready" });
 /** Defines the authenticated session routes under /eve/v1. */
 export function eveChannel(input) {
     if (input?.auth === undefined)
         throw new Error("eveChannel requires auth. Use none() for explicit public access.");
-    const guarded = (route) => async (request, args) => {
-        const caller = await routeAuth(request, input.auth);
-        if (caller instanceof Response)
-            return caller;
-        try {
-            return await route(request, args, sessionAuthFromResult(caller));
-        }
-        catch (error) {
-            if (SessionNotActiveError.is(error) || error instanceof WorkflowNotFoundError)
-                return notActive();
-            const handled = interactionError(error);
-            if (handled !== undefined)
-                return handled;
-            console.error("[teve] Unhandled HTTP channel error:", error);
-            return json({ ok: false, error: "Internal server error." }, 500);
-        }
-    };
+    return defineChannel({
+        ...(input.turnPolicy !== undefined && { turnPolicy: input.turnPolicy }),
+        routes: [
+            { method: "GET", path: EVE_HEALTH_ROUTE_PATH, handler: health },
+            { method: "HEAD", path: EVE_HEALTH_ROUTE_PATH, handler: health },
+            ...sessionRoutes(input).map(({ method, path, route }) => ({
+                method, path,
+                async handler(request, args) {
+                    const caller = await routeAuth(request, input.auth);
+                    if (caller instanceof Response)
+                        return caller;
+                    return runRoute(route, request, args, sessionAuthFromResult(caller));
+                },
+            })),
+        ],
+    });
+}
+function sessionRoutes(input) {
     const declarations = (body, auth) => {
         if (body.clientTools === undefined)
             return {};
@@ -437,7 +459,7 @@ export function eveChannel(input) {
         const receipt = await args.attachSession(sessionId).clear(options);
         return accepted(sessionId, receipt.deliveryId);
     });
-    const streamChild = async (parent, callId, childId, url, caller) => {
+    const streamChild = async (parent, callId, childId, request, caller) => {
         const host = currentSessionHost();
         const parentWorkflowId = sessionOperations(host).workflowIdOf(parent);
         const child = await boundTask(host.client, parentWorkflowId, {
@@ -445,7 +467,7 @@ export function eveChannel(input) {
         }).catch(() => undefined);
         if (child === undefined)
             return notActive();
-        const response = await stream(childId, url, child.binding.workflowId);
+        const response = await stream(childId, request, child.binding.workflowId);
         response.headers.set(EVE_OBSERVATION_KEY_HEADER, localObservationKey(childId));
         return response;
     };
@@ -454,7 +476,7 @@ export function eveChannel(input) {
         if (parentSessionId === undefined || !isOwnSession(currentSessionHost(), parentSessionId) ||
             callId === undefined || childSessionId === undefined)
             return notActive();
-        return await streamChild(parentSessionId, callId, childSessionId, new URL(request.url), caller);
+        return await streamChild(parentSessionId, callId, childSessionId, request, caller);
     };
     const descendant = forSession(async (parent, request, _args, caller) => {
         const url = new URL(request.url);
@@ -482,30 +504,85 @@ export function eveChannel(input) {
         const entry = page?.events.find(([at]) => at === offset)?.[1];
         if (entry?.type !== "child.opened" || entry.sessionId !== hop.sessionId)
             return notActive();
-        return await streamChild(parent, entry.owner.callId, hop.sessionId, url, caller);
+        return await streamChild(parent, entry.owner.callId, hop.sessionId, request, caller);
     });
-    const health = async () => json({ ok: true, status: "ready" });
-    return defineChannel({
-        ...(input.turnPolicy !== undefined && { turnPolicy: input.turnPolicy }),
-        routes: [
-            GET(EVE_HEALTH_ROUTE_PATH, health),
-            HEAD(EVE_HEALTH_ROUTE_PATH, health),
-            POST(EVE_SESSION_ROUTE_PATH, guarded(create)),
-            POST(EVE_SESSION_ROUTE_PATTERN, guarded(send)),
-            GET(EVE_INTERACTIONS_ROUTE, guarded(forSession(async (sessionId, _request, _args, auth) => {
-                const { client, agent } = currentSessionHost();
-                return json({ ok: true, sessionId, interactions: await pendingInteractions(client, { agent, session: sessionId }, auth) });
-            }))),
-            POST(`${EVE_INTERACTIONS_ROUTE}/:interactionId/claim`, guarded(fulfill("claim"))),
-            POST(`${EVE_INTERACTIONS_ROUTE}/:interactionId/result`, guarded(fulfill("result"))),
-            GET(EVE_SESSION_STREAM_ROUTE_PATTERN, guarded(forSession((sessionId, request) => stream(sessionId, new URL(request.url))))),
-            GET(EVE_SUBAGENT_STREAM_ROUTE_PATTERN, guarded(directChild)),
-            GET(EVE_DESCENDANT_STREAM_ROUTE_PATTERN, guarded(descendant)),
-            POST(EVE_SESSION_END_ROUTE_PATTERN, guarded(end)),
-            POST(EVE_SESSION_RESET_ROUTE_PATTERN, guarded(end)),
-            POST(EVE_SESSION_CANCEL_ROUTE_PATTERN, guarded(cancel)),
-            POST(EVE_SESSION_CLEAR_ROUTE_PATTERN, guarded(clear)),
-            POST(EVE_SESSION_COMPACT_ROUTE_PATTERN, guarded(async () => unsupported("compact a session"))),
-        ],
-    });
+    const endpoint = (method, path, route) => ({ method, path, route });
+    return [
+        endpoint("POST", EVE_SESSION_ROUTE_PATH, create),
+        endpoint("POST", EVE_SESSION_ROUTE_PATTERN, send),
+        endpoint("GET", EVE_INTERACTIONS_ROUTE, forSession(async (sessionId, _request, _args, auth) => {
+            const { client, agent } = currentSessionHost();
+            return json({ ok: true, sessionId, interactions: await pendingInteractions(client, { agent, session: sessionId }, auth) });
+        })),
+        endpoint("POST", `${EVE_INTERACTIONS_ROUTE}/:interactionId/claim`, fulfill("claim")),
+        endpoint("POST", `${EVE_INTERACTIONS_ROUTE}/:interactionId/result`, fulfill("result")),
+        endpoint("GET", EVE_SESSION_STREAM_ROUTE_PATTERN, forSession((id, request) => stream(id, request))),
+        endpoint("GET", EVE_SUBAGENT_STREAM_ROUTE_PATTERN, directChild),
+        endpoint("GET", EVE_DESCENDANT_STREAM_ROUTE_PATTERN, descendant),
+        endpoint("POST", EVE_SESSION_END_ROUTE_PATTERN, end),
+        endpoint("POST", EVE_SESSION_RESET_ROUTE_PATTERN, end),
+        endpoint("POST", EVE_SESSION_CANCEL_ROUTE_PATTERN, cancel),
+        endpoint("POST", EVE_SESSION_CLEAR_ROUTE_PATTERN, clear),
+        endpoint("POST", EVE_SESSION_COMPACT_ROUTE_PATTERN, async () => unsupported("compact a session")),
+    ];
+}
+export function createTeveRouteHandlers(options) {
+    if (!options.auth || typeof options.sessions?.create !== "function" || typeof options.sessions.canAccess !== "function") {
+        throw new Error("Provide auth, sessions.create and sessions.canAccess to protect the agent's conversations.");
+    }
+    const { agent, client, taskQueue = DEFAULT_TASK_QUEUE } = options;
+    if (!agent?.trim() || !taskQueue.trim())
+        throw new Error("Provide an agent name and a nonempty task queue.");
+    const prefix = (options.basePath ?? "").replace(/\/$/, "");
+    if (prefix && !/^(\/[\w-]+)+$/.test(prefix))
+        throw new Error("Use a basePath like /api/chat.");
+    const routes = sessionRoutes(options);
+    const handle = async (request) => {
+        const { pathname, origin } = new URL(request.url);
+        if (pathname === prefix + EVE_HEALTH_ROUTE_PATH && (request.method === "GET" || request.method === "HEAD")) {
+            return request.method === "HEAD" ? new Response(null, { headers: { "cache-control": "no-store" } }) : health();
+        }
+        for (const { method, path, route } of routes) {
+            if (method !== request.method)
+                continue;
+            const params = matchPath(prefix + path, pathname);
+            if (!params)
+                continue;
+            const source = request.headers.get("origin");
+            if (method === "POST" && source !== null && source !== origin) {
+                return json({ ok: false, error: "Cross-origin request denied." }, 403);
+            }
+            try {
+                const identity = await routeAuth(request, options.auth);
+                if (identity instanceof Response)
+                    return identity;
+                const caller = sessionAuthFromResult(identity);
+                if (!identified(caller))
+                    return json({ ok: false, error: "Sign in to use this agent." }, 401);
+                const sessionId = params.sessionId ?? params.parentSessionId;
+                if (sessionId !== undefined) {
+                    if (!isOwnSession({ channel: "eve" }, sessionId))
+                        return notActive();
+                    if (await options.sessions.canAccess({ request, caller, sessionId }) !== true)
+                        return notActive();
+                }
+                const host = {
+                    client: typeof client === "function" ? await client() : client,
+                    agent, channel: "eve", taskQueue, protectedInteractions: true,
+                    beforeSessionStart: async (id) => options.sessions.create({ request, caller, sessionId: id }),
+                };
+                const sessions = sessionOperations(host);
+                const args = attachRouteSessionCreator({ params, attachSession: sessions.attachSession }, sessions.createSession);
+                const response = await withSessionHost(host, () => runRoute(route, request, args, caller));
+                return scoped(host, response);
+            }
+            catch (error) {
+                if (HttpError.is(error))
+                    return error.response;
+                return serverError(error);
+            }
+        }
+        return json({ ok: false, error: "Not found." }, 404);
+    };
+    return { GET: handle, HEAD: handle, POST: handle };
 }
