@@ -3,7 +3,7 @@ import { WithStartWorkflowOperation, WorkflowNotFoundError } from "@temporalio/c
 import { ApplicationFailure } from "@temporalio/common";
 import { endSession, respond, sessionWorkflowId } from "../client.js";
 import { identified, usesRespondUpdate } from "../interactions.js";
-import { channelFileUrl } from "../files.js";
+import { channelFileUrl } from "../file-ref.js";
 import { ANSWER_UPDATE, CANCEL_UPDATE, CLEAR_UPDATE, MESSAGE_UPDATE, OPEN_QUESTION_QUERY, SESSION_WORKFLOW, } from "../types.js";
 import { contextScopeValue, withContextScopeValue } from "../sandbox/shims/context.js";
 import { buildInvocationAttributes } from "../vendor/eve/internal/invocation/metadata.js";
@@ -178,6 +178,8 @@ export function sessionOperations(host) {
         },
         async createSession(input) {
             const sessionId = input.continuationToken === undefined ? `${host.channel}-${randomUUID()}` : named(input.continuationToken);
+            if (host.beforeSessionStart)
+                await host.beforeSessionStart(sessionId);
             const start = {
                 workflowId: workflowIdOf(sessionId),
                 taskQueue: host.taskQueue,

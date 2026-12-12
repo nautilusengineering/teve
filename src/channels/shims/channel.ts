@@ -252,7 +252,9 @@ export interface RouteHandlerArgs<TState = undefined> {
 const SESSION_CREATOR = Symbol.for("teve.route-session-creator");
 type WithSessionCreator = { [SESSION_CREATOR]?: RouteSessionCreator };
 
-export function attachRouteSessionCreator<TArgs extends RouteHandlerArgs<any>>(
+export type SessionRouteArgs = Pick<RouteHandlerArgs, "attachSession" | "params">;
+
+export function attachRouteSessionCreator<TArgs extends SessionRouteArgs>(
   args: TArgs,
   createSession: RouteSessionCreator
 ): TArgs {
@@ -260,7 +262,7 @@ export function attachRouteSessionCreator<TArgs extends RouteHandlerArgs<any>>(
   return args;
 }
 
-export const readRouteSessionCreator = (args: RouteHandlerArgs<any>): RouteSessionCreator | undefined =>
+export const readRouteSessionCreator = (args: SessionRouteArgs): RouteSessionCreator | undefined =>
   (args as WithSessionCreator)[SESSION_CREATOR];
 
 export interface RouteDefinition<TState = undefined> {

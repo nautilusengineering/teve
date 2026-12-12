@@ -9,6 +9,7 @@ import {
   bundleWorkflowCode,
   type Logger,
   type NativeConnection,
+  Runtime,
   Worker,
   type WorkerOptions,
 } from "@temporalio/worker";
@@ -19,11 +20,14 @@ import { AgentRegistry, loadConfig } from "./loader.js";
 import { createModelActivities, type Model, type ModelProvider, workflowBundlerOptions } from "./model-activity.js";
 import { gatewayContextWindow } from "./model-catalog.js";
 import { modelCacheProfile } from "./prompt-cache.js";
+import { setLogSink } from "./sandbox/shims/logging.js";
 import { refusalMiddleware } from "./refusal.js";
 import { requestBodyMiddleware, takesKeepWarm } from "./request-body.js";
 import { thinkingBindingMiddleware } from "./thinking-binding.js";
 import { providerToolMiddleware } from "./tools/provider-tools.js";
 import { CLAUDE_TRANSCRIPT_STORED_LIMIT_BYTES, DEFAULT_TASK_QUEUE } from "./types.js";
+
+setLogSink(() => Runtime.instance().logger);
 
 export { type ChannelHandler, type ChannelHandlerOptions, createChannelHandler } from "./channels/host.js";
 export { emitToSubscriptionRoute } from "./subscriptions/client.js";

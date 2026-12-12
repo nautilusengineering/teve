@@ -374,6 +374,8 @@ While a turn runs, the send button of teve's page is a stop button, which [cance
 
 ## HTTP channel
 
+For a Next.js app, [mount the session routes in the App Router](./next.md) with `@nautilusengineering/teve/next` and your Temporal client.
+
 The HTTP channel supports native tool approvals. `POST /eve/v1/session/:sessionId` takes an `answers` array. An approval answer has an `interactionId` and an `optionId` of `"approve"` or `"deny"`. A denial can include `text`. Use the `Idempotency-Key` header or `idempotencyKey` body field to retry a batch. The route takes identity from its authenticator.
 
 `GET /eve/v1/session/:sessionId/interactions` returns open approval requests and the caller's open client tools. The normal NDJSON stream records the call, approval, response, and settlement facts. Its `startIndex` cursor works after a pause. Message and response requests return after the workflow records them. The tool and the next model step can still be running when the response arrives.

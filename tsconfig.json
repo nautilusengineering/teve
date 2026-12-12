@@ -12,6 +12,7 @@
     "noEmit": true,
     "paths": {
       "@nautilusengineering/teve": ["./src/index.ts"],
+      "@nautilusengineering/teve/next": ["./src/next.ts"],
       "@nautilusengineering/teve/sandbox": ["./src/vendor/eve/public/sandbox/index.ts"],
       "@nautilusengineering/teve/sandbox/boat": ["./src/sandbox/boat/index.ts"],
       "@nautilusengineering/teve/sandbox/*": ["./src/vendor/eve/public/sandbox/*.ts"],
