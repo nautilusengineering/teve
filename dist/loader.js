@@ -615,14 +615,11 @@ async function loadAgent(root, location, log, child, parentPolicy) {
             }
         }
         if (definition.deferred === true) {
-            if (workflowToolKind(definition) || isAuthoredWorkflowTool(definition)) {
-                throw new Error(`${logicalPath}: workflow tools cannot set "deferred".`);
+            if (workflowToolKind(definition) || (isAuthoredWorkflowTool(definition) && harness === "claude-code")) {
+                throw new Error(`${logicalPath}: only authored workflow tools on the native harness can set "deferred".`);
             }
             if (programOptions(definition) !== undefined) {
                 throw new Error(`${logicalPath}: workflow() tools cannot set "deferred".`);
-            }
-            if (definition.approval !== undefined || approval !== undefined || parentPolicy !== undefined) {
-                throw new Error(`${logicalPath}: deferred tools cannot be used with tool or agent approval policies.`);
             }
             if (requiresSandbox(definition)) {
                 throw new Error(`${logicalPath}: deferred tools cannot use a sandbox.`);
@@ -771,10 +768,19 @@ async function loadAgent(root, location, log, child, parentPolicy) {
         const immediateTools = parts.tools.filter(([, definition]) => definition.deferred !== true);
         const authoredDeferred = parts.tools.filter((entry) => entry[1].deferred === true && entry[1].execute !== undefined);
         const deferred = new Map(scheduleDeferred);
+        const deferredTargets = [];
         for (const [name, definition, source] of authoredDeferred) {
             const schema = toSchema(definition.inputSchema);
             const { $schema: _dialect, ...inputSchema } = (await schema.jsonSchema);
             deferred.set(name, { definition, schema, inputSchema, source });
+            if (harness !== "claude-code")
+                deferredTargets.push({
+                    name, source, timeout: definition.timeout ?? "5 minutes", retries: definition.retries ?? 0,
+                    ...(isAuthoredWorkflowTool(definition) && { authoredWorkflow: true }),
+                    ...(definition.approval !== undefined && { approval: true }),
+                    ...(definition.toModelOutput && { outputMode: "views-v1" }),
+                    ...(definition.readOnly === true && { readOnly: true }),
+                });
         }
         const catalog = catalogToolManifests({ connections: connections.length > 0, deferred: deferred.size > 0, subscriptions: sources });
         for (const tool of catalog) {
@@ -890,6 +896,10 @@ async function loadAgent(root, location, log, child, parentPolicy) {
                     // A call can wait for the connection for five minutes, and it runs once: a retry could repeat what the first attempt did.
                     ...catalog.map((tool) => ({
                         ...tool,
+                        ...(tool.name === CALL_TOOL_NAME && deferredTargets.length > 0 && {
+                            deferredTargets,
+                            ...(deferredTargets.some((target) => target.approval) && { approval: true }),
+                        }),
                         timeout: CALL_TIMEOUT_MS + 60_000,
                         retries: 0,
                         connection: true,

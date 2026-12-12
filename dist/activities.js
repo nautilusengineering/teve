@@ -349,6 +349,13 @@ export function createActivities(registry, options = {}) {
             offerings.delete(offerings.keys().next().value);
     }
     async function checkedOffering(args) {
+        if (args.deferredSource) {
+            const agent = await checkedOffering({ ...args, tool: CALL_TOOL_NAME, deferredSource: undefined, outputMode: undefined });
+            if (!agent.manifest.tools.some((tool) => tool.deferredTargets?.some((entry) => entry.name === args.tool && entry.source === args.deferredSource && entry.outputMode === args.outputMode))) {
+                throw ApplicationFailure.nonRetryable("The deferred tool is no longer available.", "ToolOfferingChanged");
+            }
+            return agent;
+        }
         const ref = args.offering;
         const context = Context.current();
         const matches = (candidate) => candidate !== undefined && candidate.toolName === args.tool && candidate.toolName === ref.toolName &&
@@ -394,7 +401,8 @@ export function createActivities(registry, options = {}) {
                 const frame = await readFrame(definitionSnapshot);
                 // Legacy dynamic closures have no durable inputs to rebuild from after eviction.
                 // Explicit dynamicDefinitions uses the recorded restoration path below.
-                if (current.resolve !== undefined && current.tools.get(args.tool)?.source !== ref.source) {
+                if (current.resolve !== undefined && current.tools.get(args.tool)?.source !== ref.source &&
+                    !(args.tool === CALL_TOOL_NAME && ref.source === `connection:${CALL_TOOL_NAME}`)) {
                     throw mismatch();
                 }
                 const restored = recorded.sandbox && !current.sandbox ? { ...current, sandbox: current.dynamicToolSandbox?.() } : current;
@@ -679,8 +687,9 @@ export function createActivities(registry, options = {}) {
         if (args.inlineAuthPhase !== undefined && args.inlineAuthPhase.request.revision !== revision) {
             return { error: "The tool definition changed during sign-in. Request the tool again to start a new authorization." };
         }
-        const tool = agent.tools.get(args.tool) ??
-            (args.turn === undefined || args.offering !== undefined ? undefined : (await memoryTools(agent, args.agent, args.turn)).get(args.tool));
+        const tool = args.deferredSource ? agent.deferred.get(args.tool) :
+            agent.tools.get(args.tool) ??
+                (args.turn === undefined || args.offering !== undefined ? undefined : (await memoryTools(agent, args.agent, args.turn)).get(args.tool));
         if (!tool)
             throw ApplicationFailure.nonRetryable(`Agent "${args.agent}" has no tool "${args.tool}".`);
         const executeTool = tool.definition.execute;
@@ -693,7 +702,7 @@ export function createActivities(registry, options = {}) {
         if (checked && !checked.success) {
             throw ApplicationFailure.nonRetryable(`Invalid input for ${args.tool}: ${checked.error.message}`);
         }
-        const value = checked ? checked.value : args.input;
+        const value = checked ? checked.value : args.deferredSource ? await validatedApprovalInput(tool, args.input) : args.input;
         if (args.approval || agent.approval || agent.rootApproval || tool.definition.approval) {
             try {
                 if (args.approval !== undefined)
@@ -1008,6 +1017,9 @@ export function createActivities(registry, options = {}) {
                         })),
                         async call(name, input) {
                             const tool = agent.deferred.get(name);
+                            if (isAuthoredWorkflowTool(tool.definition) || tool.definition.approval || agent.approval || agent.rootApproval) {
+                                throw new Error("This deferred tool requires a worker with native catalog dispatch.");
+                            }
                             const checked = tool.schema.validate ? await tool.schema.validate(input) : undefined;
                             if (checked && !checked.success)
                                 throw new Error(`Invalid input for ${name}: ${checked.error.message}`);
@@ -1263,7 +1275,7 @@ export function createActivities(registry, options = {}) {
                     if (args.tool === CALL_TOOL_NAME) {
                         throw ApplicationFailure.nonRetryable("Approval is unavailable for a deferred connection or tool call.", "ApprovalUnavailable");
                     }
-                    const tool = agent.tools.get(args.tool);
+                    const tool = args.deferredSource ? agent.deferred.get(args.tool) : agent.tools.get(args.tool);
                     const capability = agent.manifest.tools.find(({ name }) => name === args.tool);
                     if (args.programAgent !== undefined) {
                         const { target, input: proposed } = args.programAgent;
@@ -1301,7 +1313,7 @@ export function createActivities(registry, options = {}) {
         async authorizeToolApproval(args, interactionId, expectedInput, response) {
             requireOffering(args);
             const agent = await checkedOffering(args);
-            const tool = agent.tools.get(args.tool);
+            const tool = args.deferredSource ? agent.deferred.get(args.tool) : agent.tools.get(args.tool);
             if (!tool)
                 return { status: "rejected", reason: "The tool is unavailable." };
             const policy = tool.definition.approval;

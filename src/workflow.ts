@@ -587,6 +587,9 @@ function completedStep(step: StepResult<ToolSet>): ModelStepSummary {
 
 type ToolRun = (input: unknown, callId: string, programOwner?: string) => Promise<unknown>;
 
+const deferredTarget = (manifest: ToolManifest, input: unknown) =>
+  manifest.deferredTargets?.find((target) => target.name === catalogCallName(input));
+
 function toolRuns(
   agent: AgentManifest,
   events: Events,
@@ -599,8 +602,8 @@ function toolRuns(
   const catalog = hasToolProgram ? agent.tools.filter(callableInProgram) : [];
   const programCatalog = catalog.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
   const callable = new Map(catalog.map((tool) => [tool.name, tool]));
-  const runs: Map<string, ToolRun> = new Map(
-    agent.tools.filter((manifest) => manifest.providerTool === undefined).map((manifest) => {
+  const runs = new Map<string, ToolRun>();
+  const createRun = (manifest: ToolManifest, deferredSource?: string): ToolRun => {
       const options = {
         startToCloseTimeout: manifest.timeout,
         retry: { maximumAttempts: manifest.retries + 1 },
@@ -733,8 +736,18 @@ function toolRuns(
       };
 
       const run: ToolRun = async (input, callId, programOwner) => {
+        const target = deferredTarget(manifest, input);
+        if (target) {
+          const problem = schemaProblem(manifest.inputSchema, input, "input");
+          if (problem !== undefined) throw new Error(`Invalid input: ${problem}.`);
+          if (programOwner !== undefined && target.authoredWorkflow) throw new Error("Workflow tools cannot run inside a program.");
+          const resolved = createRun({
+            ...target, description: "", inputSchema: {}, offering: manifest.offering,
+          }, target.source);
+          return resolved((input as { input?: unknown }).input ?? {}, callId, programOwner);
+        }
         const clientSchema = manifest.clientOutputSchema;
-        const gated = !approvalExempt(manifest) && (agent.approval || manifest.approval) &&
+        const gated = !approvalExempt(manifest) && (agent.approval || (manifest.approval && !manifest.connection)) &&
           (!manifest.connection || (manifest.name === CALL_TOOL_NAME &&
             !agent.approvalExemptSignIns?.some((name) => name === catalogCallName(input))));
         const interactive = gated || clientSchema !== undefined || programOwner !== undefined;
@@ -771,6 +784,7 @@ function toolRuns(
             turn,
             ...(manifest.outputMode && { outputMode: manifest.outputMode }),
             ...(manifest.offering && { offering: manifest.offering }),
+            ...(deferredSource && { deferredSource }),
             ...(programOwner !== undefined && { programTool: true }),
           };
           if (clientSchema !== undefined) {
@@ -873,9 +887,11 @@ function toolRuns(
           throw new Error(message);
         }
       };
-      return [manifest.name, run];
-    })
-  );
+      return run;
+  };
+  for (const manifest of agent.tools) {
+    if (manifest.providerTool === undefined) runs.set(manifest.name, createRun(manifest));
+  }
   return runs;
 }
 
@@ -905,11 +921,15 @@ function buildTools(
             execute: async (input: unknown, options: { toolCallId: string }) => {
               if (textOnly) throw new Error("A text-only step cannot run tools.");
               const output = await (runs.get(manifest.name) as ToolRun)(input, options.toolCallId);
-              if (manifest.outputMode !== "views-v1") return output;
+              if ((deferredTarget(manifest, input) ?? manifest).outputMode !== "views-v1") return output;
               return isToolResultViews(output) ? output.modelOutput : defaultToolModelOutput(output);
             },
             ...(manifest.outputMode === "views-v1" && {
               toModelOutput: ({ output }: { output: unknown }) => output as ToolModelResult,
+            }),
+            ...(manifest.deferredTargets?.some((entry) => entry.outputMode === "views-v1") && {
+              toModelOutput: ({ input, output }: { input: unknown; output: unknown }) =>
+                (deferredTarget(manifest, input)?.outputMode === "views-v1" ? output : defaultToolModelOutput(output)) as ToolModelResult,
             }),
             ...((manifest.workflow === "sleep" || manifest.workflow === "ask_question") && {
               toModelOutput: ({ output }: { output: unknown }) => {
@@ -2059,6 +2079,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
           const { admission, id } = row.route;
           await wf.getExternalWorkflowHandle(admission.binding.workflowId).signal(CHILD_RESPONSE, {
             admission, auth: response.auth, responseId, answer: { ...response.answers[0]!, interactionId: id },
+            ...(response.ephemeralContext !== undefined && { ephemeralContext: response.ephemeralContext }),
           } satisfies ChildResponse);
           await wf.condition(() => row.response?.result !== undefined || row.resolution !== undefined, 30_000);
           if (trackLateAnswer && row.response?.result === undefined && row.resolution === undefined) return "pending";
@@ -2129,11 +2150,12 @@ export async function agentSession(input: SessionInput): Promise<void> {
     if (interactions.closeApproval(id, outcome)) reject();
   };
 
-  const applyChildResponse = async ({ admission, answer, auth, responseId }: ChildResponse): Promise<boolean> => {
+  const applyChildResponse = async ({ admission, answer, auth, responseId, ephemeralContext }: ChildResponse): Promise<boolean> => {
     if (activeChild === undefined || !sameChild(activeChild.binding, admission.binding) ||
         activeChild.callId !== admission.callId || activeChild.sequence !== admission.sequence ||
         !samePrincipal(auth, activeChild.auth) || taskOwner(auth) !== taskOwner(activeChild.auth) ||
-        running?.cancelledBy !== undefined || hasMessage()) return false;
+        running?.cancelledBy !== undefined || hasMessage() ||
+        (ephemeralContext !== undefined && validateEphemeralContext(ephemeralContext))) return false;
     const question = asked;
     if (question?.relayId === answer.interactionId && question.relayEnding === undefined &&
         (question.deadline === undefined || question.deadline > Date.now())) {
@@ -2143,6 +2165,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       if (answer.optionId === undefined ? !answer.text?.trim() || question.question.allowFreeform === false : option === undefined) return false;
       question.forwardedAnswer = { status: "answered", ...(option ? { optionId: option.id } : { text: answer.text }) };
       question.responseId = responseId;
+      appendEphemeralContext(running, ephemeralContext);
       return true;
     }
     const sign = [...signIns.values()].find((open) => open.relayed && open.attemptId === answer.interactionId);
@@ -2152,10 +2175,11 @@ export async function agentSession(input: SessionInput): Promise<void> {
           sign.deadline! <= Date.now() || (answer.optionId !== "decline" && answer.optionId !== "cancel") ||
           answer.text !== undefined) return false;
       sign.decline = responseId;
+      appendEphemeralContext(running, ephemeralContext);
       return true;
     }
     if (!answer.interactionId.startsWith(APPROVAL_ID_PREFIX)) return false;
-    await recordResponse({ deliveryId: responseId, answers: [answer], auth }, responseId);
+    await recordResponse({ deliveryId: responseId, answers: [answer], auth, ephemeralContext }, responseId);
     return true;
   };
 

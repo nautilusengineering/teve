@@ -81,6 +81,7 @@ export interface ChildResponse {
   answer: Answer;
   auth: SessionAuthContext;
   responseId: string;
+  ephemeralContext?: readonly string[];
 }
 export const RELAY_ID_PREFIX = "child_interaction_";
 export const CHILD_INTERACTION = "teve.tasks.interaction.v1";

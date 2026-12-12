@@ -57,7 +57,7 @@ import {
 } from "./vendor/eve/tools/provided/web-search.js";
 import { WEB_SEARCH_FALLBACK_PROVIDERS, WEB_SEARCH_PROVIDERS } from "./vendor/eve/shared/web-search.js";
 import webFetch from "./tools/web_fetch.js";
-import { type AgentManifest, sessionNameOfWorkflowId, STRUCTURED_OUTPUTS, type StructuredOutput, type TurnRef } from "./types.js";
+import { type AgentManifest, type DeferredTarget, sessionNameOfWorkflowId, STRUCTURED_OUTPUTS, type StructuredOutput, type TurnRef } from "./types.js";
 import rootAgentTool from "./tools/agent.js";
 import { internalAgentName, isInternalAgent, requireNativeTasks, specialistLocations } from "./subagents/discovery.js";
 import { readProgramSigningKeys } from "./execution/code-mode/signing-keys.js";
@@ -90,6 +90,7 @@ export interface Skill {
 }
 
 type AuthoredTool = ToolDefinition | WorkflowToolDefinition | ClientToolDefinition;
+type DeferredTool = LoadedTool & { definition: ToolDefinition | WorkflowToolDefinition; inputSchema: Record<string, unknown> };
 
 export interface LoadedTool {
   definition: AuthoredTool;
@@ -109,7 +110,7 @@ export interface LoadedAgent {
   connections: ResolvedConnectionDefinition[];
   schedules: Map<string, LoadedSchedules>;
   fixedSchedules: Map<string, FixedSchedule>;
-  deferred: Map<string, LoadedTool & { definition: ToolDefinition; inputSchema: Record<string, unknown> }>;
+  deferred: Map<string, DeferredTool>;
   tools: Map<string, LoadedTool>;
   skills: Skill[];
   sandbox?: AgentSandbox;
@@ -778,14 +779,11 @@ async function loadAgent(
       }
     }
     if (definition.deferred === true) {
-      if (workflowToolKind(definition) || isAuthoredWorkflowTool(definition)) {
-        throw new Error(`${logicalPath}: workflow tools cannot set "deferred".`);
+      if (workflowToolKind(definition) || (isAuthoredWorkflowTool(definition) && harness === "claude-code")) {
+        throw new Error(`${logicalPath}: only authored workflow tools on the native harness can set "deferred".`);
       }
       if (programOptions(definition) !== undefined) {
         throw new Error(`${logicalPath}: workflow() tools cannot set "deferred".`);
-      }
-      if (definition.approval !== undefined || approval !== undefined || parentPolicy !== undefined) {
-        throw new Error(`${logicalPath}: deferred tools cannot be used with tool or agent approval policies.`);
       }
       if (requiresSandbox(definition)) {
         throw new Error(`${logicalPath}: deferred tools cannot use a sandbox.`);
@@ -938,14 +936,22 @@ async function loadAgent(
   }): Promise<LoadedAgent> => {
     const { skills } = parts;
     const immediateTools = parts.tools.filter(([, definition]) => definition.deferred !== true);
-    const authoredDeferred = parts.tools.filter((entry): entry is readonly [string, ToolDefinition, string] =>
+    const authoredDeferred = parts.tools.filter((entry): entry is readonly [string, ToolDefinition | WorkflowToolDefinition, string] =>
       entry[1].deferred === true && entry[1].execute !== undefined
     );
-    const deferred = new Map<string, LoadedTool & { definition: ToolDefinition; inputSchema: Record<string, unknown> }>(scheduleDeferred);
+    const deferred = new Map<string, DeferredTool>(scheduleDeferred);
+    const deferredTargets: DeferredTarget[] = [];
     for (const [name, definition, source] of authoredDeferred) {
       const schema = toSchema(definition.inputSchema);
       const { $schema: _dialect, ...inputSchema } = (await schema.jsonSchema) as Record<string, unknown>;
       deferred.set(name, { definition, schema, inputSchema, source });
+      if (harness !== "claude-code") deferredTargets.push({
+        name, source, timeout: definition.timeout ?? "5 minutes", retries: definition.retries ?? 0,
+        ...(isAuthoredWorkflowTool(definition) && { authoredWorkflow: true }),
+        ...(definition.approval !== undefined && { approval: true }),
+        ...(definition.toModelOutput && { outputMode: "views-v1" }),
+        ...(definition.readOnly === true && { readOnly: true }),
+      });
     }
     const catalog = catalogToolManifests({ connections: connections.length > 0, deferred: deferred.size > 0, subscriptions: sources });
     for (const tool of catalog) {
@@ -1066,6 +1072,10 @@ async function loadAgent(
           // A call can wait for the connection for five minutes, and it runs once: a retry could repeat what the first attempt did.
           ...catalog.map((tool) => ({
             ...tool,
+            ...(tool.name === CALL_TOOL_NAME && deferredTargets.length > 0 && {
+              deferredTargets,
+              ...(deferredTargets.some((target) => target.approval) && { approval: true as const }),
+            }),
             timeout: CALL_TIMEOUT_MS + 60_000,
             retries: 0,
             connection: true,

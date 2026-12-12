@@ -263,9 +263,8 @@ export interface WorkflowToolContext extends ToolContext {
     }>;
 }
 declare const AUTHORED_WORKFLOW_TOOL: unique symbol;
-export interface WorkflowToolDefinition<INPUT = any, OUTPUT = unknown> extends Omit<ToolDefinition<INPUT, OUTPUT>, "execute" | "deferred"> {
+export interface WorkflowToolDefinition<INPUT = any, OUTPUT = unknown> extends Omit<ToolDefinition<INPUT, OUTPUT>, "execute"> {
     readonly [AUTHORED_WORKFLOW_TOOL]: true;
-    deferred?: never;
     execute(input: INPUT, ctx: WorkflowToolContext): OUTPUT | Promise<OUTPUT>;
 }
 export interface ToolDefinition<INPUT = any, OUTPUT = unknown> {

@@ -23,6 +23,7 @@ test.each([
   ["session-with-dynamic-steps-2.json.gz", "teve:continued:dynamic-replay"],
   ["session-before-dynamic-steps.json.gz", "teve:tenant:before-dynamic-steps"],
   ["claude-session-before-dynamic-steps.json.gz", "teve:coder:before-dynamic-steps"],
+  ["deferred-approval-workflow.json.gz", "teve:waiter:deferred-confirm"],
   ["session-with-tool-projection-1.json.gz", "teve:weather:ws4"],
   ["session-with-tool-projection-2.json.gz", "teve:weather:ws4"],
   ["weather-before-provider-search.json.gz", "teve:weather:ws4"],

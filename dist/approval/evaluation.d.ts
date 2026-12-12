@@ -11,7 +11,7 @@ export type ApprovalDecision = {
     remember?: string;
     timeoutMs?: number | null;
 };
-export declare function approvalMemoryKey(call: Pick<RunToolInput, "tool" | "offering" | "clientDeclaration" | "clientTool" | "programAgent">): string;
+export declare function approvalMemoryKey(call: Pick<RunToolInput, "tool" | "offering" | "deferredSource" | "clientDeclaration" | "clientTool" | "programAgent">): string;
 export declare function rememberOnce(context: ApprovalContext<unknown>): ApprovalStatus;
 export declare function markSteered(context: ApprovalContext<unknown>): void;
 export declare function parsePositiveDuration(value: unknown, label: string, orNull?: boolean): number;

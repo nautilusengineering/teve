@@ -253,9 +253,8 @@ export interface WorkflowToolContext extends ToolContext {
 const AUTHORED_WORKFLOW_TOOL = Symbol.for("teve.authored-workflow-tool");
 
 export interface WorkflowToolDefinition<INPUT = any, OUTPUT = unknown>
-  extends Omit<ToolDefinition<INPUT, OUTPUT>, "execute" | "deferred"> {
+  extends Omit<ToolDefinition<INPUT, OUTPUT>, "execute"> {
   readonly [AUTHORED_WORKFLOW_TOOL]: true;
-  deferred?: never;
   execute(input: INPUT, ctx: WorkflowToolContext): OUTPUT | Promise<OUTPUT>;
 }
 
