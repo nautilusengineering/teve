@@ -326,6 +326,15 @@ export default defineWorkflowTool({
 });`
     );
 
+    writeFileSync(path.join(toolsDir, "deferred_read.ts"), `
+      export default {
+        deferred: true,
+        description: "Read a version.",
+        retries: 2,
+        inputSchema: { type: "object", properties: { version: { type: "string" } }, required: ["version"] },
+        execute(input) { return input.version; },
+      };
+    `);
     writeFileSync(path.join(toolsDir, "deferred_release.ts"), `
       import { defineWorkflowTool, toolOutput } from "@nautilusengineering/teve/tools";
       export default defineWorkflowTool({
@@ -789,6 +798,29 @@ export default defineWorkflowTool({
     const out = await collect(sendMessage(client, { agent: "waiter", session: "reject-" + input.version, text, auth, approvals: true }));
     expect(out).toContainEqual(expect.objectContaining({ type: "tool.error", tool: "deferred_release" }));
     expect(counters()).toMatchObject({ preview: 0, apply: 0 });
+  });
+
+  test("a malformed deferred wrapper reports a settled failure without running the target", async () => {
+    const ref = { agent: "waiter", session: "invalid-wrapper" };
+    const text = 'call teve__tool {"name":"deferred_release","input":{"version":"v1"},"extra":true}';
+    const out = await collect(sendMessage(client, { ...ref, text, auth, approvals: true }));
+    const failed = out.find((event) => event.type === "tool.error");
+    expect(failed).toMatchObject({ tool: "deferred_release", message: expect.stringContaining("extra") });
+    expect(out).toContainEqual(expect.objectContaining({ type: "call.settled", callId: failed!.callId, outcome: "failed" }));
+    expect(out.some((event) => event.type === "call.started" || event.type === "turn.paused")).toBe(false);
+    expect(counters()).toMatchObject({ preview: 0, apply: 0 });
+  });
+
+  test("a deferred JSON schema rejection is non-retryable even when retries are enabled", async () => {
+    const ref = { agent: "waiter", session: "invalid-deferred-input" };
+    const text = 'call teve__tool {"name":"deferred_read","input":{"version":42}}';
+    const out = await collect(sendMessage(client, { ...ref, text, auth }));
+    expect(out).toContainEqual(expect.objectContaining({ type: "tool.error", tool: "deferred_read" }));
+    const { events } = await client.workflow.getHandle(sessionWorkflowId(ref)).fetchHistory();
+    const failed = events?.find((event) => event.activityTaskFailedEventAttributes)?.activityTaskFailedEventAttributes;
+    expect(failed?.failure?.applicationFailureInfo?.nonRetryable).toBe(true);
+    const started = events?.find((event) => event.eventId?.toString() === failed?.startedEventId?.toString());
+    expect(started?.activityTaskStartedEventAttributes?.attempt).toBe(1);
   });
 
   test("agent policy checks the dynamic target and rejects an answer from another caller", async () => {

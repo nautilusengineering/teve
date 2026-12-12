@@ -3,6 +3,7 @@
 // Copyright 2026 Vercel, Inc., Apache-2.0; see src/vendor/eve/LICENSE.
 import { type AlsContext, AuthKey, contextStorage, loadContext } from "../../sandbox/shims/context.js";
 import type { SessionAuthContext } from "../../channels/shims/channel.js";
+import type { Approval } from "../../approval/definition.js";
 import type { ParentSession } from "../../execution/tasks/types.js";
 import type { RuntimeSandboxSession } from "../../vendor/eve/shared/sandbox-session.js";
 import {
@@ -92,6 +93,7 @@ export type ConnectionEventsBackend = unknown;
 export const readConnectionEventsBackend = (_value: unknown): undefined => undefined;
 
 export interface ResolvedConnectionDefinition {
+  readonly approval?: Approval<Record<string, unknown>>;
   readonly connectionName: string;
   readonly description: string;
   readonly url: string;

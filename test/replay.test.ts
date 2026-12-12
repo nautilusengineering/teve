@@ -24,6 +24,8 @@ test.each([
   ["session-before-dynamic-steps.json.gz", "teve:tenant:before-dynamic-steps"],
   ["claude-session-before-dynamic-steps.json.gz", "teve:coder:before-dynamic-steps"],
   ["deferred-approval-workflow.json.gz", "teve:waiter:deferred-confirm"],
+  ["malformed-deferred-call.json.gz", "teve:waiter:invalid-wrapper"],
+  ["mcp-operation-approval.json.gz", "teve:linker:protected-create"],
   ["session-with-tool-projection-1.json.gz", "teve:weather:ws4"],
   ["session-with-tool-projection-2.json.gz", "teve:weather:ws4"],
   ["weather-before-provider-search.json.gz", "teve:weather:ws4"],
