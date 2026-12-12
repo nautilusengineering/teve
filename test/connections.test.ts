@@ -648,3 +648,53 @@ test("a separate reviewer can approve after sign-in without becoming the MCP cal
     expect(provider.issued.has("reviewer")).toBe(false);
   });
 });
+
+test("eve attaches approval to the resolved MCP call and keeps sign-in separate", async () => {
+  await withConnectionPolicy('() => true', async () => {
+    const server = await serveChannels(createChannelHandler({ registry, client, devAgent: "linker" }), 0, "127.0.0.1");
+    try {
+      const eve = new EveClient({ baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}` });
+      const { session, delivery } = await eve.sessions.create({ message: callTool("tracker__create_issue", { title: "Test HTTP" }) });
+      const kinds: string[] = [];
+      let approval: string | undefined;
+      for await (const event of delivery.stream()) {
+        if (event.type !== "interaction.opened") continue;
+        kinds.push(event.data.request.kind);
+        if (event.data.request.signIn) {
+          const response = await callbackRoute(new Request(`${event.data.request.signIn.callbackUrl}?code=good`));
+          expect(response?.status).toBe(200);
+        }
+        if (event.data.request.kind === "approval") approval = event.data.interactionId;
+      }
+      expect(kinds).toEqual(["sign-in", "approval"]);
+      expect(writes()).toHaveLength(0);
+      const before = (await session.snapshot()).events;
+      expect(before.filter((event) => event.type === "call.requested")).toMatchObject([{
+        data: { capability: { name: "tracker__create_issue" }, input: { title: "Test HTTP" } }
+      }]);
+      const pending = conversationOf(before).messages.at(-1)?.parts ?? [];
+      expect(pending.filter((part) => part.type === "tool")).toMatchObject([{
+        name: "tracker__create_issue", input: { title: "Test HTTP" },
+        interaction: { interactionId: approval, status: "open", request: { kind: "approval" } },
+      }]);
+      const decision = await session.respond([{ interactionId: approval!, optionId: "approve" }], { clientContext: { view: "issues" } });
+      expect(await decision.result()).toMatchObject({ outcome: "applied" });
+      await expect.poll(async () => (await session.snapshot()).events.at(-1)?.type, { timeout: 8000 }).toBe("turn.settled");
+      const after = await session.snapshot();
+      const parts = conversationOf(after.events).messages.at(-1)?.parts ?? [];
+      expect(parts.filter((part) => part.type === "interaction")).toMatchObject([
+        { status: "settled", outcome: "accepted", request: { kind: "sign-in" } },
+      ]);
+      expect(parts.filter((part) => part.type === "tool")).toMatchObject([{
+        name: "tracker__create_issue", state: "completed", output: "Created Test HTTP.",
+        interaction: { interactionId: approval, status: "settled", outcome: "accepted" },
+      }]);
+      expect(writes()).toHaveLength(1);
+      expect(mock.model.doStreamCalls.at(-1)?.prompt).toContainEqual(expect.objectContaining({
+        role: "user", content: [expect.objectContaining({ text: 'Client context:\n{"view":"issues"}' })],
+      }));
+    } finally {
+      server.close();
+    }
+  });
+}, 25_000);
