@@ -1789,6 +1789,7 @@ export async function agentSession(input) {
                     const { admission, id } = row.route;
                     await wf.getExternalWorkflowHandle(admission.binding.workflowId).signal(CHILD_RESPONSE, {
                         admission, auth: response.auth, responseId, answer: { ...response.answers[0], interactionId: id },
+                        ...(response.ephemeralContext !== undefined && { ephemeralContext: response.ephemeralContext }),
                     });
                     await wf.condition(() => row.response?.result !== undefined || row.resolution !== undefined, 30_000);
                     if (trackLateAnswer && row.response?.result === undefined && row.resolution === undefined)
@@ -1865,11 +1866,12 @@ export async function agentSession(input) {
         if (interactions.closeApproval(id, outcome))
             reject();
     };
-    const applyChildResponse = async ({ admission, answer, auth, responseId }) => {
+    const applyChildResponse = async ({ admission, answer, auth, responseId, ephemeralContext }) => {
         if (activeChild === undefined || !sameChild(activeChild.binding, admission.binding) ||
             activeChild.callId !== admission.callId || activeChild.sequence !== admission.sequence ||
             !samePrincipal(auth, activeChild.auth) || taskOwner(auth) !== taskOwner(activeChild.auth) ||
-            running?.cancelledBy !== undefined || hasMessage())
+            running?.cancelledBy !== undefined || hasMessage() ||
+            (ephemeralContext !== undefined && validateEphemeralContext(ephemeralContext)))
             return false;
         const question = asked;
         if (question?.relayId === answer.interactionId && question.relayEnding === undefined &&
@@ -1883,6 +1885,7 @@ export async function agentSession(input) {
                 return false;
             question.forwardedAnswer = { status: "answered", ...(option ? { optionId: option.id } : { text: answer.text }) };
             question.responseId = responseId;
+            appendEphemeralContext(running, ephemeralContext);
             return true;
         }
         const sign = [...signIns.values()].find((open) => open.relayed && open.attemptId === answer.interactionId);
@@ -1894,11 +1897,12 @@ export async function agentSession(input) {
                 answer.text !== undefined)
                 return false;
             sign.decline = responseId;
+            appendEphemeralContext(running, ephemeralContext);
             return true;
         }
         if (!answer.interactionId.startsWith(APPROVAL_ID_PREFIX))
             return false;
-        await recordResponse({ deliveryId: responseId, answers: [answer], auth }, responseId);
+        await recordResponse({ deliveryId: responseId, answers: [answer], auth, ephemeralContext }, responseId);
         return true;
     };
     const requireClientToolRequester = () => {

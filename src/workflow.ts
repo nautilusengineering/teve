@@ -2079,6 +2079,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
           const { admission, id } = row.route;
           await wf.getExternalWorkflowHandle(admission.binding.workflowId).signal(CHILD_RESPONSE, {
             admission, auth: response.auth, responseId, answer: { ...response.answers[0]!, interactionId: id },
+            ...(response.ephemeralContext !== undefined && { ephemeralContext: response.ephemeralContext }),
           } satisfies ChildResponse);
           await wf.condition(() => row.response?.result !== undefined || row.resolution !== undefined, 30_000);
           if (trackLateAnswer && row.response?.result === undefined && row.resolution === undefined) return "pending";
@@ -2149,11 +2150,12 @@ export async function agentSession(input: SessionInput): Promise<void> {
     if (interactions.closeApproval(id, outcome)) reject();
   };
 
-  const applyChildResponse = async ({ admission, answer, auth, responseId }: ChildResponse): Promise<boolean> => {
+  const applyChildResponse = async ({ admission, answer, auth, responseId, ephemeralContext }: ChildResponse): Promise<boolean> => {
     if (activeChild === undefined || !sameChild(activeChild.binding, admission.binding) ||
         activeChild.callId !== admission.callId || activeChild.sequence !== admission.sequence ||
         !samePrincipal(auth, activeChild.auth) || taskOwner(auth) !== taskOwner(activeChild.auth) ||
-        running?.cancelledBy !== undefined || hasMessage()) return false;
+        running?.cancelledBy !== undefined || hasMessage() ||
+        (ephemeralContext !== undefined && validateEphemeralContext(ephemeralContext))) return false;
     const question = asked;
     if (question?.relayId === answer.interactionId && question.relayEnding === undefined &&
         (question.deadline === undefined || question.deadline > Date.now())) {
@@ -2163,6 +2165,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       if (answer.optionId === undefined ? !answer.text?.trim() || question.question.allowFreeform === false : option === undefined) return false;
       question.forwardedAnswer = { status: "answered", ...(option ? { optionId: option.id } : { text: answer.text }) };
       question.responseId = responseId;
+      appendEphemeralContext(running, ephemeralContext);
       return true;
     }
     const sign = [...signIns.values()].find((open) => open.relayed && open.attemptId === answer.interactionId);
@@ -2172,10 +2175,11 @@ export async function agentSession(input: SessionInput): Promise<void> {
           sign.deadline! <= Date.now() || (answer.optionId !== "decline" && answer.optionId !== "cancel") ||
           answer.text !== undefined) return false;
       sign.decline = responseId;
+      appendEphemeralContext(running, ephemeralContext);
       return true;
     }
     if (!answer.interactionId.startsWith(APPROVAL_ID_PREFIX)) return false;
-    await recordResponse({ deliveryId: responseId, answers: [answer], auth }, responseId);
+    await recordResponse({ deliveryId: responseId, answers: [answer], auth, ephemeralContext }, responseId);
     return true;
   };
 

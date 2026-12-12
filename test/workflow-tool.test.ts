@@ -710,13 +710,23 @@ export default defineWorkflowTool({
     const [relayed] = await pendingInteractions(client, subRef, auth);
     expect(relayed?.request).toMatchObject({ kind: "question", prompt: "Child asks to proceed?" });
     const subOffset = await sessionStreamOffset(client, subRef);
-    await respond(client, { ...subRef, auth, answers: [{ interactionId: relayed!.interactionId, optionId: "yes" }] });
+    const childContext = "Client context:\nSelected region is north";
+    await respond(client, {
+      ...subRef, auth, answers: [{ interactionId: relayed!.interactionId, optionId: "yes" }], ephemeralContext: [childContext],
+    });
     const subDone = await collect(streamTurn(client, subRef, subOffset));
+    const resumed = mock.model.doStreamCalls.find(({ prompt }) => prompt.some((message) =>
+      message.role === "tool" && message.content.some((part) => part.type === "tool-result" && part.toolName === "child_confirm")
+    ));
+    expect(JSON.stringify(resumed?.prompt)).toContain('"childProceeded":true');
+    expect(resumed?.prompt.filter((message) =>
+      message.role === "user" && JSON.stringify(message.content).includes("Selected region is north")
+    )).toHaveLength(1);
     expect(subDone).toContainEqual(
       expect.objectContaining({
         type: "call.settled",
         outcome: "completed",
-        output: expect.stringContaining('"childProceeded":true'),
+        output: `You said: ${childContext}`,
       })
     );
 
