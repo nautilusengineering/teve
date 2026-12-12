@@ -115,6 +115,7 @@ export interface LoadedAgent {
   skills: Skill[];
   sandbox?: AgentSandbox;
   dynamicToolSandbox?: () => AgentSandbox;
+  hasDynamicTools?: true;
   memory: Map<string, MemoryDefinition>;
   hooks: LoadedHook[];
   promptCache?: AgentPromptCacheDefinition;
@@ -1191,6 +1192,7 @@ async function loadAgent(
 
   return {
     ...fixed,
+    ...(dynamicTools.length > 0 && { hasDynamicTools: true as const }),
     dynamic,
     prepareStep,
     stopWhen,

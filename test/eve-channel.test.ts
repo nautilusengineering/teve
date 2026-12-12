@@ -56,8 +56,17 @@ beforeAll(async () => {
     import { defineDynamic } from "@nautilusengineering/teve";
     export default defineDynamic(() => ({
       local_answer: { description: "An authored tool", inputSchema: { type: "object" }, execute: () => "authored" },
+      review_draft: {
+        description: "Review a draft.",
+        inputSchema: { type: "object", properties: { draft: { type: "string" } }, required: ["draft"] },
+        approval: () => "user-approval",
+        execute: ({ draft }) => ({ published: draft }),
+      },
     }));
   `);
+  const turnTools = path.join(root, "agents/turn-tools");
+  cpSync(dynamic, turnTools, { recursive: true });
+  writeFileSync(path.join(turnTools, "agent.ts"), 'export default { model: "mock", dynamicDefinitions: "turn" };');
   writeFileSync(path.join(root, "agents/waiter/tools/gate.ts"), `
     export default {
       description: "Keep a draft pending for review.",
@@ -859,6 +868,36 @@ test("queued declarations occupy their own turns between ordinary queued deliver
   await waitForSessionEvent(client, workflowId, (event) => event.type === "message.user" && event.id === after.deliveryId, offset);
   const events = (await session.snapshot()).events;
   expect([before, queued, after].map(({ deliveryId }) => scopeOf(events, deliveryId))).toEqual(["turn_1", "turn_2", "turn_3"]);
+});
+
+test.each(["turn-tools", "dynamic-client"])("%s can request approval on HTTP session creation and follow-up messages", async (devAgent) => {
+  const dynamicServer = await serveChannels(createChannelHandler({
+    registry, client: environment.client, devAgent,
+  }), 0, "127.0.0.1");
+  try {
+    const client = new EveClient({ baseUrl: urlOf(dynamicServer) });
+    const { session, delivery } = await client.sessions.create({ message: 'call review_draft {"draft":"first"}' });
+    const ref = { agent: devAgent, session: session.id };
+    for (const optionId of ["approve", "deny"] as const) {
+      const sent = optionId === "approve" ? delivery : await session.send('call review_draft {"draft":"second"}');
+      const result = await sent.result();
+      expect(result.outcome).toBe("awaiting-input");
+      expect(result.interactions).toHaveLength(1);
+      const offset = await sessionStreamOffset(environment.client, ref);
+      const response = await session.respond([{ interactionId: result.interactions[0]!.interactionId, optionId }]);
+      await response.result();
+      await waitForSessionEvent(environment.client, sessionWorkflowId(ref), (event) => event.type === "turn.end", offset);
+    }
+
+    const { events } = await session.snapshot();
+    expect(events.filter((event) => event.type === "call.started")).toHaveLength(1);
+    expect(events.flatMap((event) => event.type === "call.settled" ? [event.data] : [])).toMatchObject([
+      { outcome: "completed", output: { published: "first" } },
+      { outcome: "rejected" },
+    ]);
+  } finally {
+    dynamicServer.close();
+  }
 });
 
 test("the HTTP route rejects agent opt-out and a dynamic collision fails before the model", async () => {

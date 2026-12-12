@@ -309,18 +309,18 @@ export function createChannelHandler(options: ChannelHandlerOptions): ChannelHan
   const handler = async (request: Request, info?: { ip?: string | null }) => {
     const found = find(request.method, new URL(request.url).pathname);
     if (found === undefined) return undefined;
-    let checkedManifest: ReturnType<AgentRegistry["get"]>["manifest"] | undefined;
-    const manifest = () => checkedManifest ??= registry.get(found.agent).manifest;
+    let checkedAgent: ReturnType<AgentRegistry["get"]> | undefined;
+    const loaded = () => checkedAgent ??= registry.get(found.agent);
     const host: SessionHost = {
       client, agent: found.agent, channel: found.channel, taskQueue,
-      get allowClientTools() { return manifest().allowClientTools; },
-      get claudeCode() { return manifest().harness === "claude-code"; },
+      get allowClientTools() { return loaded().manifest.allowClientTools; },
+      get claudeCode() { return loaded().manifest.harness === "claude-code"; },
       get runtimeInteractions() {
-        const agent = manifest();
-        return agent.tasks !== undefined || agent.dynamicDefinitions !== undefined;
+        const { manifest, hasDynamicTools } = loaded();
+        return hasDynamicTools === true || manifest.tasks !== undefined || manifest.dynamicDefinitions !== undefined;
       },
       get protectedInteractions() {
-        const agent = manifest();
+        const agent = loaded().manifest;
         return agent.approval === true || agent.tools.some((tool) => tool.approval || tool.clientOutputSchema !== undefined);
       },
     };
