@@ -44,6 +44,7 @@ export interface LoadedAgent {
     skills: Skill[];
     sandbox?: AgentSandbox;
     dynamicToolSandbox?: () => AgentSandbox;
+    hasDynamicTools?: true;
     memory: Map<string, MemoryDefinition>;
     hooks: LoadedHook[];
     promptCache?: AgentPromptCacheDefinition;

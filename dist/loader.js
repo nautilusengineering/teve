@@ -1010,6 +1010,7 @@ async function loadAgent(root, location, log, child, parentPolicy) {
     }
     return {
         ...fixed,
+        ...(dynamicTools.length > 0 && { hasDynamicTools: true }),
         dynamic,
         prepareStep,
         stopWhen,
