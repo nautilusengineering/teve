@@ -19,8 +19,9 @@ export type ApprovalDecision = {
 
 const precedence = { "not-applicable": 0, approved: 1, "user-approval": 2, denied: 3 } as const;
 
-export function approvalMemoryKey(call: Pick<RunToolInput, "tool" | "offering" | "deferredSource" | "clientDeclaration" | "clientTool" | "programAgent">): string {
+export function approvalMemoryKey(call: Pick<RunToolInput, "tool" | "offering" | "deferredSource" | "connectionOperation" | "clientDeclaration" | "clientTool" | "programAgent">): string {
   const name = call.programAgent?.target ?? call.tool;
+  if (call.connectionOperation) return JSON.stringify(["connection", call.connectionOperation.version, name, "once"]);
   if (call.clientDeclaration !== undefined) return JSON.stringify(["declared-client", "message", name, "once"]);
   const source = call.programAgent === undefined ? call.deferredSource ?? call.offering?.source ?? name : `task:${name}`;
   const kind = call.clientTool ? "authored-client"

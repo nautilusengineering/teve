@@ -149,6 +149,11 @@ async function callConnectionTool(registry, connection, toolName, input, call) {
     if (problem !== undefined) {
         throw new Error(`Invalid input: ${problem}. Signature: ${connectionToolSignature(connection, tool)}`);
     }
+    if (connection.approval && !call.checkOperation)
+        throw new Error("Connection approval is required.");
+    const inspection = call.checkOperation?.(connection, tool);
+    if (inspection !== undefined)
+        return inspection;
     let raw;
     try {
         raw = await executeWithDeadline(connection.connectionName, client, tool.name, input, call);

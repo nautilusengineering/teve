@@ -603,7 +603,7 @@ function toolRuns(
   const programCatalog = catalog.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
   const callable = new Map(catalog.map((tool) => [tool.name, tool]));
   const runs = new Map<string, ToolRun>();
-  const createRun = (manifest: ToolManifest, deferredSource?: string): ToolRun => {
+  const createRun = (manifest: ToolManifest, deferredSource?: string, connectionName?: string): ToolRun => {
       const options = {
         startToCloseTimeout: manifest.timeout,
         retry: { maximumAttempts: manifest.retries + 1 },
@@ -737,19 +737,22 @@ function toolRuns(
 
       const run: ToolRun = async (input, callId, programOwner) => {
         const target = deferredTarget(manifest, input);
-        if (target) {
+        const name = catalogCallName(input);
+        const connection = manifest.protectedConnections?.find((prefix) => name?.startsWith(`${prefix}__`));
+        if (target || connection) {
           const problem = schemaProblem(manifest.inputSchema, input, "input");
           if (problem !== undefined) throw new Error(`Invalid input: ${problem}.`);
-          if (programOwner !== undefined && target.authoredWorkflow) throw new Error("Workflow tools cannot run inside a program.");
+          if (programOwner !== undefined && target?.authoredWorkflow) throw new Error("Workflow tools cannot run inside a program.");
           const resolved = createRun({
-            ...target, description: "", inputSchema: {}, offering: manifest.offering,
-          }, target.source);
+            ...(target ?? { name: name!, connection: true, timeout: manifest.timeout, retries: 0 }),
+            description: "", inputSchema: {}, offering: manifest.offering,
+          }, target?.source, connection);
           return resolved((input as { input?: unknown }).input ?? {}, callId, programOwner);
         }
         const clientSchema = manifest.clientOutputSchema;
-        const gated = !approvalExempt(manifest) && (agent.approval || (manifest.approval && !manifest.connection)) &&
+        const gated = connectionName !== undefined || (!approvalExempt(manifest) && (agent.approval || (manifest.approval && !manifest.connection)) &&
           (!manifest.connection || (manifest.name === CALL_TOOL_NAME &&
-            !agent.approvalExemptSignIns?.some((name) => name === catalogCallName(input))));
+            !agent.approvalExemptSignIns?.includes(name ?? ""))));
         const interactive = gated || clientSchema !== undefined || programOwner !== undefined;
         const call = { callId, tool: manifest.name };
         let announced = false;
@@ -813,6 +816,16 @@ function toolRuns(
           }
           let startTask: StartTaskCall | undefined;
           if (gated) {
+            if (connectionName !== undefined) {
+              requested(input as JSONValue);
+              request.connectionName = connectionName;
+              request.session = session.toolSession();
+              const inspection = await session.callConnection(call, (extra) => runConnectionTool({
+                ...request, ...extra, inspect: true,
+              }));
+              request.connectionOperation = inspection as RunToolInput["connectionOperation"];
+              if (!request.connectionOperation?.version) throw new Error("Missing connection tool metadata.");
+            }
             const clearance = await session.approve({ ...request, session: session.toolSession() }, requested);
             if (session.cancelled()) throw new Error(CANCELLED_CALL_RESULT);
             request.approval = clearance.approval;

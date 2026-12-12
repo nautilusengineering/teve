@@ -300,7 +300,7 @@ function defaultSandboxDefinition(logicalPath: string): SandboxDefinition {
   return { selector: defineSandbox(() => environment.open()), environment, logicalPath, revision: "default" };
 }
 
-const UNSUPPORTED_CONNECTION_FIELDS = ["approval", "experimental", "forwardPrincipal", "instanceKey", "toolCall"];
+const UNSUPPORTED_CONNECTION_FIELDS = ["experimental", "forwardPrincipal", "instanceKey", "toolCall"];
 
 function readConnection(logicalPath: string, name: string, exported: unknown): ResolvedConnectionDefinition {
   const definition = (exported ?? {}) as Record<string, unknown>;
@@ -311,7 +311,9 @@ function readConnection(logicalPath: string, name: string, exported: unknown): R
   const unsupported = UNSUPPORTED_CONNECTION_FIELDS.find((field) => definition[field] !== undefined);
   if (unsupported !== undefined) throw new Error(`${logicalPath} sets \`${unsupported}\`, which teve does not support.`);
   const { auth } = definition;
+  checkApprovalDefinition(definition.approval, logicalPath);
   return {
+    ...(definition.approval !== undefined && { approval: definition.approval as ResolvedConnectionDefinition["approval"] }),
     connectionName: name,
     description: definition.description,
     url: definition.url,
@@ -689,6 +691,12 @@ async function loadAgent(
       )
     );
   const connectionNames = connections.map((connection) => connection.connectionName);
+  const protectedConnections = connections
+    .filter((connection) => connection.approval || approval || parentPolicy)
+    .map((connection) => connection.connectionName);
+  if (harness === "claude-code" && protectedConnections.length) {
+    throw new Error(`${relative}: connection approval requires the native harness.`);
+  }
   for (const [slot] of memory) {
     if (connectionNames.includes(slot)) {
       throw new Error(`${relative}: the memory slot "${slot}" has the name of a connection. Rename one of them.`);
@@ -1072,6 +1080,9 @@ async function loadAgent(
           // A call can wait for the connection for five minutes, and it runs once: a retry could repeat what the first attempt did.
           ...catalog.map((tool) => ({
             ...tool,
+            ...(tool.name === CALL_TOOL_NAME && protectedConnections.length > 0 && {
+              protectedConnections, approval: true as const,
+            }),
             ...(tool.name === CALL_TOOL_NAME && deferredTargets.length > 0 && {
               deferredTargets,
               ...(deferredTargets.some((target) => target.approval) && { approval: true as const }),
