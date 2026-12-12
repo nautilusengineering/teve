@@ -1,4 +1,4 @@
-import type { ApprovalResponse, ApprovalResponseDecision } from "./approval/definition.js";
+import type { ApprovalResponse, ApprovalResponseDecision, ConnectionToolAnnotations } from "./approval/definition.js";
 import { type ApprovalClearance, type ApprovalMemory, type EvaluatedApproval } from "./approval/evaluation.js";
 import { type ChildBinding } from "./execution/tasks/types.js";
 import { type InlineAuthOutcome, type InlineAuthPhase } from "./tool-auth-ref.js";
@@ -22,6 +22,11 @@ import { type CommitSubscriptionInput, type DeliverSubscriptionEventInput, type 
 import { type AgentManifest, type PreparedModelStep, type MessageInput, type SandboxPatch, type SandboxRecord, type ToolOutputMode, type ToolManifest, type ToolOfferingReference, type ToolResultViews, type ToolSessionRef, type TurnRef } from "./types.js";
 import type { Answer } from "./vendor/eve/shared/input.js";
 export interface RunToolInput {
+    connectionName?: string;
+    connectionOperation?: {
+        version: string;
+        annotations?: ConnectionToolAnnotations;
+    };
     deferredSource?: string;
     agent: string;
     tool: string;
@@ -93,6 +98,7 @@ export interface SandboxToolResult {
     workflowSuspend?: WorkflowToolSuspendResult;
 }
 export interface RunConnectionToolInput extends RunToolInput {
+    inspect?: true;
     turnId: string;
     auth: SessionAuthContext | null;
     completed?: CompletedSignIn[];

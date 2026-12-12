@@ -1,4 +1,5 @@
 import type { SessionAuthContext } from "../../channels/shims/channel.js";
+import type { Approval } from "../../approval/definition.js";
 import type { ParentSession } from "../../execution/tasks/types.js";
 import type { RuntimeSandboxSession } from "../../vendor/eve/shared/sandbox-session.js";
 import { type ConnectionAuthorizationChallenge } from "../../vendor/eve/connections/errors.js";
@@ -37,6 +38,7 @@ export declare function encodeForwardedPrincipalHeader(..._arguments: unknown[])
 export type ConnectionEventsBackend = unknown;
 export declare const readConnectionEventsBackend: (_value: unknown) => undefined;
 export interface ResolvedConnectionDefinition {
+    readonly approval?: Approval<Record<string, unknown>>;
     readonly connectionName: string;
     readonly description: string;
     readonly url: string;

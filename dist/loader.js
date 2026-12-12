@@ -180,7 +180,7 @@ function defaultSandboxDefinition(logicalPath) {
     const environment = DefaultSandbox.environment();
     return { selector: defineSandbox(() => environment.open()), environment, logicalPath, revision: "default" };
 }
-const UNSUPPORTED_CONNECTION_FIELDS = ["approval", "experimental", "forwardPrincipal", "instanceKey", "toolCall"];
+const UNSUPPORTED_CONNECTION_FIELDS = ["experimental", "forwardPrincipal", "instanceKey", "toolCall"];
 function readConnection(logicalPath, name, exported) {
     const definition = (exported ?? {});
     if (typeof definition.url !== "string" || typeof definition.description !== "string") {
@@ -192,7 +192,9 @@ function readConnection(logicalPath, name, exported) {
     if (unsupported !== undefined)
         throw new Error(`${logicalPath} sets \`${unsupported}\`, which teve does not support.`);
     const { auth } = definition;
+    checkApprovalDefinition(definition.approval, logicalPath);
     return {
+        ...(definition.approval !== undefined && { approval: definition.approval }),
         connectionName: name,
         description: definition.description,
         url: definition.url,
@@ -536,6 +538,12 @@ async function loadAgent(root, location, log, child, parentPolicy) {
         .toSorted()
         .map((file) => readConnection(`${relative}/connections/${file}`, file.replace(MODULE_FILE, ""), modules.get(path.join(connectionsDir, file))?.exports.default));
     const connectionNames = connections.map((connection) => connection.connectionName);
+    const protectedConnections = connections
+        .filter((connection) => connection.approval || approval || parentPolicy)
+        .map((connection) => connection.connectionName);
+    if (harness === "claude-code" && protectedConnections.length) {
+        throw new Error(`${relative}: connection approval requires the native harness.`);
+    }
     for (const [slot] of memory) {
         if (connectionNames.includes(slot)) {
             throw new Error(`${relative}: the memory slot "${slot}" has the name of a connection. Rename one of them.`);
@@ -896,6 +904,9 @@ async function loadAgent(root, location, log, child, parentPolicy) {
                     // A call can wait for the connection for five minutes, and it runs once: a retry could repeat what the first attempt did.
                     ...catalog.map((tool) => ({
                         ...tool,
+                        ...(tool.name === CALL_TOOL_NAME && protectedConnections.length > 0 && {
+                            protectedConnections, approval: true,
+                        }),
                         ...(tool.name === CALL_TOOL_NAME && deferredTargets.length > 0 && {
                             deferredTargets,
                             ...(deferredTargets.some((target) => target.approval) && { approval: true }),

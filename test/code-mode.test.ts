@@ -466,6 +466,15 @@ describe("code mode in a Temporal session", () => {
         }),
       });
     `);
+    writeFileSync(path.join(main, "tools", "deferred_review.ts"), `
+      import { defineWorkflowTool } from "@nautilusengineering/teve/tools";
+      export default defineWorkflowTool({
+        description: "Review the request.",
+        deferred: true,
+        inputSchema: { type: "object" },
+        async execute() { return "unexpected execution"; },
+      });
+    `);
     writeFileSync(path.join(main, "tools", "guarded.ts"), `
       import { always } from "@nautilusengineering/teve/tools/approval";
       import { toolOutput } from "@nautilusengineering/teve/tools";
@@ -815,6 +824,14 @@ describe("code mode in a Temporal session", () => {
       await clock.teardown();
     }
   }, 30_000);
+
+  test("a program that requests a deferred workflow gets a settled failure", async () => {
+    const command = 'return await tools.teve__tool({name: "deferred_review", input: {}});';
+    const events = await run("program-deferred-workflow", command, "toolbox");
+    const failed = events.filter((event) => event.type === "tool.error").find((event) => event.tool === "deferred_review");
+    expect(failed).toMatchObject({ message: "Workflow tools cannot run inside a program." });
+    expect(events).toContainEqual(expect.objectContaining({ type: "call.settled", callId: failed!.callId, outcome: "failed" }));
+  });
 
   test("steering withdraws a program sign-in and lets a later call open another", async () => {
     const session = "program-sign-in-steered";
