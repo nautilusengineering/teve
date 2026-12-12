@@ -12,11 +12,13 @@ export async function startMcpServer(tokens: Set<string>) {
   const tools = [
     {
       name: "list_issues",
+      annotations: { readOnlyHint: true },
       description: "Lists the open issues of a team.",
       inputSchema: { type: "object", properties: { team: { type: "string" } }, required: ["team"] },
     },
     {
       name: "create_issue",
+      annotations: { readOnlyHint: false, destructiveHint: true },
       description: "Creates an issue.",
       inputSchema: { type: "object", properties: { title: { type: "string" } }, required: ["title"] },
     },
@@ -68,6 +70,7 @@ export async function startMcpServer(tokens: Set<string>) {
   return {
     url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`,
     requests,
+    tools,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 }

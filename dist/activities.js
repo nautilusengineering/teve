@@ -349,6 +349,15 @@ export function createActivities(registry, options = {}) {
             offerings.delete(offerings.keys().next().value);
     }
     async function checkedOffering(args) {
+        const { connectionName } = args;
+        if (connectionName) {
+            const agent = await checkedOffering({ ...args, tool: CALL_TOOL_NAME, connectionName: undefined });
+            if (!args.tool.startsWith(`${connectionName}__`) ||
+                !agent.manifest.tools.some((tool) => tool.protectedConnections?.includes(connectionName))) {
+                throw ApplicationFailure.nonRetryable("The connection is no longer available.", "ToolOfferingChanged");
+            }
+            return agent;
+        }
         if (args.deferredSource) {
             const agent = await checkedOffering({ ...args, tool: CALL_TOOL_NAME, deferredSource: undefined, outputMode: undefined });
             if (!agent.manifest.tools.some((tool) => tool.deferredTargets?.some((entry) => entry.name === args.tool && entry.source === args.deferredSource && entry.outputMode === args.outputMode))) {
@@ -589,6 +598,7 @@ export function createActivities(registry, options = {}) {
         const json = plainJson(value, "Validated approval input");
         assertJsonBudget(json, APPROVAL_INPUT_BYTES, "Approval input");
         return digest(JSON.stringify([args.session?.turnId ?? args.turn?.id, args.callId, args.tool, args.offering, json,
+            ...(args.connectionOperation ? [args.connectionName, args.connectionOperation.version] : []),
             ...(args.clientDeclaration === undefined ? [] : [args.clientDeclaration]),
             ...(args.programAgent === undefined ? [] : [args.programAgent.target]),
         ]));
@@ -602,6 +612,7 @@ export function createActivities(registry, options = {}) {
             callId: args.callId,
             toolName: args.programAgent?.target ?? args.tool,
             toolInput: structuredClone(input),
+            ...(args.connectionOperation?.annotations && { toolAnnotations: structuredClone(args.connectionOperation.annotations) }),
             session: approvalSession(args),
             abortSignal: Context.current().cancellationSignal,
         };
@@ -995,17 +1006,42 @@ export function createActivities(registry, options = {}) {
         async runConnectionTool(args) {
             return await withHeartbeat(async (context) => {
                 const sessionId = context.info.workflowExecution?.workflowId ?? "";
-                if (args.programTool)
+                if (args.programTool || args.connectionName)
                     requireOffering(args);
                 const agent = args.offering === undefined ? await agentFor(args.agent, args.turn) : await checkedOffering(args);
                 if ((agent.approval || agent.rootApproval) && args.tool === CALL_TOOL_NAME &&
                     !agent.connections.some(({ connectionName }) => connectionName === catalogCallName(args.input))) {
                     throw ApplicationFailure.nonRetryable("Approval is unavailable for a deferred connection or tool call.", "ApprovalUnavailable");
                 }
+                const checkOperation = (connection, tool) => {
+                    if (!args.connectionName) {
+                        if (connection.approval || agent.approval || agent.rootApproval)
+                            throw new Error("Connection approval is required.");
+                        return;
+                    }
+                    if (connection.connectionName !== args.connectionName || args.tool !== `${connection.connectionName}__${tool.name}`) {
+                        throw new Error("The connection tool changed before execution.");
+                    }
+                    const version = digest(JSON.stringify([connection.url, agent.approvalRevision(), tool, args.auth]));
+                    if (args.inspect) {
+                        const operation = { version, annotations: tool.annotations };
+                        assertJsonBudget(operation, 16 * 1024, "Connection tool metadata");
+                        return operation;
+                    }
+                    if (args.connectionOperation?.version !== version || !args.approval ||
+                        args.approval.fingerprint !== fingerprint(args, args.input)) {
+                        throw new Error("The approved operation changed. Request a new call and approval.");
+                    }
+                };
                 const result = await callConnection(agent.connections, {
                     sessionId, turnId: args.turnId, auth: args.auth,
                     steeredBy: args.session?.steeredBy, steeredByUnidentified: args.session?.steeredByUnidentified,
-                }, { tool: args.tool, input: args.input, ...(args.completed !== undefined && { completed: args.completed }) }, { callId: args.callId, abortSignal: context.cancellationSignal }, {
+                }, {
+                    ...(args.connectionName
+                        ? { tool: CALL_TOOL_NAME, input: { name: args.tool, input: args.input } }
+                        : { tool: args.tool, input: args.input }),
+                    ...(args.completed !== undefined && { completed: args.completed }),
+                }, { callId: args.callId, abortSignal: context.cancellationSignal, checkOperation }, {
                     ...(args.tool === SEARCH_TOOL_NAME && !isInternalAgent(args.agent) && args.session?.parent === undefined && {
                         subscriptions: subscriptionSources(agent.channels),
                     }),
@@ -1272,6 +1308,18 @@ export function createActivities(registry, options = {}) {
                         return { ...result, input, fingerprint: fingerprint(args, input) };
                     }
                     const agent = await checkedOffering(args);
+                    if (args.connectionName) {
+                        const owner = agent.connections.find((entry) => entry.connectionName === args.connectionName);
+                        if (!owner || !args.connectionOperation)
+                            throw new Error("The connection tool is unavailable.");
+                        const input = plainJson(args.input, "Connection input");
+                        const checked = fingerprint(args, input);
+                        const policies = [agent.rootApproval, agent.approval].filter((entry) => entry !== undefined);
+                        const result = await evaluateApproval(policies, owner.approval, approvalContext(args, input), {
+                            memory, memoryKey, pending, recheck,
+                        });
+                        return { ...result, input, fingerprint: checked };
+                    }
                     if (args.tool === CALL_TOOL_NAME) {
                         throw ApplicationFailure.nonRetryable("Approval is unavailable for a deferred connection or tool call.", "ApprovalUnavailable");
                     }
@@ -1314,9 +1362,9 @@ export function createActivities(registry, options = {}) {
             requireOffering(args);
             const agent = await checkedOffering(args);
             const tool = args.deferredSource ? agent.deferred.get(args.tool) : agent.tools.get(args.tool);
-            if (!tool)
-                return { status: "rejected", reason: "The tool is unavailable." };
-            const policy = tool.definition.approval;
+            const policy = args.connectionName
+                ? agent.connections.find((entry) => entry.connectionName === args.connectionName)?.approval
+                : tool?.definition.approval;
             if (typeof policy !== "object" || policy.response === undefined) {
                 return { status: "rejected", reason: "The approval response policy is unavailable." };
             }
@@ -1324,7 +1372,8 @@ export function createActivities(registry, options = {}) {
                 const clientTool = args.clientTool ? agent.manifest.tools.find(({ name }) => name === args.tool) : undefined;
                 if (args.clientTool && clientTool?.clientOutputSchema === undefined)
                     throw new Error("The client tool is unavailable.");
-                const toolInput = await validatedApprovalInput(tool, args.input, clientTool);
+                const toolInput = args.connectionName ? plainJson(args.input, "Connection input") :
+                    await validatedApprovalInput(tool, args.input, clientTool);
                 if (expectedInput !== fingerprint(args, toolInput)) {
                     return { status: "rejected", reason: "The proposed tool input changed." };
                 }

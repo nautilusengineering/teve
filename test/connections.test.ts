@@ -6,7 +6,10 @@ import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { afterAll, beforeAll, beforeEach, expect, test } from "vitest";
 import { serveChannels } from "../src/channels/server.js";
-import { type AskedSignIn, cancelTurn, type SessionOutput, sendMessage, sessionWorkflowId } from "../src/client.js";
+import {
+  type AskedSignIn, cancelTurn, pendingInteractions, respond, type SessionOutput,
+  sendMessage, sessionStreamOffset, sessionWorkflowId, streamTurn,
+} from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
 import { EVENTS_QUERY, type EventsPage } from "../src/types.js";
 import {
@@ -490,3 +493,208 @@ test("agent approval allows explicit sign-in and refuses a deferred connection t
     expect(await registry.load()).toEqual([]);
   }
 });
+
+const requester = { authenticator: "app", principalType: "user", principalId: "ada", attributes: { org: "one" } };
+const writes = () => mcp.requests.filter((request) => request.method === "tools/call");
+
+async function withConnectionPolicy(policy: string, run: () => Promise<void>, agentPolicy?: string) {
+  const file = path.join(root, "agents/linker/connections/tracker.ts");
+  const agentFile = path.join(root, "agents/linker/agent.ts");
+  const original = readFileSync(file, "utf8");
+  const originalAgent = readFileSync(agentFile, "utf8");
+  const metadata = structuredClone(mcp.tools);
+  try {
+    writeFileSync(file, original.replace("defineMcpClientConnection({", "defineMcpClientConnection({ approval: " + policy + ","));
+    if (agentPolicy) writeFileSync(agentFile, "export default { model: 'mock', approval: " + agentPolicy + " };");
+    expect(await registry.load()).toEqual([]);
+    provider.issued.set("ada", "secret-token-1");
+    await run();
+  } finally {
+    mcp.tools.splice(0, mcp.tools.length, ...metadata);
+    writeFileSync(file, original);
+    writeFileSync(agentFile, originalAgent);
+    expect(await registry.load()).toEqual([]);
+  }
+}
+
+async function callProtected(session: string, name = "tracker__create_issue", input: unknown = { title: "Review" }) {
+  const events: SessionOutput[] = [];
+  for await (const event of sendMessage(client, {
+    agent: "linker", session, approvals: true, auth: requester, text: callTool(name, input),
+  })) {
+    events.push(event);
+    if (event.type === "signin.asked") await comeBack(event, "code=good");
+  }
+  return events;
+}
+
+async function decide(session: string, optionId: string, sender = requester) {
+  const ref = { agent: "linker", session };
+  const [pending] = await pendingInteractions(client, ref, requester);
+  const offset = await sessionStreamOffset(client, ref);
+  await respond(client, { ...ref, auth: sender, answers: [{ interactionId: pending!.interactionId, optionId }] });
+  const events: SessionOutput[] = [];
+  for await (const event of streamTurn(client, ref, offset)) events.push(event);
+  return events;
+}
+
+test("connection policy reads MCP annotations and asks about the resolved operation before tools/call", async () => {
+  await withConnectionPolicy(`{
+    request: ({ toolName, toolInput, toolAnnotations }) => {
+      if (toolAnnotations?.readOnlyHint === true) return "approved";
+      return toolAnnotations?.destructiveHint === true && toolName === "tracker__create_issue" && toolInput.title === "Review"
+        ? "user-approval" : "denied";
+    },
+    prompt: ({ input, toolName }) => toolName + ": " + input.title + "?",
+  }`, async () => {
+    const session = "protected-create";
+    const opening = await callProtected(session);
+    expect(opening.at(-1)?.type).toBe("turn.paused");
+    expect(writes()).toHaveLength(0);
+    const [pending] = await pendingInteractions(client, { agent: "linker", session }, requester);
+    expect(pending).toMatchObject({
+      toolName: "tracker__create_issue", input: { title: "Review" },
+      request: { prompt: "tracker__create_issue: Review?" },
+    });
+    await expect(decide(session, "approve", { ...requester, principalId: "other" })).rejects.toThrow();
+    expect(writes()).toHaveLength(0);
+    const done = await decide(session, "approve");
+    expect(done).toContainEqual(expect.objectContaining({ type: "tool.result", tool: "tracker__create_issue", output: "Created Review." }));
+    expect(writes()).toHaveLength(1);
+    expect(writes()[0]?.params).toMatchObject({ name: "create_issue", arguments: { title: "Review" } });
+    const read = await callProtected(session, "tracker__list_issues", { team: "TEV" });
+    expect(read).toContainEqual(expect.objectContaining({ type: "tool.result", tool: "tracker__list_issues" }));
+    expect(writes()).toHaveLength(2);
+    expect(await historyText(session)).not.toContain("secret-token-1");
+  });
+});
+
+test("an agent-wide denial wins over the connection, and invalid arguments cannot execute", async () => {
+  await withConnectionPolicy('() => "approved"', async () => {
+    const denied = await callProtected("connection-denied");
+    expect(denied).toContainEqual(expect.objectContaining({ type: "call.settled", outcome: "rejected" }));
+    const invalid = await callProtected("connection-invalid", "tracker__list_issues", {});
+    expect(invalid).toContainEqual(expect.objectContaining({ type: "tool.error", message: expect.stringContaining("Invalid input") }));
+    expect(writes()).toHaveLength(0);
+  }, '({toolName}) => toolName === "tracker__create_issue" ? "denied" : "approved"');
+});
+
+test("a declined operation and a tool changed after consent never execute", async () => {
+  await withConnectionPolicy("() => true", async () => {
+    await callProtected("decline-create");
+    await decide("decline-create", "deny");
+    expect(writes()).toHaveLength(0);
+    await callProtected("changed-create");
+    mcp.tools[1]!.description = "Changed after presentation";
+    const after = await decide("changed-create", "approve");
+    expect(after).toContainEqual(expect.objectContaining({ type: "tool.error", message: expect.stringContaining("changed") }));
+    expect(writes()).toHaveLength(0);
+  });
+});
+
+test("a policy can revoke access while the operation is waiting for approval", async () => {
+  const access = Symbol.for("teve.test.issue-permission");
+  const state = globalThis as typeof globalThis & { [access]?: boolean };
+  state[access] = true;
+  try {
+    await withConnectionPolicy('() => globalThis[Symbol.for("teve.test.issue-permission")] ? true : "denied"', async () => {
+      const opening = await callProtected("revoked-permission");
+      expect(opening.at(-1)?.type).toBe("turn.paused");
+      state[access] = false;
+      const done = await decide("revoked-permission", "approve");
+      expect(done).toContainEqual(expect.objectContaining({ type: "call.settled", outcome: "rejected" }));
+      expect(writes()).toHaveLength(0);
+    });
+  } finally {
+    delete state[access];
+  }
+});
+
+test("retrying the same approval delivery does not dispatch a second operation", async () => {
+  await withConnectionPolicy("() => true", async () => {
+    const ref = { agent: "linker", session: "redelivery" };
+    await callProtected(ref.session);
+    const [pending] = await pendingInteractions(client, ref, requester);
+    const offset = await sessionStreamOffset(client, ref);
+    const response = {
+      ...ref, auth: requester, deliveryId: "decision-1",
+      answers: [{ interactionId: pending!.interactionId, optionId: "approve" }],
+    };
+    const receipt = await respond(client, response);
+    const events = [];
+    for await (const event of streamTurn(client, ref, offset)) events.push(event);
+    expect(events.at(-1)?.type).toBe("turn.end");
+    expect(await respond(client, response)).toEqual(receipt);
+    expect(writes()).toHaveLength(1);
+  });
+});
+
+test("a separate reviewer can approve after sign-in without becoming the MCP caller", async () => {
+  await withConnectionPolicy(`{
+    request: () => true,
+    response: ({ request, response }) => response.principal.principalId === "reviewer" &&
+      request.toolName === "tracker__create_issue" && request.toolInput.title === "Review"
+        ? { status: "allowed" } : { status: "rejected", reason: "Not authorized" },
+  }`, async () => {
+    provider.issued.clear();
+    const session = "signin-review";
+    const events = await callProtected(session);
+    expect(events).toContainEqual(expect.objectContaining({ type: "signin.settled", outcome: "accepted" }));
+    expect(events.at(-1)?.type).toBe("turn.paused");
+    await expect(decide(session, "approve")).rejects.toThrow();
+    expect(writes()).toHaveLength(0);
+    await decide(session, "approve", { ...requester, principalId: "reviewer" });
+    expect(writes()).toHaveLength(1);
+    expect(provider.issued.has("reviewer")).toBe(false);
+  });
+});
+
+test("eve attaches approval to the resolved MCP call and keeps sign-in separate", async () => {
+  await withConnectionPolicy('() => true', async () => {
+    const server = await serveChannels(createChannelHandler({ registry, client, devAgent: "linker" }), 0, "127.0.0.1");
+    try {
+      const eve = new EveClient({ baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}` });
+      const { session, delivery } = await eve.sessions.create({ message: callTool("tracker__create_issue", { title: "Test HTTP" }) });
+      const kinds: string[] = [];
+      let approval: string | undefined;
+      for await (const event of delivery.stream()) {
+        if (event.type !== "interaction.opened") continue;
+        kinds.push(event.data.request.kind);
+        if (event.data.request.signIn) {
+          const response = await callbackRoute(new Request(`${event.data.request.signIn.callbackUrl}?code=good`));
+          expect(response?.status).toBe(200);
+        }
+        if (event.data.request.kind === "approval") approval = event.data.interactionId;
+      }
+      expect(kinds).toEqual(["sign-in", "approval"]);
+      expect(writes()).toHaveLength(0);
+      const before = (await session.snapshot()).events;
+      expect(before.filter((event) => event.type === "call.requested")).toMatchObject([{
+        data: { capability: { name: "tracker__create_issue" }, input: { title: "Test HTTP" } }
+      }]);
+      const pending = conversationOf(before).messages.at(-1)?.parts ?? [];
+      expect(pending.filter((part) => part.type === "tool")).toMatchObject([{
+        name: "tracker__create_issue", input: { title: "Test HTTP" },
+        interaction: { interactionId: approval, status: "open", request: { kind: "approval" } },
+      }]);
+      const decision = await session.respond([{ interactionId: approval!, optionId: "approve" }], { clientContext: { view: "issues" } });
+      expect(await decision.result()).toMatchObject({ outcome: "applied" });
+      await expect.poll(async () => (await session.snapshot()).events.at(-1)?.type, { timeout: 8000 }).toBe("turn.settled");
+      const after = await session.snapshot();
+      const parts = conversationOf(after.events).messages.at(-1)?.parts ?? [];
+      expect(parts.filter((part) => part.type === "interaction")).toMatchObject([
+        { status: "settled", outcome: "accepted", request: { kind: "sign-in" } },
+      ]);
+      expect(parts.filter((part) => part.type === "tool")).toMatchObject([{
+        name: "tracker__create_issue", state: "completed", output: "Created Test HTTP.",
+        interaction: { interactionId: approval, status: "settled", outcome: "accepted" },
+      }]);
+      expect(writes()).toHaveLength(1);
+      expect(mock.model.doStreamCalls.at(-1)?.prompt).toContainEqual(expect.objectContaining({
+        role: "user", content: [expect.objectContaining({ text: 'Client context:\n{"view":"issues"}' })],
+      }));
+    } finally {
+      server.close();
+    }
+  });
+}, 25_000);

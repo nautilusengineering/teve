@@ -230,7 +230,7 @@ A direct stream keeps the usual `tool.call` and `tool.result` or `tool.error` fo
 
 The requester remains the tool's caller even when a separate reviewer approves the call. Use `ctx.approval.responder` to read the reviewer. If you define a `response` callback, it can authorize a different reviewer. `steered()` still requires the requester to respond when another person has steered the turn.
 
-Chat SDK, A2A, and scheduled turns return `APPROVAL_UNAVAILABLE` for calls that need a person. Deferred authored calls use the resolved tool’s policies and name. Agent-wide policies still refuse MCP operations. Provider tools, framework controls, and explicit connection sign-in use their usual paths.
+Chat SDK, A2A, and scheduled turns return `APPROVAL_UNAVAILABLE` for calls that need a person. Deferred tools and [MCP operations](./connection-approvals.md) use the resolved name and policies. Provider tools, framework controls, and explicit sign-in keep their usual paths.
 
 ### Client tools
 
@@ -812,7 +812,7 @@ The last part of the URL names the session and carries a random value that the s
 
 - eve names the two catalog tools `eve__search` and `eve__tool`. teve names them `teve__search` and `teve__tool`.
 - teve has MCP connections only. eve's OpenAPI connections and dynamic connections are not in teve.
-- A connection file that sets `approval`, `experimental`, `forwardPrincipal`, `instanceKey`, or `toolCall` does not load.
+- A connection file that sets `experimental`, `forwardPrincipal`, `instanceKey`, or `toolCall` does not load.
 - eve announces an agent's connections in a message of their own. teve lists them in the system prompt.
 - teve searches connections, deferred tools and schedules. It does not search deferred skills.
 - eve checks a tool's input with a full JSON Schema validator. teve checks the types, the required fields, and the limits that its own validator knows, and the server checks the rest.

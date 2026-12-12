@@ -3,6 +3,8 @@ export const APPROVAL_INPUT_BYTES = 96 * 1024;
 const precedence = { "not-applicable": 0, approved: 1, "user-approval": 2, denied: 3 };
 export function approvalMemoryKey(call) {
     const name = call.programAgent?.target ?? call.tool;
+    if (call.connectionOperation)
+        return JSON.stringify(["connection", call.connectionOperation.version, name, "once"]);
     if (call.clientDeclaration !== undefined)
         return JSON.stringify(["declared-client", "message", name, "once"]);
     const source = call.programAgent === undefined ? call.deferredSource ?? call.offering?.source ?? name : `task:${name}`;
