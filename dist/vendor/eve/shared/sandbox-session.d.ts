@@ -1,4 +1,7 @@
-import type { SandboxDeleteOptions } from "./sandbox-provider.js";
+import type { SandboxNetworkPolicy } from "./sandbox-network-policy.js";
+import type { SandboxDeleteOptions, SandboxPreparedArtifact } from "./sandbox-provider.js";
+export declare const SANDBOX_ENVIRONMENT_SYMBOL: unique symbol;
+export declare const SANDBOX_PROVIDER_RUNTIME_SYMBOL: unique symbol;
 /** Options for running a command in the sandbox's working directory. */
 export interface SandboxRunOptions {
     command: string;
@@ -115,4 +118,51 @@ export type RuntimeSandboxSession<Session extends SandboxSession = SandboxSessio
     /** Stops compute while retaining the durable session for a later reopen. */
     stop(): Promise<void>;
 };
+export type NetworkPolicySandboxSession = SandboxSession & {
+    setNetworkPolicy(policy: SandboxNetworkPolicy, options?: {
+        readonly persist?: boolean;
+    }): Promise<void>;
+};
+/** The arguments `open()` accepts for an environment's open options: none, optional, or required. */
+export type SandboxOpenArguments<Options> = Options extends undefined ? [] : Record<never, never> extends Options ? [options?: Options] : [options: Options];
+export interface SandboxEnvironmentIdentity {
+    readonly [SANDBOX_ENVIRONMENT_SYMBOL]: true;
+    /** Opaque provider runtime handle so the public type does not carry core internals. */
+    readonly [SANDBOX_PROVIDER_RUNTIME_SYMBOL]: unknown;
+    readonly provider: string;
+}
+/**
+ * A configured sandbox environment from a provider, such as `DefaultSandbox.environment()`. Call
+ * `open()` inside `defineSandbox()` to open the session's sandbox.
+ */
+export interface SandboxEnvironment<Options extends object | undefined = object, Session extends SandboxSession = SandboxSession> extends SandboxEnvironmentIdentity {
+    open(...args: SandboxOpenArguments<Options>): Promise<RuntimeSandboxSession<Session>>;
+}
+export type SandboxSessionEndReason = "completed" | "expired" | "failed";
+export interface SandboxSessionState {
+    readonly generation?: string;
+    readonly providerName: string;
+    readonly state: SandboxPreparedArtifact;
+    readonly stateProtocolVersion: number;
+}
+export interface SandboxRunning {
+    readonly idleTimeoutMs: number;
+}
+export interface SandboxState {
+    readonly session: SandboxSessionState | null;
+    readonly running?: SandboxRunning;
+}
+export type SandboxPreparation = (open: () => Promise<SandboxSession>) => Promise<void>;
+export interface SandboxAccess {
+    readonly environment?: SandboxEnvironmentIdentity;
+    readonly sessionId?: string;
+    captureState(): Promise<SandboxState>;
+    currentGeneration?(): string | null;
+    delete?(options?: SandboxDeleteOptions): Promise<void>;
+    get(): Promise<SandboxSession | null>;
+    open(): Promise<SandboxSession | null>;
+    peek?(): SandboxSession | null;
+    prepare(work?: SandboxPreparation): void;
+    stop(): Promise<void>;
+}
 export {};

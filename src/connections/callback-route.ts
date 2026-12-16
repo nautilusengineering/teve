@@ -9,7 +9,7 @@ import {
   EVE_CONNECTION_CALLBACK_ROUTE_PATTERN,
   parseEveConnectionCallbackRoutePath,
 } from "../vendor/eve/protocol/routes.js";
-import { buildAuthorizationCompletePage } from "../vendor/eve/runtime/connections/authorization-complete-page.js";
+import { buildAuthorizationCallbackPage } from "../vendor/eve/connections/runtime/authorization-callback-page.js";
 import { parseCallbackToken } from "./runtime.js";
 
 export const CONNECTION_CALLBACK_ROUTES = ["GET", "POST"].map(
@@ -76,6 +76,6 @@ export function createConnectionCallbackRoutes(options: { client: Client }): Req
         return notPending();
       }
     }
-    return buildAuthorizationCompletePage(callback.params.error === undefined ? "authorized" : "failed");
+    return buildAuthorizationCallbackPage(callback.params.error === undefined ? "received" : "failed");
   };
 }

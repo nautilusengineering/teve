@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { JsonValue } from "./envelope.js";
+import type { JsonObject, JsonValue } from "./envelope.js";
 export declare function conforming<T>(): <TSchema extends z.ZodType>(schema: TSchema & ([z.output<TSchema>] extends [T] ? [T] extends [DeepReadonly<z.output<TSchema>>] ? [Exclude<KeysOf<T>, KeysOf<z.output<TSchema>>>] extends [never] ? [Exclude<KeysOf<z.output<TSchema>>, KeysOf<T>>] extends [never] ? unknown : {
     readonly missingFromType: Exclude<KeysOf<z.output<TSchema>>, KeysOf<T>>;
 } : {
@@ -16,6 +16,7 @@ type DeepReadonly<T> = T extends readonly (infer U)[] ? readonly DeepReadonly<U>
 export declare function known<T extends string>(): z.ZodType<T>;
 export declare const id: z.ZodString;
 export declare const jsonValue: z.ZodType<JsonValue>;
+export declare const jsonObject: z.ZodType<JsonObject>;
 export declare const scope: z.ZodObject<{
     changeId: z.ZodOptional<z.ZodString>;
     runId: z.ZodOptional<z.ZodString>;

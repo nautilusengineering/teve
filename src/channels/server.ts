@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { Readable } from "node:stream";
 import { DEVELOPMENT_WORKFLOW_SECRET_ENV } from "../vendor/eve/internal/application/dev-transport.js";
-import { stampDevelopmentClientAddress } from "../vendor/eve/internal/nitro/dev-client-address.js";
+import { stampDevelopmentClientAddress } from "../vendor/eve/internal/http/dev-client-address.js";
 
 export type RequestHandler = (request: Request, info?: { ip?: string | null }) => Promise<Response | undefined>;
 

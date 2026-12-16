@@ -1,8 +1,8 @@
 import { type ClientToolDeclaration, type ClientToolMessageOptions, type ClientToolResult, type TeveHttpClient } from "./http-client.js";
-import { type UseEveAgentOptions } from "./vendor/eve/react/use-eve-agent.js";
+import { type UseEveAgentOptions } from "./vendor/eve/client/frameworks/react/use-eve-agent.js";
 import type { SendTurnOptions } from "./vendor/eve/client/types.js";
 import type { MessageContent } from "./vendor/eve/shared/message-content.js";
-export * from "./vendor/eve/react/use-eve-agent.js";
+export * from "./vendor/eve/client/frameworks/react/use-eve-agent.js";
 export { createToolClaim } from "./http-client.js";
 export interface UseTeveAgentOptions extends UseEveAgentOptions {
     /** Supply the matching HTTP client when attaching a ClientSession with its own transport configuration. */
@@ -10,7 +10,7 @@ export interface UseTeveAgentOptions extends UseEveAgentOptions {
 }
 /** Adds Teve's client tool operations to the eve session binding. */
 export declare function useTeveAgent({ httpClient, ...options }?: UseTeveAgentOptions): {
-    messages: readonly import("./vendor/eve/client/message-types.js").EveMessage[];
+    messages: readonly import("./vendor/eve/client/message-types.js").EveMessage<Readonly<Record<string, import("./vendor/eve/shared/json.js").JsonValue>>>[];
     agents: Readonly<Record<string, import("./vendor/eve/client/conversation-state.js").ConversationAgentSession>>;
     view: import("./vendor/eve/protocol/session-projection/session-view.js").SessionView;
     error: Error | undefined;

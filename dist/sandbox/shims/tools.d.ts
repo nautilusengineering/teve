@@ -1,9 +1,10 @@
+import type { StandardJSONSchemaV1, StandardSchemaV1 } from "@standard-schema/spec";
 import type { Approval } from "../../approval/definition.js";
 import type { ToolAnswer, ToolAskOptions, ToolQuestion, ToolQuestionOption } from "../../define.js";
 import type { SandboxSession } from "../../vendor/eve/shared/sandbox-session.js";
-import type { ToolModelOutput } from "../../vendor/eve/tools/model-output.js";
-export { toolOutput, toolOutputPart } from "../../vendor/eve/tools/model-output.js";
-export type { ToolModelOutput, ToolModelOutputPart } from "../../vendor/eve/tools/model-output.js";
+import type { ToolModelOutput, ToolModelOutputContext } from "../../vendor/eve/tools/model-output.js";
+export { toolOutput, toolOutputPart } from "../../vendor/eve/tools/model-output-builders.js";
+export type { ToolModelOutput, ToolModelOutputContext, ToolModelOutputPart } from "../../vendor/eve/tools/model-output.js";
 export type { ToolAnswer, ToolAskOptions, ToolQuestion, ToolQuestionOption };
 export interface ToolSchema<T> {
     readonly jsonSchema: Record<string, unknown>;
@@ -27,7 +28,7 @@ export interface ToolDefinition<INPUT = unknown, OUTPUT = unknown, CONTEXT = Too
     execute(input: INPUT, ctx: CONTEXT): Promise<OUTPUT> | OUTPUT;
     readonly endsTurn?: boolean;
     readonly availableInSubagents?: boolean;
-    toModelOutput?(output: OUTPUT): ToolModelOutput | Promise<ToolModelOutput>;
+    toModelOutput?(output: OUTPUT, ctx: ToolModelOutputContext): ToolModelOutput | Promise<ToolModelOutput>;
     readonly label?: {
         start?(input: INPUT): string;
     } | false;
@@ -35,6 +36,7 @@ export interface ToolDefinition<INPUT = unknown, OUTPUT = unknown, CONTEXT = Too
 export declare const defineTool: <INPUT, OUTPUT>(definition: ToolDefinition<INPUT, OUTPUT>) => ToolDefinition<INPUT, OUTPUT>;
 export declare const frameworkTool: <T extends object>(definition: T) => T;
 export declare const interactionOnly: <T>(execute: T) => T;
+export declare const promotesToTask: <T>(execute: T) => T;
 export interface WorkflowToolContext {
     readonly abortSignal?: AbortSignal;
     ask(question: ToolQuestion, options?: ToolAskOptions): Promise<ToolAnswer>;
@@ -44,7 +46,7 @@ export declare const defineWorkflowTool: <INPUT, OUTPUT>(definition: WorkflowExe
 export declare function executeSleepTool(): Promise<never>;
 export declare function toolLabel(verb: string, value: unknown): string;
 export declare function serializeOutputSchema<T>(source: T): T extends null | undefined ? T : Record<string, unknown>;
-export type ToolSchemaSource = ToolSchema<unknown> | Record<string, unknown>;
+export type ToolSchemaSource = ToolSchema<unknown> | Record<string, unknown> | (StandardSchemaV1 & StandardJSONSchemaV1);
 export declare const toInputSchema: <T extends ToolSchemaSource>(source: T) => T;
 export declare const serializeInputSchema: (source: ToolSchemaSource) => Record<string, unknown>;
 /**

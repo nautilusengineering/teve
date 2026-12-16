@@ -1,9 +1,9 @@
 import type { LanguageModelMiddleware } from "ai";
 import type { AgentRegistry } from "./loader.js";
 import { createLogger } from "./sandbox/shims/logging.js";
-import { verifyMediaType } from "./vendor/eve/internal/attachments/media-metadata.js";
-import { readMediaMetadata } from "./vendor/eve/internal/attachments/read-media-metadata.js";
-import { inlinesSandboxRefAsBytes } from "./vendor/eve/internal/attachments/sandbox-refs.js";
+import { verifyMediaType } from "./vendor/eve/shared/attachments/media-metadata.js";
+import { readMediaMetadata } from "./vendor/eve/attachments/read-media-metadata.js";
+import { inlinesSandboxRefAsBytes } from "./vendor/eve/shared/attachments/sandbox-refs.js";
 import { type ChannelFile, FILE_REF_PROTOCOL } from "./file-ref.js";
 
 export { channelFileUrl } from "./file-ref.js";

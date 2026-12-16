@@ -9,6 +9,8 @@ export interface CommitLine<TFact = unknown> {
     readonly at: string;
     /** Never empty. A fact may reference an entity an earlier fact in the same line introduced. */
     readonly facts: readonly TFact[];
+    /** Present on lines appended directly to the stream outside a session step. */
+    readonly outOfBand?: true;
 }
 /** A preview of a value a later fact completes. Any progress record may be missing. */
 export interface ProgressLine<TProgress = unknown> {
@@ -30,7 +32,10 @@ export interface Envelope<TType extends string, TData> {
     readonly scope?: Scope;
     readonly data: TData;
 }
-export type TransportRecord = PositionMarker | {
+export type LiveProgress<TProgress = unknown> = ProgressLine<TProgress> & {
+    readonly $eve: "progress";
+};
+export type TransportRecord = LiveProgress | PositionMarker | {
     readonly $eve: "heartbeat";
 } | {
     readonly $eve: "stream.lease-ended";
@@ -72,12 +77,13 @@ export type ReadRecord<TFact = unknown, TProgress = unknown> = {
     readonly value: unknown;
 };
 export declare function classifyRecord<TFact = unknown, TProgress = unknown>(value: unknown): ReadRecord<TFact, TProgress>;
+export declare function isLiveProgress(line: StoredLine): line is LiveProgress;
 export declare function isStoredLine(value: unknown): value is StoredLine;
 export declare function encodeLine(line: StoredLine | TransportRecord): string;
 export declare const MAX_SESSION_LINE_BYTES: number;
 export declare class SessionLineTooLargeError extends Error {
     readonly bytes: number;
-    constructor(bytes: number);
+    constructor(bytes: number, limit?: number);
 }
 export declare function encodeLineBytes(line: StoredLine | TransportRecord): Uint8Array;
 /**
@@ -145,7 +151,7 @@ export interface ValueReference {
     /** The value exists but isn't published. */
     readonly withheld?: true;
 }
-export type { JsonValue } from "./json.js";
+export type { JsonObject, JsonValue } from "./json.js";
 /** One part of what a person sent. The kind set is open. */
 export type UserPart = {
     readonly kind: "text";

@@ -2,15 +2,15 @@ import { userInfo } from "node:os";
 import { ApplicationFailure } from "@temporalio/activity";
 import type { SessionAuthContext } from "../channels/shims/channel.js";
 import { AuthKey, ContextContainer, contextStorage, setSteeredBy } from "../sandbox/shims/context.js";
-import { withModelCall } from "../vendor/eve/runtime/connections/identity-hold.js";
+import { withModelCall } from "../vendor/eve/connections/runtime/identity-hold.js";
 import { isEveDevEnvironment } from "../sandbox/shims/environment.js";
 import {
   type ConnectionAuthorizationChallenge,
   ConnectionAuthorizationFailedError,
 } from "../vendor/eve/connections/errors.js";
 import { createEveConnectionCallbackRoutePath } from "../vendor/eve/protocol/routes.js";
-import { McpConnectionClient } from "../vendor/eve/runtime/connections/mcp-client.js";
-import { resolveConnectionPrincipal } from "../vendor/eve/runtime/connections/principal.js";
+import { McpConnectionClient } from "../vendor/eve/connections/runtime/mcp-client.js";
+import { resolveConnectionPrincipal } from "../vendor/eve/connections/runtime/principal.js";
 import {
   type AuthorizationCallback,
   type ConnectionClient,
@@ -21,7 +21,7 @@ import {
 } from "../vendor/eve/shared/connection-types.js";
 import type { JsonValue } from "../vendor/eve/shared/json.js";
 import { type CatalogCall, type DeferredTools, runCatalogTool } from "./catalog.js";
-import type { SubscriptionSource } from "../vendor/eve/execution/catalog/search.js";
+import type { SubscriptionSource } from "./shims/eve.js";
 import {
   type AuthorizationResult,
   type ConnectionRegistry,

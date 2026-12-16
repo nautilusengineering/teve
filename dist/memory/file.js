@@ -2,9 +2,9 @@ import { defineMemoryProvider } from "../memory.js";
 import { adapt } from "../sandbox/builtin-tools.js";
 import { isEveDevEnvironment } from "../sandbox/shims/environment.js";
 import { NO_BACKEND } from "./shims/eve.js";
-import { fileMemory as eveFileMemory } from "../vendor/eve/public/memory/file/provider.js";
-export { MemoryDocumentConflictError, } from "../vendor/eve/public/memory/file/backend.js";
-export { inMemory } from "../vendor/eve/public/memory/file/backends/in-memory.js";
+import { fileMemory as eveFileMemory } from "../vendor/eve/memory/file/provider.js";
+export { MemoryDocumentConflictError, } from "../vendor/eve/memory/file/backend.js";
+export { inMemory } from "../vendor/eve/memory/file/backends/in-memory.js";
 /**
  * Creates eve's bounded memory file: one document for each scope, recalled when a turn starts and
  * maintained by the model through `<slot>__save_memory` and `<slot>__remove_memory`.

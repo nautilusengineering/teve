@@ -21,3 +21,4 @@ export declare function createStreamChecker(options?: {
     readonly validate?: (record: unknown, kind: "fact" | "progress") => string | undefined;
     readonly seed?: SessionView;
 }): StreamChecker;
+export declare function registerStreamContractChecker(): void;

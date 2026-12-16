@@ -3,8 +3,8 @@ import { expectObjectRecord, expectOnlyKnownKeys } from "../shared.js";
 import { validateScheduleTimezone } from "../vendor/eve/shared/schedule-timezone.js";
 import type { ScheduleRunHandler } from "./shims/eve.js";
 import { normalizeScheduleCollectionDefinition } from "../vendor/eve/internal/authored-definition/schedule-collection.js";
-import type { DynamicSchedulesDefinition } from "../vendor/eve/public/schedules/subscription.js";
-import { namedScopeCollectionName, namedScopeDefinition } from "../vendor/eve/runtime/schedules/named-scope.js";
+import type { DynamicSchedulesDefinition } from "../vendor/eve/schedules/subscription.js";
+import { namedScopeCollectionName, namedScopeDefinition } from "../vendor/eve/schedules/runtime/named-scope.js";
 import {
   isScheduleCollectionDefinition,
   stampScheduleCollectionSource,

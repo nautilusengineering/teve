@@ -2,13 +2,16 @@
 // runtime/connections/resolve-authorization.ts in vercel/eve@08034cde67d2.
 // Copyright 2026 Vercel, Inc., Apache-2.0; see src/vendor/eve/LICENSE.
 import { AuthKey, contextStorage, loadContext } from "../../sandbox/shims/context.js";
+import { SUBSCRIBE_TOOL_NAME } from "../catalog-tools.js";
 import { ConnectionAuthorizationFailedError, isConnectionAuthorizationFailedError, isConnectionAuthorizationRequiredError, } from "../../vendor/eve/connections/errors.js";
 import { ContextKey } from "../../vendor/eve/context/key.js";
 import { displayProperName } from "../../vendor/eve/protocol/session-projection/display-name.js";
-import { evictCachedToken, readCachedToken, writeCachedToken, } from "../../vendor/eve/runtime/connections/authorization-tokens.js";
-import { principalKey, resolveConnectionPrincipal } from "../../vendor/eve/runtime/connections/principal.js";
+import { evictCachedToken, readCachedToken, writeCachedToken, } from "../../vendor/eve/connections/runtime/authorization-tokens.js";
+import { principalKey, resolveConnectionPrincipal } from "../../vendor/eve/connections/runtime/principal.js";
 import { supportsInteractiveAuthorization, } from "../../vendor/eve/shared/connection-types.js";
 import { normalizeAuthorizationSpec } from "../../vendor/eve/shared/validate-authorization.js";
+export const SUBSCRIBE_TOOL = SUBSCRIBE_TOOL_NAME;
+export { readEventCatalog } from "../../subscriptions/events.js";
 export const SIGN_IN_DECLINED = "access_denied";
 export const ConnectionSessionKey = new ContextKey("teve.connectionSession");
 export function buildConnectionCallbackContext() {
@@ -25,6 +28,7 @@ export function buildConnectionCallbackContext() {
     };
     return callback;
 }
+export const hasConnectionApproval = () => false;
 export const readTurnPrincipals = () => undefined;
 export const FORWARDED_PRINCIPAL_HEADER = "eve-forwarded-principal";
 export function encodeForwardedPrincipalHeader(..._arguments) {
@@ -33,6 +37,9 @@ export function encodeForwardedPrincipalHeader(..._arguments) {
 export const readConnectionEventsBackend = (_value) => undefined;
 export class ConnectionEventActions {
     constructor(..._arguments) {
+        throw new Error("teve has no connection events.");
+    }
+    getEvents() {
         throw new Error("teve has no connection events.");
     }
     metadata() {
@@ -68,7 +75,7 @@ export async function resolveConnectionAuthorization(connection, ctx) {
     return normalizeAuthorizationSpec(provider, `Connection "${connection.connectionName}" auth resolver:`);
 }
 export const PendingAuthorizationResultKey = new ContextKey("eve.pendingAuthorizationResult");
-export const getAuthorizationResults = () => contextStorage.getStore()?.get(PendingAuthorizationResultKey) ?? [];
+export const getAuthorizationResults = (ctx) => (ctx ?? contextStorage.getStore())?.get(PendingAuthorizationResultKey) ?? [];
 export const SignInOutcomesKey = new ContextKey("teve.signInOutcomes");
 export class SignInRequiredError extends Error {
     connection;
@@ -81,8 +88,8 @@ export class SignInRequiredError extends Error {
 export function createAuthorizationExecution() {
     const justAuthorized = new Set();
     return {
-        async complete(scoped) {
-            if (!justAuthorized.has(scoped.scope) && (await completeScopedAuthorization(scoped))) {
+        async complete(scoped, completeOptions) {
+            if (!justAuthorized.has(scoped.scope) && (await completeScopedAuthorization(scoped, completeOptions))) {
                 justAuthorized.add(scoped.scope);
             }
         },
@@ -134,7 +141,7 @@ export async function evictScopedToken(input) {
     catch {
     }
 }
-async function completeScopedAuthorization(input) {
+async function completeScopedAuthorization(input, options) {
     const { scope, authorization, connection } = input;
     if (!supportsInteractiveAuthorization(authorization))
         return false;
@@ -164,6 +171,7 @@ async function completeScopedAuthorization(input) {
         });
         // The token stays in this activity's memory. Nothing returns it to the workflow.
         writeCachedToken(ctx, scope, principalKey(principal), token);
+        await options?.afterComplete?.();
     }
     catch (error) {
         report({

@@ -1,18 +1,24 @@
 import { createHash } from "node:crypto";
 import type { Client } from "@temporalio/client";
-import type { Channel, Delivery, SessionAuthContext, SessionSendOptions } from "../../channels/shims/channel.js";
+import type {
+  Channel,
+  Delivery,
+  InferReceiveTarget,
+  Runtime,
+  SessionAuthContext,
+  SessionSendOptions,
+} from "../../channels/shims/channel.js";
 import { contextStorage } from "../../sandbox/shims/context.js";
 import { ContextKey } from "../../vendor/eve/context/key.js";
-import type { ScheduleDelivery, ScheduleProviderContext } from "../../vendor/eve/public/schedules/provider-types.js";
-import type { ScheduleScopeValue } from "../../vendor/eve/public/schedules/subscription.js";
-import type { InferReceiveTarget } from "../../vendor/eve/channel/receive-target.js";
-import type { ExactDefinition } from "../../vendor/eve/public/definitions/exact.js";
+import type { ScheduleDelivery, ScheduleProviderContext } from "../../vendor/eve/schedules/provider-types.js";
+import type { ScheduleScopeValue } from "../../vendor/eve/schedules/subscription.js";
+import type { ExactDefinition } from "../../vendor/eve/definitions/authoring/exact.js";
 import type { MessageContent } from "../../vendor/eve/shared/message-content.js";
 import type {
   GenericScheduleDefinition,
   GenericScheduleDefinitionFields,
   GenericScheduleRunHandler,
-} from "../../vendor/eve/shared/schedule-definition.js";
+} from "../../vendor/eve/definitions/authoring/schedule-definition.js";
 import { temporalScheduleProvider } from "../temporal.js";
 
 export interface ScheduleHost {
@@ -70,11 +76,17 @@ export const requireCompiledBundle = (_context: unknown): { readonly compiledArt
 
 export const installedDurableHost = (): { createRuntime(input: unknown): never } | undefined => undefined;
 
+export const installedInProcessRuntime = (): Runtime | undefined => undefined;
+
+export const activeSessionRuntime = (_input: { readonly compiledArtifactsSource: undefined }): Runtime => {
+  throw new Error("teve has no eve session runtime.");
+};
+
 export const vercelScheduleProvider = temporalScheduleProvider;
 
 export type ChannelReference<_TContext = unknown> = Channel<any, any, any>;
 
-export type { InferReceiveTarget, TypedReceiveTarget } from "../../vendor/eve/channel/receive-target.js";
+export type { InferReceiveTarget, TypedReceiveTarget } from "../../channels/shims/channel.js";
 
 export type ScheduleToFn = <TChannel extends ChannelReference>(
   channel: TChannel,
@@ -103,6 +115,8 @@ export function defineSchedule<TSchedule extends ScheduleDefinition>(
 }
 
 export type { AgentPromptCacheDefinition, AnthropicPromptCacheTtl } from "../../prompt-cache.js";
+
+export type PublicAgentStaticModelDefinition = unknown;
 
 export type AgentToolExposure = boolean | "deferred";
 

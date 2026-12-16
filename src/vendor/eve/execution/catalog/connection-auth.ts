@@ -1,13 +1,14 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/execution/catalog/connection-auth.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/execution/catalog/connection-auth.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import {
   isConnectionAuthorizationFailedError,
   isConnectionAuthorizationRequiredError,
 } from "../../connections/errors.js";
 import { getAuthorizationResults } from "../../../../connections/shims/eve.js";
+import type { ContextReader } from "../../context/key.js";
 import { createLogger } from "../../../../sandbox/shims/logging.js";
 import type { ConnectionRegistry } from "../../../../connections/shims/eve.js";
-import { passesToolFilter } from "../../runtime/connections/mcp-client.js";
+import { passesToolFilter } from "../../connections/runtime/tool-filter.js";
 import { resolveConnectionAuthorization } from "../../../../connections/shims/eve.js";
 import {
   createAuthorizationExecution,
@@ -17,7 +18,6 @@ import type { ResolvedConnectionDefinition } from "../../../../connections/shims
 import {
   supportsInteractiveAuthorization,
   type ConnectionClient,
-  type ConnectionEventActionHandler,
   type ConnectionToolMetadata,
 } from "../../shared/connection-types.js";
 import { toErrorMessage } from "../../shared/errors.js";
@@ -34,14 +34,21 @@ export interface ConnectionSession {
 export async function completeConnectionSignIn(
   registry: ConnectionRegistry,
   connection: ResolvedConnectionDefinition,
+  ctx?: ContextReader,
 ): Promise<ConnectionSession> {
-  assertPendingSignInInstance(connection);
+  assertPendingSignInInstance(connection, ctx);
   const scoped = await interactiveAuthorization(connection);
   const auth = createAuthorizationExecution();
-  if (scoped !== undefined) await auth.complete(scoped);
-  const client = registry.getClient(connection.connectionName);
-  if (scoped !== undefined && auth.isJustAuthorized(scoped)) await client.close();
-  return { auth, client, scoped };
+  if (scoped !== undefined) {
+    await auth.complete(scoped, {
+      afterComplete: async () => {
+        const client = registry.getClient(connection.connectionName);
+        await client.invalidateToolMetadata?.();
+        await client.close();
+      },
+    });
+  }
+  return { auth, client: registry.getClient(connection.connectionName), scoped };
 }
 
 export type ConnectionListing =
@@ -51,11 +58,12 @@ export type ConnectionListing =
 
 export async function listConnectionTools(
   connection: ResolvedConnectionDefinition,
-  { auth, client, scoped }: ConnectionSession,
+  session: ConnectionSession,
+  options?: { readonly refresh?: boolean },
 ): Promise<ConnectionListing> {
   const name = connection.connectionName;
   try {
-    return { tools: await listToolMetadata(connection, client) };
+    return { tools: await listToolMetadata(connection, session.client, options) };
   } catch (error) {
     if (!isConnectionAuthorizationRequiredError(error)) {
       log.warn("failed to load connection tools", { connection: name, error });
@@ -64,89 +72,70 @@ export async function listConnectionTools(
         failure: listingFailureMessage(name, error),
       };
     }
-    if (scoped === undefined) {
-      return { failure: `"${name}" requires authorization and cannot start interactive sign-in.` };
-    }
-    if (auth.isJustAuthorized(scoped)) {
-      return {
-        failure: `Authorization failed for "${name}": the service rejected the token immediately after authorization.`,
-      };
-    }
-    return { authorization: scoped, error };
+    return authorizationRequired(name, session, error);
   }
+}
+
+export function authorizationRequired(
+  name: string,
+  { auth, scoped }: Pick<ConnectionSession, "auth" | "scoped">,
+  error: unknown,
+): Exclude<ConnectionListing, { readonly tools: unknown }> {
+  if (scoped === undefined) {
+    return { failure: `"${name}" requires authorization and cannot start interactive sign-in.` };
+  }
+  if (auth.isJustAuthorized(scoped)) {
+    return {
+      failure: `Authorization failed for "${name}": the service rejected the token immediately after authorization.`,
+    };
+  }
+  return { authorization: scoped, error };
 }
 
 const LISTING_TIMEOUT_MS = 10_000;
 
-class ListingTimeoutError extends Error {}
+export class ListingTimeoutError extends Error {}
 
-export async function listToolMetadata(
-  connection: Pick<ResolvedConnectionDefinition, "connectionName" | "tools">,
-  client: ConnectionClient,
-): Promise<readonly ConnectionToolMetadata[]> {
-  const { connectionName } = connection;
+export async function withListingDeadline<T>(
+  connectionName: string,
+  subject: "events" | "tools",
+  list: () => Promise<T>,
+  timeoutMs = LISTING_TIMEOUT_MS,
+): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       reject(
         new ListingTimeoutError(
-          `"${connectionName}" did not list its tools within ${LISTING_TIMEOUT_MS / 1000}s. Try again later.`,
+          `"${connectionName}" did not list its ${subject} within ${timeoutMs / 1000}s. Try again later.`,
         ),
       );
-    }, LISTING_TIMEOUT_MS);
+    }, timeoutMs);
   });
   try {
-    const tools = await listConnectionMetadata(connectionName, client, deadline);
-    return tools.filter((tool) =>
-      passesToolFilter(
-        tool.operationId === undefined ? [tool.name] : [tool.name, tool.operationId],
-        connection.tools,
-      ),
-    );
+    return await Promise.race([list(), deadline]);
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function listConnectionMetadata(
-  connectionName: string,
+export async function listToolMetadata(
+  connection: Pick<ResolvedConnectionDefinition, "connectionName" | "listingTimeoutMs" | "tools">,
   client: ConnectionClient,
-  deadline: Promise<never>,
+  options?: { readonly refresh?: boolean },
 ): Promise<readonly ConnectionToolMetadata[]> {
-  const remoteListing = Promise.race([client.getToolMetadata(), deadline]);
-  const actions = client.eventActions;
-  if (actions === undefined) return remoteListing;
-  const [remoteResult, actionResult] = await Promise.allSettled([
-    remoteListing,
-    listEventActions(connectionName, actions, deadline),
-  ]);
-  for (const result of [remoteResult, actionResult]) {
-    if (result.status === "rejected" && isConnectionAuthorizationRequiredError(result.reason))
-      throw result.reason;
-  }
-  const generated = actionResult.status === "fulfilled" ? actionResult.value : [];
-  if (remoteResult.status === "rejected") {
-    if (generated.length > 0) return generated;
-    throw remoteResult.reason;
-  }
-  const remote = remoteResult.value;
-  if (remote.some((tool) => actions.ownsName(tool.name)))
-    throw new Error("Remote tool names conflict with eve's event action namespace.");
-  return [...remote, ...generated];
-}
-
-async function listEventActions(
-  connectionName: string,
-  actions: ConnectionEventActionHandler,
-  deadline: Promise<never>,
-): Promise<readonly ConnectionToolMetadata[]> {
-  try {
-    return await Promise.race([actions.metadata(), deadline]);
-  } catch (error) {
-    if (isConnectionAuthorizationRequiredError(error)) throw error;
-    log.warn("failed to discover connection events", { connection: connectionName, error });
-    return actions.recoveryMetadata();
-  }
+  const tools = await withListingDeadline(
+    connection.connectionName,
+    "tools",
+    () => client.getToolMetadata(options),
+    connection.listingTimeoutMs,
+  );
+  return tools.filter((tool) =>
+    passesToolFilter(
+      tool.operationId === undefined ? [tool.name] : [tool.name, tool.operationId],
+      connection.tools,
+    ),
+  );
 }
 
 export function listingFailureMessage(connectionName: string, error: unknown): string {
@@ -171,8 +160,11 @@ async function interactiveAuthorization(
   };
 }
 
-function assertPendingSignInInstance(connection: ResolvedConnectionDefinition): void {
-  for (const result of getAuthorizationResults()) {
+function assertPendingSignInInstance(
+  connection: ResolvedConnectionDefinition,
+  ctx: ContextReader | undefined,
+): void {
+  for (const result of getAuthorizationResults(ctx)) {
     if (result.name !== connection.connectionName || result.instanceId === undefined) continue;
     if (result.instanceId === connection.instanceId) continue;
     throw new Error(

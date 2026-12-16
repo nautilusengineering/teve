@@ -22,9 +22,9 @@ export interface HttpBasicCredentials {
 /**
  * Verifies an HTTP Basic credential against the supplied username and
  * password. Returns `{ ok: true, sessionAuth }` on success or `{ ok: false }`
- * on a missing or mismatched credential. The password is compared with
- * constant-time hash equality so a timing side channel cannot leak it. Both
- * values are normalized to Unicode NFC before comparison, matching the
+ * on a missing or mismatched credential or invalid configuration. Both values
+ * must be strings with non-whitespace content and are compared with constant-time
+ * hash equality after Unicode NFC normalization, matching the
  * `charset="UTF-8"` challenge advertised by {@link httpBasic}.
  */
 export declare function verifyHttpBasic(authorizationHeader: string | null, credentials: HttpBasicCredentials): VerifyResult;
@@ -348,10 +348,10 @@ export declare function declaredAuthChallenges(auth: AuthFn<Request> | readonly 
  * machine's own address, still authenticate.
  *
  * On `eve dev`, `localDev()` also refuses callers whose connection comes from
- * another machine, such as LAN clients of a server started with
- * `--host 0.0.0.0`. A tunnel or reverse proxy on this machine still forwards
- * its callers as `local-dev`, so expose a development server that way only
- * behind an authenticator that runs before `localDev()`.
+ * another machine, including LAN clients of `--host 0.0.0.0` or of an eve
+ * framework integration's dev proxy. Another same-machine tunnel or reverse
+ * proxy still forwards its callers as `local-dev`, so expose a development
+ * server that way only behind an authenticator that runs before `localDev()`.
  */
 export declare function localDev(): AuthFn<Request>;
 /** @internal */

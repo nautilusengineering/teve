@@ -1,9 +1,8 @@
 import { type JsonSchema } from "../json-schema.js";
 import type { ChannelDefinition } from "../channels/shims/channel.js";
-import { type SubscriptionSource } from "../vendor/eve/execution/catalog/search.js";
 import { CALL_TOOL_NAME, SEARCH_TOOL_NAME } from "./catalog-tools.js";
 import type { ConnectionToolMetadata } from "../vendor/eve/shared/connection-types.js";
-import type { ConnectionRegistry, HarnessToolDefinition, ResolvedConnectionDefinition } from "./shims/eve.js";
+import type { ConnectionRegistry, HarnessToolDefinition, ResolvedConnectionDefinition, SubscriptionSource } from "./shims/eve.js";
 export { CALL_TOOL_NAME, SEARCH_TOOL_NAME };
 export declare const CALL_TIMEOUT_MS: number;
 export interface DeferredTools {

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { detectImageMediaType } from "../../vendor/eve/internal/attachments/media-metadata.js";
+import { detectImageMediaType } from "../../vendor/eve/shared/attachments/media-metadata.js";
 import { BoatError } from "./client.js";
 import { shellSingleQuote } from "./computer.js";
 export const BOAT_CUA_DRIVER_BINARY = "/opt/ascii/cua-driver/cua-driver";

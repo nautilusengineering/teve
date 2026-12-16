@@ -1,29 +1,27 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/tools/provided/bash.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/tools/provided/bash.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
-import { BASH_MAX_YIELD_SECONDS, BASH_YIELD_SECONDS, executeBashOnSandbox, } from "../../execution/sandbox/bash.js";
-import { frameworkTool } from "../../../../sandbox/shims/tools.js";
-import { toolOutput } from "../../../../sandbox/shims/tools.js";
+import { BASH_MAX_YIELD_SECONDS, BASH_YIELD_SECONDS, resolveBashYieldSeconds, } from "../../sandbox/runtime/bash.js";
+import { frameworkTool, promotesToTask } from "../../../../sandbox/shims/tools.js";
+import { toolOutput } from "../model-output-builders.js";
 import { toolLabel } from "../../../../sandbox/shims/tools.js";
 import { defineTool } from "../../../../sandbox/shims/tools.js";
 import { defineJsonSchema } from "../../../../sandbox/shims/tools.js";
-/**
- * Input schema for the provided `bash` tool.
- */
-export const BASH_INPUT_SCHEMA = defineJsonSchema({
-    type: "object",
-    properties: {
-        command: { type: "string", description: "The shell command to execute." },
-        timeout: {
-            type: "number",
-            description: `Seconds to wait for the command before it keeps running in the background. Defaults to ${BASH_YIELD_SECONDS}; values above ${BASH_MAX_YIELD_SECONDS} wait ${BASH_MAX_YIELD_SECONDS}, and values below 1 wait 1.`,
+export { BASH_MAX_YIELD_SECONDS, BASH_YIELD_SECONDS, resolveBashYieldSeconds };
+function createBashInputSchema(yieldSeconds) {
+    return defineJsonSchema({
+        type: "object",
+        properties: {
+            command: { type: "string", description: "The shell command to execute." },
+            timeout: {
+                type: "number",
+                description: `Seconds to wait. Explicit values up to ${BASH_MAX_YIELD_SECONDS} kill on expiry; omit or pass >${BASH_MAX_YIELD_SECONDS} to wait up to ${yieldSeconds}s then continue as a background task.`,
+            },
         },
-    },
-    required: ["command"],
-    additionalProperties: false,
-});
-/**
- * Output schema for the provided `bash` tool.
- */
+        required: ["command"],
+        additionalProperties: false,
+    });
+}
+export const BASH_INPUT_SCHEMA = createBashInputSchema(BASH_YIELD_SECONDS);
 export const BASH_OUTPUT_SCHEMA = defineJsonSchema({
     oneOf: [
         {
@@ -54,26 +52,37 @@ export const BASH_OUTPUT_SCHEMA = defineJsonSchema({
         },
     ],
 });
+export function createBashTool(options = {}) {
+    const yieldSeconds = resolveBashYieldSeconds(options.yieldSeconds);
+    return frameworkTool(defineTool({
+        label: { start: (input) => toolLabel("Run", input.command) },
+        description: `Execute a shell command in the workspace. Pass an explicit \`timeout\` (up to ${BASH_MAX_YIELD_SECONDS}s) to kill on expiry, or omit / pass >${BASH_MAX_YIELD_SECONDS}s to wait up to ${yieldSeconds}s then continue as a background task whose result arrives on completion. Returns stdout, then any stderr under \`[stderr]\` (or \`(no output)\`); non-zero exits end with \`[exit code: N]\`.`,
+        execute: promotesToTask(async (input, ctx) => {
+            const bashInput = input;
+            const onTimeout = bashInput.timeout !== undefined &&
+                Number.isFinite(bashInput.timeout) &&
+                bashInput.timeout <= BASH_MAX_YIELD_SECONDS
+                ? "kill"
+                : "background";
+            const { executeBashOnSandbox } = await import("../../sandbox/runtime/bash.js");
+            return await executeBashOnSandbox(await ctx.getSandbox(), bashInput, {
+                abortSignal: ctx.abortSignal,
+                allowTaskPromotion: ctx.allowTaskPromotion === true,
+                onTimeout,
+                yieldSeconds,
+            });
+        }),
+        inputSchema: yieldSeconds === BASH_YIELD_SECONDS
+            ? BASH_INPUT_SCHEMA
+            : createBashInputSchema(yieldSeconds),
+        outputSchema: BASH_OUTPUT_SCHEMA,
+        toModelOutput: bashModelOutput,
+    }));
+}
 /**
- * Framework-owned executors stay statically imported so hosted server bundles
- * can trace and rewrite them into deployable output chunks.
- *
- * These modules are only used by the Nitro-hosted runtime path. Their deeper
- * sandbox dependencies remain lazily loaded inside the execution layer, so the
- * top-level import here does not force those backends to initialize eagerly.
+ * Framework-provided `bash` tool for running shell commands in the agent's sandbox.
  */
-export const bash = frameworkTool(defineTool({
-    label: { start: (input) => toolLabel("Run", input.command) },
-    description: `Execute a shell command in the shared workspace environment. The call waits ${BASH_YIELD_SECONDS} seconds for the command, or \`timeout\` seconds from 1 to ${BASH_MAX_YIELD_SECONDS}. For builds, installs, and test suites whose full output you need, pass a larger \`timeout\` instead of shortening or splitting the command. The result is the command's stdout, then any stderr after a \`[stderr]\` line, or \`(no output)\`. A command that fails ends with \`[exit code: N]\` and is reported as an error. A command still running after the wait keeps running in the background, and a final note says how to check on or stop it.`,
-    async execute(input, ctx) {
-        return await executeBashOnSandbox(await ctx.getSandbox(), input, {
-            abortSignal: ctx.abortSignal,
-        });
-    },
-    inputSchema: BASH_INPUT_SCHEMA,
-    outputSchema: BASH_OUTPUT_SCHEMA,
-    toModelOutput: bashModelOutput,
-}));
+export const bash = createBashTool();
 const BASH_OUTPUT_KEYS = new Set([
     "exitCode",
     "message",
@@ -84,13 +93,6 @@ const BASH_OUTPUT_KEYS = new Set([
     "stdout",
     "truncated",
 ]);
-/**
- * Shows the model plain text, so source, diffs, and logs read as printed
- * instead of JSON-escaped. Like pi, a successful command shows only its
- * output, and a non-zero exit is an error result that ends with its code. A
- * wrapper's `execute` may return another value: a string stays text, and any
- * other shape stays JSON.
- */
 function bashModelOutput(output) {
     if (typeof output === "string")
         return toolOutput.text(output);

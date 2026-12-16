@@ -16,7 +16,7 @@ export type { ToolModelOutput, ToolModelOutputContext, ToolModelOutputPart } fro
 export { offloadContent, type OffloadContentOptions } from "../vendor/eve/tools/offload-content.js";
 
 import { declareToolFile } from "./media-declarations.js";
-import { toolOutput as eveToolOutput, toolOutputPart as eveToolOutputPart } from "../vendor/eve/tools/model-output.js";
+import { toolOutput as eveToolOutput, toolOutputPart as eveToolOutputPart } from "../vendor/eve/tools/model-output-builders.js";
 
 export const toolOutput = {
   text: eveToolOutput.text,

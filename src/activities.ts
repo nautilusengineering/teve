@@ -152,9 +152,8 @@ import {
   type TurnRef,
 } from "./types.js";
 import { REPLY_TOOL_NAME } from "./vendor/eve/protocol/reply-tool.js";
-import { withModelCall } from "./vendor/eve/runtime/connections/identity-hold.js";
+import { withModelCall } from "./vendor/eve/connections/runtime/identity-hold.js";
 import type { Answer } from "./vendor/eve/shared/input.js";
-import { ReadFileStateKey } from "./vendor/eve/execution/tools/file-state.js";
 
 export interface RunToolInput {
   connectionName?: string;
@@ -1064,7 +1063,6 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       steeredByUnidentified: session.steeredByUnidentified,
     });
     if (sandboxed) {
-      container.set(ReadFileStateKey, { byTarget: sandboxed.record.readFiles });
       container.set(SandboxKey, { get: getSandbox });
     }
 
@@ -1084,11 +1082,6 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
           changes.running = idleTimeoutMs === undefined ? null : { idleTimeoutMs };
         }
       }
-      const before = sandboxed.record.readFiles;
-      const readFiles = Object.entries(container.get(ReadFileStateKey)?.byTarget ?? {}).filter(
-        ([target, stamp]) => before[target]?.contentHash !== stamp.contentHash
-      );
-      if (readFiles.length > 0) changes.readFiles = Object.fromEntries(readFiles);
       return Object.keys(changes).length > 0 ? changes : undefined;
     };
 

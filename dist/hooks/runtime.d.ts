@@ -3,7 +3,7 @@ import { type StreamItem } from "../channels/deliver.js";
 import type { SessionEvent as EveEvent } from "../vendor/eve/protocol/session-event.js";
 import type { StoredLine } from "../vendor/eve/protocol/session-events/envelope.js";
 import type { SessionView as Tables } from "../vendor/eve/protocol/session-projection/tables.js";
-import { type HookDefinition } from "../vendor/eve/public/definitions/hook.js";
+import { type HookDefinition } from "../vendor/eve/definitions/authoring/hook.js";
 import type { HookActionSignal, HookAuth, HookContinuation, HookCursor, HookDelivery, HookEndRequest, HookLinesInput, HookLinesResult, HookTurnInput, HookTurnResult } from "./types.js";
 /** Validated hook module loaded from `agent/hooks/`. */
 export interface LoadedHook {

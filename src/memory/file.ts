@@ -2,7 +2,7 @@ import { defineMemoryProvider, type MemoryProvider } from "../memory.js";
 import { adapt } from "../sandbox/builtin-tools.js";
 import { isEveDevEnvironment } from "../sandbox/shims/environment.js";
 import { NO_BACKEND } from "./shims/eve.js";
-import { fileMemory as eveFileMemory, type FileMemoryOptions } from "../vendor/eve/public/memory/file/provider.js";
+import { fileMemory as eveFileMemory, type FileMemoryOptions } from "../vendor/eve/memory/file/provider.js";
 
 export {
   MemoryDocumentConflictError,
@@ -10,8 +10,8 @@ export {
   type MemoryDocumentBackend,
   type MemoryDocumentReadInput,
   type MemoryDocumentWriteInput,
-} from "../vendor/eve/public/memory/file/backend.js";
-export { inMemory } from "../vendor/eve/public/memory/file/backends/in-memory.js";
+} from "../vendor/eve/memory/file/backend.js";
+export { inMemory } from "../vendor/eve/memory/file/backends/in-memory.js";
 export type { FileMemoryOptions };
 
 /**

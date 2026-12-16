@@ -1,7 +1,7 @@
 import { interactionOwner } from "../protocol/session-projection/selectors.js";
-import { interaction, decidingAnswer, responderOf, } from "../protocol/session-projection/reader.js";
-import { interactionBatches } from "../protocol/session-projection/selectors.js";
-export { interaction, signInEnding, } from "../protocol/session-projection/reader.js";
+import { interaction, decidingAnswer, responderOf, } from "../protocol/session-projection/ui-selectors.js";
+import { interactionBatches } from "../protocol/session-projection/ui-selectors.js";
+export { interaction, signInEnding, } from "../protocol/session-projection/ui-selectors.js";
 export function requestBatchOf(view, data) {
     const row = view.interactions[data.interactionId];
     const batch = interactionBatches(view).find((entries) => entries[0] === row);

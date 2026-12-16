@@ -1,5 +1,5 @@
 import { isEveDevEnvironment } from "../../sandbox/shims/environment.js";
-import { inMemory } from "../../vendor/eve/public/memory/file/backends/in-memory.js";
+import { inMemory } from "../../vendor/eve/memory/file/backends/in-memory.js";
 export const NO_BACKEND = "fileMemory() requires an explicit backend outside teve dev. Pass fileMemory({ backend }).";
 export const defineMemoryProvider = (provider) => provider;
 const DEVELOPMENT_BACKEND = inMemory();

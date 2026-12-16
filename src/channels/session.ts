@@ -21,7 +21,7 @@ import {
   type TurnOutcome,
 } from "../types.js";
 import { contextScopeValue, withContextScopeValue } from "../sandbox/shims/context.js";
-import { buildInvocationAttributes } from "../vendor/eve/internal/invocation/metadata.js";
+import { buildInvocationAttributes } from "../vendor/eve/execution/invocation/metadata.js";
 import type { MessageContent } from "../vendor/eve/shared/message-content.js";
 import { textOf } from "./deliver.js";
 import { answerDeliveryId } from "./session-lines.js";

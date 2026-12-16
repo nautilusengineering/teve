@@ -1,4 +1,4 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/channel/auth/http-basic.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/channel/auth/http-basic.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import { createHash, timingSafeEqual } from "node:crypto";
 
@@ -11,6 +11,10 @@ export function authenticateHttpBasicStrategy(input: {
   readonly authorization: string;
   readonly strategy: ResolvedHttpBasicAuthStrategy;
 }): RouteStrategyAuthenticationResult {
+  if (!isHttpBasicStrategyConfigured(input.strategy)) {
+    return { kind: "not-authenticated" };
+  }
+
   const credentials = parseBasicAuthorizationHeader(input.authorization);
 
   if (credentials === null) {
@@ -44,6 +48,18 @@ export function authenticateHttpBasicStrategy(input: {
       principalType: "user",
     },
   };
+}
+
+export function isHttpBasicStrategyConfigured(strategy: {
+  readonly password: string;
+  readonly username: string;
+}): boolean {
+  return (
+    typeof strategy?.username === "string" &&
+    strategy.username.trim().length > 0 &&
+    typeof strategy.password === "string" &&
+    strategy.password.trim().length > 0
+  );
 }
 
 function parseBasicAuthorizationHeader(value: string): {

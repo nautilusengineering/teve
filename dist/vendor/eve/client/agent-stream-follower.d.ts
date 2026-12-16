@@ -1,10 +1,12 @@
-import type { ClientSession } from "./session.js";
+import type { ClientAgentSession } from "./agent-session.js";
+import type { ChildSessionReader, SessionReader, SubagentReadable } from "../shared/session.js";
 import { Conversation } from "./conversation.js";
 import type { FollowAgents } from "./conversation-state.js";
+type FollowableReader = (SessionReader & Partial<SubagentReadable>) | ChildSessionReader | ClientAgentSession;
 export declare class AgentStreamFollower {
     #private;
     constructor(options: {
-        session: ClientSession;
+        session: FollowableReader;
         conversation: Conversation;
         policy: FollowAgents;
         onChange: () => void;
@@ -13,3 +15,4 @@ export declare class AgentStreamFollower {
     reconcile(): void;
     abortAll(): void;
 }
+export {};

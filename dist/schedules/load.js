@@ -1,7 +1,7 @@
 import { expectObjectRecord, expectOnlyKnownKeys } from "../shared.js";
 import { validateScheduleTimezone } from "../vendor/eve/shared/schedule-timezone.js";
 import { normalizeScheduleCollectionDefinition } from "../vendor/eve/internal/authored-definition/schedule-collection.js";
-import { namedScopeCollectionName, namedScopeDefinition } from "../vendor/eve/runtime/schedules/named-scope.js";
+import { namedScopeCollectionName, namedScopeDefinition } from "../vendor/eve/schedules/runtime/named-scope.js";
 import { isScheduleCollectionDefinition, stampScheduleCollectionSource, } from "../vendor/eve/shared/schedule-collection-definition.js";
 import { scheduleCollectionToolPrefix } from "../vendor/eve/shared/schedule-collection-tools.js";
 import { scheduleCollectionTools, scheduleScopesTools } from "./tools.js";

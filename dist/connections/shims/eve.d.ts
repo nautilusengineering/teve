@@ -1,11 +1,13 @@
-import type { SessionAuthContext } from "../../channels/shims/channel.js";
+import type { ChannelEventCatalog, SessionAuthContext } from "../../channels/shims/channel.js";
 import type { Approval } from "../../approval/definition.js";
 import type { ParentSession } from "../../execution/tasks/types.js";
 import type { RuntimeSandboxSession } from "../../vendor/eve/shared/sandbox-session.js";
 import { type ConnectionAuthorizationChallenge } from "../../vendor/eve/connections/errors.js";
-import { ContextKey } from "../../vendor/eve/context/key.js";
-import { type AuthorizationCallback, type AuthorizationDefinition, type ConnectionAuthResolver, type ConnectionAuthorizationContext, type ConnectionCallbackContext, type ConnectionClient, type ConnectionPrincipal, type HeadersDefinition, type TokenResult, type ToolFilterDefinition } from "../../vendor/eve/shared/connection-types.js";
+import { ContextKey, type ContextReader } from "../../vendor/eve/context/key.js";
+import { type AuthorizationCallback, type AuthorizationDefinition, type ConnectionAuthResolver, type ConnectionAuthorizationContext, type ConnectionCallbackContext, type ConnectionClient, type ConnectionPrincipal, type ConnectionToolMetadata, type HeadersDefinition, type TokenResult, type ToolFilterDefinition } from "../../vendor/eve/shared/connection-types.js";
 import type { JsonValue } from "../../vendor/eve/shared/json.js";
+export declare const SUBSCRIBE_TOOL = "teve__subscribe";
+export { readEventCatalog } from "../../subscriptions/events.js";
 export declare const SIGN_IN_DECLINED = "access_denied";
 export declare const ConnectionSessionKey: ContextKey<{
     readonly id: string;
@@ -32,6 +34,7 @@ export interface SessionContext {
     getSandbox(): Promise<RuntimeSandboxSession>;
 }
 export declare function buildConnectionCallbackContext(): ConnectionCallbackContext;
+export declare const hasConnectionApproval: () => boolean;
 export declare const readTurnPrincipals: () => undefined;
 export declare const FORWARDED_PRINCIPAL_HEADER = "eve-forwarded-principal";
 export declare function encodeForwardedPrincipalHeader(..._arguments: unknown[]): string;
@@ -46,6 +49,7 @@ export interface ResolvedConnectionDefinition {
     readonly authorization?: Readonly<AuthorizationDefinition> | ConnectionAuthResolver;
     readonly headers?: Readonly<HeadersDefinition>;
     readonly tools?: Readonly<ToolFilterDefinition>;
+    readonly listingTimeoutMs?: number;
     readonly protocolVersionDiscovery?: boolean;
     readonly experimental_events?: undefined;
     readonly forwardPrincipal?: boolean;
@@ -53,6 +57,19 @@ export interface ResolvedConnectionDefinition {
         readonly providedArguments?: undefined;
     };
     readonly instanceId?: undefined;
+}
+export interface SubscriptionSource {
+    readonly channelName: string;
+    readonly catalog: ChannelEventCatalog;
+}
+export interface SubscriptionSources {
+    readonly channels: readonly SubscriptionSource[];
+    readonly connections: readonly ResolvedConnectionDefinition[];
+}
+export interface McpToolCatalogCache {
+    invalidate(connection: ResolvedConnectionDefinition): Promise<void>;
+    read(connection: ResolvedConnectionDefinition): Promise<readonly ConnectionToolMetadata[] | undefined>;
+    write(connection: ResolvedConnectionDefinition, metadata: readonly ConnectionToolMetadata[]): Promise<void>;
 }
 export interface ConnectionRegistry {
     dispose(): Promise<void>;
@@ -62,6 +79,7 @@ export interface ConnectionRegistry {
 }
 export declare class ConnectionEventActions {
     constructor(..._arguments: unknown[]);
+    getEvents(): Promise<never>;
     metadata(): Promise<never>;
     recoveryMetadata(): never;
     execute(..._arguments: unknown[]): Promise<never>;
@@ -92,7 +110,9 @@ export interface HarnessToolDefinition {
     readonly deferred?: boolean;
     readonly frameworkTool?: boolean;
     readonly label?: unknown;
-    readonly execute?: (input: any) => unknown;
+    readonly execute?: (input: any, options?: {
+        readonly ctx?: ContextReader;
+    }) => unknown;
 }
 export interface CatalogSkill {
     readonly deferred: boolean;
@@ -112,7 +132,7 @@ export interface AuthorizationResult {
     readonly principal?: ConnectionPrincipal;
 }
 export declare const PendingAuthorizationResultKey: ContextKey<readonly AuthorizationResult[]>;
-export declare const getAuthorizationResults: () => readonly AuthorizationResult[];
+export declare const getAuthorizationResults: (ctx?: ContextReader) => readonly AuthorizationResult[];
 export interface SignInOutcome {
     readonly name: string;
     readonly attemptId: string;
@@ -133,7 +153,9 @@ export declare class SignInRequiredError extends Error {
     constructor(connection: string);
 }
 export declare function createAuthorizationExecution(): {
-    complete(scoped: ScopedAuthorization): Promise<void>;
+    complete(scoped: ScopedAuthorization, completeOptions?: {
+        readonly afterComplete?: () => Promise<void>;
+    }): Promise<void>;
     isJustAuthorized: (scoped: ScopedAuthorization) => boolean;
     handleError(error: unknown, scoped?: ScopedAuthorization): never;
 };
@@ -145,4 +167,3 @@ export declare function resolveAuthorizationCallbackUrl(input: {
     readonly callbackUrl: string;
 }): string;
 export declare function stampChallengeDisplayName(challenge: ConnectionAuthorizationChallenge, authorization: Readonly<AuthorizationDefinition>): ConnectionAuthorizationChallenge;
-export {};

@@ -40,3 +40,13 @@ export function withPackageUserAgent(inner?: typeof globalThis.fetch): typeof gl
     return (inner ?? globalThis.fetch)(input, { ...init, headers });
   };
 }
+
+export class RetryableError extends Error {
+  readonly retryAfter?: Date;
+
+  constructor(message: string, options?: { readonly retryAfter?: Date }) {
+    super(message);
+    this.name = "RetryableError";
+    this.retryAfter = options?.retryAfter;
+  }
+}

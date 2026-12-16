@@ -32,7 +32,7 @@ import { WEB_SEARCH_TOOL_ID } from "./tools/provider-tool-id.js";
 import { defaultToolModelOutput } from "./vendor/eve/tools/model-output.js";
 import { isToolResultViews, toolResultBudget } from "./tools/result.js";
 import { ASK_QUESTION_INPUT_SCHEMA } from "./vendor/eve/tools/provided/ask-question.js";
-import { answerFromText } from "./vendor/eve/channel/resolve-text.js";
+import { answerFromText } from "./vendor/eve/shared/resolve-text.js";
 import { REPLY_TOOL_NAME } from "./vendor/eve/protocol/reply-tool.js";
 import { askQuestionBody } from "./vendor/eve/tools/provided/ask-question-body.js";
 import { toInterruptibleModelOutput } from "./vendor/eve/tools/provided/interrupted.js";
@@ -3545,15 +3545,18 @@ export async function agentSession(input) {
                     initiator = admission?.turnAuth === undefined ? currentTurnAuth() : admission.turnAuth.initiator;
                 if (batch.length > 1)
                     batchCallers.push(messageCaller(message));
-                messages.push(...(message.history ?? []).map(({ role, text: content }) => ({ role, content })));
+                messages.push(...(message.history ?? []).map((entry) => ({
+                    role: entry.role,
+                    content: entry.text ?? entry.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n"),
+                })));
                 messages.push(...(message.context ?? []).map((content) => ({ role: "user", content })));
                 messages.push({ role: "user", content: userContent([text], message.files) });
                 openingParts.push({ type: "text", text }, ...(message.files ?? []).map(({ url, mediaType, filename }) => ({
                     type: "file", data: url, mediaType, ...(filename !== undefined && { filename }),
                 })));
-                said.push(...(message.history ?? []).map(({ role, text: content }) => ({
+                said.push(...(message.history ?? []).map((entry) => ({
                     type: "text",
-                    text: `Earlier in the conversation, the ${role} said:\n${content}`,
+                    text: `Earlier in the conversation, the ${entry.role} said:\n${entry.text ?? entry.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n")}`,
                 })), ...claudeParts(message, text));
                 const deliveryId = message.id ?? `message_${streamEnd()}`;
                 hookDeliveries.push({

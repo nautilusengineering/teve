@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { Readable } from "node:stream";
 import { DEVELOPMENT_WORKFLOW_SECRET_ENV } from "../vendor/eve/internal/application/dev-transport.js";
-import { stampDevelopmentClientAddress } from "../vendor/eve/internal/nitro/dev-client-address.js";
+import { stampDevelopmentClientAddress } from "../vendor/eve/internal/http/dev-client-address.js";
 /**
  * Reads a request body up to `maxBytes`, checking `content-length` first and cancelling
  * the stream immediately if chunked bytes exceed `maxBytes`. Returns `undefined` when oversized.

@@ -33,7 +33,8 @@ import type { Delivery } from "../vendor/eve/shared/delivery.js";
 import type { Answer } from "../vendor/eve/shared/input.js";
 import type { JsonObject } from "../vendor/eve/shared/json.js";
 import type { MessageContent } from "../vendor/eve/shared/message-content.js";
-import { validateSessionHistory } from "../vendor/eve/shared/session-history.js";
+import { InvalidSessionHistoryError } from "../vendor/eve/shared/session-history.js";
+import { validateSessionHistory } from "../vendor/eve/internal/session-history.js";
 import { sessionEvents } from "./deliver.js";
 import { matchPath, scoped } from "./routing.js";
 import { eveChannel } from "./eve.js";
@@ -147,6 +148,9 @@ export function channelFrom(
       async send(message, sent = {}) {
         const policy = sent.turnPolicy ?? registry.get(agent).channels.get(channel)?.turnPolicy;
         const history = validateSessionHistory(sent.history);
+        if (history?.some((entry) => entry.text === undefined)) {
+          throw new InvalidSessionHistoryError("teve session history supports plain text entries only.");
+        }
         const input: MessageInput = {
           id: sent.idempotencyKey ?? randomUUID(),
           ...messageParts(message, { agent, channel }),

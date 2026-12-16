@@ -6,11 +6,11 @@ import {
   createTeveHttpClient, type ClientToolDeclaration, type ClientToolMessageOptions, type ClientToolResult, type TeveHttpClient,
 } from "./http-client.js";
 import { resolveEveAgentBaseUrl } from "./vendor/eve/client/agent-base-url.js";
-import { useEveAgent, type UseEveAgentOptions } from "./vendor/eve/react/use-eve-agent.js";
+import { useEveAgent, type UseEveAgentOptions } from "./vendor/eve/client/frameworks/react/use-eve-agent.js";
 import type { SendTurnOptions } from "./vendor/eve/client/types.js";
 import type { MessageContent } from "./vendor/eve/shared/message-content.js";
 
-export * from "./vendor/eve/react/use-eve-agent.js";
+export * from "./vendor/eve/client/frameworks/react/use-eve-agent.js";
 export { createToolClaim } from "./http-client.js";
 
 export interface UseTeveAgentOptions extends UseEveAgentOptions {

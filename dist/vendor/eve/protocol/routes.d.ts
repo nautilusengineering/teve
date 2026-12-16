@@ -16,6 +16,7 @@ export declare const EVE_DESCENDANT_STREAM_ROUTE_PATTERN = "/eve/v1/session/:ses
 export declare function createEveDescendantStreamRoutePath(sessionId: string): string;
 export declare const EVE_SUBAGENT_STREAM_ROUTE_PATTERN = "/eve/v1/session/:parentSessionId/subagents/:callId/:childSessionId/stream";
 export declare const EVE_DEV_DISPATCH_SCHEDULE_ROUTE_PATTERN = "/eve/v1/dev/schedules/:scheduleId";
+export declare const EVE_DEV_SESSION_ROUTE_PATH = "/eve/v1/dev/session";
 export declare const EVE_DEV_RUNTIME_ARTIFACTS_ROUTE_PATH = "/eve/v1/dev/runtime-artifacts";
 export declare const EVE_DEV_RUNTIME_ARTIFACTS_REBUILD_ROUTE_PATH = "/eve/v1/dev/runtime-artifacts/rebuild";
 export declare const EVE_DEV_RUNTIME_ARTIFACTS_SUSPEND_ROUTE_PATH = "/eve/v1/dev/runtime-artifacts/suspend";
@@ -23,6 +24,7 @@ export declare const EVE_DEV_RUNTIME_ARTIFACTS_RESUME_ROUTE_PATH = "/eve/v1/dev/
 export declare function createEveDevDispatchSchedulePath(scheduleId: string): string;
 export declare const EVE_CONNECTION_CALLBACK_ROUTE_PATTERN = "/eve/v1/connections/:name/callback/:attemptId/:token";
 export declare const EVE_CALLBACK_ROUTE_PATTERN = "/eve/v1/callback/:token";
+export declare const WORKFLOW_WEBHOOK_ROUTE_PATTERN = "/.well-known/workflow/v1/webhook/:token";
 export declare function createEveSessionRoutePath(sessionId: string): string;
 export declare function createEveSessionCancelRoutePath(sessionId: string): string;
 export declare function createEveSubagentStreamRoutePath(input: {
@@ -43,5 +45,3 @@ export declare function parseEveConnectionCallbackRoutePath(pathname: string): {
 } | undefined;
 export declare function createEveCallbackRoutePath(token: string): string;
 export declare function createEveSessionStubsRoutePath(sessionId: string): string;
-export declare const DEVELOPMENT_WORKFLOW_WORLD_ROUTE = "/eve/v1/dev/internal/workflow-world";
-export declare const DEVELOPMENT_WORKFLOW_STREAM_ROUTE = "/eve/v1/dev/internal/workflow-world/stream";

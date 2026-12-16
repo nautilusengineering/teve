@@ -1,5 +1,5 @@
-import { resolveModelProfile } from "./vendor/eve/harness/model-profile.js";
-import { applyConversationCacheControl, applyLastToolCacheBreakpoint, applySystemCacheBreakpoint, mergeGatewayAutoCaching, omitGatewayAutoCaching, } from "./vendor/eve/harness/prompt-cache.js";
+import { resolveModelProfile } from "./vendor/eve/execution/model-port/model-profile.js";
+import { applyConversationCacheControl, applyLastToolCacheBreakpoint, applySystemCacheBreakpoint, mergeGatewayAutoCaching, omitGatewayAutoCaching, } from "./vendor/eve/execution/model-port/prompt-cache.js";
 export const ANTHROPIC_PROMPT_CACHE_TTLS = ["5m", "1h"];
 export function modelCacheProfile(model, promptCache) {
     const { anthropicCache, gateway, provider } = resolveModelProfile(model, promptCache);

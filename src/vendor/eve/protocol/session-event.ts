@@ -1,7 +1,8 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/protocol/session-event.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/protocol/session-event.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import type { FactPosition } from "./session-events/envelope.js";
 import type { Fact, Progress } from "./session-events/facts.js";
+import type { SessionView } from "./session-projection/tables.js";
 
 /** What a session publishes: v27 facts and progress records. */
 export type SessionEvent = Fact | Progress;
@@ -23,3 +24,10 @@ export interface SessionEventMeta {
 
 /** One event as a reader reads it back. */
 export type SessionStreamEvent = SessionEvent & { readonly meta: SessionEventMeta };
+
+export interface WrittenEvent {
+  readonly event: SessionStreamEvent;
+  readonly position: FactPosition;
+  readonly progress: boolean;
+  readonly view: SessionView;
+}

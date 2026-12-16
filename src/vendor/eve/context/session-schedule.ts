@@ -1,6 +1,7 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/context/session-schedule.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/context/session-schedule.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import type { ContextReader } from "./key.js";
+import type { SessionCapabilities } from "../shared/session-types.js";
 import { ScheduleIdKey, ScheduleInstanceKey, OccurrenceIdKey } from "../../../sandbox/shims/context.js";
 
 /** Framework-owned provenance for the scheduled work that started the current turn. */
@@ -33,5 +34,19 @@ export function readSessionSchedule(
     definition,
     instance: context.get(ScheduleInstanceKey),
     occurrenceId: context.get(OccurrenceIdKey),
+  };
+}
+
+export function isUnattendedTurn(schedule: SessionSchedule | undefined): boolean {
+  return schedule?.instance !== undefined;
+}
+
+export function turnCapabilities(
+  capabilities: SessionCapabilities | undefined,
+  schedule: SessionSchedule | undefined,
+): SessionCapabilities {
+  return {
+    ...capabilities,
+    requestInput: capabilities?.requestInput === true && !isUnattendedTurn(schedule),
   };
 }

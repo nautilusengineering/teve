@@ -15,8 +15,10 @@ import { createTeveHttpClient, createToolClaim, type ClientToolDeclaration } fro
 import { temporalCliPath } from "../src/connect.js";
 import { CLEAR_UPDATE, MESSAGE_UPDATE, STREAM_ITEMS_QUERY } from "../src/types.js";
 import { Client as EveClient, transcriptOf } from "../src/vendor/eve/client/index.js";
+import { openStreamBody } from "../src/vendor/eve/client/open-stream.js";
+import { EVE_MESSAGE_STREAM_VERSION, EVE_STREAM_VERSION_HEADER } from "../src/vendor/eve/protocol/session-http.js";
 import { DEVELOPMENT_WORKFLOW_SECRET_ENV } from "../src/vendor/eve/internal/application/dev-transport.js";
-import { stampDevelopmentClientAddress } from "../src/vendor/eve/internal/nitro/dev-client-address.js";
+import { stampDevelopmentClientAddress } from "../src/vendor/eve/internal/http/dev-client-address.js";
 import { localDev } from "../src/vendor/eve/public/channels/auth.js";
 import type { SessionStreamEvent } from "../src/vendor/eve/protocol/session-event.js";
 import { createStreamChecker } from "../src/vendor/eve/protocol/session-events/checker.js";
@@ -955,5 +957,28 @@ test("unhandled HTTP 500 errors return an opaque message without leaking interna
   } finally {
     brokenServer.close();
     spy.mockRestore();
+  }
+});
+
+test("openStreamBody close does not cancel a stream whose reader holds the lock", async () => {
+  const body = new ReadableStream<Uint8Array>();
+  const cancel = vi.spyOn(body, "cancel");
+  const fetchSpy = vi
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValue(new Response(body, { headers: { [EVE_STREAM_VERSION_HEADER]: EVE_MESSAGE_STREAM_VERSION } }));
+  try {
+    const opened = await openStreamBody({
+      baseUrl: "https://eve.test",
+      path: "/eve/v1/session/s/stream",
+      resolveHeaders: async () => new Headers(),
+      startIndex: 0,
+    });
+    const reader = opened.response.body!.getReader();
+    opened.close();
+    expect(cancel).not.toHaveBeenCalled();
+    await reader.cancel();
+    reader.releaseLock();
+  } finally {
+    fetchSpy.mockRestore();
   }
 });

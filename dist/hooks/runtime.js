@@ -8,7 +8,7 @@ import { EVENTS_TOPIC, MODEL_TOPIC, turnIdOf, } from "../types.js";
 import { authoringEventTypes } from "../vendor/eve/protocol/session-events/authoring.js";
 import { emptyPreviews, foldLine } from "../vendor/eve/protocol/session-projection/fold.js";
 import { snapshotOf } from "../vendor/eve/protocol/session-projection/session-view.js";
-import { assertHookForm, HOOK_CONTINUE_KEYS, } from "../vendor/eve/public/definitions/hook.js";
+import { assertHookForm, HOOK_CONTINUE_KEYS, } from "../vendor/eve/definitions/authoring/hook.js";
 const VALID_EVENT_KEYS = new Set(["*", ...authoringEventTypes]);
 const HOOK_TABLES_MAX_BYTES = 48 * 1024;
 const HOOK_MEMOS_MAX_BYTES = 32 * 1024;
@@ -353,6 +353,10 @@ async function dispatchHookLine(state, line, linePosition, duringTurn) {
                 return;
             requestedEnds.push(reason === undefined ? { hook: hook.slug } : { hook: hook.slug, reason });
         };
+        const emitData = () => {
+            assertOpen("emitData");
+            throw new Error(`Hook "${hook.logicalPath}" called ctx.emitData(), which teve does not support yet.`);
+        };
         const continueTurn = (message, options = {}) => {
             assertOpen("continue");
             const text = textOf(message).trim();
@@ -396,6 +400,7 @@ async function dispatchHookLine(state, line, linePosition, duringTurn) {
             getSandbox: state.getSandbox ?? (() => Promise.reject(new Error("This agent has no sandbox."))),
             cancel,
             end,
+            emitData,
         };
         const ctx = (HOOK_CONTINUE_KEYS[key] ? { ...baseCtx, continue: continueTurn } : baseCtx);
         try {

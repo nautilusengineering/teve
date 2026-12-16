@@ -1,17 +1,16 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/client/types.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/types.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import type { SessionStreamEvent } from "../protocol/session-event.js";
 import type { MessageContent } from "../shared/message-content.js";
 import type { StandardJSONSchemaV1 } from "@standard-schema/spec";
 
 import type { CancelTurnResult } from "../protocol/cancel-turn.js";
-import type { ClearStatus } from "../protocol/clear-session.js";
-import type { CompactStatus } from "../protocol/compact-session.js";
-import type { TurnMode } from "../../../channels/shims/channel.js";
+import type { ClearStatus, CompactStatus } from "../protocol/session-control.js";
+import type { TurnMode } from "../protocol/turn-mode.js";
 export type { TurnMode };
 import type { Answer } from "../shared/input.js";
 import type { JsonObject } from "../shared/json.js";
-import type { ToolStub } from "../tool-stubs/types.js";
+import type { ToolStub } from "../shared/tool-stubs.js";
 export type { HealthResult } from "./health-types.js";
 
 export type {
@@ -59,7 +58,7 @@ export type ClientAuth =
   | { readonly bearer: TokenValue }
   | { readonly vercelOidc: { readonly token: TokenValue } };
 
-export const VERCEL_TRUSTED_OIDC_IDP_TOKEN_HEADER = "x-vercel-trusted-oidc-idp-token";
+export { VERCEL_TRUSTED_OIDC_IDP_TOKEN_HEADER } from "../shared/vercel-oidc-header.js";
 
 /** Redirect modes supported by the configured fetch implementation. */
 export type ClientRedirectPolicy = NonNullable<RequestInit["redirect"]>;
@@ -180,28 +179,8 @@ export type SendTurnPayload<TOutput = unknown> =
       readonly message?: never;
     });
 
-/** Settings for opening client stream connections and retrying bounded reads. */
-export interface ReconnectOptions {
-  /** Initial delay before retrying a connection open, in milliseconds (default: 250). */
-  readonly baseDelayMs?: number;
-
-  /**
-   * Maximum attempts to open each HTTP connection (default: 12). Also bounds consecutive
-   * transport failures for `follow: false`; following reads reconnect until stopped.
-   */
-  readonly maxAttempts?: number;
-
-  /** Maximum delay between connection-open retries, in milliseconds (default: 5000). */
-  readonly maxDelayMs?: number;
-
-  /**
-   * HTTP response statuses to retry; replaces the default list
-   * (404, 409, 425, 500, 502, 503, 504).
-   */
-  readonly retryableStatuses?: readonly number[];
-}
-
-export type { SessionStreamOptions } from "../shared/session.js";
+import type { ReconnectOptions } from "../shared/session.js";
+export type { ReconnectOptions, SessionStreamOptions } from "../shared/session.js";
 
 export type CancelSessionResult = CancelTurnResult;
 

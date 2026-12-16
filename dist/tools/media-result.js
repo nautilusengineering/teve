@@ -1,7 +1,7 @@
 import { utf8Length } from "../shared.js";
 import { storeToolArtifact } from "../tool-artifacts.js";
 import { artifactLabel } from "../tool-media-ref.js";
-import { INLINE_IMAGE_MEDIA_TYPES, readImageDimensions, verifyMediaType } from "../vendor/eve/internal/attachments/media-metadata.js";
+import { INLINE_IMAGE_MEDIA_TYPES, readImageDimensions, verifyMediaType } from "../vendor/eve/shared/attachments/media-metadata.js";
 import { defaultToolModelOutput, } from "../vendor/eve/tools/model-output.js";
 import { downloadToolMedia } from "./media-download.js";
 import { withDeclaredToolFiles } from "./media-declarations.js";

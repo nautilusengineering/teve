@@ -1,0 +1,32 @@
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/shared/bytes.ts.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
+import { nodeBuffer } from "./node-runtime.js";
+const encoder = new TextEncoder();
+export function utf8ByteLength(value) {
+    return nodeBuffer ? nodeBuffer.byteLength(value, "utf8") : encoder.encode(value).byteLength;
+}
+export function bytesToBase64(bytes) {
+    if (nodeBuffer) {
+        return nodeBuffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+    }
+    const parts = [];
+    for (let i = 0; i < bytes.length; i += 0x1000) {
+        parts.push(Reflect.apply(String.fromCharCode, null, bytes.subarray(i, i + 0x1000)));
+    }
+    return btoa(parts.join(""));
+}
+export function base64ToBytes(base64) {
+    if (nodeBuffer)
+        return new Uint8Array(nodeBuffer.from(base64, "base64"));
+    const digits = base64
+        .replace(/=.*$/s, "")
+        .replace(/-/g, "+")
+        .replace(/_/g, "/")
+        .replace(/[^A-Za-z0-9+/]/g, "");
+    const whole = digits.length % 4 === 1 ? digits.slice(0, -1) : digits;
+    const binary = atob(whole.padEnd(Math.ceil(whole.length / 4) * 4, "="));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1)
+        bytes[i] = binary.charCodeAt(i);
+    return bytes;
+}

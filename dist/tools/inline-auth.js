@@ -5,7 +5,7 @@ import { SIGN_IN_DECLINED } from "../connections/shims/eve.js";
 import { AuthKey, ContextContainer, setSteeredBy } from "../sandbox/shims/context.js";
 import { INLINE_SIGN_IN_PREFIX, SIGN_IN_CALLBACK_BYTES, } from "../tool-auth-ref.js";
 import { isConnectionAuthorizationFailedError, isConnectionAuthorizationRequiredError, } from "../vendor/eve/connections/errors.js";
-import { principalKey, resolveConnectionPrincipal } from "../vendor/eve/runtime/connections/principal.js";
+import { principalKey, resolveConnectionPrincipal } from "../vendor/eve/connections/runtime/principal.js";
 import { supportsInteractiveAuthorization, } from "../vendor/eve/shared/connection-types.js";
 import { assertAuthKey, normalizeAuthorizationSpec, sanitizeScopeSegment } from "../vendor/eve/shared/validate-authorization.js";
 const digest = (values) => createHash("sha256").update(JSON.stringify(values)).digest("hex");

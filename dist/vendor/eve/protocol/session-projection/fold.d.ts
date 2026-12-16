@@ -28,13 +28,6 @@ export interface ReceivedEvent {
         readonly endOfLine?: boolean;
     };
 }
-export declare function foldEvents<TEvent extends ReceivedEvent>(view: SessionView, events: readonly TEvent[], options?: FoldOptions & {
-    readonly previews?: SessionPreviews;
-}): readonly TEvent[];
-export declare function viewOfEvents(events: readonly ReceivedEvent[]): {
-    readonly view: SessionView;
-    readonly previews: SessionPreviews;
-};
 export declare function copyView(view: SessionView): SessionView;
 export declare function foldReceivedEvent(view: SessionView, event: {
     readonly type: string;

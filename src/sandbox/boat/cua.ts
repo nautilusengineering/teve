@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { detectImageMediaType } from "../../vendor/eve/internal/attachments/media-metadata.js";
+import { detectImageMediaType } from "../../vendor/eve/shared/attachments/media-metadata.js";
 import { BoatError, type BoatClient, type BoatCommandResult } from "./client.js";
 import { shellSingleQuote } from "./computer.js";
 

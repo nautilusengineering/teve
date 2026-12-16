@@ -1,21 +1,7 @@
-import type { SandboxSession } from "../public/definitions/sandbox.js";
 import type { SandboxProviderRuntime } from "./provider.js";
-import type { SandboxEnvironmentIdentity } from "../shared/sandbox-environment.js";
-import type { SandboxDeleteOptions, SandboxPreparedArtifact } from "../shared/sandbox-provider.js";
-export type SandboxSessionEndReason = "completed" | "expired" | "failed";
-export interface SandboxSessionState {
-    readonly generation?: string;
-    readonly providerName: string;
-    readonly state: SandboxPreparedArtifact;
-    readonly stateProtocolVersion: number;
-}
-export interface SandboxRunning {
-    readonly idleTimeoutMs: number;
-}
-export interface SandboxState {
-    readonly session: SandboxSessionState | null;
-    readonly running?: SandboxRunning;
-}
+import type { SandboxPreparedArtifact } from "../shared/sandbox-provider.js";
+import type { SandboxAccess, SandboxPreparation, SandboxRunning, SandboxSessionEndReason, SandboxSessionState, SandboxState } from "../shared/sandbox-session.js";
+export type { SandboxAccess, SandboxPreparation, SandboxRunning, SandboxSessionEndReason, SandboxSessionState, SandboxState, };
 export declare function clearSandboxRunning(state: SandboxState | undefined): SandboxState | undefined;
 export declare function markSandboxRunning<Session extends {
     readonly sandboxState?: SandboxState;
@@ -28,18 +14,8 @@ interface RecordedSandboxProvider {
     readonly implementation: SandboxProviderRuntime["implementation"];
     readonly state: SandboxPreparedArtifact | null;
 }
-type RecordedSandboxProviderLookup = (state: SandboxPreparedArtifact | null, artifact: SandboxPreparedArtifact | undefined) => RecordedSandboxProvider | undefined;
-export declare function withRecordedSandboxProvider<Implementation extends object>(implementation: Implementation, lookup: RecordedSandboxProviderLookup): Implementation;
+type RecordedSandboxProviderLookup = (state: SandboxPreparedArtifact | null, artifact: SandboxPreparedArtifact | undefined) => Promise<RecordedSandboxProvider | undefined>;
+type RecordedSandboxStopsIdleCheck = (state: SandboxPreparedArtifact | null) => boolean;
+export declare function withRecordedSandboxProvider<Implementation extends object>(implementation: Implementation, lookup: RecordedSandboxProviderLookup, stopsIdle: RecordedSandboxStopsIdleCheck): Implementation;
 export declare function resolveRecordedSandboxProvider(provider: Pick<SandboxProviderRuntime, "implementation">, state: SandboxPreparedArtifact | null, loadArtifact: () => Promise<SandboxPreparedArtifact | undefined>): Promise<RecordedSandboxProvider | undefined>;
 export declare function recordedSandboxStopsIdle(provider: Pick<SandboxProviderRuntime, "implementation">, recorded: SandboxSessionState | null | undefined): boolean;
-export type SandboxPreparation = (open: () => Promise<SandboxSession>) => Promise<void>;
-export interface SandboxAccess {
-    readonly environment?: SandboxEnvironmentIdentity;
-    captureState(): Promise<SandboxState>;
-    delete?(options?: SandboxDeleteOptions): Promise<void>;
-    get(): Promise<SandboxSession | null>;
-    open(): Promise<SandboxSession | null>;
-    prepare(work?: SandboxPreparation): void;
-    stop(): Promise<void>;
-}
-export {};

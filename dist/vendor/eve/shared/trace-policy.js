@@ -1,0 +1,172 @@
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/shared/trace-policy.ts.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
+import { CHANNEL_AUDIENCES } from "./channel-audience.js";
+export const DROP_INSTRUMENTATION = { action: "drop" };
+export const FAIL_CLOSED_FORWARDED_TRACE_ASSERTION = {
+    ceiling: { recordInputs: false, recordOutputs: false },
+    originAudience: "unknown",
+};
+export function isSampledTrace(context) {
+    return (context.traceFlags & 1) !== 0;
+}
+export function shouldCaptureInstrumentationContent(context) {
+    return context.audience === "public" || context.environment === "development";
+}
+export function shouldSuppressGatewayTranscripts(decision) {
+    if ("action" in decision) {
+        return decision.action === "drop" || !decision.recordInputs || !decision.recordOutputs;
+    }
+    return !decision.recordInputs || !decision.recordOutputs;
+}
+export function readInstrumentationDecision(value) {
+    if (value === undefined)
+        return undefined;
+    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+        return DROP_INSTRUMENTATION;
+    }
+    const decision = value;
+    if (decision.action === "drop")
+        return DROP_INSTRUMENTATION;
+    return decision.action === "record" &&
+        typeof decision.recordInputs === "boolean" &&
+        typeof decision.recordOutputs === "boolean"
+        ? {
+            action: "record",
+            recordInputs: decision.recordInputs,
+            recordOutputs: decision.recordOutputs,
+            ...(decision.explicitContentAudience !== undefined &&
+                CHANNEL_AUDIENCES.includes(decision.explicitContentAudience)
+                ? { explicitContentAudience: decision.explicitContentAudience }
+                : undefined),
+        }
+        : DROP_INSTRUMENTATION;
+}
+export function intersectInstrumentationDecisions(left, right) {
+    if (left.action === "drop" || right.action === "drop")
+        return DROP_INSTRUMENTATION;
+    const explicitContentAudience = left.explicitContentAudience === undefined
+        ? right.explicitContentAudience
+        : right.explicitContentAudience === undefined ||
+            left.explicitContentAudience === right.explicitContentAudience
+            ? left.explicitContentAudience
+            : undefined;
+    return {
+        action: "record",
+        recordInputs: left.recordInputs && right.recordInputs,
+        recordOutputs: left.recordOutputs && right.recordOutputs,
+        ...(explicitContentAudience !== undefined ? { explicitContentAudience } : undefined),
+    };
+}
+export function applyAudienceCeiling(decision, context) {
+    if (decision.action === "drop" ||
+        decision.explicitContentAudience === context.audience ||
+        shouldCaptureInstrumentationContent(context)) {
+        return decision;
+    }
+    return { action: "record", recordInputs: false, recordOutputs: false };
+}
+export function resolveTracePolicy(policy, trace, onError) {
+    try {
+        const decision = policy?.(trace);
+        return resolveTracePolicyDecision(decision ?? true, trace);
+    }
+    catch (error) {
+        try {
+            onError?.(error);
+        }
+        catch { }
+        return DROP_INSTRUMENTATION;
+    }
+}
+export function resolveTracePolicyDecision(decision, context) {
+    if (decision === false)
+        return DROP_INSTRUMENTATION;
+    if (decision === true) {
+        const content = shouldCaptureInstrumentationContent(context);
+        return { action: "record", recordInputs: content, recordOutputs: content };
+    }
+    if (!decision.emit)
+        return DROP_INSTRUMENTATION;
+    return {
+        action: "record",
+        recordInputs: decision.recordInputs,
+        recordOutputs: decision.recordOutputs,
+        ...(decision.recordInputs || decision.recordOutputs
+            ? { explicitContentAudience: context.audience }
+            : undefined),
+    };
+}
+export function decisionToTraceContentCeiling(value) {
+    const decision = readInstrumentationDecision(value);
+    return decision?.action === "record"
+        ? {
+            recordInputs: decision.recordInputs,
+            recordOutputs: decision.recordOutputs,
+        }
+        : undefined;
+}
+export function traceContentCeilingToDecision(ceiling) {
+    return { action: "record", ...ceiling };
+}
+export function formatTraceContentCeiling(ceiling) {
+    return `i${ceiling.recordInputs ? "1" : "0"}o${ceiling.recordOutputs ? "1" : "0"}`;
+}
+export function defaultContentCapture(context, ceiling) {
+    const content = shouldCaptureInstrumentationContent(context);
+    return {
+        recordInputs: content && ceiling?.recordInputs !== false,
+        recordOutputs: content && ceiling?.recordOutputs !== false,
+    };
+}
+export function applyLiveDeliveryAudienceCeiling(decision, liveAudience, forwardedTracePolicy, environment) {
+    return forwardedTracePolicy !== undefined &&
+        (liveAudience === "unknown" || liveAudience === forwardedTracePolicy.originAudience)
+        ? decision
+        : applyAudienceCeiling(decision, { audience: liveAudience, environment });
+}
+export function readForwardedTraceAssertion(value) {
+    if (value === undefined)
+        return undefined;
+    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+        return FAIL_CLOSED_FORWARDED_TRACE_ASSERTION;
+    }
+    const candidate = value;
+    const ceiling = candidate.ceiling;
+    if (ceiling === null ||
+        typeof ceiling !== "object" ||
+        typeof ceiling.recordInputs !== "boolean" ||
+        typeof ceiling.recordOutputs !== "boolean") {
+        return FAIL_CLOSED_FORWARDED_TRACE_ASSERTION;
+    }
+    if (candidate.originAudience !== "public" &&
+        candidate.originAudience !== "private" &&
+        candidate.originAudience !== "unknown") {
+        return FAIL_CLOSED_FORWARDED_TRACE_ASSERTION;
+    }
+    return {
+        ceiling: {
+            recordInputs: ceiling.recordInputs,
+            recordOutputs: ceiling.recordOutputs,
+        },
+        originAudience: candidate.originAudience,
+    };
+}
+export function resolveForwardedTraceSeed(seed, fallbackPolicy) {
+    if (seed === undefined)
+        return undefined;
+    const hasPolicy = Object.prototype.hasOwnProperty.call(seed, "forwardedTracePolicy");
+    const forwardedTracePolicy = readForwardedTraceAssertion(hasPolicy ? seed.forwardedTracePolicy : fallbackPolicy);
+    let decision = readInstrumentationDecision(seed.decision);
+    if (forwardedTracePolicy !== undefined) {
+        const ceiling = traceContentCeilingToDecision(forwardedTracePolicy.ceiling);
+        decision =
+            decision === undefined
+                ? DROP_INSTRUMENTATION
+                : intersectInstrumentationDecisions(decision, ceiling);
+    }
+    return {
+        decision,
+        forwardedTracePolicy,
+        traceFlags: decision?.action === "drop" ? seed.traceFlags & ~1 : seed.traceFlags,
+    };
+}

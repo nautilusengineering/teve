@@ -142,6 +142,7 @@ export interface SessionSendOptions {
 }
 /** Options for `Session.respond`. */
 export type SessionRespondOptions = Pick<SessionSendOptions, "auth" | "deliveryId" | "idempotencyKey" | "interactionTransport" | "ephemeralContext">;
+export type SessionReplyOptions = Pick<SessionSendOptions, "auth" | "idempotencyKey">;
 /**
  * A handle on one session, as a channel gets it. `send`, `respond`, `cancel`, and `clear` resolve to a
  * receipt with the session's ID and the delivery's ID once the session accepted the command.
@@ -277,9 +278,14 @@ export interface ChannelDefinition<TState = undefined, TCtx = void, TReceiveTarg
     /** eve checks a file that it stages against this. teve stages no file, so it reads nothing here. */
     readonly uploadPolicy?: unknown;
 }
+declare const receiveTargetMarker: unique symbol;
+export interface TypedReceiveTarget<TTarget = Record<string, unknown>> {
+    readonly [receiveTargetMarker]?: TTarget;
+}
+export type InferReceiveTarget<TChannel> = TChannel extends TypedReceiveTarget<infer TTarget> ? TTarget : Record<string, unknown>;
 declare const CHANNEL: unique symbol;
 /** What `defineChannel` returns. A file in `channels/` default-exports one. */
-export interface Channel<TState = undefined, TReceiveTarget = Record<string, unknown>, TMetadata extends Record<string, unknown> = Record<string, unknown>> {
+export interface Channel<TState = undefined, TReceiveTarget = Record<string, unknown>, TMetadata extends Record<string, unknown> = Record<string, unknown>> extends TypedReceiveTarget<TReceiveTarget> {
     readonly [CHANNEL]: ChannelDefinition<TState, unknown, TReceiveTarget, TMetadata>;
     readonly routes: readonly RouteDefinition<TState>[];
     readonly receive?: ChannelDefinition<TState, unknown, TReceiveTarget, TMetadata>["receive"];

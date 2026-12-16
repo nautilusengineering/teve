@@ -1,9 +1,10 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/client/messages.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/messages.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
-import { callState } from "../protocol/session-projection/selectors.js";
-import { callLabel } from "../protocol/session-projection/selectors.js";
-import { callOutputSource } from "../protocol/session-projection/selectors.js";
-import { callPlace, partPlace, runPlace } from "../protocol/session-projection/reader.js";
+import { callRun } from "../protocol/session-projection/selectors.js";
+import { callState } from "../protocol/session-projection/ui-selectors.js";
+import { callLabel } from "../protocol/session-projection/ui-selectors.js";
+import { callOutputSource } from "../protocol/session-projection/ui-selectors.js";
+import { callPlace, partPlace, runPlace, turnStepAt, } from "../protocol/session-projection/ui-selectors.js";
 import { displayTitle } from "../protocol/session-projection/display-name.js";
 export function assistantMessages(sources, turnIds) {
     const { interactions, previews, view } = sources;
@@ -35,7 +36,10 @@ export function assistantMessages(sources, turnIds) {
             });
         }
     }
+    const abandonedRun = (runId) => runId !== undefined && view.runs[runId]?.outcome === "abandoned";
     for (const row of Object.values(view.parts)) {
+        if (abandonedRun(row.runId))
+            continue;
         const at = partPlace(view, row);
         if (!shows(at?.turnId))
             continue;
@@ -50,8 +54,25 @@ export function assistantMessages(sources, turnIds) {
             rank: 0,
         });
     }
+    for (const row of view.data ?? []) {
+        if (!shows(row.turnId))
+            continue;
+        if (abandonedRun(row.runId))
+            continue;
+        place(row.turnId, {
+            at: row.introducedAt,
+            part: {
+                ...(row.id !== undefined && { id: row.id }),
+                kind: row.kind,
+                stepIndex: turnStepAt(view, row.turnId, row.introducedAt),
+                type: "data",
+                value: row.value,
+            },
+            rank: 1,
+        });
+    }
     for (const row of Object.values(view.calls)) {
-        if (row.outcome === "abandoned")
+        if (row.outcome === "abandoned" || abandonedRun(callRun(view, row)))
             continue;
         const at = callPlace(view, row.callId);
         if (!shows(at?.turnId))
@@ -211,18 +232,62 @@ export function importedMessages(deliveryId, history) {
         metadata: message.id === undefined
             ? { imported: true, status: "complete" }
             : { historyId: message.id, imported: true, status: "complete" },
-        parts: [{ state: "done", text: message.text, type: "text" }],
+        parts: importedMessageParts(deliveryId, index, message),
         role: message.role,
     }));
 }
-function receivedParts(parts) {
-    return parts.map((part) => part.kind === "text"
-        ? { state: "done", text: part.text, type: "text" }
-        : {
-            filename: part.filename,
-            mediaType: part.mediaType,
-            size: part.size,
-            type: "file",
-            url: part.url,
+function importedMessageParts(deliveryId, messageIndex, message) {
+    if (message.parts === undefined) {
+        return [{ state: "done", text: message.text, type: "text" }];
+    }
+    if (message.role === "user") {
+        return message.parts.flatMap((part) => {
+            if (part.type === "text")
+                return [{ state: "done", text: part.text, type: "text" }];
+            if (part.type === "file")
+                return [toEveFilePart(part)];
+            return [];
         });
+    }
+    let stepIndex = 0;
+    let sawToolInStep = false;
+    return message.parts.flatMap((part, partIndex) => {
+        if (part.type === "text") {
+            if (sawToolInStep) {
+                stepIndex += 1;
+                sawToolInStep = false;
+            }
+            return [{ state: "done", stepIndex, text: part.text, type: "text" }];
+        }
+        if (part.type !== "tool")
+            return [];
+        sawToolInStep = true;
+        const base = {
+            callId: `${deliveryId}:imported:${String(messageIndex)}:tool:${String(partIndex)}`,
+            input: part.input ?? {},
+            kind: "tool",
+            label: displayTitle(part.name),
+            name: part.name,
+            stepIndex,
+            type: "tool",
+        };
+        if (part.error === undefined) {
+            return [{ ...base, output: part.output, state: "completed" }];
+        }
+        return [
+            { ...base, error: { code: "tool_error", message: part.error }, state: "failed" },
+        ];
+    });
+}
+function receivedParts(parts) {
+    return parts.map((part) => part.kind === "text" ? { state: "done", text: part.text, type: "text" } : toEveFilePart(part));
+}
+function toEveFilePart(part) {
+    return {
+        filename: part.filename,
+        mediaType: part.mediaType,
+        size: part.size,
+        type: "file",
+        url: part.url,
+    };
 }

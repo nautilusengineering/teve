@@ -16,6 +16,8 @@ test("the built package resolves each new subpath by name", async () => {
   expect(Object.keys(await import("@nautilusengineering/teve/memory")).sort()).toEqual(["defineMemory", "defineMemoryProvider"]);
   expect(Object.keys(await import("@nautilusengineering/teve/memory/scope"))).toEqual(["byPrincipal"]);
   expect(Object.keys(await import("@nautilusengineering/teve/memory/file")).sort()).toEqual(["MemoryDocumentConflictError", "fileMemory", "inMemory"]);
+  expect(Object.keys(await import("@nautilusengineering/teve/schedules/testing")).sort()).toEqual(["inMemoryScheduleProvider"]);
+  expect(Object.keys(await import("@nautilusengineering/teve/experimental/schedules/testing")).sort()).toEqual(["inMemoryScheduleProvider"]);
 });
 
 test("teve/events: isTerminal and isCompleted read a fact's type and outcome", () => {

@@ -1,6 +1,6 @@
-import type { SessionStreamEvent } from "../protocol/session-event.js";
-import { type ClientSession } from "./session.js";
+import type { SessionStoreTransport } from "./session-store-transport.js";
 import type { SessionStreamOptions } from "./types.js";
+import type { SessionStreamEvent } from "../protocol/session-event.js";
 export interface SessionEventStreamOptions {
     readonly startIndex?: number;
     readonly headers?: Readonly<Record<string, string>>;
@@ -11,7 +11,7 @@ export interface SessionEventStreamOptions {
 export declare class SessionEventStream {
     #private;
     readonly caughtUp: Promise<void>;
-    constructor(session: ClientSession, options: SessionEventStreamOptions);
+    constructor(transport: SessionStoreTransport, options: SessionEventStreamOptions);
     get ended(): boolean;
     setOptions(options: Pick<SessionEventStreamOptions, "headers" | "reconnect">): void;
     close(): void;

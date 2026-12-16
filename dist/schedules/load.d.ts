@@ -1,6 +1,6 @@
 import type { ToolDefinition } from "../define.js";
 import type { ScheduleRunHandler } from "./shims/eve.js";
-import type { DynamicSchedulesDefinition } from "../vendor/eve/public/schedules/subscription.js";
+import type { DynamicSchedulesDefinition } from "../vendor/eve/schedules/subscription.js";
 export interface LoadedSchedules {
     definition: DynamicSchedulesDefinition<any, any, any>;
     logicalPath: string;

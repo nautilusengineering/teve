@@ -1,7 +1,7 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/tools/provided/ask-question.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/tools/provided/ask-question.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import { defineWorkflowTool } from "../../../../sandbox/shims/tools.js";
-import { executeAskQuestionTool } from "./ask-question-workflow.js";
+import { executeAskQuestionTool } from "../../hosts/workflow/tools/provided/ask-question-workflow.js";
 import { INTERRUPTED_OUTPUT_SCHEMA, toInterruptibleModelOutput, } from "./interrupted.js";
 import { defineJsonSchema } from "../../../../sandbox/shims/tools.js";
 export const ASK_QUESTION_TOOL_DESCRIPTION = [

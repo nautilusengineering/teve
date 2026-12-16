@@ -1,4 +1,4 @@
-import { createDockerSandboxProvider, DOCKER_PROVIDER_NAME, } from "../../execution/sandbox/bindings/local.js";
+import { createDockerSandboxProvider, DOCKER_PROVIDER_NAME, } from "../runtime/bindings/local.js";
 import { defineSandboxProvider } from "../../public/sandbox/provider.js";
 /** Defines the Docker provider over `dockerCli`, the real `docker` CLI unless tests inject one. */
 export function defineDockerSandboxProvider(dockerCli) {

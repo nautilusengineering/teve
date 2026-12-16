@@ -1,10 +1,11 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/protocol/session-events/common.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/protocol/session-events/common.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import { z } from "zod";
 
 import type {
   Cause,
   ErrorInfo,
+  JsonObject,
   JsonValue,
   Principal,
   Scope,
@@ -53,6 +54,8 @@ export const jsonValue: z.ZodType<JsonValue> = z.lazy(() =>
     z.record(z.string(), jsonValue),
   ]),
 );
+
+export const jsonObject: z.ZodType<JsonObject> = z.record(z.string(), jsonValue);
 
 export const scope = conforming<Scope>()(
   z.object({

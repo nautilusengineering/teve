@@ -1,4 +1,4 @@
-import { type GrepToolInput, type GrepSearchResult as GrepToolOutput } from "../../execution/sandbox/grep-search.js";
+import { type GrepToolInput, type GrepSearchResult as GrepToolOutput } from "../../sandbox/runtime/grep-search.js";
 import { type ToolDefinition } from "../../../../sandbox/shims/tools.js";
 export type { GrepToolInput, GrepToolOutput };
 /**

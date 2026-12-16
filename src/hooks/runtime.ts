@@ -37,7 +37,7 @@ import {
   type HookContinueResult,
   type HookDefinition,
   type HookEventKey,
-} from "../vendor/eve/public/definitions/hook.js";
+} from "../vendor/eve/definitions/authoring/hook.js";
 import type { MessageContent } from "../vendor/eve/shared/message-content.js";
 import type { RuntimeSandboxSession } from "../vendor/eve/shared/sandbox-session.js";
 import type { DynamicTurn } from "./shims/dynamic.js";
@@ -502,6 +502,11 @@ async function dispatchHookLine(
       requestedEnds.push(reason === undefined ? { hook: hook.slug } : { hook: hook.slug, reason });
     };
 
+    const emitData = (): void => {
+      assertOpen("emitData");
+      throw new Error(`Hook "${hook.logicalPath}" called ctx.emitData(), which teve does not support yet.`);
+    };
+
     const continueTurn = (message: MessageContent, options: HookContinueOptions = {}): HookContinueResult => {
       assertOpen("continue");
       const text = textOf(message).trim();
@@ -542,6 +547,7 @@ async function dispatchHookLine(
       getSandbox: state.getSandbox ?? (() => Promise.reject(new Error("This agent has no sandbox."))),
       cancel,
       end,
+      emitData,
     };
     const ctx = (HOOK_CONTINUE_KEYS[key] ? { ...baseCtx, continue: continueTurn } : baseCtx) as HookContext;
 
