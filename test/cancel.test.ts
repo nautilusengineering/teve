@@ -9,8 +9,12 @@ import {
   cancelTurn,
   getMessages,
   type SessionOutput,
+  type SessionRef,
   sendMessage,
+  sessionStreamOffset,
   sessionWorkflowId,
+  streamTurn,
+  submitMessage,
 } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
 import { OPEN_QUESTION_QUERY } from "../src/types.js";
@@ -157,6 +161,55 @@ test("a message that joined the turn stays in the conversation when a cancel sto
   const conversation = await getMessages(client, ref);
   expect(conversation.map((message) => message.role)).toEqual(["user", "assistant", "tool", "user"]);
   expect(conversation.at(-1)).toEqual({ role: "user", content: "hang" });
+});
+
+const accepted = async (ref: SessionRef, updateId: string) =>
+  (await client.workflow.getHandle(sessionWorkflowId(ref)).fetchHistory()).events?.some((event) =>
+    event.workflowExecutionUpdateAcceptedEventAttributes?.acceptedRequest?.meta?.updateId === updateId) ?? false;
+
+test("a message that no model call read when a cancel stops the turn starts the next turn", async () => {
+  const ref = { agent: "waiter", session: "unread" };
+  const marker = path.join(root, "unread-abort");
+  const modelCalls = mock.model.doStreamCalls.length;
+  const first = turn(ref.session, `call abortable ${JSON.stringify({ marker })}`);
+  await expect.poll(() => existsSync(marker), { timeout: 10_000 }).toBe(true);
+  const outputs: SessionOutput[] = [];
+  const second = (async () => {
+    for await (const output of sendMessage(client, { ...ref, text: "and after that?", deliveryId: "unread-1" })) outputs.push(output);
+  })();
+  await expect.poll(() => accepted(ref, "unread-1"), { timeout: 10_000 }).toBe(true);
+  expect(await cancelTurn(client, ref)).toEqual({ status: "accepted" });
+
+  const stopped = await first;
+  expect(stopped.at(-1)).toMatchObject({ type: "turn.cancelled" });
+  expect(stopped).not.toContainEqual(expect.objectContaining({ id: "unread-1" }));
+  await second;
+  expect(events(outputs)[0]).toEqual({ type: "message.user", text: "and after that?", id: "unread-1" });
+  expect(events(outputs).at(-1)).toEqual({ type: "turn.end", text: "You said: and after that?" });
+  expect(mock.model.doStreamCalls.length).toBe(modelCalls + 2);
+  const conversation = await getMessages(client, ref);
+  expect(conversation.map((message) => message.role)).toEqual(["user", "assistant", "tool", "user", "assistant"]);
+  expect(JSON.stringify(conversation[2])).toContain(CANCELLED_CALL);
+  expect(conversation[3]).toEqual({ role: "user", content: "and after that?" });
+});
+
+test("an admitted message that no model call read when a cancel stops the turn is read from its own turn", async () => {
+  const ref = { agent: "waiter", session: "unread-admitted" };
+  const marker = path.join(root, "unread-admitted-abort");
+  const first = turn(ref.session, `call abortable ${JSON.stringify({ marker })}`);
+  await expect.poll(() => existsSync(marker), { timeout: 10_000 }).toBe(true);
+  const offset = await sessionStreamOffset(client, ref);
+  const { deliveryId } = await submitMessage(client, { ...ref, text: "one more thing" });
+  expect(await cancelTurn(client, ref)).toEqual({ status: "accepted" });
+  expect((await first).at(-1)).toMatchObject({ type: "turn.cancelled" });
+
+  const read: SessionOutput[] = [];
+  for await (const output of streamTurn(client, ref, offset, deliveryId)) read.push(output);
+  expect(events(read)[0]).toEqual({ type: "message.user", text: "one more thing", id: deliveryId });
+  expect(events(read).at(-1)).toEqual({ type: "turn.end", text: "You said: one more thing" });
+  const conversation = await getMessages(client, ref);
+  expect(conversation.map((message) => message.role)).toEqual(["user", "assistant", "tool", "user", "assistant"]);
+  expect(conversation[3]).toEqual({ role: "user", content: "one more thing" });
 });
 
 test("a cancel does nothing for another turn, for no turn, and for a session at rest", async () => {
