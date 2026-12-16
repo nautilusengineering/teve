@@ -888,3 +888,186 @@ export default defineAgent({
     rmSync(modelRoot, { recursive: true, force: true });
   }
 });
+
+test("dynamic instructions, skills, connections, tools, and memory slots resolve concurrently", async () => {
+  const { startMcpServer } = await import("./mcp-server.js");
+  const tokens = new Set<string>(["dyn-token"]);
+  const mcp = await startMcpServer(tokens);
+  const barrierKey = Symbol.for("teve.test.concurrent-dynamic-barrier");
+  const expectedParticipants = 6;
+  const started: string[] = [];
+  let releaseBarrier!: () => void;
+  const released = new Promise<void>((resolve) => {
+    releaseBarrier = resolve;
+  });
+  let allEntered!: () => void;
+  const everyoneIn = new Promise<void>((resolve) => {
+    allEntered = resolve;
+  });
+  let barrierArmed = true;
+  const enter = async (label: string) => {
+    if (!barrierArmed) return;
+    started.push(label);
+    if (started.length === expectedParticipants) {
+      allEntered();
+      releaseBarrier();
+    }
+    await released;
+  };
+  (globalThis as Record<symbol, unknown>)[barrierKey] = { enter, mcpUrl: mcp.url };
+
+  const parallelRoot = copyFixture("dynamic");
+  const dir = path.join(parallelRoot, "agents", "parallel-cap");
+  mkdirSync(path.join(dir, "skills"), { recursive: true });
+  mkdirSync(path.join(dir, "connections"), { recursive: true });
+  mkdirSync(path.join(dir, "tools"), { recursive: true });
+  mkdirSync(path.join(dir, "memory"), { recursive: true });
+  writeFileSync(
+    path.join(dir, "agent.ts"),
+    `import { defineAgent } from "@nautilusengineering/teve";
+export default defineAgent({
+  model: "mock",
+  dynamicDefinitions: "turn",
+});`
+  );
+  writeFileSync(
+    path.join(dir, "instructions.ts"),
+    `import { defineDynamic, defineInstructions } from "@nautilusengineering/teve/instructions";
+export default defineDynamic(async () => {
+  await (globalThis as Record<symbol, { enter(l: string): Promise<void> }>)[Symbol.for("teve.test.concurrent-dynamic-barrier")]!.enter("instructions");
+  return defineInstructions({ content: "Parallel instructions." });
+});`
+  );
+  writeFileSync(
+    path.join(dir, "skills", "guide.ts"),
+    `import { defineDynamic, defineSkill } from "@nautilusengineering/teve/skills";
+export default defineDynamic(async () => {
+  await (globalThis as Record<symbol, { enter(l: string): Promise<void> }>)[Symbol.for("teve.test.concurrent-dynamic-barrier")]!.enter("skill");
+  return defineSkill({ description: "Parallel skill.", content: "Follow the parallel guide." });
+});`
+  );
+  writeFileSync(
+    path.join(dir, "connections", "tracker.ts"),
+    `import { defineDynamic, defineMcpClientConnection } from "@nautilusengineering/teve/connections";
+export default defineDynamic(async () => {
+  const shared = (globalThis as Record<symbol, { enter(l: string): Promise<void>; mcpUrl: string; token?: string }>)[Symbol.for("teve.test.concurrent-dynamic-barrier")]!;
+  await shared.enter("connection");
+  return defineMcpClientConnection({
+    url: shared.mcpUrl,
+    description: "Dynamic issue tracker.",
+    headers: { Authorization: \`Bearer \${shared.token ?? "dyn-token"}\` },
+  });
+});`
+  );
+  writeFileSync(
+    path.join(dir, "tools", "lookup.ts"),
+    `import { z } from "zod";
+import { defineDynamic, defineTool } from "@nautilusengineering/teve/tools";
+export default defineDynamic(async () => {
+  await (globalThis as Record<symbol, { enter(l: string): Promise<void> }>)[Symbol.for("teve.test.concurrent-dynamic-barrier")]!.enter("tool");
+  return defineTool({
+    description: "Look up a key.",
+    inputSchema: z.object({ key: z.string() }),
+    execute: async ({ key }) => ({ key }),
+  });
+});`
+  );
+  for (const slot of ["alpha", "beta"]) {
+    writeFileSync(
+      path.join(dir, "memory", `${slot}.ts`),
+      `import { z } from "zod";
+import { defineMemory } from "@nautilusengineering/teve/memory";
+import { defineTool } from "@nautilusengineering/teve/tools";
+export default defineMemory({
+  scope: () => "${slot}",
+  provider: {
+    recall: { "turn.started": async () => ({ messages: [] }) },
+    tools: async () => {
+      await (globalThis as Record<symbol, { enter(l: string): Promise<void> }>)[Symbol.for("teve.test.concurrent-dynamic-barrier")]!.enter("memory:${slot}");
+      return {
+        note: defineTool({
+          description: "Note in ${slot}.",
+          inputSchema: z.object({ text: z.string() }),
+          execute: async ({ text }) => ({ slot: "${slot}", text }),
+        }),
+      };
+    },
+  },
+});`
+    );
+  }
+
+  const parallelRegistry = new AgentRegistry(parallelRoot);
+  expect(await parallelRegistry.load()).toEqual([]);
+  const parallelWorker = await createTeveWorker({
+    root: parallelRoot,
+    registry: parallelRegistry,
+    connection: environment.nativeConnection,
+    provider: mock.provider,
+    taskQueue: "teve-parallel-cap",
+  });
+  const parallelRunning = parallelWorker.run();
+  try {
+    const events: SessionOutput[] = [];
+    for await (const output of sendMessage(client, {
+      agent: "parallel-cap",
+      session: "concurrent",
+      taskQueue: "teve-parallel-cap",
+      text: 'call teve__search {"query":"tracker__"}',
+    })) {
+      events.push(output);
+    }
+    await everyoneIn;
+    expect(new Set(started)).toEqual(
+      new Set(["instructions", "skill", "connection", "tool", "memory:alpha", "memory:beta"])
+    );
+    expect(events.filter((e) => e.type === "turn.error" || e.type === "tool.error")).toEqual([]);
+    const found = events.find((e): e is Extract<SessionOutput, { type: "tool.result" }> => e.type === "tool.result");
+    expect(found?.output).toMatchObject({ searched: 2 });
+
+    barrierArmed = false;
+    const beforeCall = mcp.requests.length;
+    const callEvents: SessionOutput[] = [];
+    for await (const output of sendMessage(client, {
+      agent: "parallel-cap",
+      session: "concurrent",
+      taskQueue: "teve-parallel-cap",
+      text: 'call teve__tool {"name":"tracker__list_issues","input":{"team":"TEV"}}',
+    })) {
+      callEvents.push(output);
+    }
+    const callResult = callEvents.find(
+      (e): e is Extract<SessionOutput, { type: "tool.result" }> => e.type === "tool.result"
+    );
+    expect(callResult?.output).toEqual({ team: "TEV", issues: ["TEV-1", "TEV-2"] });
+    const afterCallMethods = mcp.requests.slice(beforeCall).map((r) => r.method);
+    expect(afterCallMethods).toEqual(["tools/call"]);
+
+    tokens.add("dyn-token-2");
+    (globalThis as Record<symbol, { enter(l: string): Promise<void>; mcpUrl: string; token?: string }>)[barrierKey]!.token =
+      "dyn-token-2";
+    const beforeHeaderSwitch = mcp.requests.length;
+    const secondHeaderEvents: SessionOutput[] = [];
+    for await (const output of sendMessage(client, {
+      agent: "parallel-cap",
+      session: "concurrent",
+      taskQueue: "teve-parallel-cap",
+      text: 'call teve__tool {"name":"tracker__list_issues","input":{"team":"TEV"}}',
+    })) {
+      secondHeaderEvents.push(output);
+    }
+    const secondResult = secondHeaderEvents.find(
+      (e): e is Extract<SessionOutput, { type: "tool.result" }> => e.type === "tool.result"
+    );
+    expect(secondResult?.output).toEqual({ team: "TEV", issues: ["TEV-1", "TEV-2"] });
+    const headerSwitchRequests = mcp.requests.slice(beforeHeaderSwitch);
+    expect(headerSwitchRequests.map((r) => r.method)).toContain("initialize");
+    expect(headerSwitchRequests.at(-1)?.authorization).toBe("Bearer dyn-token-2");
+  } finally {
+    parallelWorker.shutdown();
+    await parallelRunning;
+    await mcp.close();
+    delete (globalThis as Record<symbol, unknown>)[barrierKey];
+    rmSync(parallelRoot, { recursive: true, force: true });
+  }
+});

@@ -2,6 +2,7 @@ import { clientToolValue } from "./client-tool-schema.js";
 import { APPROVAL_INPUT_BYTES, approvalMemoryKey, checkApprovalDefinition, evaluateApproval, parsePositiveDuration } from "./approval/evaluation.js";
 import { catalogCallName, CALL_TOOL_NAME, SEARCH_TOOL_NAME } from "./connections/catalog-tools.js";
 import { subscriptionSources } from "./connections/catalog.js";
+import { ConnectionApprovalActiveKey } from "./connections/shims/eve.js";
 import { flattenToolModelOutput } from "./sandbox/builtin-tools.js";
 import { defaultToolModelOutput } from "./vendor/eve/tools/model-output.js";
 import { fromJSONSchema } from "zod";
@@ -17,7 +18,7 @@ import { WithStartWorkflowOperation, WorkflowNotFoundError, WorkflowUpdateFailed
 import { deliverSegment, projectDynamicChannel, receiveDelivery, } from "./channels/deliver.js";
 import { UNKNOWN_WINDOW_THRESHOLD } from "./compaction.js";
 import { runClaudeTurn } from "./claude-code/turn.js";
-import { callConnection, PUBLIC_URL_ENV, startConnectionSignIn, } from "./connections/runtime.js";
+import { callConnection, connectionConfigFingerprint, PUBLIC_URL_ENV, startConnectionSignIn, } from "./connections/runtime.js";
 import { isAuthoredWorkflowTool, } from "./define.js";
 import { assertWorkflowToolBudget, normalizeJournalJson, validateToolQuestion, } from "./workflow-tool.js";
 import { DYNAMIC_RESULT_BYTES, DYNAMIC_SNAPSHOT_LIMIT, DYNAMIC_SNAPSHOT_PAGED, stepDelta } from "./dynamic-state.js";
@@ -323,7 +324,25 @@ export function createActivities(registry, options = {}) {
                 memos: entry.source !== undefined ? memos?.forSource(entry.source) : undefined,
             }))
             : undefined;
-        const deferredMeta = deferredEntries !== undefined && deferredEntries.length > 0 ? deferredEntries : undefined;
+        const dynamicConnectionMeta = isCatalog && agent.dynamicConnectionSources !== undefined
+            ? {
+                connections: agent.connections.map((connection) => ({
+                    connectionName: connection.connectionName,
+                    url: connection.url,
+                    description: connection.description,
+                    configDigest: connectionConfigFingerprint(connection),
+                    ...(connection.approval !== undefined && { approval: true }),
+                })),
+                memos: agent.dynamicConnectionSources.map((file) => [file, memos?.forSource(file)]),
+            }
+            : undefined;
+        const deferredMeta = deferredEntries !== undefined && deferredEntries.length > 0
+            ? dynamicConnectionMeta !== undefined
+                ? { deferred: deferredEntries, dynamicConnections: dynamicConnectionMeta }
+                : deferredEntries
+            : dynamicConnectionMeta !== undefined
+                ? { dynamicConnections: dynamicConnectionMeta }
+                : undefined;
         return {
             snapshotId,
             revision,
@@ -470,13 +489,18 @@ export function createActivities(registry, options = {}) {
             const prior = () => readDynamic(snapshot, "memos");
             const memos = dynamicMemos(sessionId, dynamic.revision, prior, context.cancellationSignal);
             try {
-                const agent = baseline ? fixed : await resolveRegistry(name, frame, {
-                    context: dynamicContext(name, sessionId, frame, channel, snapshot), memo: memos.memo, log: registry.log, optedIn: true,
-                }, fixed, binding);
+                const [agent, rawMemoryTools] = baseline
+                    ? [fixed, []]
+                    : await Promise.all([
+                        resolveRegistry(name, frame, {
+                            context: dynamicContext(name, sessionId, frame, channel, snapshot), memo: memos.memo, log: registry.log, optedIn: true,
+                        }, fixed, binding),
+                        resolveMemoryTools(fixed.memory, name, sessionId, frame.turn, context.cancellationSignal),
+                    ]);
                 if (agent.dynamic?.revision !== undefined && agent.dynamic.revision !== dynamic.revision) {
                     throw new Error("The agent was reloaded during definition resolution.");
                 }
-                const scoped = baseline ? new Map() : await memoryTools(agent, name, frame.turn);
+                const scoped = baseline ? new Map() : collectMemoryTools(agent, rawMemoryTools);
                 const profiled = baseline ? fixed.manifest : await profileManifest(agent, name, frame.turn, scoped);
                 const manifest = {
                     ...profiled,
@@ -516,31 +540,34 @@ export function createActivities(registry, options = {}) {
         session: { id: sessionId, auth: { current: turn?.auth ?? null } },
         channel: turn?.channel === undefined ? null : { name: turn.channel },
     });
-    async function scopedSlots(agent, name, sessionId, turn) {
-        const slots = await Promise.all([...agent.memory].map(async ([slot, definition]) => {
+    async function scopedSlots(memory, name, sessionId, turn) {
+        const slots = await Promise.all([...memory].map(async ([slot, definition]) => {
             const scope = await resolveMemoryScope(slot, definition, scopeContext(name, sessionId, turn));
             return scope === null ? [] : [{ slot, definition, scope }];
         }));
         return slots.flat();
     }
-    /**
-     * The tools of an agent's memory slots for one turn, by qualified name. eve asks a provider for its tools
-     * on each turn, with the turn's scope, and again after a restart. So does each activity here.
-     */
-    async function memoryTools(agent, name, turn) {
-        if (agent.memory.size === 0)
-            return new Map();
-        const context = Context.current();
-        const sessionId = context.info.workflowExecution?.workflowId ?? "";
-        const tools = new Map();
-        const taken = new Set(agent.manifest.tools.map((tool) => tool.name));
-        for (const { slot, definition, scope } of await scopedSlots(agent, name, sessionId, turn)) {
-            const made = await definition.provider.tools?.({
+    async function resolveMemoryTools(memory, name, sessionId, turn, abortSignal) {
+        if (memory.size === 0)
+            return [];
+        const slots = await scopedSlots(memory, name, sessionId, turn);
+        return await Promise.all(slots.map(async ({ slot, definition, scope }) => ({
+            slot,
+            definition,
+            made: await definition.provider.tools?.({
                 memory: { scope, slot },
                 session: { id: sessionId, auth: { current: turn.auth } },
                 channel: turn.channel === undefined ? null : { name: turn.channel },
-                abortSignal: context.cancellationSignal,
-            });
+                abortSignal,
+            }),
+        })));
+    }
+    function collectMemoryTools(agent, resolved) {
+        if (resolved.length === 0)
+            return new Map();
+        const tools = new Map();
+        const taken = new Set(agent.manifest.tools.map((tool) => tool.name));
+        for (const { slot, definition, made } of resolved) {
             for (const [qualified, tool] of qualifyMemoryTools(slot, definition, made)) {
                 if (taken.has(qualified) || tools.has(qualified)) {
                     const Failure = agent.dynamic === undefined ? Error : DynamicDefinitionError;
@@ -554,6 +581,17 @@ export function createActivities(registry, options = {}) {
             }
         }
         return tools;
+    }
+    /**
+     * The tools of an agent's memory slots for one turn, by qualified name. eve asks a provider for its tools
+     * on each turn, with the turn's scope, and again after a restart. So does each activity here.
+     */
+    async function memoryTools(agent, name, turn) {
+        if (agent.memory.size === 0)
+            return new Map();
+        const context = Context.current();
+        const sessionId = context.info.workflowExecution?.workflowId ?? "";
+        return collectMemoryTools(agent, await resolveMemoryTools(agent.memory, name, sessionId, turn, context.cancellationSignal));
     }
     async function turnManifest(agent, name, turn, scoped) {
         if (turn === undefined || agent.memory.size === 0)
@@ -1032,6 +1070,7 @@ export function createActivities(registry, options = {}) {
                     }
                 };
                 const result = await callConnection(agent.connections, {
+                    agentRevision: agent.authRevision,
                     sessionId, turnId: args.turnId, auth: args.auth,
                     steeredBy: args.session?.steeredBy, steeredByUnidentified: args.session?.steeredByUnidentified,
                 }, {
@@ -1039,7 +1078,12 @@ export function createActivities(registry, options = {}) {
                         ? { tool: CALL_TOOL_NAME, input: { name: args.tool, input: args.input } }
                         : { tool: args.tool, input: args.input }),
                     ...(args.completed !== undefined && { completed: args.completed }),
-                }, { callId: args.callId, abortSignal: context.cancellationSignal, checkOperation }, {
+                }, {
+                    callId: args.callId,
+                    abortSignal: context.cancellationSignal,
+                    checkOperation,
+                    ...(args.connectionName !== undefined && { refreshMetadata: true }),
+                }, {
                     ...(args.tool === SEARCH_TOOL_NAME && !isInternalAgent(args.agent) && args.session?.parent === undefined && {
                         subscriptions: subscriptionSources(agent.channels),
                     }),
@@ -1108,15 +1152,20 @@ export function createActivities(registry, options = {}) {
                             }
                         },
                     },
-                    prepare: (container) => setScheduleCaller(container, {
-                        host: scheduleHost(args.agent),
-                        sessionId,
-                        turn: args.turn,
-                        auth: args.auth,
-                        initiator: args.session?.initiator ?? null,
-                        steeredBy: args.session?.steeredBy,
-                        steeredByUnidentified: args.session?.steeredByUnidentified,
-                    }),
+                    prepare: (container) => {
+                        if (args.connectionName !== undefined || args.approval !== undefined) {
+                            container.set(ConnectionApprovalActiveKey, true);
+                        }
+                        setScheduleCaller(container, {
+                            host: scheduleHost(args.agent),
+                            sessionId,
+                            turn: args.turn,
+                            auth: args.auth,
+                            initiator: args.session?.initiator ?? null,
+                            steeredBy: args.session?.steeredBy,
+                            steeredByUnidentified: args.session?.steeredByUnidentified,
+                        });
+                    },
                 });
                 if (args.programTool && result.error === undefined && result.signIn === undefined) {
                     try {
@@ -1130,9 +1179,17 @@ export function createActivities(registry, options = {}) {
             });
         },
         async startSignIn(args) {
-            const connection = registry
-                .get(args.agent)
-                .connections.find((candidate) => candidate.connectionName === args.connection);
+            const agent = args.offering !== undefined
+                ? await checkedOffering({
+                    agent: args.agent,
+                    tool: args.offering.toolName,
+                    input: {},
+                    callId: args.attemptId,
+                    turn: args.turn,
+                    offering: args.offering,
+                })
+                : await agentFor(args.agent, args.turn);
+            const connection = agent.connections.find((candidate) => candidate.connectionName === args.connection);
             if (!connection) {
                 throw ApplicationFailure.nonRetryable(`Agent "${args.agent}" has no connection "${args.connection}".`);
             }
@@ -1157,8 +1214,17 @@ export function createActivities(registry, options = {}) {
                 ...(loaded.approval && { policyRevision: loaded.approvalRevision() }),
             } : undefined;
             if (fixed.dynamic === undefined || turn === undefined || snapshot === undefined) {
-                const agent = await agentFor(name, turn, child, fixed);
-                const scoped = turn === undefined ? undefined : await memoryTools(agent, name, turn);
+                const [agent, rawMemoryTools] = await Promise.all([
+                    agentFor(name, turn, child, fixed),
+                    turn === undefined || fixed.memory.size === 0
+                        ? Promise.resolve(undefined)
+                        : (() => {
+                            const context = Context.current();
+                            const sessionId = context.info.workflowExecution?.workflowId ?? "";
+                            return resolveMemoryTools(fixed.memory, name, sessionId, turn, context.cancellationSignal);
+                        })(),
+                ]);
+                const scoped = rawMemoryTools === undefined ? undefined : collectMemoryTools(agent, rawMemoryTools);
                 const profile = withTaskBudget(await profileManifest(agent, name, turn, scoped));
                 const clientToolCatalog = catalogFor(agent);
                 const manifest = clientToolCatalog === undefined ? profile : { ...profile, clientToolCatalog };
@@ -1253,8 +1319,7 @@ export function createActivities(registry, options = {}) {
             const context = Context.current();
             const sessionId = context.info.workflowExecution?.workflowId ?? "";
             const fixed = registry.get(name);
-            const agent = fixed.dynamic ? fixed : await agentFor(name, turn, undefined, fixed);
-            const slots = await scopedSlots(agent, name, sessionId, turn);
+            const slots = await scopedSlots(fixed.memory, name, sessionId, turn);
             const recalled = await Promise.all(slots.map(async ({ slot, definition, scope }) => {
                 const messages = readRecall(slot, await definition.provider.recall["turn.started"]({
                     memory: { scope, slot },
@@ -1272,8 +1337,7 @@ export function createActivities(registry, options = {}) {
             const context = Context.current();
             const sessionId = context.info.workflowExecution?.workflowId ?? "";
             const fixed = registry.get(name);
-            const agent = fixed.dynamic ? fixed : await agentFor(name, turn ?? undefined, undefined, fixed);
-            const slots = await scopedSlots(agent, name, sessionId, turn);
+            const slots = await scopedSlots(fixed.memory, name, sessionId, turn);
             await Promise.all(slots.map(async ({ slot, definition, scope }) => {
                 // The workflow sends a turn with "turn.completed" and a compaction with "compaction.requested".
                 const capture = definition.provider.capture?.[phase];

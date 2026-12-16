@@ -1,6 +1,7 @@
 export type {
   AgentConfig,
   CompactionConfig,
+  CompactionStrategy,
   DisabledTool,
   Dynamic,
   DynamicChannel,

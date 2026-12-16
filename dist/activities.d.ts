@@ -107,6 +107,8 @@ export interface StartSignInInput {
     agent: string;
     connection: string;
     turnId: string;
+    turn?: TurnRef;
+    offering?: ToolOfferingReference;
     auth: SessionAuthContext | null;
     attemptId: string;
     /** The secret part of the callback URL. The session accepts only a callback that has it. */

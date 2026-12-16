@@ -37,6 +37,7 @@ export interface LoadedAgent {
     authRevision?: string;
     channels: Map<string, ChannelDefinition<any, any>>;
     connections: ResolvedConnectionDefinition[];
+    dynamicConnectionSources?: readonly string[];
     schedules: Map<string, LoadedSchedules>;
     fixedSchedules: Map<string, FixedSchedule>;
     deferred: Map<string, DeferredTool>;

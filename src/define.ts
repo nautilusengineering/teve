@@ -6,6 +6,7 @@ import type { FlexibleSchema, JSONValue, ModelMessage } from "ai";
 import type { SessionAuthContext } from "./channels/shims/channel.js";
 import type { ModelProvider } from "./model-activity.js";
 import type { ToolArtifactStorage } from "./tool-artifacts.js";
+import type { CompactionStrategy } from "./compaction.js";
 import type { AgentModelOptionsDefinition } from "./prompt-cache.js";
 import type { Harness, StructuredOutput } from "./types.js";
 import type { MessagePart } from "./vendor/eve/shared/message-content.js";
@@ -71,6 +72,8 @@ export interface DynamicModelSelection {
   maxOutputTokens?: number;
 }
 
+export type { CompactionStrategy };
+
 export interface CompactionConfig {
   /** The share of the model's context window at which the session compacts, from 0 to 1. Default 0.9. */
   threshold?: number;
@@ -81,6 +84,7 @@ export interface CompactionConfig {
    * compaction threshold.
    */
   contextWindow?: number;
+  strategy?: CompactionStrategy;
 }
 
 /** What a dynamic function knows about the turn that it runs for. */

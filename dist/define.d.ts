@@ -6,6 +6,7 @@ import type { FlexibleSchema, JSONValue, ModelMessage } from "ai";
 import type { SessionAuthContext } from "./channels/shims/channel.js";
 import type { ModelProvider } from "./model-activity.js";
 import type { ToolArtifactStorage } from "./tool-artifacts.js";
+import type { CompactionStrategy } from "./compaction.js";
 import type { AgentModelOptionsDefinition } from "./prompt-cache.js";
 import type { Harness, StructuredOutput } from "./types.js";
 import type { MessagePart } from "./vendor/eve/shared/message-content.js";
@@ -67,6 +68,7 @@ export interface DynamicModelSelection {
     modelOptions?: Pick<AgentModelOptionsDefinition, "providerOptions" | "promptCache">;
     maxOutputTokens?: number;
 }
+export type { CompactionStrategy };
 export interface CompactionConfig {
     /** The share of the model's context window at which the session compacts, from 0 to 1. Default 0.9. */
     threshold?: number;
@@ -77,6 +79,7 @@ export interface CompactionConfig {
      * compaction threshold.
      */
     contextWindow?: number;
+    strategy?: CompactionStrategy;
 }
 /** What a dynamic function knows about the turn that it runs for. */
 export interface DynamicContext {
@@ -332,4 +335,3 @@ export declare const defineSkill: (skill: SkillDefinition) => SkillDefinition;
 /** Instructions as a module: `instructions.ts` or a file in `instructions/` default-exports them. */
 export declare const defineInstructions: (instructions: InstructionsDefinition) => InstructionsDefinition;
 export declare const defineConfig: (config: TeveConfig) => TeveConfig;
-export {};

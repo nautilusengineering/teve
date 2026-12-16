@@ -69,6 +69,9 @@ export function createModelActivities(provider: ModelProvider): ModelActivities 
         let finished = false;
         let failure: { error: unknown } | undefined;
         const text = new Map<string, string>();
+        const textMetadata = new Map<string, ProviderMetadata | undefined>();
+        const noteText = (part: { id: string; providerMetadata?: ProviderMetadata }) =>
+          textMetadata.set(part.id, mergeMetadata(textMetadata.get(part.id), part.providerMetadata));
         const reasoning = new Map<string, string>();
         // A provider can put a reasoning block's metadata on any of its parts. Anthropic sends the thinking
         // signature on a delta and redacted data on the start, and nothing on the end. The next call needs both
@@ -87,14 +90,24 @@ export function createModelActivities(provider: ModelProvider): ModelActivities 
               break;
             case "text-start":
               text.set(part.id, "");
+              noteText(part);
               break;
             case "text-delta":
               text.set(part.id, (text.get(part.id) ?? "") + part.delta);
+              noteText(part);
               break;
-            case "text-end":
-              content.push({ type: "text", text: text.get(part.id) ?? "", providerMetadata: part.providerMetadata });
+            case "text-end": {
+              noteText(part);
+              const providerMetadata = textMetadata.get(part.id);
+              content.push({
+                type: "text",
+                text: text.get(part.id) ?? "",
+                ...(providerMetadata !== undefined && { providerMetadata }),
+              });
               text.delete(part.id);
+              textMetadata.delete(part.id);
               break;
+            }
             case "reasoning-start":
               reasoning.set(part.id, "");
               noteReasoning(part);

@@ -4,13 +4,16 @@ export declare const UNKNOWN_WINDOW_THRESHOLD = 100000;
 export declare const CHECKPOINT_MARKER = "Summary of our conversation so far:";
 export declare const RESUMPTION_MESSAGE = "Continue.";
 export declare const HANDOFF_REQUEST = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.\n\nInclude:\n\n- Current progress and key decisions made\n- Important context, constraints, or user preferences\n- What remains to be done, with clear next steps\n- Any critical data, examples, or references needed to continue\n\nBe concise, structured, and focused on helping the next LLM seamlessly continue the work. Write in the same language as the conversation. Do not continue the conversation, answer its questions, or invent facts. Only output the handoff summary.\n\nUpdate the previous checkpoint with the newer information in the conversation. If there is no previous checkpoint, create one from the conversation.\n\nMake completed work explicit so the next model does not repeat it. Keep completed work separate from current and remaining work, and do not describe completed work as pending unless later messages show it must be redone. Preserve exact file paths, function names, commands, error messages, identifiers, and measured values when they are needed to continue.\n\nLarge tool outputs are the main thing to compress: reduce each to the findings the next model needs \u2014 what was searched or read, what it established, and the exact identifiers involved \u2014 rather than reproducing the output. The next model cannot see the originals, so nothing it would need to act on may be lost.";
+export declare const COMPACTION_STRATEGIES: readonly ["auto", "native", "text"];
+export type CompactionStrategy = (typeof COMPACTION_STRATEGIES)[number];
 export interface CompactionSettings {
     threshold: number;
     model?: string;
     contextWindow?: number;
     summaryContextWindow?: number;
+    strategy?: CompactionStrategy;
 }
-export type CompactionStage = "tail" | "text-tail" | "summary-only";
+export type CompactionStage = "native" | "tail" | "text-tail" | "summary-only";
 export interface CompactionState {
     inputTokens?: number;
     promptMessages?: number;

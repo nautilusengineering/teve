@@ -2,7 +2,16 @@
 // Copyright 2026 Vercel, Inc., Apache-2.0; see src/vendor/eve/LICENSE.
 import type { Duration } from "@temporalio/common";
 import type { JSONValue, LanguageModel, ModelMessage, SystemModelMessage, ToolSet } from "ai";
-import { type ModelProfile, resolveModelProfile } from "./vendor/eve/execution/model-port/model-profile.js";
+import { CHECKPOINT_MARKER } from "./compaction.js";
+import { anthropicNativeCompaction, holdsAnthropicCompaction } from "./vendor/eve/execution/compaction/anthropic.js";
+import { openaiNativeCompaction } from "./vendor/eve/execution/compaction/openai.js";
+import {
+  type ModelProfile,
+  type NativeCompactionProfile,
+  prepareNativeCompactionRequest,
+  resolveModelProfile,
+  unreadableCompactionWarning,
+} from "./vendor/eve/execution/model-port/model-profile.js";
 import {
   applyConversationCacheControl,
   applyLastToolCacheBreakpoint,
@@ -54,23 +63,135 @@ export type ModelProviderOptions = Record<string, Record<string, JSONValue>>;
 
 export const ANTHROPIC_PROMPT_CACHE_TTLS: readonly AnthropicPromptCacheTtl[] = ["5m", "1h"];
 
+export type NativeCompactionKind = "anthropic" | "openai";
+
 export type ModelCacheProfile = Pick<ModelProfile, "gateway" | "provider"> & {
   anthropicCache?: NonNullable<ModelProfile["anthropicCache"]>;
+  nativeCompaction?: NativeCompactionKind;
 };
+
+export function nativeCompactionProfileOf(kind: NativeCompactionKind | undefined): NativeCompactionProfile | undefined {
+  if (kind === "anthropic") return anthropicNativeCompaction;
+  if (kind === "openai") return openaiNativeCompaction;
+  return undefined;
+}
+
+function holdsOpenAICompaction(message: ModelMessage): boolean {
+  return (
+    message.role === "assistant" &&
+    Array.isArray(message.content) &&
+    message.content.some((part) => part.type === "custom" && part.kind === "openai.compaction")
+  );
+}
+
+export function hasNativeCompactionRecord(messages: readonly ModelMessage[]): boolean {
+  return lastNativeCompactionIndex(messages) !== -1;
+}
+
+export function lastNativeCompactionIndex(messages: readonly ModelMessage[]): number {
+  return messages.findLastIndex((message) => holdsAnthropicCompaction(message) || holdsOpenAICompaction(message));
+}
+
+export function nativeCompactionRecordIndex(
+  profile: ModelCacheProfile | undefined,
+  messages: readonly ModelMessage[],
+): number {
+  if (profile?.nativeCompaction === "anthropic") return messages.findLastIndex(holdsAnthropicCompaction);
+  if (profile?.nativeCompaction === "openai") return messages.findLastIndex(holdsOpenAICompaction);
+  return -1;
+}
+
+export function canRunNativeCompaction(
+  profile: ModelCacheProfile | undefined,
+  messages: readonly ModelMessage[],
+): boolean {
+  const at = nativeCompactionRecordIndex(profile, messages);
+  return at === -1 || messages.slice(at + 1).some((message) => message.role !== "user");
+}
+
+export function hasNativeCompactionTrigger(
+  profile: ModelCacheProfile | undefined,
+  providerOptions: ModelProviderOptions | undefined,
+): boolean {
+  return nativeCompactionProfileOf(profile?.nativeCompaction)?.isTrigger(providerOptions) === true;
+}
+
+export function compactionHeadLength(messages: readonly ModelMessage[]): number {
+  const at = lastNativeCompactionIndex(messages);
+  if (at >= 0) {
+    if (
+      messages[at + 1]?.role === "user" &&
+      messages[at + 1]?.content === CHECKPOINT_MARKER &&
+      messages[at + 2]?.role === "assistant"
+    ) {
+      return at + 3;
+    }
+    return at + 1;
+  }
+  return Math.min(2, messages.length);
+}
+
+export function prepareModelCompactionRequest(
+  profile: ModelCacheProfile | undefined,
+  modelId: string,
+  request: {
+    readonly messages: readonly ModelMessage[];
+    readonly providerOptions: ModelProviderOptions | undefined;
+  },
+): {
+  readonly messages: ModelMessage[];
+  readonly providerOptions: ModelProviderOptions | undefined;
+  readonly warning: string | undefined;
+} {
+  const resolved: ModelProfile = {
+    gateway: profile?.gateway ?? false,
+    provider: profile?.provider ?? "unknown",
+    anthropicCache: profile?.anthropicCache,
+    filesOutsideToolResults: false,
+    googleSearchDropsTools: false,
+    nativeCompaction: nativeCompactionProfileOf(profile?.nativeCompaction),
+    rejectsAssistantFinalPrompt: false,
+  };
+  const rawWarning = unreadableCompactionWarning(resolved, request.messages, {
+    provider: resolved.provider,
+    modelId,
+  });
+  const warning = rawWarning?.replace(/\beve\b/g, "teve");
+  const prepared = prepareNativeCompactionRequest(resolved, {
+    messages: request.messages,
+    providerOptions: request.providerOptions as Parameters<typeof prepareNativeCompactionRequest>[1]["providerOptions"],
+  });
+  return {
+    messages: prepared.messages,
+    providerOptions: prepared.providerOptions as ModelProviderOptions | undefined,
+    warning,
+  };
+}
 
 export function modelCacheProfile(
   model: LanguageModel,
   promptCache: AgentPromptCacheDefinition | undefined
 ): ModelCacheProfile | undefined {
-  const { anthropicCache, gateway, provider } = resolveModelProfile(model, promptCache);
+  const { anthropicCache, gateway, nativeCompaction, provider } = resolveModelProfile(model, promptCache);
+  const nativeKind: NativeCompactionKind | undefined =
+    nativeCompaction === anthropicNativeCompaction
+      ? "anthropic"
+      : nativeCompaction === openaiNativeCompaction
+        ? "openai"
+        : undefined;
   if (gateway && promptCache !== undefined && provider !== "anthropic") {
     const id = typeof model === "string" ? model : model.modelId;
     throw new Error(
       `modelOptions.promptCache applies to Anthropic models and to models that teve calls directly, but "${id}" routes through AI Gateway, which manages its own prompt caching. Remove promptCache.`
     );
   }
-  if (anthropicCache === undefined && !gateway) return undefined;
-  return { gateway, provider, ...(anthropicCache !== undefined && { anthropicCache }) };
+  if (anthropicCache === undefined && !gateway && nativeKind === undefined) return undefined;
+  return {
+    gateway,
+    provider,
+    ...(anthropicCache !== undefined && { anthropicCache }),
+    ...(nativeKind !== undefined && { nativeCompaction: nativeKind }),
+  };
 }
 
 function systemMessage(parts: readonly string[]): SystemModelMessage | undefined {

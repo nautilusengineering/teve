@@ -15,6 +15,7 @@ import {
 } from "@temporalio/worker";
 import { gateway, wrapProvider } from "ai";
 import { type ActivityOptions, createActivities } from "./activities.js";
+import { closeIdleMcpClients } from "./connections/runtime.js";
 import { fileMiddleware } from "./files.js";
 import { AgentRegistry, loadConfig } from "./loader.js";
 import { createModelActivities, type Model, type ModelProvider, workflowBundlerOptions } from "./model-activity.js";
@@ -208,7 +209,7 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
         reason,
       })
     );
-  return Worker.create({
+  const worker = await Worker.create({
     connection: options.connection,
     namespace: options.namespace ?? "default",
     taskQueue: options.taskQueue ?? config.taskQueue ?? DEFAULT_TASK_QUEUE,
@@ -269,4 +270,13 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
       ),
     },
   });
+  const run = worker.run.bind(worker);
+  worker.run = async () => {
+    try {
+      return await run();
+    } finally {
+      await closeIdleMcpClients();
+    }
+  };
+  return worker;
 }

@@ -109,6 +109,7 @@ export function connectionIndex(connections: readonly ResolvedConnectionDefiniti
 export interface CatalogCall {
   readonly callId: string;
   readonly abortSignal: AbortSignal;
+  readonly refreshMetadata?: boolean;
   readonly checkOperation?: (connection: ResolvedConnectionDefinition, tool: ConnectionToolMetadata) => unknown;
 }
 
@@ -178,7 +179,7 @@ export async function runCatalogTool(
 
 async function connect(registry: ConnectionRegistry, connection: ResolvedConnectionDefinition): Promise<string> {
   const session = await completeConnectionSignIn(registry, connection);
-  const listing = await listConnectionTools(connection, session);
+  const listing = await listConnectionTools(connection, session, { refresh: true });
   if ("failure" in listing) throw new Error(listing.failure);
   if ("authorization" in listing) return session.auth.handleError(listing.error, listing.authorization);
   const displayName = displayProperName(connection.connectionName);
@@ -197,14 +198,23 @@ async function callConnectionTool(
 ): Promise<unknown> {
   const session = await completeConnectionSignIn(registry, connection);
   const { auth, client, scoped } = session;
-  const listing = await listConnectionTools(connection, session);
-  if ("failure" in listing) throw new Error(listing.failure);
-  if ("authorization" in listing) return auth.handleError(listing.error, listing.authorization);
+  let tool: ConnectionToolMetadata | undefined;
+  for (let attempt = 0; ; attempt += 1) {
+    const listing = await listConnectionTools(connection, session, {
+      refresh: call.refreshMetadata === true || (attempt > 0 && client.toolMetadataFromCache === true),
+    });
+    const fromCache = client.toolMetadataFromCache === true;
+    if ("failure" in listing) throw new Error(listing.failure);
+    if ("authorization" in listing) return auth.handleError(listing.error, listing.authorization);
 
-  const tool = listing.tools.find((entry) => entry.name === toolName);
-  if (tool === undefined) throw new Error(unknownToolMessage(connection, toolName, listing.tools));
-  const problem = schemaProblem(tool.inputSchema, input, "input");
-  if (problem !== undefined) {
+    tool = listing.tools.find((entry) => entry.name === toolName);
+    if (tool === undefined) {
+      if (attempt === 0 && fromCache) continue;
+      throw new Error(unknownToolMessage(connection, toolName, listing.tools));
+    }
+    const problem = schemaProblem(tool.inputSchema, input, "input");
+    if (problem === undefined) break;
+    if (attempt === 0 && fromCache) continue;
     throw new Error(`Invalid input: ${problem}. Signature: ${connectionToolSignature(connection, tool)}`);
   }
   if (connection.approval && !call.checkOperation) throw new Error("Connection approval is required.");

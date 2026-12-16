@@ -194,17 +194,27 @@ test("eve's model profile decides which calls teve caches", () => {
     gateway: false,
     provider: "anthropic",
     anthropicCache: { ttl: "5m" },
+    nativeCompaction: "anthropic",
   });
   expect(profile("amazon-bedrock", "us.anthropic.claude-sonnet-5-5")).toMatchObject({ anthropicCache: { ttl: "5m" } });
-  expect(profile("openai.responses", "gpt-6")).toBeUndefined();
+  expect(profile("openai.responses", "gpt-6")).toEqual({
+    gateway: false,
+    provider: "openai",
+    nativeCompaction: "openai",
+  });
   expect(profile("amazon-bedrock", "arn:aws:bedrock:us-east-1:1:application-inference-profile/x")).toBeUndefined();
   expect(
     profile("amazon-bedrock", "arn:aws:bedrock:us-east-1:1:application-inference-profile/x", { anthropic: { ttl: "1h" } })
   ).toMatchObject({ anthropicCache: { ttl: "1h" } });
-  expect(profile("gateway", "anthropic/claude-sonnet-5.5")).toEqual({ gateway: true, provider: "anthropic" });
+  expect(profile("gateway", "anthropic/claude-sonnet-5.5")).toEqual({
+    gateway: true,
+    provider: "anthropic",
+    nativeCompaction: "anthropic",
+  });
   expect(profile("gateway", "anthropic/claude-sonnet-5.5", { anthropic: { ttl: "5m" } })).toEqual({
     gateway: true,
     provider: "anthropic",
+    nativeCompaction: "anthropic",
   });
 });
 

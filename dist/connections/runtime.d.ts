@@ -1,14 +1,30 @@
 import type { SessionAuthContext } from "../channels/shims/channel.js";
 import { ContextContainer } from "../sandbox/shims/context.js";
 import { type ConnectionAuthorizationChallenge } from "../vendor/eve/connections/errors.js";
-import { type AuthorizationCallback, type ConnectionAuthorizationContext, type ConnectionPrincipal } from "../vendor/eve/shared/connection-types.js";
+import { type AuthorizationCallback, type ConnectionAuthorizationContext, type ConnectionPrincipal, type ConnectionToolMetadata } from "../vendor/eve/shared/connection-types.js";
 import type { JsonValue } from "../vendor/eve/shared/json.js";
 import { type CatalogCall, type DeferredTools } from "./catalog.js";
-import type { SubscriptionSource } from "./shims/eve.js";
+import type { McpToolCatalogCache, SubscriptionSource } from "./shims/eve.js";
 import { type ResolvedConnectionDefinition, type SignInOutcome } from "./shims/eve.js";
 export type { SignInOutcome };
 export declare const PUBLIC_URL_ENV = "TEVE_PUBLIC_URL";
+export declare function connectionConfigFingerprint(connection: ResolvedConnectionDefinition): string;
+export declare class TeveMcpToolCatalogCache implements McpToolCatalogCache {
+    #private;
+    constructor(options?: {
+        readonly maxEntries?: number;
+        readonly now?: () => number;
+        readonly ttlMs?: number;
+    });
+    read(connection: ResolvedConnectionDefinition): Promise<readonly ConnectionToolMetadata[] | undefined>;
+    write(connection: ResolvedConnectionDefinition, metadata: readonly ConnectionToolMetadata[]): Promise<void>;
+    invalidate(connection: ResolvedConnectionDefinition): Promise<void>;
+    clear(): void;
+}
+export declare function closeIdleMcpClients(): Promise<void>;
+export declare function clearConnectionRuntimeCaches(): Promise<void>;
 export interface ConnectionCaller {
+    readonly agentRevision?: string;
     readonly sessionId: string;
     readonly turnId: string;
     readonly auth: SessionAuthContext | null;

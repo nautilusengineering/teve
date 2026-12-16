@@ -34,6 +34,7 @@ export interface SessionContext {
     getSandbox(): Promise<RuntimeSandboxSession>;
 }
 export declare function buildConnectionCallbackContext(): ConnectionCallbackContext;
+export declare const ConnectionApprovalActiveKey: ContextKey<boolean>;
 export declare const hasConnectionApproval: () => boolean;
 export declare const readTurnPrincipals: () => undefined;
 export declare const FORWARDED_PRINCIPAL_HEADER = "eve-forwarded-principal";

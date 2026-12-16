@@ -47,14 +47,18 @@ const NO_SUMMARY = "(The summary did not fit in the context window.)";
 const OMITTED_FILE_NOTE =
   "[teve: a file in this message was omitted during context compaction: it is too large for the context window.]";
 
+export const COMPACTION_STRATEGIES = ["auto", "native", "text"] as const;
+export type CompactionStrategy = (typeof COMPACTION_STRATEGIES)[number];
+
 export interface CompactionSettings {
   threshold: number;
   model?: string;
   contextWindow?: number;
   summaryContextWindow?: number;
+  strategy?: CompactionStrategy;
 }
 
-export type CompactionStage = "tail" | "text-tail" | "summary-only";
+export type CompactionStage = "native" | "tail" | "text-tail" | "summary-only";
 
 export interface CompactionState {
   inputTokens?: number;
@@ -210,7 +214,7 @@ export async function compactMessages(
   const reachesTarget = (candidate: readonly ModelMessage[]) => estimateTokens(candidate) <= targetRoom;
   // A compaction that follows one that was not enough starts with the next smaller option.
   const start: CompactionStage =
-    state.lastStage === undefined ? "tail" : state.lastStage === "tail" ? "text-tail" : "summary-only";
+    state.lastStage === undefined || state.lastStage === "native" ? "tail" : state.lastStage === "tail" ? "text-tail" : "summary-only";
 
   if (start === "tail") {
     const verbatim = resumeAfter([...checkpointHead(summary), ...withoutReasoning(recent)], replay, room);

@@ -55,6 +55,7 @@ const ENTRIES = [
   "channel/auth/result.ts",
   "public/channels/a2a.ts",
   "connections/runtime/mcp-client.ts",
+  "connections/runtime/mcp-client-pool.ts",
   "connections/runtime/tool-result.ts",
   "connections/runtime/principal.ts",
   "connections/runtime/authorization-callback-page.ts",

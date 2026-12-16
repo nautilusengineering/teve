@@ -36,6 +36,7 @@ import {
   type StepResult,
   stepCountIs,
   streamText,
+  type SystemModelMessage,
   type ToolSet,
   tool,
 } from "ai";
@@ -46,9 +47,11 @@ import {
   afterCompaction,
   CHECKPOINT_MARKER,
   type CompactionLimits,
+  CompactionOverLimitError,
   type CompactionState,
   compactionLimits,
   compactMessages,
+  DEFAULT_COMPACTION_THRESHOLD,
   estimateTokens,
   HANDOFF_REQUEST,
   inputTokenCount,
@@ -92,7 +95,17 @@ import {
   type PendingInteraction, type RespondInput, type RespondReceipt,
 } from "./interactions.js";
 import { KEEP_WARM_MAX_OUTPUT_TOKENS, keepWarmOptions, withoutLastAnswer } from "./keep-warm.js";
-import { promptCaching } from "./prompt-cache.js";
+import {
+  canRunNativeCompaction,
+  compactionHeadLength,
+  hasNativeCompactionRecord,
+  hasNativeCompactionTrigger,
+  type ModelProviderOptions,
+  nativeCompactionProfileOf,
+  nativeCompactionRecordIndex,
+  prepareModelCompactionRequest,
+  promptCaching,
+} from "./prompt-cache.js";
 import { invalidInput, type JsonSchema, schemaProblem } from "./json-schema.js";
 import type { ToolAnswer, ToolQuestion } from "./sandbox/shims/tools.js";
 import {
@@ -413,11 +426,16 @@ const CANCELLED_CALL_RESULT = "The turn was cancelled before this call finished.
 
 type PromptCall = Pick<AskedQuestion, "callId" | "tool" | "interactionId"> & { program?: true };
 
+interface SignInContext {
+  turn?: TurnRef;
+  offering?: RunToolInput["offering"];
+}
+
 interface SessionTools {
   cancelled(): boolean;
   hasMessage(): boolean;
   ask(call: PromptCall, question: ToolQuestion, exclusive?: boolean): Promise<ToolAnswer>;
-  callConnection(call: PromptCall, run: RunConnection): Promise<unknown>;
+  callConnection(call: PromptCall, run: RunConnection, signInContext?: SignInContext): Promise<unknown>;
   toolSession(): ToolSessionRef;
   runSubscriptionTool(request: RunToolInput): Promise<unknown>;
   approve(call: RunToolInput, requested: (input?: JSONValue) => void): Promise<{
@@ -826,9 +844,11 @@ function toolRuns(
               requested(input as JSONValue);
               request.connectionName = connectionName;
               request.session = session.toolSession();
-              const inspection = await session.callConnection(call, (extra) => runConnectionTool({
-                ...request, ...extra, inspect: true,
-              }));
+              const inspection = await session.callConnection(
+                call,
+                (extra) => runConnectionTool({ ...request, ...extra, inspect: true }),
+                { turn: request.turn, offering: request.offering },
+              );
               request.connectionOperation = inspection as RunToolInput["connectionOperation"];
               if (!request.connectionOperation?.version) throw new Error("Missing connection tool metadata.");
             }
@@ -865,7 +885,11 @@ function toolRuns(
             : manifest.workflow
               ? await runWorkflowTool(manifest, input, call.callId, session, request, startTask, programTools, promptCall.program)
               : manifest.connection
-                ? await session.callConnection(promptCall, (extra) => runConnectionTool({ ...request, ...extra }))
+                ? await session.callConnection(
+                    promptCall,
+                    (extra) => runConnectionTool({ ...request, ...extra }),
+                    { turn: request.turn, offering: request.offering },
+                  )
                 : manifest.authoredWorkflow
                   ? await runAuthoredWorkflowTool(request, promptCall)
                   : await runAuthoredTool(request, promptCall);
@@ -1822,6 +1846,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     name: string,
     caller: Parameters<RunConnection>[0],
     inline?: { key: string; start: (attempt: { attemptId: string; nonce: string }) => Promise<Awaited<ReturnType<typeof startSignIn>>> },
+    signInContext?: SignInContext,
   ): Promise<{ open: OpenSignIn; completed: CompletedSignIn }> => {
     const attemptId = wf.uuid4();
     const nonce = wf.uuid4();
@@ -1859,6 +1884,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
         agent: input.agent,
         connection: name,
         turnId: caller.turnId,
+        ...(signInContext?.turn !== undefined && { turn: signInContext.turn }),
+        ...(signInContext?.offering !== undefined && { offering: signInContext.offering }),
         auth: caller.auth,
         attemptId: open.attemptId,
         nonce: open.nonce,
@@ -2544,7 +2571,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       throw new Error(row.resolution?.outcome === "expired" ? "The client tool result expired."
         : "The client tool request was withdrawn.");
     },
-    async callConnection(call, run) {
+    async callConnection(call, run, signInContext) {
       const identity = pinnedIdentity();
       const caller = { turnId, auth: identity === undefined ? channel?.auth ?? sender : identity.current };
       const accepted = new Set<string>();
@@ -2593,7 +2620,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         if (refused.has(name)) throw refusal(name);
         const other = signIns.get(name);
         if (other === undefined) {
-          waited = await signIn(call, name, caller);
+          waited = await signIn(call, name, caller, undefined, signInContext);
           continue;
         }
         if (call.program || other.program) {
@@ -2759,12 +2786,38 @@ export async function agentSession(input: SessionInput): Promise<void> {
     },
   };
 
+  const mergeProviderOptions = (
+    base: ModelProviderOptions | undefined,
+    extra: Readonly<Record<string, Readonly<Record<string, unknown>>>> | undefined,
+  ): ModelProviderOptions | undefined => {
+    if (extra === undefined) return base;
+    const merged: Record<string, Record<string, JSONValue>> = { ...base };
+    for (const [key, value] of Object.entries(extra)) {
+      merged[key] = { ...merged[key], ...(value as Record<string, JSONValue>) };
+    }
+    return merged;
+  };
+
+  const toolDeclarationsWithoutExecute = (tools: ToolSet): ToolSet =>
+    Object.fromEntries(
+      Object.entries(tools).map(([name, def]) => {
+        const { execute: _execute, ...rest } = def as Record<string, unknown>;
+        return [name, rest];
+      })
+    ) as ToolSet;
+
   const compact = async (
     agent: AgentManifest,
     conversation: ModelMessage[],
     limits: CompactionLimits,
     overhead: number,
-    during: { turn: TurnRef; sequence: number; input: ModelMessage[]; step: number }
+    during: { turn: TurnRef; sequence: number; input: ModelMessage[]; step: number },
+    turnCall?: {
+      system: string | SystemModelMessage | SystemModelMessage[];
+      tools: ToolSet;
+      providerOptions?: ModelProviderOptions;
+      caching: ReturnType<typeof promptCaching>;
+    },
   ): Promise<ModelMessage[]> => {
     const changeId = wf.uuid4();
     events.publish({
@@ -2787,25 +2840,113 @@ export async function agentSession(input: SessionInput): Promise<void> {
           step: during.step,
         });
       }
-      const result = await compactMessages(
-        conversation,
-        compaction,
-        limits,
-        async ({ system, prompt }) => {
-          const summary = await generateText({
-            model: provider.languageModel(agent.compaction?.model ?? agent.model),
-            system,
-            messages: [{ role: "user", content: prompt }],
-            ...((agent.dynamicDefinitions !== undefined && agent.compaction?.model !== undefined)
-              ? (agent.summaryProviderOptions !== undefined && { providerOptions: agent.summaryProviderOptions })
-              : (agent.providerOptions !== undefined && { providerOptions: agent.providerOptions })),
-            ...(agent.compaction?.model === undefined && agent.reasoning !== undefined && { reasoning: agent.reasoning }),
-          });
-          if (summary.text.trim() === "") throw new Error("The model returned an empty summary of the conversation.");
-          return summary.text;
-        },
-        overhead
-      );
+      const strategy = agent.compaction?.strategy ?? "auto";
+      const nativeProfile = nativeCompactionProfileOf(agent.modelProfile?.nativeCompaction);
+      if (strategy === "native" && agent.compaction?.model !== undefined) {
+        throw new Error('compaction.strategy "native" cannot be combined with compaction.model.');
+      }
+      if (strategy === "native" && nativeProfile === undefined) {
+        throw new Error(`Model "${agent.model}" does not support native compaction.`);
+      }
+      const tryNative =
+        strategy === "native" ||
+        (strategy === "auto" && agent.compaction?.model === undefined && nativeProfile !== undefined);
+      if (tryNative && nativeProfile !== undefined && turnCall !== undefined) {
+        try {
+          const abort = new AbortController();
+          const compacted = await nativeProfile.compact(
+            {
+              history: conversation as Parameters<typeof nativeProfile.compact>[0]["history"],
+              requested: true,
+              overflow: false,
+              tokens: inputTokenCount(conversation, compaction, overhead),
+              fixedTokens: overhead,
+              session: { id: wf.workflowInfo().workflowId },
+              model: {
+                provider: agent.modelProfile?.gateway ? "gateway" : (agent.modelProfile?.provider ?? "unknown"),
+                modelId: agent.model,
+                ...(agent.compaction?.contextWindow !== undefined && {
+                  contextWindowTokens: agent.compaction.contextWindow,
+                }),
+                ...(agent.maxOutputTokens !== undefined && { maxOutputTokens: agent.maxOutputTokens }),
+              },
+              estimate: (list) => estimateTokens(list),
+              abortSignal: abort.signal,
+              call: async (req) => {
+                const mergedOptions = mergeProviderOptions(turnCall.providerOptions, req.providerOptions);
+                const prepared = prepareModelCompactionRequest(agent.modelProfile, agent.model, {
+                  messages: req.messages,
+                  providerOptions: mergedOptions,
+                });
+                const requestMessages =
+                  req.promptCache === "turn"
+                    ? (turnCall.caching.sent(prepared.messages) ?? prepared.messages)
+                    : prepared.messages;
+                const declarationTools =
+                  req.tools === "turn" ? toolDeclarationsWithoutExecute(turnCall.tools) : undefined;
+                const systemPrompt =
+                  typeof turnCall.system === "string" || Array.isArray(turnCall.system)
+                    ? turnCall.system
+                    : [turnCall.system];
+                const response = await generateText({
+                  model: provider.languageModel(agent.model),
+                  ...(systemPrompt !== "" && { system: systemPrompt }),
+                  messages: requestMessages,
+                  ...(declarationTools !== undefined &&
+                    Object.keys(declarationTools).length > 0 && { tools: declarationTools }),
+                  ...(prepared.providerOptions !== undefined && { providerOptions: prepared.providerOptions }),
+                  ...(agent.reasoning !== undefined && { reasoning: agent.reasoning }),
+                });
+                return {
+                  messages: response.response.messages as Parameters<typeof nativeProfile.compact>[0]["history"][number][],
+                  text: response.text,
+                  finishReason: response.finishReason,
+                };
+              },
+            },
+            agent.compaction?.threshold ?? DEFAULT_COMPACTION_THRESHOLD
+          );
+          if (compacted !== undefined) {
+            compaction = afterCompaction(compaction, "native");
+            events.publish({ type: "context.settled", changeId, kind: "compaction", outcome: "completed", stage: "native" });
+            return retainToolMedia(conversation, [...compacted], tracksMediaReferences() ? 8 : undefined);
+          }
+          if (strategy === "native") {
+            throw new Error("Native compaction found no messages after the existing compaction record to compact.");
+          }
+        } catch (error) {
+          if (wf.isCancellation(error) || strategy === "native") throw error;
+          wf.log.warn("Native compaction failed, falling back to text compaction", { error: rootMessage(error) });
+        }
+      }
+      const summarize = async ({ system, prompt }: { system: string; prompt: string }) => {
+        const summary = await generateText({
+          model: provider.languageModel(agent.compaction?.model ?? agent.model),
+          system,
+          messages: [{ role: "user", content: prompt }],
+          ...((agent.dynamicDefinitions !== undefined && agent.compaction?.model !== undefined)
+            ? (agent.summaryProviderOptions !== undefined && { providerOptions: agent.summaryProviderOptions })
+            : (agent.providerOptions !== undefined && { providerOptions: agent.providerOptions })),
+          ...(agent.compaction?.model === undefined && agent.reasoning !== undefined && { reasoning: agent.reasoning }),
+        });
+        if (summary.text.trim() === "") throw new Error("The model returned an empty summary of the conversation.");
+        return summary.text;
+      };
+      const recordAt = nativeCompactionRecordIndex(agent.modelProfile, conversation);
+      let result: { messages: ModelMessage[]; stage: Parameters<typeof afterCompaction>[1] };
+      if (recordAt !== -1 && recordAt + 1 < conversation.length) {
+        const kept = conversation.slice(0, recordAt + 1);
+        const rest = conversation.slice(recordAt + 1);
+        try {
+          const summarized = await compactMessages(rest, compaction, limits, summarize, overhead + estimateTokens(kept));
+          result = { messages: [...kept, ...summarized.messages], stage: summarized.stage };
+        } catch (error) {
+          if (!(error instanceof CompactionOverLimitError)) throw error;
+          result = await compactMessages(conversation, compaction, limits, summarize, overhead);
+        }
+      } else {
+        result = await compactMessages(conversation, compaction, limits, summarize, overhead);
+      }
       compaction = afterCompaction(compaction, result.stage);
       events.publish({ type: "context.settled", changeId, kind: "compaction", outcome: "completed", stage: result.stage });
       return retainToolMedia(conversation, result.messages, tracksMediaReferences() ? 8 : undefined);
@@ -2886,6 +3027,11 @@ export async function agentSession(input: SessionInput): Promise<void> {
 
     const call = modelCall(kept.agent, kept.turn, kept.outputSchema);
     const conversation = withoutLastAnswer(messages);
+    const prepared = prepareModelCompactionRequest(kept.agent.modelProfile, kept.agent.model, {
+      messages: conversation,
+      providerOptions: call.providerOptions,
+    });
+    if (prepared.messages.length === 0) return;
     // An activity that starts late would send the request after the entry is gone, so the activity has the
     // rest of the entry's lifetime and no more.
     const unstreamed = activityModels({ startToCloseTimeout: "2 minutes", scheduleToCloseTimeout: left, retry: { maximumAttempts: 3 } });
@@ -2897,10 +3043,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
           experimental_download: async (requests) => requests.map(() => null),
           model: unstreamed.languageModel(kept.agent.model),
           system: call.system,
-          messages: call.caching.sent(conversation) ?? conversation,
+          messages: call.caching.sent(prepared.messages) ?? prepared.messages,
           tools: call.tools,
           ...(call.output !== undefined && { output: { ...call.output, parseCompleteOutput: async () => undefined } }),
-          providerOptions: keepWarmOptions(call.providerOptions),
+          providerOptions: keepWarmOptions(prepared.providerOptions),
           maxOutputTokens: KEEP_WARM_MAX_OUTPUT_TOKENS,
           maxRetries: 0,
         })
@@ -4283,28 +4429,62 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 const taskNote = taskIdentity === undefined ? undefined : tasks?.note(taskIdentity);
                 if (taskNote !== undefined) append.push(taskNote);
                 suffix = new Set(append);
+                const baseStepProviderOptions = (settings?.providerOptions ?? call.providerOptions) as
+                  | ModelProviderOptions
+                  | undefined;
+                if (
+                  limits !== undefined &&
+                  offered.compaction?.strategy === "native" &&
+                  nativeCompactionProfileOf(offered.modelProfile?.nativeCompaction) === undefined
+                ) {
+                  throw new Error(`Model "${offered.model}" does not support native compaction.`);
+                }
                 const sent = (list: ModelMessage[]) => {
-                  prompt = append.length === 0 ? list : [...list, ...append];
+                  const rawPrompt = append.length === 0 ? list : [...list, ...append];
+                  const baseProviderOptions = (settings?.providerOptions ?? call.providerOptions) as
+                    | ModelProviderOptions
+                    | undefined;
+                  const nativePrepared = prepareModelCompactionRequest(offered.modelProfile, offered.model, {
+                    messages: rawPrompt,
+                    providerOptions: baseProviderOptions,
+                  });
+                  if (nativePrepared.warning !== undefined) wf.log.warn(nativePrepared.warning);
+                  prompt = nativePrepared.messages;
                   const marked = caching.sent(prompt) ?? prompt;
+                  const effectiveProviderOptions = nativePrepared.providerOptions;
                   if (legacyBudget) {
                     charge({
                       messages: marked,
                       system: settings?.instructions ?? call.system,
                       model: effective.model,
                       tools: effective.tools,
-                      providerOptions: settings?.providerOptions ?? call.providerOptions,
+                      providerOptions: effectiveProviderOptions ?? call.providerOptions,
                       outputSchema,
                       reasoning: effective.reasoning,
                       maxOutputTokens: effective.maxOutputTokens,
                     }, "The model request");
                   }
-                  return { ...settings, messages: marked };
+                  return {
+                    ...settings,
+                    ...(effectiveProviderOptions !== baseProviderOptions && {
+                      providerOptions: effectiveProviderOptions,
+                    }),
+                    messages: marked,
+                  };
                 };
                 const withSuffix = append.length === 0 ? next : [...next, ...append];
-                if (limits === undefined || !shouldCompact(withSuffix, compaction, limits, overhead)) {
+                const skipStrictNative =
+                  offered.compaction?.strategy === "native" && !canRunNativeCompaction(offered.modelProfile, own(next));
+                if (
+                  limits === undefined ||
+                  skipStrictNative ||
+                  !shouldCompact(withSuffix, compaction, limits, overhead)
+                ) {
                   for (const message of readSteers) unread?.delete(message);
                   return descriptor === undefined && agent.modelProfile?.anthropicCache === undefined &&
-                    taskIdentity === undefined && append.length === 0 && settings === undefined && !hadSuffix
+                    taskIdentity === undefined && append.length === 0 && settings === undefined && !hadSuffix &&
+                    !hasNativeCompactionRecord(next) &&
+                    !hasNativeCompactionTrigger(offered.modelProfile, baseStepProviderOptions)
                     ? undefined
                     : sent(next);
                 }
@@ -4312,23 +4492,38 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   compactedMedia ??= new Set();
                   for (const handle of toolMediaHandles(next)) compactedMedia.add(handle);
                 }
-                const base = await compact(offered, own(next), limits, overhead + (append.length ? estimateTokens(append) : 0), {
-                  turn: ref,
-                  sequence,
-                  input: turnInput,
-                  step: stepNumber,
-                });
+                const base = await compact(
+                  offered,
+                  own(next),
+                  limits,
+                  overhead + (append.length ? estimateTokens(append) : 0),
+                  {
+                    turn: ref,
+                    sequence,
+                    input: turnInput,
+                    step: stepNumber,
+                  },
+                  {
+                    system: settings?.instructions ?? call.system,
+                    tools: call.tools,
+                    providerOptions: baseStepProviderOptions,
+                    caching,
+                  },
+                );
+                const headLength = compactionHeadLength(base);
                 const activeUserInstructions = effective.userInstructions ?? [];
                 const reannounced = pendingUserInstructions(activeUserInstructions, userMessageTexts(base));
                 const rebasedBase =
                   reannounced.length === 0
                     ? base
-                    : [...base.slice(0, 2), ...reannounced.map(({ message }) => message), ...base.slice(2)];
+                    : [...base.slice(0, headLength), ...reannounced.map(({ message }) => message), ...base.slice(headLength)];
                 if (announcedInstructions.size > 0 || activeUserInstructions.length > 0) {
                   pendingAnnouncements.set(stepNumber, { entries: activeUserInstructions, compactedBase: rebasedBase });
                 }
                 rebased = { base: rebasedBase, step: localStep };
-                prompt = turnEphemeral.length === 0 ? rebasedBase : [...rebasedBase.slice(0, 2), ...turnEphemeral, ...rebasedBase.slice(2)];
+                prompt = turnEphemeral.length === 0
+                  ? rebasedBase
+                  : [...rebasedBase.slice(0, headLength), ...turnEphemeral, ...rebasedBase.slice(headLength)];
                 for (const message of readSteers) unread?.delete(message);
                 return sent(prompt);
               },
@@ -4422,7 +4617,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
             if (compacted === undefined) {
               messages.push(...steps.flatMap((step) => [...taken(step), ...step.response.messages]));
             } else {
-              recallAt = Math.min(2, compacted.base.length);
+              recallAt = compactionHeadLength(compacted.base);
               messages.splice(
                 0,
                 messages.length,
