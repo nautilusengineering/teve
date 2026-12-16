@@ -4,6 +4,7 @@ import { utf8Length } from "./shared.js";
 // vercel/eve@b6b7c560488d.
 // Copyright 2026 Vercel, Inc., Apache-2.0; see src/vendor/eve/LICENSE.
 import type { ModelMessage } from "ai";
+import type { ModelReasoning } from "./define.js";
 
 export const DEFAULT_COMPACTION_THRESHOLD = 0.9;
 export const UNKNOWN_WINDOW_THRESHOLD = 100_000;
@@ -52,7 +53,10 @@ export type CompactionStrategy = (typeof COMPACTION_STRATEGIES)[number];
 
 export interface CompactionSettings {
   threshold: number;
+  afterTurnThreshold?: number;
   model?: string;
+  maxOutputTokens?: number;
+  reasoning?: ModelReasoning;
   contextWindow?: number;
   summaryContextWindow?: number;
   strategy?: CompactionStrategy;
@@ -170,8 +174,10 @@ export async function compactMessages(
   state: CompactionState,
   limits: CompactionLimits,
   summarize: Summarize,
-  overhead = 0
+  overhead = 0,
+  options?: { idle?: boolean }
 ): Promise<{ messages: ModelMessage[]; stage: CompactionStage }> {
+  const idle = options?.idle === true;
   const { conversation, previousCheckpoint } = extractPreviousCheckpoint(messages);
   // The limits are in tokens as the provider counts them. The messages are measured by estimate,
   // so each limit becomes an estimate, and the instructions and the tools come off it.
@@ -183,14 +189,17 @@ export async function compactMessages(
   const capped = capToolResults(conversation);
 
   // The message that the model answers. A compaction that drops it from the kept messages puts it back.
-  const currentIndex = capped.findLastIndex((message) => message.role === "user" && !isFramework(message));
-  const current = capped[currentIndex];
+  const currentIndex = idle ? -1 : capped.findLastIndex((message) => message.role === "user" && !isFramework(message));
+  const current = currentIndex < 0 ? undefined : capped[currentIndex];
   const fit = current === undefined ? undefined : fitCurrentMessage(current, budget);
   const replay = fit?.replay ?? current;
   let keep = selectRecentWindowSize(capped, budget);
   if (replay !== undefined && currentIndex < capped.length - keep) {
     keep = selectRecentWindowSize(capped, Math.max(0, budget - estimateTokens([replay])));
   }
+
+  const finalize = (candidate: ModelMessage[], request: ModelMessage | undefined, limit: number): ModelMessage[] =>
+    idle ? candidate : resumeAfter(candidate, request, limit);
 
   const within = (candidate: readonly ModelMessage[]) => estimateTokens(candidate) <= room;
   const noFiles = current === undefined ? undefined : omitFiles(current);
@@ -199,10 +208,10 @@ export async function compactMessages(
     noFiles !== undefined && floorCut !== undefined && estimateTokens([floorCut]) < estimateTokens([noFiles])
       ? floorCut
       : noFiles;
-  const floor = resumeAfter(checkpointHead(""), floorRequest, Number.POSITIVE_INFINITY);
+  const floor = finalize(checkpointHead(""), floorRequest, Number.POSITIVE_INFINITY);
   if (!within(floor)) throw overLimit(room);
 
-  const { recent } = splitForCompaction(capped, keep);
+  const { recent } = splitForCompaction(capped, keep, idle);
   const summary = await summarize(
     createCompactionPrompt({
       messages: fit === undefined ? capped : capped.map((message, index) => (index === currentIndex ? fit.cut : message)),
@@ -217,19 +226,19 @@ export async function compactMessages(
     state.lastStage === undefined || state.lastStage === "native" ? "tail" : state.lastStage === "tail" ? "text-tail" : "summary-only";
 
   if (start === "tail") {
-    const verbatim = resumeAfter([...checkpointHead(summary), ...withoutReasoning(recent)], replay, room);
+    const verbatim = finalize([...checkpointHead(summary), ...withoutReasoning(recent)], replay, room);
     if (reachesTarget(verbatim)) return { messages: verbatim, stage: "tail" };
   }
   if (start !== "summary-only") {
-    const stripped = resumeAfter([...checkpointHead(summary), ...withoutToolMessages(recent)], replay, room);
+    const stripped = finalize([...checkpointHead(summary), ...withoutToolMessages(recent)], replay, room);
     if (reachesTarget(stripped)) return { messages: stripped, stage: "text-tail" };
   }
-  const noTail = resumeAfter(checkpointHead(summary), replay, room);
+  const noTail = finalize(checkpointHead(summary), replay, room);
   if (within(noTail)) return { messages: noTail, stage: "summary-only" };
 
   const withClippedSummary = (request: ModelMessage | undefined): ModelMessage[] | undefined => {
     const build = (chars: number) =>
-      resumeAfter(
+      finalize(
         checkpointHead(chars < MIN_CLIP_CHARS ? sliceUtf16Safe(summary, chars) : clipMiddle(summary, chars)),
         request,
         room
@@ -247,7 +256,7 @@ export async function compactMessages(
   const clipped = withClippedSummary(replay);
   if (clipped !== undefined) return { messages: clipped, stage: "summary-only" };
 
-  const requestBudget = room - estimateTokens(resumeAfter(checkpointHead(""), undefined, room));
+  const requestBudget = room - estimateTokens(finalize(checkpointHead(""), undefined, room));
   const request = noFiles === undefined ? undefined : (fitCurrentMessage(noFiles, requestBudget)?.replay ?? noFiles);
   return {
     messages: withClippedSummary(request) ?? withClippedSummary(floorRequest) ?? floor,
@@ -298,11 +307,18 @@ function selectRecentWindowSize(messages: readonly ModelMessage[], budget: numbe
 /** Splits off the last `keep` messages. The kept part never starts with the result of a call that was cut off. */
 function splitForCompaction(
   messages: readonly ModelMessage[],
-  keep: number
+  keep: number,
+  idle = false
 ): { older: ModelMessage[]; recent: ModelMessage[] } {
   if (keep <= 0) return { older: [...messages], recent: [] };
   let split = messages.length - keep;
-  while (split < messages.length && opensWithEarlierResult(messages[split] as ModelMessage)) split += 1;
+  while (
+    split < messages.length &&
+    (opensWithEarlierResult(messages[split] as ModelMessage) ||
+      (idle && (messages[split] as ModelMessage).role === "assistant"))
+  ) {
+    split += 1;
+  }
   return { older: messages.slice(0, split), recent: messages.slice(split) };
 }
 

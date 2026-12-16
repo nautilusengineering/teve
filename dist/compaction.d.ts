@@ -1,4 +1,5 @@
 import type { ModelMessage } from "ai";
+import type { ModelReasoning } from "./define.js";
 export declare const DEFAULT_COMPACTION_THRESHOLD = 0.9;
 export declare const UNKNOWN_WINDOW_THRESHOLD = 100000;
 export declare const CHECKPOINT_MARKER = "Summary of our conversation so far:";
@@ -8,7 +9,10 @@ export declare const COMPACTION_STRATEGIES: readonly ["auto", "native", "text"];
 export type CompactionStrategy = (typeof COMPACTION_STRATEGIES)[number];
 export interface CompactionSettings {
     threshold: number;
+    afterTurnThreshold?: number;
     model?: string;
+    maxOutputTokens?: number;
+    reasoning?: ModelReasoning;
     contextWindow?: number;
     summaryContextWindow?: number;
     strategy?: CompactionStrategy;
@@ -43,7 +47,9 @@ export type Summarize = (prompt: {
 export declare class CompactionOverLimitError extends Error {
     name: string;
 }
-export declare function compactMessages(messages: readonly ModelMessage[], state: CompactionState, limits: CompactionLimits, summarize: Summarize, overhead?: number): Promise<{
+export declare function compactMessages(messages: readonly ModelMessage[], state: CompactionState, limits: CompactionLimits, summarize: Summarize, overhead?: number, options?: {
+    idle?: boolean;
+}): Promise<{
     messages: ModelMessage[];
     stage: CompactionStage;
 }>;
