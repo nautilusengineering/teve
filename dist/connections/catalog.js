@@ -4,14 +4,14 @@
 import { schemaProblem } from "../json-schema.js";
 import { flattenToolModelOutput } from "../sandbox/builtin-tools.js";
 import { isConnectionAuthorizationRequiredError } from "../vendor/eve/connections/errors.js";
-import { connectionToolName } from "../vendor/eve/connections/ownership.js";
+import { connectionToolName } from "../vendor/eve/shared/connection-ownership.js";
 import { completeConnectionSignIn, listConnectionTools, } from "../vendor/eve/execution/catalog/connection-auth.js";
 import { closestNames } from "../vendor/eve/execution/catalog/rank.js";
 import { createSearchTool } from "../vendor/eve/execution/catalog/search.js";
 import { connectionToolSignature } from "../vendor/eve/execution/catalog/signatures.js";
 import { CALL_TOOL_NAME, SEARCH_TOOL_NAME, SUBSCRIBE_TOOL_NAME, STOP_SUBSCRIPTION_TOOL_NAME } from "./catalog-tools.js";
 import { displayProperName } from "../vendor/eve/protocol/session-projection/display-name.js";
-import { connectionToolModelOutput, toConnectionToolResult } from "../vendor/eve/runtime/connections/tool-result.js";
+import { connectionToolModelOutput, toConnectionToolResult } from "../vendor/eve/connections/runtime/tool-result.js";
 export { CALL_TOOL_NAME, SEARCH_TOOL_NAME };
 export const CALL_TIMEOUT_MS = 5 * 60_000;
 const CALL_TOOL_DESCRIPTION = `Call a tool that isn't in your tool list by its exact name from ${SEARCH_TOOL_NAME}, with \`input\` matching its signature. Prefer connected services over web search or general knowledge when a request relates to them.`;
@@ -25,12 +25,13 @@ const CALL_TOOL_INPUT_SCHEMA = {
     additionalProperties: false,
 };
 const searchTool = (registry, deferred, connections, tools, subscriptions) => createSearchTool({
+    connections: registry?.getConnections() ?? [],
     deferred,
     describe: (definition) => definition.description,
     reach: { connections, skills: false, tools, subscriptions: subscriptions.length > 0 },
     registry,
     skills: [],
-    subscriptions,
+    subscriptions: { channels: subscriptions, connections: [] },
 });
 export function catalogToolManifests(reach = { connections: true }) {
     const hasCalls = reach.connections || reach.deferred === true;

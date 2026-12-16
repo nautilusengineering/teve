@@ -1,9 +1,10 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/client/message-types.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/message-types.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
-import type { CallState } from "../protocol/session-projection/selectors.js";
-import type { Interaction } from "../protocol/session-projection/reader.js";
+import type { CallState } from "../protocol/session-projection/ui-selectors.js";
+import type { Interaction } from "../protocol/session-projection/ui-selectors.js";
 import type { CapabilityKind } from "../protocol/session-events/families/call.js";
 import type { ErrorInfo } from "../protocol/session-events/envelope.js";
+import type { AppDataMap } from "../protocol/session-projection/public-view.js";
 
 /**
  * One message of a conversation: what a person sent, or what the agent's turn produced.
@@ -18,10 +19,10 @@ import type { ErrorInfo } from "../protocol/session-events/envelope.js";
  * so what the agent did before shows above the person's message and the rest below. Group by
  * `metadata.turnId` to read a turn as one.
  */
-export interface EveMessage {
+export interface EveMessage<TData extends AppDataMap = AppDataMap> {
   readonly id: string;
   readonly metadata?: EveMessageMetadata;
-  readonly parts: readonly EveMessagePart[];
+  readonly parts: readonly EveMessagePart<TData>[];
   readonly role: "assistant" | "user";
 }
 
@@ -39,16 +40,28 @@ export interface EveMessageMetadata {
   readonly turnId?: string;
 }
 
+/** One renderable custom data part of an {@link EveMessage}, discriminated by `kind`. */
+export type EveDataPart<TData extends AppDataMap = AppDataMap> = {
+  [TKind in keyof TData & string]: {
+    readonly id?: string;
+    readonly kind: TKind;
+    readonly stepIndex?: number;
+    readonly type: "data";
+    readonly value: TData[TKind];
+  };
+}[keyof TData & string];
+
 /**
  * One renderable part of an {@link EveMessage}, discriminated by `type`.
  *
  * `text` and `reasoning` carry the model's text, `"streaming"` until the part completes; `file`
- * is an attachment a person sent; `tool` ({@link EveToolPart}) is a call the turn made; and
- * `interaction` ({@link EveInteractionPart}) is something the turn asked a person that no call
- * carries. `stepIndex` is the turn's step that produced the part. Assistant text and reasoning
- * keep the `id` of their content part as they stream and complete.
+ * is an attachment a person sent; `tool` ({@link EveToolPart}) is a call the turn made; `data`
+ * ({@link EveDataPart}) is app-defined custom data; and `interaction` ({@link EveInteractionPart})
+ * is something the turn asked a person that no call carries. `stepIndex` is the turn's step that
+ * produced the part. Assistant text and reasoning keep the `id` of their content part as they
+ * stream and complete.
  */
-export type EveMessagePart =
+export type EveMessagePart<TData extends AppDataMap = AppDataMap> =
   | {
       readonly id?: string;
       readonly state?: "done" | "streaming";
@@ -72,6 +85,7 @@ export type EveMessagePart =
       readonly url?: string;
     }
   | EveInteractionPart
+  | EveDataPart<TData>
   | EveToolPart;
 
 /**

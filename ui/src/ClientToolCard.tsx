@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { createToolClaim, type useTeveAgent } from "../../src/react.ts";
 import type { ClientToolResult, PendingInteraction } from "../../src/http-client.ts";
-import type { Interaction } from "../../src/vendor/eve/protocol/session-projection/reader.ts";
+import type { Interaction } from "../../src/vendor/eve/protocol/session-projection/tables.ts";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { readSessionStorage, writeSessionStorage } from "./session-storage.ts";

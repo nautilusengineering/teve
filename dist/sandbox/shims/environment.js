@@ -31,3 +31,11 @@ export function withPackageUserAgent(inner) {
         return (inner ?? globalThis.fetch)(input, { ...init, headers });
     };
 }
+export class RetryableError extends Error {
+    retryAfter;
+    constructor(message, options) {
+        super(message);
+        this.name = "RetryableError";
+        this.retryAfter = options?.retryAfter;
+    }
+}

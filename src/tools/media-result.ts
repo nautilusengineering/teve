@@ -3,7 +3,7 @@ import { utf8Length } from "../shared.js";
 import { storeToolArtifact, type ToolArtifactStore } from "../tool-artifacts.js";
 import { artifactLabel, type ToolArtifact, type ToolMediaPart } from "../tool-media-ref.js";
 import type { ToolModelResult, ToolResultViews } from "../types.js";
-import { INLINE_IMAGE_MEDIA_TYPES, readImageDimensions, verifyMediaType } from "../vendor/eve/internal/attachments/media-metadata.js";
+import { INLINE_IMAGE_MEDIA_TYPES, readImageDimensions, verifyMediaType } from "../vendor/eve/shared/attachments/media-metadata.js";
 import {
   defaultToolModelOutput, type ToolModelOutput, type ToolModelOutputContext,
 } from "../vendor/eve/tools/model-output.js";

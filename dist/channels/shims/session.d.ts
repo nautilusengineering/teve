@@ -4,7 +4,7 @@ export interface OwnedRun {
     readonly status: "running" | "completed" | "failed" | "cancelled";
     readonly attributes: Readonly<Record<string, string | undefined>>;
 }
-export declare function readOwnedInvocationRun(sessionId: string, auth: SessionAuthContext | null): Promise<OwnedRun | undefined>;
+export declare function readOwnedInvocationRun(sessionId: string, auth: SessionAuthContext | null, _request?: Request): Promise<OwnedRun | undefined>;
 export declare const invocationContinuationToken: (run: OwnedRun) => string | undefined;
 export interface SessionEventStreamOptions {
     readonly follow?: boolean;

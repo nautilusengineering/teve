@@ -1,6 +1,6 @@
 import type { Fact, Progress } from "./facts.js";
 /** The family a fact or progress record belongs to: the `family` part of its `family.verb` type. */
-export type Family = "session" | "delivery" | "turn" | "model" | "content" | "call" | "task" | "interaction" | "response" | "child" | "context" | "usage";
+export type Family = "session" | "delivery" | "turn" | "model" | "content" | "call" | "task" | "interaction" | "response" | "child" | "context" | "data" | "usage";
 /**
  * A fact's role in its family's lifecycle: it introduces an entity, updates an open one, ends it,
  * introduces and ends it at once (a content part), or records something with no lifecycle.

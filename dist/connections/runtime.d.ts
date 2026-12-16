@@ -4,7 +4,7 @@ import { type ConnectionAuthorizationChallenge } from "../vendor/eve/connections
 import { type AuthorizationCallback, type ConnectionAuthorizationContext, type ConnectionPrincipal } from "../vendor/eve/shared/connection-types.js";
 import type { JsonValue } from "../vendor/eve/shared/json.js";
 import { type CatalogCall, type DeferredTools } from "./catalog.js";
-import type { SubscriptionSource } from "../vendor/eve/execution/catalog/search.js";
+import type { SubscriptionSource } from "./shims/eve.js";
 import { type ResolvedConnectionDefinition, type SignInOutcome } from "./shims/eve.js";
 export type { SignInOutcome };
 export declare const PUBLIC_URL_ENV = "TEVE_PUBLIC_URL";

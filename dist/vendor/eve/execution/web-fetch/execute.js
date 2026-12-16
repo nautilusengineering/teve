@@ -1,7 +1,7 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/execution/web-fetch/execute.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/execution/web-fetch/execute.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import { EVE_PACKAGE_NAME } from "../../../../sandbox/shims/environment.js";
-import { truncateHead } from "../sandbox/truncate-output.js";
+import { truncateHead } from "../../sandbox/runtime/truncate-output.js";
 import { extractTextFromHtml } from "./html.js";
 import { convertHtmlToMarkdown } from "../../shared/html-to-markdown.js";
 import { requestPublicUrl } from "./request.js";

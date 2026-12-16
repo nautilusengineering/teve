@@ -1,6 +1,6 @@
 import type { SandboxJson } from "../vendor/eve/sandbox/provider.js";
 import { type SandboxSessionEndReason, type SandboxSessionState } from "../vendor/eve/sandbox/state.js";
-import { type SandboxEnvironmentIdentity, type SandboxSelector } from "../vendor/eve/shared/sandbox-environment.js";
+import { type SandboxEnvironmentIdentity, type SandboxSelector } from "../vendor/eve/context/sandbox-environment.js";
 import { type SandboxProviderResourceFile } from "../vendor/eve/shared/sandbox-provider.js";
 import type { RuntimeSandboxSession } from "../vendor/eve/shared/sandbox-session.js";
 export type { SandboxSessionEndReason, SandboxSessionState };

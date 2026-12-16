@@ -6,7 +6,7 @@ import { identified, usesRespondUpdate } from "../interactions.js";
 import { channelFileUrl } from "../file-ref.js";
 import { ANSWER_UPDATE, CANCEL_UPDATE, CLEAR_UPDATE, MESSAGE_UPDATE, OPEN_QUESTION_QUERY, SESSION_WORKFLOW, } from "../types.js";
 import { contextScopeValue, withContextScopeValue } from "../sandbox/shims/context.js";
-import { buildInvocationAttributes } from "../vendor/eve/internal/invocation/metadata.js";
+import { buildInvocationAttributes } from "../vendor/eve/execution/invocation/metadata.js";
 import { textOf } from "./deliver.js";
 import { answerDeliveryId } from "./session-lines.js";
 import { SessionNotActiveError, } from "./shims/channel.js";

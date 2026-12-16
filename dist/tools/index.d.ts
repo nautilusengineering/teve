@@ -2,7 +2,7 @@ export type { Dynamic, DynamicContext, ToolAnswer, ToolAskOptions, ToolContext, 
 export { defineDynamic, defineTool, defineWorkflowTool, disableTool } from "../define.js";
 export type { ToolModelOutput, ToolModelOutputContext, ToolModelOutputPart } from "../vendor/eve/tools/model-output.js";
 export { offloadContent, type OffloadContentOptions } from "../vendor/eve/tools/offload-content.js";
-import { toolOutputPart as eveToolOutputPart } from "../vendor/eve/tools/model-output.js";
+import { toolOutputPart as eveToolOutputPart } from "../vendor/eve/tools/model-output-builders.js";
 export declare const toolOutput: {
     text: (value: string) => import("../vendor/eve/tools/model-output.js").ToolModelOutput;
     json: (value: unknown) => import("../vendor/eve/tools/model-output.js").ToolModelOutput;

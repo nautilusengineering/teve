@@ -1,5 +1,5 @@
 import type { ToolDefinition } from "../define.js";
-import type { DynamicSchedulesDefinition } from "../vendor/eve/public/schedules/subscription.js";
+import type { DynamicSchedulesDefinition } from "../vendor/eve/schedules/subscription.js";
 export interface ScheduleToolsMember {
     readonly definition: DynamicSchedulesDefinition<any, any, any>;
     readonly collection: string;

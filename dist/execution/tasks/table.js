@@ -1,5 +1,5 @@
 import { utf8Length } from "../../shared.js";
-import { principalIdentity } from "../../vendor/eve/channel/principal-identity.js";
+import { principalIdentity } from "../../vendor/eve/shared/principal-identity.js";
 import { renderTooManyTasksError } from "./render.js";
 export const MAX_WORKING_TASKS = 32;
 export const MAX_OUTSTANDING_CALLS = 4;

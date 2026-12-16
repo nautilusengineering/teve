@@ -25,6 +25,9 @@ export class ContextContainer {
     ensure(key, create) {
         return this.has(key) ? this.get(key) : this.set(key, create());
     }
+    delete(key) {
+        return this.values.delete(key.name);
+    }
 }
 const STORAGE = Symbol.for("teve.sandbox-context-storage");
 const globals = globalThis;
@@ -51,6 +54,7 @@ export const SandboxKey = new ContextKey("eve.sandbox");
 export const AuthKey = new ContextKey("eve.auth");
 export const InitiatorAuthKey = new ContextKey("eve.initiatorAuth");
 export const SteeredByKey = new ContextKey("eve.steeredBy");
+export const TurnDeliveryIdsKey = new ContextKey("eve.turnDeliveryIds");
 const UNIDENTIFIED_STEERER = {
     authenticator: "unidentified",
     principalType: "anonymous",

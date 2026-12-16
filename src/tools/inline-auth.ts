@@ -11,7 +11,7 @@ import {
 import {
   isConnectionAuthorizationFailedError, isConnectionAuthorizationRequiredError,
 } from "../vendor/eve/connections/errors.js";
-import { principalKey, resolveConnectionPrincipal } from "../vendor/eve/runtime/connections/principal.js";
+import { principalKey, resolveConnectionPrincipal } from "../vendor/eve/connections/runtime/principal.js";
 import {
   supportsInteractiveAuthorization, type InteractiveAuthorizationDefinition,
 } from "../vendor/eve/shared/connection-types.js";

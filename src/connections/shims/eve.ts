@@ -2,9 +2,10 @@
 // runtime/connections/resolve-authorization.ts in vercel/eve@08034cde67d2.
 // Copyright 2026 Vercel, Inc., Apache-2.0; see src/vendor/eve/LICENSE.
 import { type AlsContext, AuthKey, contextStorage, loadContext } from "../../sandbox/shims/context.js";
-import type { SessionAuthContext } from "../../channels/shims/channel.js";
+import type { ChannelEventCatalog, SessionAuthContext } from "../../channels/shims/channel.js";
 import type { Approval } from "../../approval/definition.js";
 import type { ParentSession } from "../../execution/tasks/types.js";
+import { SUBSCRIBE_TOOL_NAME } from "../catalog-tools.js";
 import type { RuntimeSandboxSession } from "../../vendor/eve/shared/sandbox-session.js";
 import {
   type ConnectionAuthorizationChallenge,
@@ -12,14 +13,14 @@ import {
   isConnectionAuthorizationFailedError,
   isConnectionAuthorizationRequiredError,
 } from "../../vendor/eve/connections/errors.js";
-import { ContextKey } from "../../vendor/eve/context/key.js";
+import { ContextKey, type ContextReader } from "../../vendor/eve/context/key.js";
 import { displayProperName } from "../../vendor/eve/protocol/session-projection/display-name.js";
 import {
   evictCachedToken,
   readCachedToken,
   writeCachedToken,
-} from "../../vendor/eve/runtime/connections/authorization-tokens.js";
-import { principalKey, resolveConnectionPrincipal } from "../../vendor/eve/runtime/connections/principal.js";
+} from "../../vendor/eve/connections/runtime/authorization-tokens.js";
+import { principalKey, resolveConnectionPrincipal } from "../../vendor/eve/connections/runtime/principal.js";
 import {
   type AuthorizationCallback,
   type AuthorizationDefinition,
@@ -28,6 +29,7 @@ import {
   type ConnectionCallbackContext,
   type ConnectionClient,
   type ConnectionPrincipal,
+  type ConnectionToolMetadata,
   type HeadersDefinition,
   type InteractiveAuthorizationDefinition,
   supportsInteractiveAuthorization,
@@ -36,6 +38,9 @@ import {
 } from "../../vendor/eve/shared/connection-types.js";
 import type { JsonValue } from "../../vendor/eve/shared/json.js";
 import { normalizeAuthorizationSpec } from "../../vendor/eve/shared/validate-authorization.js";
+
+export const SUBSCRIBE_TOOL = SUBSCRIBE_TOOL_NAME;
+export { readEventCatalog } from "../../subscriptions/events.js";
 
 export const SIGN_IN_DECLINED = "access_denied";
 
@@ -83,6 +88,8 @@ export function buildConnectionCallbackContext(): ConnectionCallbackContext {
   return callback as unknown as ConnectionCallbackContext;
 }
 
+export const hasConnectionApproval = (): boolean => false;
+
 export const readTurnPrincipals = (): undefined => undefined;
 export const FORWARDED_PRINCIPAL_HEADER = "eve-forwarded-principal";
 export function encodeForwardedPrincipalHeader(..._arguments: unknown[]): string {
@@ -101,11 +108,28 @@ export interface ResolvedConnectionDefinition {
   readonly authorization?: Readonly<AuthorizationDefinition> | ConnectionAuthResolver;
   readonly headers?: Readonly<HeadersDefinition>;
   readonly tools?: Readonly<ToolFilterDefinition>;
+  readonly listingTimeoutMs?: number;
   readonly protocolVersionDiscovery?: boolean;
   readonly experimental_events?: undefined;
   readonly forwardPrincipal?: boolean;
   readonly toolCall?: { readonly providedArguments?: undefined };
   readonly instanceId?: undefined;
+}
+
+export interface SubscriptionSource {
+  readonly channelName: string;
+  readonly catalog: ChannelEventCatalog;
+}
+
+export interface SubscriptionSources {
+  readonly channels: readonly SubscriptionSource[];
+  readonly connections: readonly ResolvedConnectionDefinition[];
+}
+
+export interface McpToolCatalogCache {
+  invalidate(connection: ResolvedConnectionDefinition): Promise<void>;
+  read(connection: ResolvedConnectionDefinition): Promise<readonly ConnectionToolMetadata[] | undefined>;
+  write(connection: ResolvedConnectionDefinition, metadata: readonly ConnectionToolMetadata[]): Promise<void>;
 }
 
 export interface ConnectionRegistry {
@@ -117,6 +141,9 @@ export interface ConnectionRegistry {
 
 export class ConnectionEventActions {
   constructor(..._arguments: unknown[]) {
+    throw new Error("teve has no connection events.");
+  }
+  getEvents(): Promise<never> {
     throw new Error("teve has no connection events.");
   }
   metadata(): Promise<never> {
@@ -152,7 +179,7 @@ export interface HarnessToolDefinition {
   readonly deferred?: boolean;
   readonly frameworkTool?: boolean;
   readonly label?: unknown;
-  readonly execute?: (input: any) => unknown;
+  readonly execute?: (input: any, options?: { readonly ctx?: ContextReader }) => unknown;
 }
 
 export interface CatalogSkill {
@@ -199,8 +226,8 @@ export const PendingAuthorizationResultKey = new ContextKey<readonly Authorizati
   "eve.pendingAuthorizationResult"
 );
 
-export const getAuthorizationResults = (): readonly AuthorizationResult[] =>
-  contextStorage.getStore()?.get(PendingAuthorizationResultKey) ?? [];
+export const getAuthorizationResults = (ctx?: ContextReader): readonly AuthorizationResult[] =>
+  (ctx ?? contextStorage.getStore())?.get(PendingAuthorizationResultKey) ?? [];
 
 export interface SignInOutcome {
   readonly name: string;
@@ -230,8 +257,11 @@ export function createAuthorizationExecution() {
   const justAuthorized = new Set<string>();
 
   return {
-    async complete(scoped: ScopedAuthorization): Promise<void> {
-      if (!justAuthorized.has(scoped.scope) && (await completeScopedAuthorization(scoped))) {
+    async complete(
+      scoped: ScopedAuthorization,
+      completeOptions?: { readonly afterComplete?: () => Promise<void> }
+    ): Promise<void> {
+      if (!justAuthorized.has(scoped.scope) && (await completeScopedAuthorization(scoped, completeOptions))) {
         justAuthorized.add(scoped.scope);
       }
     },
@@ -282,7 +312,10 @@ export async function evictScopedToken(input: ScopedAuthorization): Promise<void
   }
 }
 
-async function completeScopedAuthorization(input: ScopedAuthorization): Promise<boolean> {
+async function completeScopedAuthorization(
+  input: ScopedAuthorization,
+  options?: { readonly afterComplete?: () => Promise<void> }
+): Promise<boolean> {
   const { scope, authorization, connection } = input;
   if (!supportsInteractiveAuthorization(authorization)) return false;
 
@@ -316,6 +349,7 @@ async function completeScopedAuthorization(input: ScopedAuthorization): Promise<
     });
     // The token stays in this activity's memory. Nothing returns it to the workflow.
     writeCachedToken(ctx, scope, principalKey(principal), token);
+    await options?.afterComplete?.();
   } catch (error) {
     report({
       ok: false,

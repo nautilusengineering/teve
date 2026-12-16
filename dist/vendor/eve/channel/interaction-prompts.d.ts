@@ -2,9 +2,9 @@ import type { Principal } from "../protocol/session-events/envelope.js";
 import type { InteractionOpenedData, InteractionOutcome, InteractionRequest, InteractionSettledData } from "../protocol/session-events/families/interaction.js";
 import type { ResponseSettledData } from "../protocol/session-events/families/response.js";
 import type { SessionView } from "../protocol/session-projection/tables.js";
-import { type Interaction } from "../protocol/session-projection/reader.js";
+import { type Interaction } from "../protocol/session-projection/ui-selectors.js";
 import type { Answer } from "../shared/input.js";
-export { interaction, signInEnding, type Interaction, } from "../protocol/session-projection/reader.js";
+export { interaction, signInEnding, type Interaction, } from "../protocol/session-projection/ui-selectors.js";
 export interface RequestBatch {
     readonly requests: readonly Interaction[];
     readonly turnId: string;

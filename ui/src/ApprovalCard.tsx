@@ -1,6 +1,6 @@
 import { useId, useState } from "react";
 import type { Answer } from "../../src/vendor/eve/protocol/session-events/families/response.ts";
-import type { Interaction } from "../../src/vendor/eve/protocol/session-projection/reader.ts";
+import type { Interaction } from "../../src/vendor/eve/protocol/session-projection/tables.ts";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 

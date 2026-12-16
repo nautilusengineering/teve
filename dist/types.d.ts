@@ -21,8 +21,7 @@ import type { KeepWarmSettings } from "./keep-warm.js";
 import type { ModelCacheProfile, ModelProviderOptions } from "./prompt-cache.js";
 import type { ToolQuestion } from "./sandbox/shims/tools.js";
 import type { SessionSchedule } from "./vendor/eve/context/session-schedule.js";
-import type { ReadFileStamp } from "./vendor/eve/execution/tools/file-state.js";
-import type { ScheduleExpression } from "./vendor/eve/public/schedules/subscription.js";
+import type { ScheduleExpression } from "./vendor/eve/schedules/subscription.js";
 import type { SessionHistoryMessage } from "./vendor/eve/shared/session-history.js";
 import type { WebSearchSelection } from "./vendor/eve/shared/web-search.js";
 import type { SandboxRunning, SandboxSessionState } from "./vendor/eve/sandbox/state.js";
@@ -535,6 +534,11 @@ export interface SessionSandboxState extends SandboxSessionState {
     /** The stable ID teve gives the provider for this session, across workflow runs. */
     readonly sessionId: string;
     readonly running?: SandboxRunning;
+}
+export interface ReadFileStamp {
+    readonly byteLength: number;
+    readonly contentHash: string;
+    readonly filePath: string;
 }
 export interface SandboxRecord {
     session: SandboxSessionState | null;

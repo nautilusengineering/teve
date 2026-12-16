@@ -30,14 +30,15 @@ export function transcriptOf(events, options = {}) {
         throw new TypeError(`transcriptOf: "maxMessages" must be a positive integer; received ${String(maxMessages)}.`);
     }
     let entries = [];
+    const abandonedRuns = new Set();
     const follows = new Map();
     let latestTurnId;
     let selection;
     let resetDeliveryId;
     let consumed;
-    const append = (message, turnId) => {
+    const append = (message, turnId, runId) => {
         if (message.text.trim().length > 0)
-            entries.push({ message, turnId });
+            entries.push({ message, runId, turnId });
     };
     for (const event of events) {
         const line = event.meta?.position?.line;
@@ -71,7 +72,11 @@ export function transcriptOf(events, options = {}) {
                     event.data.phase === "reply" &&
                     event.data.interrupted !== true &&
                     typeof event.data.value === "string")
-                    append({ role: "assistant", text: event.data.value }, event.scope?.turnId);
+                    append({ role: "assistant", text: event.data.value }, event.scope?.turnId, event.data.runId ?? event.scope?.runId);
+                break;
+            case "model.settled":
+                if (event.data.outcome === "abandoned")
+                    abandonedRuns.add(event.data.runId);
                 break;
             case "context.settled":
                 if (event.data.outcome !== "completed" || event.data.selects === undefined)
@@ -89,7 +94,10 @@ export function transcriptOf(events, options = {}) {
         }
     }
     const conversation = conversationTurns(follows, selection === undefined ? latestTurnId : selection);
-    const messages = entries.flatMap(({ message, turnId }) => turnId === undefined || !follows.has(turnId) || conversation.has(turnId) ? [message] : []);
+    const messages = entries.flatMap(({ message, runId, turnId }) => (runId === undefined || !abandonedRuns.has(runId)) &&
+        (turnId === undefined || !follows.has(turnId) || conversation.has(turnId))
+        ? [message]
+        : []);
     return { messages: maxMessages === undefined ? messages : messages.slice(-maxMessages) };
 }
 function conversationTurns(follows, head) {

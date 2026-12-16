@@ -1,7 +1,7 @@
 import { WorkflowNotFoundError } from "@temporalio/client";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import { EVENTS_QUERY, EVENTS_TOPIC } from "../../types.js";
-import { INVOCATION_OWNER_ATTRIBUTE, INVOCATION_TOKEN_ATTRIBUTE, invocationOwnerKey, } from "../../vendor/eve/internal/invocation/metadata.js";
+import { INVOCATION_OWNER_ATTRIBUTE, INVOCATION_TOKEN_ATTRIBUTE, invocationOwnerKey, } from "../../vendor/eve/execution/invocation/metadata.js";
 import { currentSessionHost, sessionOperations } from "../session.js";
 import { sessionLineTranslator } from "../session-lines.js";
 function sessionOf(sessionId) {
@@ -18,7 +18,7 @@ const missing = (fallback) => (error) => {
         return fallback;
     throw error;
 };
-export async function readOwnedInvocationRun(sessionId, auth) {
+export async function readOwnedInvocationRun(sessionId, auth, _request) {
     const described = await sessionOf(sessionId).handle.describe().catch(missing(undefined));
     const token = described?.memo?.[INVOCATION_TOKEN_ATTRIBUTE];
     const owner = described?.memo?.[INVOCATION_OWNER_ATTRIBUTE];

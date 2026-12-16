@@ -1,6 +1,6 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/execution/catalog/signatures.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/execution/catalog/signatures.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
-import { connectionToolName } from "../../connections/ownership.js";
+import { connectionToolName } from "../../shared/connection-ownership.js";
 import { serializeInputSchema, serializeOutputSchema, } from "../../../../sandbox/shims/tools.js";
 import { isIdentifier, renderOutputType, renderToolSignature } from "../../tools/signature.js";
 export function entrySignature(definition, inputSchema = serializeInputSchema(definition.inputSchema)) {

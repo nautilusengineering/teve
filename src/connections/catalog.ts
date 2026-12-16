@@ -5,19 +5,24 @@ import { type JsonSchema, schemaProblem } from "../json-schema.js";
 import { flattenToolModelOutput } from "../sandbox/builtin-tools.js";
 import type { ChannelDefinition } from "../channels/shims/channel.js";
 import { isConnectionAuthorizationRequiredError } from "../vendor/eve/connections/errors.js";
-import { connectionToolName } from "../vendor/eve/connections/ownership.js";
+import { connectionToolName } from "../vendor/eve/shared/connection-ownership.js";
 import {
   completeConnectionSignIn,
   listConnectionTools,
 } from "../vendor/eve/execution/catalog/connection-auth.js";
 import { closestNames } from "../vendor/eve/execution/catalog/rank.js";
-import { createSearchTool, type SubscriptionSource } from "../vendor/eve/execution/catalog/search.js";
+import { createSearchTool } from "../vendor/eve/execution/catalog/search.js";
 import { connectionToolSignature } from "../vendor/eve/execution/catalog/signatures.js";
 import { CALL_TOOL_NAME, SEARCH_TOOL_NAME, SUBSCRIBE_TOOL_NAME, STOP_SUBSCRIPTION_TOOL_NAME } from "./catalog-tools.js";
 import { displayProperName } from "../vendor/eve/protocol/session-projection/display-name.js";
-import { connectionToolModelOutput, toConnectionToolResult } from "../vendor/eve/runtime/connections/tool-result.js";
+import { connectionToolModelOutput, toConnectionToolResult } from "../vendor/eve/connections/runtime/tool-result.js";
 import type { ConnectionClient, ConnectionToolMetadata } from "../vendor/eve/shared/connection-types.js";
-import type { ConnectionRegistry, HarnessToolDefinition, ResolvedConnectionDefinition } from "./shims/eve.js";
+import type {
+  ConnectionRegistry,
+  HarnessToolDefinition,
+  ResolvedConnectionDefinition,
+  SubscriptionSource,
+} from "./shims/eve.js";
 
 export { CALL_TOOL_NAME, SEARCH_TOOL_NAME };
 
@@ -48,12 +53,13 @@ const searchTool = (
   subscriptions: readonly SubscriptionSource[],
 ) =>
   createSearchTool({
+    connections: registry?.getConnections() ?? [],
     deferred,
     describe: (definition) => definition.description,
     reach: { connections, skills: false, tools, subscriptions: subscriptions.length > 0 },
     registry,
     skills: [],
-    subscriptions,
+    subscriptions: { channels: subscriptions, connections: [] },
   });
 
 export function catalogToolManifests(

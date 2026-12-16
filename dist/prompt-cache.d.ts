@@ -1,6 +1,6 @@
 import type { Duration } from "@temporalio/common";
 import type { JSONValue, LanguageModel, ModelMessage, SystemModelMessage, ToolSet } from "ai";
-import { type ModelProfile } from "./vendor/eve/harness/model-profile.js";
+import { type ModelProfile } from "./vendor/eve/execution/model-port/model-profile.js";
 /**
  * Options for the agent's model, as in eve. The type is from
  * shared/agent-definition.ts in vercel/eve@08034cde67d2.

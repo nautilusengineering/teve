@@ -1,16 +1,15 @@
 import { type ReceivedEvent } from "./fold.js";
-import * as selectors from "./selectors.js";
-import { type Interaction } from "./reader.js";
+import { type CallState, type Interaction } from "./ui-selectors.js";
 import type { Capability } from "../session-events/families/call.js";
 import type { InteractionSubject } from "../session-events/families/interaction.js";
-import type { ErrorInfo } from "../session-events/envelope.js";
+import type { ErrorInfo, JsonValue } from "../session-events/envelope.js";
 import { type SessionView } from "./session-view.js";
-import type { CallFilter, CallObservation, TurnObservation, DeliveryObservation, TaskObservation, RunObservation, ContentObservation, ChildObservation, SessionObservation, SessionUsage, CallPreviewObservation, ContentPreviewObservation, Activity, Waiting } from "./observations.js";
+import type { CallFilter, CallObservation, TurnObservation, DeliveryObservation, TaskObservation, RunObservation, ContentObservation, ChildObservation, SessionObservation, SessionUsage, CallPreviewObservation, ContentPreviewObservation, Activity, ObservationTiming, Waiting } from "./observations.js";
 export type { SessionView } from "./session-view.js";
 export type * from "./observations.js";
 export type { ReceivedEvent } from "./fold.js";
-export type { CallState } from "./selectors.js";
-export { showsActivity } from "./selectors.js";
+export type { CallState } from "./ui-selectors.js";
+export { showsActivity } from "./ui-selectors.js";
 export type { RequestStatus } from "./request-status.js";
 /** A new empty snapshot, without a mutable table representation. */
 export declare function emptySessionView(): SessionView;
@@ -35,7 +34,7 @@ export declare function call(view: SessionView, callId: string): CallObservation
 /** Calls matching a {@link CallFilter}, or every call when no filter is given. */
 export declare function calls(view: SessionView, filter?: CallFilter): readonly CallObservation[];
 /** Where a call stands, for a display; `undefined` when the view does not hold it. */
-export declare function callState(view: SessionView, callId: string): selectors.CallState | undefined;
+export declare function callState(view: SessionView, callId: string): CallState | undefined;
 /** A projected call already carries its display label; request facts may also be labelled. */
 export declare function callLabel(value: CallObservation | {
     readonly capability: Capability;
@@ -129,3 +128,30 @@ export declare function callPreview(view: SessionView, callId: string): CallPrev
 export declare function contentPreviews(view: SessionView, filter?: {
     readonly runId?: string;
 }): readonly ContentPreviewObservation[];
+/** Map of custom data kinds to their JSON-serializable payload types. */
+export type AppDataMap = Readonly<Record<string, JsonValue>>;
+/** One durable custom data entry projected from `data.emitted`. */
+export interface DataObservation<TKind extends string = string, TValue extends JsonValue = JsonValue> {
+    readonly kind: TKind;
+    readonly id?: string;
+    readonly value: TValue;
+    readonly turnId?: string;
+    readonly taskId?: string;
+    readonly runId?: string;
+    readonly changeId?: string;
+    readonly timing: ObservationTiming;
+}
+/** Filter for selecting durable custom data with {@link data}. */
+export interface DataFilter<TKind extends string = string> {
+    readonly kind?: TKind;
+    readonly turnId?: string;
+}
+/** Durable custom data recorded on the session, optionally filtered by `kind` and/or `turnId`. */
+export declare function data<TData extends AppDataMap = AppDataMap, TKind extends keyof TData & string = keyof TData & string>(view: SessionView, filter?: DataFilter<TKind>): readonly {
+    [K in TKind]: DataObservation<K, TData[K]>;
+}[TKind][];
+/** Latest durable custom data value for `kind`, optionally filtered by `turnId` and/or `id`. */
+export declare function latestData<TData extends AppDataMap = AppDataMap, TKind extends keyof TData & string = keyof TData & string>(view: SessionView, kind: TKind, filter?: {
+    readonly turnId?: string;
+    readonly id?: string;
+}): TData[TKind] | undefined;

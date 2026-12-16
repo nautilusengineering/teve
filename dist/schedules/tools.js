@@ -2,8 +2,8 @@
 // Copyright 2026 Vercel, Inc., Apache-2.0; see src/vendor/eve/LICENSE.
 import { z } from "zod";
 import { loadContext, ScheduleIdKey } from "../sandbox/shims/context.js";
-import { bindScheduleCollection, schedules } from "../vendor/eve/public/experimental/schedules/client.js";
-import { MAX_SCHEDULE_DELAY_MINUTES } from "../vendor/eve/runtime/schedules/validation.js";
+import { bindScheduleCollection, schedules } from "../vendor/eve/schedules/client.js";
+import { MAX_SCHEDULE_DELAY_MINUTES } from "../vendor/eve/schedules/runtime/validation.js";
 import { scheduleCollectionToolPrefix } from "../vendor/eve/shared/schedule-collection-tools.js";
 const nameSchema = z
     .string()

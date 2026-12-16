@@ -2,7 +2,7 @@ import type { SessionEvent } from "../protocol/session-event.js";
 import { type RequestStatus } from "../protocol/session-projection/request-status.js";
 import type { DeliveryOutcome } from "../protocol/session-events/families/delivery.js";
 import type { ErrorInfo } from "../protocol/session-events/envelope.js";
-import { type Interaction } from "../protocol/session-projection/reader.js";
+import { type Interaction } from "../protocol/session-projection/ui-selectors.js";
 interface TurnEventSummary {
     readonly boundary: SessionEvent | undefined;
     readonly failure: ErrorInfo | undefined;

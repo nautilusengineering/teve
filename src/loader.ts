@@ -64,10 +64,10 @@ import { readProgramSigningKeys } from "./execution/code-mode/signing-keys.js";
 import { programOptions } from "./execution/code-mode/tool.js";
 import { isTaskRead, taskTools } from "./execution/tasks/tools.js";
 import { TASK_CANCEL, TASK_WAIT, type TaskTarget } from "./execution/tasks/types.js";
-import { assertNotConnectionOwned } from "./vendor/eve/connections/ownership.js";
-import { defineSandbox } from "./vendor/eve/public/definitions/sandbox.js";
+import { assertNotConnectionOwned } from "./vendor/eve/shared/connection-ownership.js";
+import { defineSandbox } from "./vendor/eve/definitions/authoring/sandbox.js";
 import { DefaultSandbox } from "./vendor/eve/sandbox/providers/default.js";
-import { isSandboxEnvironment, type SandboxSelector } from "./vendor/eve/shared/sandbox-environment.js";
+import { isSandboxEnvironment, type SandboxSelector } from "./vendor/eve/context/sandbox-environment.js";
 import { normalizeAuthorizationSpec } from "./vendor/eve/shared/validate-authorization.js";
 
 const MODULE_FILE = /\.(ts|mts|js|mjs)$/;

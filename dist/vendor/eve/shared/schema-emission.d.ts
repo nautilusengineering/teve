@@ -1,0 +1,11 @@
+import type { StandardJSONSchemaV1, StandardSchemaV1 } from "@standard-schema/spec";
+import { type JsonObject } from "./json.js";
+export type ToolSchemaSource = StandardJSONSchemaV1 | StandardSchemaV1 | Record<string, unknown>;
+export type SchemaDirection = "input" | "output";
+export type SchemaResult<TSource, TResult> = TSource extends null | undefined ? TSource : TResult;
+type JsonSchemaEmitter = StandardJSONSchemaV1.Converter[SchemaDirection];
+export declare function serializeOutputSchema<T extends ToolSchemaSource | null | undefined>(source: T): SchemaResult<T, JsonObject>;
+export declare function emitJsonSchema(source: ToolSchemaSource, direction: SchemaDirection): JsonObject;
+export declare function readJsonSchemaEmitter(standard: Record<string, unknown>, direction: SchemaDirection): JsonSchemaEmitter | undefined;
+export declare function getStandardSchemaProperties(value: unknown): Record<string, unknown> | undefined;
+export {};

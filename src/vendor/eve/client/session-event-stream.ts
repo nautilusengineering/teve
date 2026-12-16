@@ -1,8 +1,8 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/client/session-event-stream.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/session-event-stream.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
-import type { SessionStreamEvent } from "../protocol/session-event.js";
-import { followClientSession, type ClientSession } from "./session.js";
+import type { SessionStoreTransport } from "./session-store-transport.js";
 import type { SessionStreamOptions } from "./types.js";
+import type { SessionStreamEvent } from "../protocol/session-event.js";
 
 export interface SessionEventStreamOptions {
   readonly startIndex?: number;
@@ -20,24 +20,26 @@ export class SessionEventStream {
   #headers: SessionEventStreamOptions["headers"];
   #reconnectPolicy: SessionStreamOptions["reconnect"];
 
-  constructor(session: ClientSession, options: SessionEventStreamOptions) {
+  constructor(transport: SessionStoreTransport, options: SessionEventStreamOptions) {
     this.setOptions(options);
     void this.caughtUp.catch(() => {});
     void (async () => {
       let historical = true;
       try {
-        for await (const event of followClientSession(session, {
-          signal: this.#controller.signal,
-          resolveHeaders: () => this.#headers,
-          resolveReconnectPolicy: () => this.#reconnectPolicy,
-          startIndex: options.startIndex,
+        const events = transport.openStream({
           onCaughtUp: () => {
             historical = false;
             this.#caughtUp.resolve();
           },
-        })) {
+          resolveHeaders: () => this.#headers,
+          resolveReconnectPolicy: () => this.#reconnectPolicy,
+          signal: this.#controller.signal,
+          startIndex: options.startIndex,
+        });
+        for await (const event of events) {
           if (this.#controller.signal.aborted) return;
           options.onEvent(event, historical);
+          if (this.#controller.signal.aborted) return;
           if (event.type === "session.ended") break;
         }
         this.#caughtUp.resolve();

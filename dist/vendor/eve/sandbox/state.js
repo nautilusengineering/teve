@@ -33,20 +33,21 @@ export function resolvePersistedSandboxSessionState(state, provider) {
         };
 }
 const recordedSandboxProviderLookups = new WeakMap();
-export function withRecordedSandboxProvider(implementation, lookup) {
-    recordedSandboxProviderLookups.set(implementation, lookup);
+export function withRecordedSandboxProvider(implementation, lookup, stopsIdle) {
+    recordedSandboxProviderLookups.set(implementation, { lookup, stopsIdle });
     return implementation;
 }
 export async function resolveRecordedSandboxProvider(provider, state, loadArtifact) {
-    const lookup = recordedSandboxProviderLookups.get(provider.implementation);
-    if (lookup === undefined)
+    const entry = recordedSandboxProviderLookups.get(provider.implementation);
+    if (entry === undefined)
         return { implementation: provider.implementation, state };
-    return lookup(state, await loadArtifact());
+    return await entry.lookup(state, await loadArtifact());
 }
 export function recordedSandboxStopsIdle(provider, recorded) {
     if (recorded === null || recorded === undefined)
         return true;
-    const lookup = recordedSandboxProviderLookups.get(provider.implementation);
-    const resolved = lookup === undefined ? provider : lookup(recorded.state, undefined);
-    return resolved === undefined || resolved.implementation.onSessionIdle !== undefined;
+    const entry = recordedSandboxProviderLookups.get(provider.implementation);
+    return entry === undefined
+        ? provider.implementation.onSessionIdle !== undefined
+        : entry.stopsIdle(recorded.state);
 }

@@ -46,9 +46,9 @@ import type {
   ScheduleHandle,
   ScheduleOccurrenceIdentity,
   SchedulePrincipalReference,
-} from "../vendor/eve/public/schedules/subscription.js";
-import { parseSchedulePayload, validateSchedulePayload } from "../vendor/eve/runtime/schedules/payload.js";
-import { scheduleDisplayName } from "../vendor/eve/runtime/schedules/record.js";
+} from "../vendor/eve/schedules/subscription.js";
+import { parseSchedulePayload, validateSchedulePayload } from "../vendor/eve/schedules/runtime/payload.js";
+import { scheduleDisplayName } from "../vendor/eve/schedules/runtime/record.js";
 import { readScheduleCollectionSource } from "../vendor/eve/shared/schedule-collection-definition.js";
 import type { MessageContent } from "../vendor/eve/shared/message-content.js";
 import { createScheduleProviderContext, type ScheduleHost, ScheduleHostKey } from "./shims/eve.js";

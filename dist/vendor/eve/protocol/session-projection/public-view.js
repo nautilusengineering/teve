@@ -1,10 +1,32 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/protocol/session-projection/public-view.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/protocol/session-projection/public-view.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
-import { copyView, emptySessionView as emptyTables, foldEvents as foldTables, } from "./fold.js";
-import * as selectors from "./selectors.js";
-import { interaction as showInteraction, promptQueueHead, } from "./reader.js";
+import { copyView, emptySessionView as emptyTables } from "./fold.js";
+import { foldEvents as foldTables } from "./fold-events.js";
+import { activeTurn as selectActiveTurn, callRun as selectCallRun, callTurn as selectCallTurn, openInteractions as selectOpenInteractions, runTurn as selectRunTurn, } from "./selectors.js";
+import { promptQueueHead } from "./reader.js";
+import { activity as selectActivity, callLabel as selectCallLabel, callOutputSource as selectCallOutputSource, callState as selectCallState, callTask as selectCallTask, conversation as selectConversation, failure as selectFailure, idle as selectIdle, interaction as showInteraction, partTurn as selectPartTurn, queue as selectQueue, reply as selectReply, tasks as selectTasks, waiting as selectWaiting, } from "./ui-selectors.js";
 import { sessionTables, snapshotOf, snapshotState } from "./session-view.js";
-export { showsActivity } from "./selectors.js";
+export { showsActivity } from "./ui-selectors.js";
+const selectors = {
+    activeTurn: selectActiveTurn,
+    activity: selectActivity,
+    callLabel: selectCallLabel,
+    callOutputSource: selectCallOutputSource,
+    callRun: selectCallRun,
+    callState: selectCallState,
+    callTask: selectCallTask,
+    callTurn: selectCallTurn,
+    conversation: selectConversation,
+    failure: selectFailure,
+    idle: selectIdle,
+    openInteractions: selectOpenInteractions,
+    partTurn: selectPartTurn,
+    queue: selectQueue,
+    reply: selectReply,
+    runTurn: selectRunTurn,
+    tasks: selectTasks,
+    waiting: selectWaiting,
+};
 function frozen(value) {
     if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
         for (const child of Object.values(value))
@@ -157,7 +179,7 @@ export function delivery(view, deliveryId) {
     const row = sessionTables(view).deliveries[deliveryId];
     if (row === undefined)
         return undefined;
-    const { status, turnId, outcome, reason, source, principal, parts, startedAt, endedAt } = row;
+    const { status, turnId, outcome, reason, source, principal, parts, reply, startedAt, endedAt } = row;
     return frozen({
         deliveryId,
         status,
@@ -167,6 +189,7 @@ export function delivery(view, deliveryId) {
         source,
         principal,
         parts,
+        reply,
         startedAt,
         endedAt,
     });
@@ -219,9 +242,21 @@ export function runs(view, filter = {}) {
         const turnId = selectors.runTurn(tables, row.runId);
         if (filter.turnId !== undefined && filter.turnId !== turnId)
             return [];
-        const { runId, status, modelId, outcome, finishReason, error, usage, startedAt, endedAt } = row;
+        const { runId, status, modelId, responseModelId, outcome, finishReason, error, usage, startedAt, endedAt, } = row;
         return [
-            { runId, turnId, status, modelId, outcome, finishReason, error, usage, startedAt, endedAt },
+            {
+                runId,
+                turnId,
+                status,
+                modelId,
+                responseModelId,
+                outcome,
+                finishReason,
+                error,
+                usage,
+                startedAt,
+                endedAt,
+            },
         ];
     }));
 }
@@ -338,4 +373,43 @@ export function contentPreviews(view, filter = {}) {
     return frozen(Object.values(snapshotState(view).previews.parts)
         .filter((row) => filter.runId === undefined || row.runId === filter.runId)
         .map(({ partId, runId, kind, text }) => ({ partId, runId, kind, text })));
+}
+function toDataObservation(row) {
+    return frozen({
+        ...(row.id !== undefined && { id: row.id }),
+        kind: row.kind,
+        ...(row.turnId !== undefined && { turnId: row.turnId }),
+        ...(row.taskId !== undefined && { taskId: row.taskId }),
+        ...(row.runId !== undefined && { runId: row.runId }),
+        ...(row.changeId !== undefined && { changeId: row.changeId }),
+        timing: {
+            startedAt: row.startedAt,
+            endedAt: row.updatedAtTime,
+        },
+        value: row.value,
+    });
+}
+/** Durable custom data recorded on the session, optionally filtered by `kind` and/or `turnId`. */
+export function data(view, filter = {}) {
+    const rows = sessionTables(view).data ?? [];
+    return frozen(rows
+        .filter((row) => (filter.kind === undefined || row.kind === filter.kind) &&
+        (filter.turnId === undefined || row.turnId === filter.turnId))
+        .map((row) => toDataObservation(row)));
+}
+/** Latest durable custom data value for `kind`, optionally filtered by `turnId` and/or `id`. */
+export function latestData(view, kind, filter = {}) {
+    const rows = sessionTables(view).data ?? [];
+    let latest;
+    for (const row of rows) {
+        if (row.kind !== kind)
+            continue;
+        if (filter.turnId !== undefined && row.turnId !== filter.turnId)
+            continue;
+        if (filter.id !== undefined && row.id !== filter.id)
+            continue;
+        if (latest === undefined || row.updatedAt >= latest.updatedAt)
+            latest = row;
+    }
+    return latest === undefined ? undefined : frozen(latest.value);
 }

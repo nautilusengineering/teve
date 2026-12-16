@@ -1,9 +1,4 @@
-const VERCEL_OIDC_PROJECT_RESOLVERS = Symbol.for("eve.vercel-oidc-project-resolvers");
-const globalResolverRegistry = globalThis;
-if (globalResolverRegistry[VERCEL_OIDC_PROJECT_RESOLVERS] === undefined) {
-    globalResolverRegistry[VERCEL_OIDC_PROJECT_RESOLVERS] = new WeakMap();
-}
-const projectResolvers = globalResolverRegistry[VERCEL_OIDC_PROJECT_RESOLVERS];
+const projectResolvers = new WeakMap();
 export async function withVercelOidcProjectResolver(input, callback) {
     const previous = projectResolvers.get(input.request);
     projectResolvers.set(input.request, input.resolveCurrentProject);

@@ -1,9 +1,10 @@
 import { assistantMessages, importedMessages, userMessage, } from "./messages.js";
 import { isFactType } from "../protocol/session-events/catalog.js";
 import { emptyPreviews, emptySessionView, foldReceivedEvent, } from "../protocol/session-projection/fold.js";
-import { conversation, runTurn } from "../protocol/session-projection/selectors.js";
+import { runTurn } from "../protocol/session-projection/selectors.js";
+import { conversation } from "../protocol/session-projection/ui-selectors.js";
 import { snapshotOf, } from "../protocol/session-projection/session-view.js";
-import { callPlace, interaction, interactionPlace, } from "../protocol/session-projection/reader.js";
+import { callPlace, interaction, interactionPlace, } from "../protocol/session-projection/ui-selectors.js";
 import { answersDeliveryId } from "../shared/answers-delivery-id.js";
 export class Conversation {
     view = emptySessionView();

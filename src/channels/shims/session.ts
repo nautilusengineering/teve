@@ -5,7 +5,7 @@ import {
   INVOCATION_OWNER_ATTRIBUTE,
   INVOCATION_TOKEN_ATTRIBUTE,
   invocationOwnerKey,
-} from "../../vendor/eve/internal/invocation/metadata.js";
+} from "../../vendor/eve/execution/invocation/metadata.js";
 import type { StoredLine } from "../../vendor/eve/protocol/session-events/envelope.js";
 import { currentSessionHost, sessionOperations } from "../session.js";
 import { sessionLineTranslator } from "../session-lines.js";
@@ -33,7 +33,8 @@ export interface OwnedRun {
 
 export async function readOwnedInvocationRun(
   sessionId: string,
-  auth: SessionAuthContext | null
+  auth: SessionAuthContext | null,
+  _request?: Request
 ): Promise<OwnedRun | undefined> {
   const described = await sessionOf(sessionId).handle.describe().catch(missing(undefined));
   const token = described?.memo?.[INVOCATION_TOKEN_ATTRIBUTE];

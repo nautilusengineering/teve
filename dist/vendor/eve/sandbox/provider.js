@@ -1,6 +1,6 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/sandbox/provider.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/sandbox/provider.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
-import { createSandboxEnvironment, } from "../shared/sandbox-environment.js";
+import { createSandboxEnvironment, } from "../context/sandbox-environment.js";
 const DEFAULT_SANDBOX_IDLE_TIMEOUT_MS = 5 * 60_000;
 function resolveIdleTimeoutMs(providerName, value) {
     if (value === undefined)

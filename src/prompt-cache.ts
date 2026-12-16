@@ -2,14 +2,14 @@
 // Copyright 2026 Vercel, Inc., Apache-2.0; see src/vendor/eve/LICENSE.
 import type { Duration } from "@temporalio/common";
 import type { JSONValue, LanguageModel, ModelMessage, SystemModelMessage, ToolSet } from "ai";
-import { type ModelProfile, resolveModelProfile } from "./vendor/eve/harness/model-profile.js";
+import { type ModelProfile, resolveModelProfile } from "./vendor/eve/execution/model-port/model-profile.js";
 import {
   applyConversationCacheControl,
   applyLastToolCacheBreakpoint,
   applySystemCacheBreakpoint,
   mergeGatewayAutoCaching,
   omitGatewayAutoCaching,
-} from "./vendor/eve/harness/prompt-cache.js";
+} from "./vendor/eve/execution/model-port/prompt-cache.js";
 
 /**
  * Options for the agent's model, as in eve. The type is from

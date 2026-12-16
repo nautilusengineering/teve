@@ -167,17 +167,21 @@
       "types": "./dist/vendor/eve/public/schedules/index.d.ts",
       "default": "./dist/vendor/eve/public/schedules/index.js"
     },
+    "./schedules/testing": {
+      "types": "./dist/vendor/eve/public/schedules/testing.d.ts",
+      "default": "./dist/vendor/eve/public/schedules/testing.js"
+    },
     "./experimental/schedules": {
-      "types": "./dist/vendor/eve/public/experimental/schedules/index.d.ts",
-      "default": "./dist/vendor/eve/public/experimental/schedules/index.js"
+      "types": "./dist/vendor/eve/public/schedules/dynamic.d.ts",
+      "default": "./dist/vendor/eve/public/schedules/dynamic.js"
     },
     "./experimental/schedules/temporal": {
       "types": "./dist/schedules/temporal.d.ts",
       "default": "./dist/schedules/temporal.js"
     },
     "./experimental/schedules/testing": {
-      "types": "./dist/vendor/eve/public/experimental/schedules/testing.d.ts",
-      "default": "./dist/vendor/eve/public/experimental/schedules/testing.js"
+      "types": "./dist/vendor/eve/public/schedules/testing.d.ts",
+      "default": "./dist/vendor/eve/public/schedules/testing.js"
     },
     "./channels": {
       "types": "./dist/channels/public.d.ts",

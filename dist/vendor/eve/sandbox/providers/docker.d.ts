@@ -1,8 +1,8 @@
-import type { DockerCli } from "../../execution/sandbox/bindings/docker-cli.js";
-import type { DockerSandboxEnvironmentOptions, DockerSandboxRuntimeOptions, DockerSandboxSession } from "../../public/sandbox/docker-sandbox.js";
+import type { DockerCli } from "../runtime/bindings/docker-cli.js";
+import type { DockerSandboxEnvironmentOptions, DockerSandboxRuntimeOptions, DockerSandboxSession } from "../contracts/docker-sandbox.js";
 import { type SandboxProvider } from "../../public/sandbox/provider.js";
-import type { SandboxEnvironment } from "../../shared/sandbox-environment.js";
-export type { DockerSandboxEnvironmentOptions, DockerSandboxRuntimeOptions, } from "../../public/sandbox/docker-sandbox.js";
+import type { SandboxEnvironment } from "../../context/sandbox-environment.js";
+export type { DockerSandboxEnvironmentOptions, DockerSandboxRuntimeOptions, } from "../contracts/docker-sandbox.js";
 type DockerfileEnvironmentInput = Omit<DockerSandboxEnvironmentOptions, "image">;
 /** Defines the Docker provider over `dockerCli`, the real `docker` CLI unless tests inject one. */
 export declare function defineDockerSandboxProvider(dockerCli?: DockerCli): SandboxProvider<DockerSandboxEnvironmentOptions, DockerSandboxRuntimeOptions, DockerSandboxSession>;

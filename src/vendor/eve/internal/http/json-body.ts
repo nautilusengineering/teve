@@ -1,4 +1,4 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/internal/http/json-body.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/internal/http/json-body.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 export type JsonBodyRead =
   | { readonly kind: "json"; readonly value: unknown }
@@ -6,7 +6,10 @@ export type JsonBodyRead =
   | { readonly kind: "too-large" }
   | { readonly kind: "invalid-json" };
 
-export async function readJsonBody(request: Request, maxBytes: number): Promise<JsonBodyRead> {
+export async function readJsonBody(
+  request: Pick<Request, "body" | "headers">,
+  maxBytes: number,
+): Promise<JsonBodyRead> {
   const body = request.body;
   if (body === null) return { kind: "empty" };
 

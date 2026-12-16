@@ -1,11 +1,11 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/channel/auth/types.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/channel/auth/types.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import type {
   RuntimeSessionAuthAttributes,
   RuntimeSessionAuthContext,
   RuntimeSessionAuthenticator,
   RuntimeSessionPrincipalType,
-} from "../../shared/session-auth.js";
+} from "./session-auth.js";
 
 export type RouteAuthAttributes = RuntimeSessionAuthAttributes;
 

@@ -3,8 +3,8 @@ import { useCallback, useRef, useState } from "react";
 import { clientToolDeclarations } from "./client-tool-schema.js";
 import { createTeveHttpClient, } from "./http-client.js";
 import { resolveEveAgentBaseUrl } from "./vendor/eve/client/agent-base-url.js";
-import { useEveAgent } from "./vendor/eve/react/use-eve-agent.js";
-export * from "./vendor/eve/react/use-eve-agent.js";
+import { useEveAgent } from "./vendor/eve/client/frameworks/react/use-eve-agent.js";
+export * from "./vendor/eve/client/frameworks/react/use-eve-agent.js";
 export { createToolClaim } from "./http-client.js";
 /** Adds Teve's client tool operations to the eve session binding. */
 export function useTeveAgent({ httpClient, ...options } = {}) {

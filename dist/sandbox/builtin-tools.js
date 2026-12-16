@@ -3,7 +3,8 @@ import bash from "../vendor/eve/tools/provided/bash.js";
 import editFile from "../vendor/eve/tools/provided/edit-file.js";
 import readFile from "../vendor/eve/tools/provided/read-file.js";
 import writeFile from "../vendor/eve/tools/provided/write-file.js";
-import { defaultToolModelOutput, toolOutput } from "../vendor/eve/tools/model-output.js";
+import { defaultToolModelOutput } from "../vendor/eve/tools/model-output.js";
+import { toolOutput } from "../vendor/eve/tools/model-output-builders.js";
 import { toolMediaEnabled } from "../tools/read-file-media.js";
 // An agent's files import teve from the built package while tests run teve
 // from source. Both copies must read the same mark.
@@ -62,7 +63,12 @@ export function adapt(tool) {
             const output = await raw.execute(input, ctx);
             if (tool.toModelOutput === undefined)
                 return output;
-            return flattenToolModelOutput(await tool.toModelOutput(output));
+            return flattenToolModelOutput(await tool.toModelOutput(output, {
+                callId: ctx.callId,
+                defaultModelOutput: defaultToolModelOutput,
+                getSandbox: () => ctx.getSandbox().catch(() => undefined),
+                toolName: ctx.toolName,
+            }));
         },
     };
     return Object.assign(definition, { [EVE_TOOL]: true });
@@ -76,10 +82,10 @@ export function sandboxTool(tool) {
 }
 export const readFileTool = Object.assign(sandboxTool({
     ...readFile,
-    description: readFile.description.replace("are shown to you as files", "are shown to you as files when tool artifact storage is enabled"),
-    toModelOutput: (output) => output.file && !toolMediaEnabled()
+    description: readFile.description.replace("are sent as attachments.", "are sent as attachments when tool artifact storage is enabled."),
+    toModelOutput: (output, context) => output.file && !toolMediaEnabled()
         ? toolOutput.text(output.content)
-        : readFile.toModelOutput(output),
+        : readFile.toModelOutput(output, context),
 }), { readOnly: true });
 export const SANDBOX_TOOLS = [
     ["bash", adapt(bash)],

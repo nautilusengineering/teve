@@ -261,7 +261,7 @@ test.each(["native", "claude"])("%s finds, starts, receives and stops a subscrip
       expect(search).toContain("teve__subscribe");
       expect(search).toContain("ttlMs");
     }
-    expect(await call(agent, address, "teve__search", { query: "subscriptions__gitub__" })).toContain("subscriptions__github__");
+    expect(await call(agent, address, "teve__search", { query: "subscriptions__gitub__" })).toContain("subscriptions__github");
     expect(await call(agent, address, "teve__search", { query: "subscriptions__empty__" })).toContain("has no events");
     expect(await call(agent, address, "teve__subscribe", { ...subscriptionDefaults, input, ttlMs: null })).toContain("Indefinite subscriptions");
     const id = watchId(await call(agent, address, "teve__subscribe", { ...subscriptionDefaults, input: { repo: "Teve" } }));

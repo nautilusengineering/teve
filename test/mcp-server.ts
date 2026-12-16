@@ -7,8 +7,9 @@ export interface McpRequest {
   params?: unknown;
 }
 
-export async function startMcpServer(tokens: Set<string>) {
+export async function startMcpServer(tokens: Set<string>, options?: { pageSize?: number }) {
   const requests: McpRequest[] = [];
+  let pageSize = options?.pageSize;
   const tools = [
     {
       name: "list_issues",
@@ -24,7 +25,10 @@ export async function startMcpServer(tokens: Set<string>) {
     },
   ];
 
-  const answer = (method: string, params: { name?: string; arguments?: Record<string, unknown> } | undefined) => {
+  const answer = (
+    method: string,
+    params: { cursor?: string; name?: string; arguments?: Record<string, unknown> } | undefined
+  ) => {
     switch (method) {
       case "initialize":
         return {
@@ -34,8 +38,13 @@ export async function startMcpServer(tokens: Set<string>) {
             serverInfo: { name: "tracker", version: "1.0.0" },
           },
         };
-      case "tools/list":
-        return { result: { tools } };
+      case "tools/list": {
+        if (pageSize === undefined) return { result: { tools } };
+        const offset = params?.cursor === undefined ? 0 : Number(params.cursor);
+        const page = tools.slice(offset, offset + pageSize);
+        const next = offset + pageSize;
+        return { result: next < tools.length ? { tools: page, nextCursor: String(next) } : { tools: page } };
+      }
       case "tools/call":
         return params?.name === "list_issues"
           ? { result: { content: [{ type: "text", text: JSON.stringify({ team: params.arguments?.team, issues: ["TEV-1", "TEV-2"] }) }] } }
@@ -71,6 +80,9 @@ export async function startMcpServer(tokens: Set<string>) {
     url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`,
     requests,
     tools,
+    setPageSize(size: number | undefined) {
+      pageSize = size;
+    },
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 }

@@ -1,12 +1,12 @@
 import { userInfo } from "node:os";
 import { ApplicationFailure } from "@temporalio/activity";
 import { AuthKey, ContextContainer, contextStorage, setSteeredBy } from "../sandbox/shims/context.js";
-import { withModelCall } from "../vendor/eve/runtime/connections/identity-hold.js";
+import { withModelCall } from "../vendor/eve/connections/runtime/identity-hold.js";
 import { isEveDevEnvironment } from "../sandbox/shims/environment.js";
 import { ConnectionAuthorizationFailedError, } from "../vendor/eve/connections/errors.js";
 import { createEveConnectionCallbackRoutePath } from "../vendor/eve/protocol/routes.js";
-import { McpConnectionClient } from "../vendor/eve/runtime/connections/mcp-client.js";
-import { resolveConnectionPrincipal } from "../vendor/eve/runtime/connections/principal.js";
+import { McpConnectionClient } from "../vendor/eve/connections/runtime/mcp-client.js";
+import { resolveConnectionPrincipal } from "../vendor/eve/connections/runtime/principal.js";
 import { supportsInteractiveAuthorization, } from "../vendor/eve/shared/connection-types.js";
 import { runCatalogTool } from "./catalog.js";
 import { ConnectionSessionKey, PendingAuthorizationResultKey, resolveAuthorizationCallbackUrl, resolveConnectionAuthorization, SignInOutcomesKey, SignInRequiredError, stampChallengeDisplayName, } from "./shims/eve.js";

@@ -9,7 +9,8 @@ import { checkEventInput, closestEventsHint, readEventCatalog } from "../subscri
 import { ANSWER_UPDATE, DEFAULT_TASK_QUEUE, EVENTS_TOPIC, MODEL_TOPIC, MESSAGE_UPDATE, OPEN_QUESTION_QUERY, SESSION_WORKFLOW, } from "../types.js";
 import { EVE_SESSION_ROUTE_PATH } from "../vendor/eve/protocol/routes.js";
 import { localDev, placeholderAuth, vercelOidc } from "../vendor/eve/public/channels/auth.js";
-import { validateSessionHistory } from "../vendor/eve/shared/session-history.js";
+import { InvalidSessionHistoryError } from "../vendor/eve/shared/session-history.js";
+import { validateSessionHistory } from "../vendor/eve/internal/session-history.js";
 import { sessionEvents } from "./deliver.js";
 import { matchPath, scoped } from "./routing.js";
 import { eveChannel } from "./eve.js";
@@ -54,6 +55,9 @@ export function channelFrom(host, agent, channel, schedule) {
             async send(message, sent = {}) {
                 const policy = sent.turnPolicy ?? registry.get(agent).channels.get(channel)?.turnPolicy;
                 const history = validateSessionHistory(sent.history);
+                if (history?.some((entry) => entry.text === undefined)) {
+                    throw new InvalidSessionHistoryError("teve session history supports plain text entries only.");
+                }
                 const input = {
                     id: sent.idempotencyKey ?? randomUUID(),
                     ...messageParts(message, { agent, channel }),

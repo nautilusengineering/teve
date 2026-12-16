@@ -57,7 +57,7 @@ import {
 import { artifactScope } from "../src/tool-artifacts.js";
 import { projectStoredToolResult } from "../src/tools/media-result.js";
 import { withToolMedia } from "../src/tools/read-file-media.js";
-import { createConnectionSession } from "../src/vendor/eve/execution/sandbox/session.js";
+import { createConnectionSession } from "../src/vendor/eve/sandbox/runtime/session.js";
 import { SandboxSessionGoneError } from "../src/vendor/eve/public/sandbox/provider.js";
 import {
   invalidPreparedSandboxArtifactError,
@@ -2621,7 +2621,7 @@ export default defineTool({
 
     expect(await callTool("thread-1", "write_file", { filePath: "pos-session.txt", content: "signed-in\n" })).toMatchObject({
       type: "tool.result",
-      output: { existed: false },
+      output: "Wrote /home/user/workspace/pos-session.txt.",
     });
     expect(await callTool("thread-1", "desktop_url", {})).toMatchObject({
       type: "tool.result",

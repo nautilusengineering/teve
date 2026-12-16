@@ -1,2 +1,0 @@
-export declare const INVOCATION_TOKEN_ATTRIBUTE = "$eve.invocation_token";
-export declare const INVOCATION_OWNER_ATTRIBUTE = "$eve.invocation_owner";

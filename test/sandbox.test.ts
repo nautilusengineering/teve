@@ -1,5 +1,7 @@
-import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
+import * as justBash from "just-bash";
 import type { Client } from "@temporalio/client";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
@@ -7,6 +9,8 @@ import { getSandboxState } from "@nautilusengineering/teve/client";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { cancelTurn, endSession, getMessages, type SessionOutput, sendMessage, sessionWorkflowId } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
+import { createBashSandbox } from "../src/vendor/eve/sandbox/runtime/bindings/just-bash-runtime.js";
+import { WORKSPACE_ROOT } from "../src/vendor/eve/sandbox/workspace-types.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
 import type { SandboxEvent } from "./fixtures/sandbox/lib/recording-sandbox.js";
 import { copyFixture } from "./helpers.js";
@@ -112,18 +116,18 @@ test("glob finds files and grep searches their content", async () => {
   );
 
   const found = await call("search", "glob", { pattern: "**/*.ts" });
-  expect(found).toMatchObject({ type: "tool.result", output: { count: 2, path: "/workspace", truncated: false } });
-  expect((found as { output: { content: string } }).output.content.split("\n").sort()).toEqual([
+  expect(found).toMatchObject({ type: "tool.result" });
+  expect((found as { output: string }).output.split("\n").sort()).toEqual([
     "/workspace/src/a.ts",
     "/workspace/src/deep/b.ts",
   ]);
 
   expect(
     await call("search", "grep", { pattern: "ANSWER", ignoreCase: true, glob: "a.*", outputMode: "content" })
-  ).toMatchObject({ type: "tool.result", output: { content: "/workspace/src/a.ts:1:const answer = 42;", matchCount: 1 } });
+  ).toMatchObject({ type: "tool.result", output: "/workspace/src/a.ts:1:const answer = 42;" });
   expect(await call("search", "grep", { pattern: "not-in-any-file" })).toMatchObject({
     type: "tool.result",
-    output: { content: "No matches found", matchCount: 0 },
+    output: "No matches found",
   });
 
   const missing = await call("search", "glob", { pattern: "*.ts", path: "no/such/dir" });
@@ -166,7 +170,11 @@ test("a new sandbox starts with the workspace files and the files of a skill dir
   const skill = await call("seed", "load_skill", { name: "review" });
   expect(skill).toMatchObject({ type: "tool.result" });
   expect((skill as { output: string }).output).toContain("$HOME/.agents/skills/review/");
-  expect(await bash("seed", 'cat "$HOME/.agents/skills/review/checklist.md"')).toMatchObject({
+  expect(await call("seed", "read_file", { filePath: "$HOME/.agents/skills/review/checklist.md" })).toMatchObject({
+    type: "tool.result",
+    output: { content: "1: the checklist", totalLines: 1, truncated: false },
+  });
+  expect(await bash("seed", "cat skills/review/checklist.md")).toMatchObject({
     type: "tool.result",
     output: "the checklist\n",
   });
@@ -187,20 +195,15 @@ test("a session keeps its sandbox between turns, and across a worker restart", a
 
 test("each session has its own sandbox", async () => {
   await bash("one", "echo one > mine.txt");
-  expect(await bash("two", "ls")).toMatchObject({ type: "tool.result", output: "README.md\n" });
+  expect(await bash("two", "ls")).toMatchObject({ type: "tool.result", output: "README.md\nskills\n" });
 });
 
-test("write_file refuses a file the model has not read, and accepts it after read_file", async () => {
+test("write_file overwrites an existing file and edit_file edits it", async () => {
   await bash("stamps", "echo first > data.txt");
 
-  const refused = await call("stamps", "write_file", { filePath: "data.txt", content: "second\n" });
-  expect(refused).toMatchObject({ type: "tool.error" });
-  expect((refused as { message: string }).message).toContain("You must read file data.txt before overwriting it");
-
-  await call("stamps", "read_file", { filePath: "data.txt" });
   expect(await call("stamps", "write_file", { filePath: "data.txt", content: "second\n" })).toMatchObject({
     type: "tool.result",
-    output: { existed: true },
+    output: "Overwrote /workspace/data.txt.",
   });
   expect(
     await call("stamps", "edit_file", { path: "data.txt", edits: [{ oldText: "second", newText: "third" }] })
@@ -221,7 +224,7 @@ test("input that does not match a sandbox tool's schema never reaches the sandbo
 
 test("an agent's own tool reaches the sandbox through ctx.getSandbox()", async () => {
   await bash("own", "touch a b");
-  expect(await call("own", "count_files", {})).toMatchObject({ type: "tool.result", output: { files: 3 } });
+  expect(await call("own", "count_files", {})).toMatchObject({ type: "tool.result", output: { files: 4 } });
 });
 
 test("ending a session deletes its sandbox, and the next conversation starts with a new one", async () => {
@@ -233,7 +236,7 @@ test("ending a session deletes its sandbox, and the next conversation starts wit
 
   await endSession(client, { agent: "coder", session: "ended" });
   expect(existsSync(created[0] as string)).toBe(false);
-  expect(await bash("ended", "ls")).toMatchObject({ type: "tool.result", output: "README.md\n" });
+  expect(await bash("ended", "ls")).toMatchObject({ type: "tool.result", output: "README.md\nskills\n" });
 });
 
 test("ending a session stops a command that is running and still deletes the sandbox", async () => {
@@ -281,7 +284,7 @@ test("a session whose sandbox no longer exists gets a new one", async () => {
   const [dir] = sessionDirs().filter((candidate) => !before.includes(candidate));
   rmSync(dir as string, { recursive: true, force: true });
 
-  expect(await bash("gone", "ls")).toMatchObject({ type: "tool.result", output: "README.md\n" });
+  expect(await bash("gone", "ls")).toMatchObject({ type: "tool.result", output: "README.md\nskills\n" });
 });
 
 test("refreshTemplate builds the template again, and only new sandboxes start from it", async () => {
@@ -436,5 +439,30 @@ test("a sandbox directory without a sandbox file uses the default sandbox", asyn
     expect(loaded.get("coder").sandbox?.providerName).toBe("default");
   } finally {
     rmSync(plain, { recursive: true, force: true });
+  }
+});
+
+test("parallel bash commands and writes settle on JustBashSandbox", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "teve-just-bash-parallel-"));
+  const options = { rootPath: dir, storagePath: dir, justBash, resolveProjectPath: (p: string) => p };
+  const first = await createBashSandbox(options);
+  const second = await createBashSandbox(options);
+  try {
+    const run = async (sandbox: typeof first, command: string) =>
+      (await sandbox.spawn({ command, env: {}, workingDirectory: WORKSPACE_ROOT })).wait();
+    await Promise.all([
+      run(first, "echo one > one.txt"),
+      run(first, "rm missing.txt"),
+      run(second, "echo two > two.txt"),
+      first.writeFiles({ files: [{ path: `${WORKSPACE_ROOT}/api.txt`, content: Buffer.from("api\n") }] }),
+    ]);
+    for (const name of ["one", "two", "api"]) {
+      const content = await first.readFile({ path: `${WORKSPACE_ROOT}/${name}.txt` });
+      expect(new TextDecoder().decode(content as Uint8Array)).toBe(`${name}\n`);
+    }
+  } finally {
+    await first.stop();
+    await second.stop();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

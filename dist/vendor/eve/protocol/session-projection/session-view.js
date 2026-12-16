@@ -2,6 +2,8 @@ import { emptyPreviews } from "./fold.js";
 const KEY = Symbol.for("eve.session-view-registry.v1");
 const snapshots = (globalThis[KEY] ??= new WeakMap());
 const immutableRows = new WeakMap();
+const EMPTY_TABLE = Object.freeze({});
+const EMPTY_LIST = Object.freeze([]);
 function immutable(value) {
     if (value === null || typeof value !== "object")
         return value;
@@ -27,9 +29,27 @@ function immutable(value) {
     return copy;
 }
 function table(rows) {
-    return Object.freeze(Object.fromEntries(Object.entries(rows).map(([id, row]) => [id, immutable(row)])));
+    let out;
+    for (const id in rows) {
+        if (!Object.hasOwn(rows, id))
+            continue;
+        const row = immutable(rows[id]);
+        out ??= {};
+        if (id === "__proto__") {
+            Object.defineProperty(out, id, {
+                configurable: true,
+                enumerable: true,
+                value: row,
+                writable: true,
+            });
+        }
+        else {
+            out[id] = row;
+        }
+    }
+    return out === undefined ? EMPTY_TABLE : Object.freeze(out);
 }
-export function snapshotOf(view, previews = emptyPreviews(), pending = []) {
+export function snapshotOf(view, previews = emptyPreviews(), pending = EMPTY_LIST) {
     const snapshot = Object.freeze({});
     snapshots.set(snapshot, {
         tables: Object.freeze({
@@ -38,6 +58,7 @@ export function snapshotOf(view, previews = emptyPreviews(), pending = []) {
             calls: table(view.calls),
             changes: table(view.changes),
             children: table(view.children),
+            data: view.data?.length ? immutable(view.data) : EMPTY_LIST,
             deliveries: table(view.deliveries),
             interactions: table(view.interactions),
             parts: table(view.parts),
@@ -48,8 +69,11 @@ export function snapshotOf(view, previews = emptyPreviews(), pending = []) {
             usage: immutable(view.usage),
             selection: immutable(view.selection),
         }),
-        previews: Object.freeze({ calls: table(previews.calls), parts: table(previews.parts) }),
-        pending: immutable(pending),
+        previews: Object.freeze({
+            calls: table(previews.calls),
+            parts: table(previews.parts),
+        }),
+        pending: (pending.length ? immutable(pending) : EMPTY_LIST),
     });
     return snapshot;
 }

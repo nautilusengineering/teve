@@ -196,7 +196,7 @@ test("a tool call waits for the sign-in, and runs with the token after the callb
   expect(provider.started[0]?.callbackUrl).toBe(asked?.callbackUrl);
 
   expect(response?.status).toBe(200);
-  expect(await response?.text()).toContain("Authorization complete");
+  expect(await response?.text()).toContain("Sign-in response received");
   expect(provider.completed[0]).toMatchObject({
     callbackUrl: asked?.callbackUrl,
     resume: { verifier: "verifier-1" },
@@ -727,3 +727,24 @@ test("eve attaches approval to the resolved MCP call and keeps sign-in separate"
     }
   });
 }, 25_000);
+
+test("MCP tools/list pagination discovers and calls tools beyond the first page", async () => {
+  mcp.setPageSize(1);
+  try {
+    await turn("paginated", callTool("tracker"), (asked) => comeBack(asked, "code=good"));
+    const before = mcp.requests.length;
+    const search = await turn("paginated", 'call teve__search {"query":"create an issue"}');
+    const found = of(search, "tool.result")[0]?.output as { results: { tool: string }[]; searched: number };
+    expect(found.searched).toBe(2);
+    expect(found.results[0]?.tool).toBe("tracker__create_issue");
+    expect(mcp.requests.slice(before).filter((req) => req.method === "tools/list")).toMatchObject([
+      { method: "tools/list" },
+      { method: "tools/list", params: { cursor: "1" } },
+    ]);
+
+    const call = await turn("paginated", callTool("tracker__create_issue", { title: "Paginated" }));
+    expect(of(call, "tool.result")[0]?.output).toBe("Created Paginated.");
+  } finally {
+    mcp.setPageSize(undefined);
+  }
+});

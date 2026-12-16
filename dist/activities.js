@@ -41,8 +41,7 @@ import { parseSubscriptionStop, prepareChannelSubscription } from "./subscriptio
 import { DELIVER_EVENT_UPDATE, SESSION_QUEUE_MAX_BYTES, SUBSCRIPTION_CAPACITY_ERROR, SUBSCRIPTION_DEADLINE_EXPIRED, SUBSCRIPTION_INVALID_REQUEST, SUBSCRIPTION_LINEAGE_MISMATCH_ERROR, SUBSCRIPTION_QUEUE_FULL_ERROR, SUBSCRIPTION_REVOKED_ERROR, SUBSCRIPTION_REGISTRATION_REJECTED, SubscriptionCapacityError, } from "./subscriptions/types.js";
 import { DYNAMIC_FRAME_QUERY, EVENTS_TOPIC, isDelegatedWorkflowId, MESSAGE_UPDATE, MESSAGES_QUERY, MODEL_TOPIC, sessionNameOfWorkflowId, SESSION_WORKFLOW, } from "./types.js";
 import { REPLY_TOOL_NAME } from "./vendor/eve/protocol/reply-tool.js";
-import { withModelCall } from "./vendor/eve/runtime/connections/identity-hold.js";
-import { ReadFileStateKey } from "./vendor/eve/execution/tools/file-state.js";
+import { withModelCall } from "./vendor/eve/connections/runtime/identity-hold.js";
 const HEARTBEAT_INTERVAL_MS = 4_000;
 async function runWorkflowToolExecution(definition, value, baseCtx, recorded, cancellationSignal) {
     let cursor = 0;
@@ -768,7 +767,6 @@ export function createActivities(registry, options = {}) {
             steeredByUnidentified: session.steeredByUnidentified,
         });
         if (sandboxed) {
-            container.set(ReadFileStateKey, { byTarget: sandboxed.record.readFiles });
             container.set(SandboxKey, { get: getSandbox });
         }
         const patch = async () => {
@@ -788,10 +786,6 @@ export function createActivities(registry, options = {}) {
                     changes.running = idleTimeoutMs === undefined ? null : { idleTimeoutMs };
                 }
             }
-            const before = sandboxed.record.readFiles;
-            const readFiles = Object.entries(container.get(ReadFileStateKey)?.byTarget ?? {}).filter(([target, stamp]) => before[target]?.contentHash !== stamp.contentHash);
-            if (readFiles.length > 0)
-                changes.readFiles = Object.fromEntries(readFiles);
             return Object.keys(changes).length > 0 ? changes : undefined;
         };
         // Temporal delivers cancellation with the reply to a heartbeat. Calls
