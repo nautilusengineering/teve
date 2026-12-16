@@ -72,8 +72,11 @@ export type { CompactionStrategy };
 export interface CompactionConfig {
     /** The share of the model's context window at which the session compacts, from 0 to 1. Default 0.9. */
     threshold?: number;
+    afterTurnThreshold?: number;
     /** The model that writes the summary. Default: the model of the turn. */
     model?: string;
+    maxOutputTokens?: number;
+    reasoning?: ModelReasoning;
     /**
      * Override the context window for an unlisted model. An unknown window defaults to a 100,000-token
      * compaction threshold.

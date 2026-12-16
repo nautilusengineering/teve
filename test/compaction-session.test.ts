@@ -188,3 +188,47 @@ test("an agent that turned compaction off sends every conversation whole", async
   expect(await conversation("whole", "plain")).toHaveLength(12);
   expect(mock.model.doGenerateCalls).toHaveLength(summariesBefore);
 });
+
+test("afterTurnThreshold compacts after the turn settles using maxOutputTokens and reasoning", async () => {
+  const summariesBefore = mock.model.doGenerateCalls.length;
+  for (const label of ["one", "two", "three"]) {
+    const out = await turn("after-turn", long(label), "after-turn");
+    expect(types(out)).toEqual(["message.user", "turn.end"]);
+  }
+
+  const deadline = Date.now() + 5_000;
+  let messages = await conversation("after-turn", "after-turn");
+  while (messages[0]?.content !== CHECKPOINT_MARKER && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 50));
+    messages = await conversation("after-turn", "after-turn");
+  }
+
+  expect(mock.model.doGenerateCalls.length).toBe(summariesBefore + 1);
+  const summaryCall = mock.model.doGenerateCalls.at(-1);
+  expect(summaryCall?.maxOutputTokens).toBe(2_048);
+  expect(messages[0]).toEqual({ role: "user", content: CHECKPOINT_MARKER });
+  expect(textOf(messages.at(-1))).toContain("You said: three");
+
+  const next = await turn("after-turn", "the fourth message", "after-turn");
+  expect(types(next)).toEqual(["message.user", "turn.end"]);
+  expect(next.at(-1)).toEqual({ type: "turn.end", text: "You said: the fourth message" });
+  expect(mock.model.doGenerateCalls.length).toBe(summariesBefore + 1);
+});
+
+test("a failed post-turn compaction does not fail the already-settled turn", async () => {
+  const summariesBefore = mock.model.doGenerateCalls.length;
+  for (const label of ["one", "two", "three"]) {
+    const out = await turn("after-turn-fail", long(`${label} ${NO_SUMMARY}`), "after-turn");
+    expect(types(out)).toEqual(["message.user", "turn.end"]);
+  }
+
+  const deadline = Date.now() + 5_000;
+  while (mock.model.doGenerateCalls.length === summariesBefore && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  expect(mock.model.doGenerateCalls.length).toBe(summariesBefore + 1);
+
+  const after = await conversation("after-turn-fail", "after-turn");
+  expect(after).toHaveLength(6);
+  expect(after.some((message) => message.content === CHECKPOINT_MARKER)).toBe(false);
+});

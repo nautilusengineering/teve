@@ -518,9 +518,37 @@ function readStructuredOutput(logicalPath: string, config: AgentConfig): "provid
 
 function readCompaction(logicalPath: string, config: AgentConfig): CompactionSettings | undefined {
   if (config.compaction === false) return undefined;
-  const { threshold = DEFAULT_COMPACTION_THRESHOLD, model, contextWindow, strategy } = config.compaction ?? {};
+  const {
+    threshold = DEFAULT_COMPACTION_THRESHOLD,
+    afterTurnThreshold,
+    model,
+    maxOutputTokens,
+    reasoning,
+    contextWindow,
+    strategy,
+  } = config.compaction ?? {};
   if (typeof threshold !== "number" || !(threshold > 0 && threshold <= 1)) {
     throw new Error(`${logicalPath}: \`compaction.threshold\` must be a number above 0 and at most 1.`);
+  }
+  if (
+    afterTurnThreshold !== undefined &&
+    (typeof afterTurnThreshold !== "number" || !(afterTurnThreshold > 0 && afterTurnThreshold <= threshold))
+  ) {
+    throw new Error(
+      `${logicalPath}: \`compaction.afterTurnThreshold\` must be a number above 0 and at most \`compaction.threshold\`.`
+    );
+  }
+  if (
+    maxOutputTokens !== undefined &&
+    (!Number.isSafeInteger(maxOutputTokens) || maxOutputTokens <= 0)
+  ) {
+    throw new Error(`${logicalPath}: \`compaction.maxOutputTokens\` must be a positive integer.`);
+  }
+  if (
+    reasoning !== undefined &&
+    !(MODEL_REASONING_LEVELS as readonly string[]).includes(reasoning)
+  ) {
+    throw new Error(`${logicalPath}: \`compaction.reasoning\` must be a valid reasoning level.`);
   }
   if (contextWindow !== undefined && !(Number.isInteger(contextWindow) && contextWindow > 0)) {
     throw new Error(`${logicalPath}: \`compaction.contextWindow\` must be a number of tokens.`);
@@ -535,7 +563,10 @@ function readCompaction(logicalPath: string, config: AgentConfig): CompactionSet
   }
   return {
     threshold,
+    ...(afterTurnThreshold !== undefined && { afterTurnThreshold }),
     ...(model !== undefined && { model }),
+    ...(maxOutputTokens !== undefined && { maxOutputTokens }),
+    ...(reasoning !== undefined && { reasoning }),
     ...(contextWindow !== undefined && { contextWindow }),
     ...(strategy !== undefined && { strategy }),
   };

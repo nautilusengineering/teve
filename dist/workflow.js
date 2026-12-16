@@ -2539,7 +2539,7 @@ export async function agentSession(input) {
         const { execute: _execute, ...rest } = def;
         return [name, rest];
     }));
-    const compact = async (agent, conversation, limits, overhead, during, turnCall) => {
+    const compact = async (agent, conversation, limits, overhead, during, turnCall, options) => {
         const changeId = wf.uuid4();
         events.publish({
             type: "context.started",
@@ -2619,7 +2619,7 @@ export async function agentSession(input) {
                                 finishReason: response.finishReason,
                             };
                         },
-                    }, agent.compaction?.threshold ?? DEFAULT_COMPACTION_THRESHOLD);
+                    }, options?.thresholdShare ?? agent.compaction?.threshold ?? DEFAULT_COMPACTION_THRESHOLD);
                     if (compacted !== undefined) {
                         compaction = afterCompaction(compaction, "native");
                         events.publish({ type: "context.settled", changeId, kind: "compaction", outcome: "completed", stage: "native" });
@@ -2636,6 +2636,8 @@ export async function agentSession(input) {
                 }
             }
             const summarize = async ({ system, prompt }) => {
+                const summaryReasoning = agent.compaction?.reasoning ??
+                    (agent.compaction?.model === undefined ? agent.reasoning : undefined);
                 const summary = await generateText({
                     model: provider.languageModel(agent.compaction?.model ?? agent.model),
                     system,
@@ -2643,29 +2645,31 @@ export async function agentSession(input) {
                     ...((agent.dynamicDefinitions !== undefined && agent.compaction?.model !== undefined)
                         ? (agent.summaryProviderOptions !== undefined && { providerOptions: agent.summaryProviderOptions })
                         : (agent.providerOptions !== undefined && { providerOptions: agent.providerOptions })),
-                    ...(agent.compaction?.model === undefined && agent.reasoning !== undefined && { reasoning: agent.reasoning }),
+                    ...(summaryReasoning !== undefined && { reasoning: summaryReasoning }),
+                    ...(agent.compaction?.maxOutputTokens !== undefined && { maxOutputTokens: agent.compaction.maxOutputTokens }),
                 });
                 if (summary.text.trim() === "")
                     throw new Error("The model returned an empty summary of the conversation.");
                 return summary.text;
             };
+            const compactOptions = options?.idle ? { idle: true } : undefined;
             const recordAt = nativeCompactionRecordIndex(agent.modelProfile, conversation);
             let result;
             if (recordAt !== -1 && recordAt + 1 < conversation.length) {
                 const kept = conversation.slice(0, recordAt + 1);
                 const rest = conversation.slice(recordAt + 1);
                 try {
-                    const summarized = await compactMessages(rest, compaction, limits, summarize, overhead + estimateTokens(kept));
+                    const summarized = await compactMessages(rest, compaction, limits, summarize, overhead + estimateTokens(kept), compactOptions);
                     result = { messages: [...kept, ...summarized.messages], stage: summarized.stage };
                 }
                 catch (error) {
                     if (!(error instanceof CompactionOverLimitError))
                         throw error;
-                    result = await compactMessages(conversation, compaction, limits, summarize, overhead);
+                    result = await compactMessages(conversation, compaction, limits, summarize, overhead, compactOptions);
                 }
             }
             else {
-                result = await compactMessages(conversation, compaction, limits, summarize, overhead);
+                result = await compactMessages(conversation, compaction, limits, summarize, overhead, compactOptions);
             }
             compaction = afterCompaction(compaction, result.stage);
             events.publish({ type: "context.settled", changeId, kind: "compaction", outcome: "completed", stage: result.stage });
@@ -3692,6 +3696,7 @@ export async function agentSession(input) {
             const sequence = turnEnds.length;
             const turnInput = messages.slice(heard);
             let completed;
+            let postTurnCompaction;
             let retainTaskResults = false;
             try {
                 await turn.scope.run(async () => {
@@ -3984,6 +3989,7 @@ export async function agentSession(input) {
                         checkTaskTurnCancellation();
                         let failure;
                         let compactedMedia;
+                        let lastCompactionTurnCall;
                         segmentStepBase = stepBase;
                         awaitingTasks = false;
                         suffix = new Set();
@@ -4154,6 +4160,12 @@ export async function agentSession(input) {
                                     append.push(taskNote);
                                 suffix = new Set(append);
                                 const baseStepProviderOptions = (settings?.providerOptions ?? call.providerOptions);
+                                lastCompactionTurnCall = {
+                                    system: settings?.instructions ?? call.system,
+                                    tools: call.tools,
+                                    providerOptions: baseStepProviderOptions,
+                                    caching,
+                                };
                                 if (limits !== undefined &&
                                     offered.compaction?.strategy === "native" &&
                                     nativeCompactionProfileOf(offered.modelProfile?.nativeCompaction) === undefined) {
@@ -4378,6 +4390,20 @@ export async function agentSession(input) {
                         events.publish({ type: "turn.end", text, ...answer });
                         ended = { type: "reply", text, ...answer };
                         settle(ended);
+                        if (compacts && offered.compaction?.afterTurnThreshold !== undefined) {
+                            postTurnCompaction = {
+                                agent: offered,
+                                overhead,
+                                turn: ref,
+                                step: stepBase + steps.length,
+                                turnCall: lastCompactionTurnCall ?? {
+                                    system: call.system,
+                                    tools: call.tools,
+                                    providerOptions: call.providerOptions,
+                                    caching,
+                                },
+                            };
+                        }
                         if (captures > 0) {
                             completed = {
                                 turn: ref,
@@ -4515,6 +4541,46 @@ export async function agentSession(input) {
                 hookContinuation = undefined;
                 ending = "completed";
                 return;
+            }
+            if (postTurnCompaction !== undefined &&
+                clearedIds.length === 0 &&
+                !hasUserQueued() &&
+                wf.patched("compaction-after-turn")) {
+                const bg = postTurnCompaction;
+                const bgSettings = bg.agent.compaction;
+                if (bgSettings?.afterTurnThreshold !== undefined) {
+                    const bgLimits = compactionLimits({ ...bgSettings, threshold: bgSettings.afterTurnThreshold });
+                    const skipStrictNative = bgSettings.strategy === "native" && !canRunNativeCompaction(bg.agent.modelProfile, messages);
+                    if (!skipStrictNative && shouldCompact(messages, compaction, bgLimits, bg.overhead)) {
+                        try {
+                            const mediaBefore = tracksMediaReferences() ? toolMediaHandles(messages) : undefined;
+                            const base = await compact(bg.agent, messages, bgLimits, bg.overhead, {
+                                turn: bg.turn,
+                                sequence,
+                                input: turnInput,
+                                step: bg.step,
+                            }, bg.turnCall, { idle: true, thresholdShare: bgSettings.afterTurnThreshold });
+                            const headLength = compactionHeadLength(base);
+                            const activeUserInstructions = bg.agent.userInstructions ?? [];
+                            const reannounced = pendingUserInstructions(activeUserInstructions, userMessageTexts(base));
+                            const nextMessages = reannounced.length === 0
+                                ? base
+                                : [...base.slice(0, headLength), ...reannounced.map(({ message }) => message), ...base.slice(headLength)];
+                            messages.splice(0, messages.length, ...nextMessages);
+                            if (mediaBefore !== undefined) {
+                                const referenced = toolMediaHandles(messages);
+                                releaseMedia([...mediaBefore].filter((handle) => !referenced.has(handle)));
+                                if (releasingMedia !== undefined)
+                                    await releasingMedia;
+                            }
+                        }
+                        catch (error) {
+                            if (wf.isCancellation(error))
+                                throw error;
+                            wf.log.warn("teve could not compact a conversation after a turn", { error: rootMessage(error) });
+                        }
+                    }
+                }
             }
             if (hookResult !== undefined &&
                 hookResult.continuations.length > 0 &&
