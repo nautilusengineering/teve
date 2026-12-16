@@ -4,7 +4,7 @@ import type { SessionEvent as EveEvent } from "../vendor/eve/protocol/session-ev
 import type { StoredLine } from "../vendor/eve/protocol/session-events/envelope.js";
 import type { SessionView as Tables } from "../vendor/eve/protocol/session-projection/tables.js";
 import { type HookDefinition } from "../vendor/eve/definitions/authoring/hook.js";
-import type { HookActionSignal, HookAuth, HookContinuation, HookCursor, HookDelivery, HookEndRequest, HookLinesInput, HookLinesResult, HookTurnInput, HookTurnResult } from "./types.js";
+import type { HookActionSignal, HookAuth, HookContinuation, HookCursor, HookDelivery, HookEmittedData, HookEndRequest, HookLinesInput, HookLinesResult, HookTurnInput, HookTurnResult } from "./types.js";
 /** Validated hook module loaded from `agent/hooks/`. */
 export interface LoadedHook {
     readonly slug: string;
@@ -21,6 +21,7 @@ export interface HookCheckpoint {
     };
     readonly end?: HookEndRequest;
     readonly continuations: readonly HookContinuation[];
+    readonly emittedData?: readonly HookEmittedData[];
     readonly error?: {
         readonly hook: string;
         readonly message: string;

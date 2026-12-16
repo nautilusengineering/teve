@@ -77,6 +77,16 @@ export function sessionLineTranslator(
       const turnId = turn.id;
       facts.push({ type: "delivery.consumed", scope: { turnId }, data: { deliveryId, turnId, parts: [{ kind: "text", text: event.text }] } });
       turn.open.push(deliveryId);
+    } else if (event.type === "data.emitted") {
+      facts.push({
+        type: "data.emitted",
+        ...(event.scope !== undefined && { scope: event.scope }),
+        data: {
+          kind: event.kind,
+          ...(event.id !== undefined && { id: event.id }),
+          value: event.value,
+        },
+      });
     } else if ((event.type === "context.started" || event.type === "context.settled") && event.kind === "clear") {
       const { changeId } = event;
       if (event.type === "context.started") {

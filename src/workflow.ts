@@ -79,6 +79,7 @@ import {
   type HookContextInput,
   type HookCursor,
   type HookDelivery,
+  type HookEmittedData,
   type HookEndRequest,
   type HookLinesResult,
   type HookTurnResult,
@@ -1648,6 +1649,19 @@ export async function agentSession(input: SessionInput): Promise<void> {
     ...(child !== undefined && { parent: child.parent }),
   });
 
+  const publishHookData = (items: readonly HookEmittedData[] | undefined) => {
+    if (items === undefined || items.length === 0) return;
+    for (const item of items) {
+      events.publish({
+        type: "data.emitted",
+        kind: item.kind,
+        value: item.value,
+        ...(item.id !== undefined && { id: item.id }),
+        ...(item.scope !== undefined && { scope: item.scope }),
+      });
+    }
+  };
+
   const runClearHooks = async (ids: readonly string[]) => {
     if (ids.length === 0 || hookCursor === undefined || !hasClearHooks(hookCursor.events)) return;
     for (const changeId of ids) {
@@ -1666,6 +1680,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       });
       if (result !== undefined) {
         hookCursor = result.cursor;
+        publishHookData(result.emittedData);
         if (result.end !== undefined) hookEndSession ??= result.end;
       }
     }
@@ -1678,6 +1693,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     try {
       const result = await active;
       hookCursor = result.cursor;
+      publishHookData(result.emittedData);
       return result;
     } catch (error) {
       if (wf.isCancellation(error)) throw error;
@@ -4142,6 +4158,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 afterOffset: streamEnd(),
               });
               hookCursor = opening.cursor;
+              publishHookData(opening.emittedData);
               startTurnHooks();
               if (opening.error !== undefined) throw new Error(opening.error.message);
               const cancelledHook = opening.end?.hook ?? opening.cancel?.hook;

@@ -50,13 +50,14 @@ Every handler receives `HookContext`:
 - `ctx.memo(key, fn)`: caches plain-JSON lookups scoped to the hook and event key.
 - `ctx.cancel(reason?)`: stops the running turn before its next model call; the turn settles `cancelled`.
 - `ctx.end(reason?)`: retires the session ahead of queued follow-up messages and drops pending continuations; emits `session.ended` with `cause: { hook }`.
+- `ctx.emitData(kind, value, options?)`: records a durable app-defined `data.emitted` fact once the handler succeeds, inheriting the triggering event's scope. Pass `{ id }` to replace an earlier item with the same `kind`, `id`, and turn scope in place, or `{ scope: "session" | "turn" }` to override the default scope. No-op on `session.ended`. Values must be plain JSON; each item is limited to 16 KiB, and each hook run is limited to 64 items and 128 KiB total.
 - `ctx.continue(message, options?)`: available only on `turn.settled` and `*` handlers. Starts the next turn after a completed turn (or a turn this hook cancelled), yielding if a person sends a message, cancels, clears, or ends the session first.
 
-Calling `ctx.cancel()`, `ctx.end()`, `ctx.continue()`, or `ctx.memo()` after the handler resolves throws.
+Calling `ctx.cancel()`, `ctx.end()`, `ctx.emitData()`, `ctx.continue()`, or `ctx.memo()` after the handler resolves throws.
 
 ## Errors and subagent isolation
 
-- An unhandled error thrown during a turn fails the turn and discards any `ctx.cancel()`, `ctx.end()`, or `ctx.continue()` queued by that handler. Hook errors are not retried automatically; catch optional errors yourself.
+- An unhandled error thrown during a turn fails the turn and discards any `ctx.cancel()`, `ctx.end()`, `ctx.emitData()`, or `ctx.continue()` queued by that handler. Hook errors are not retried automatically; catch optional errors yourself.
 - Errors thrown between turns (such as `context.settled` or `session.ended`) are logged without failing the session.
 - A subagent can define its own `hooks/` directory. Its hooks run only for that subagent's turns; parent hooks do not run for subagents.
 
@@ -64,4 +65,5 @@ Calling `ctx.cancel()`, `ctx.end()`, `ctx.continue()`, or `ctx.memo()` after the
 
 - `teve` runs turn hooks in a session-scoped Temporal activity checkpointed via heartbeats, so hooks still receive `turn.settled` with `outcome: "cancelled"` when the turn is stopped.
 - Opening hooks (`session.started`, `delivery.admitted`, `turn.started`, `delivery.consumed`, or `*`) finish before the first model call so `ctx.cancel()` and `ctx.end()` prevent any model call.
+- `ctx.emitData()` updates `ctx.view` immediately after the handler finishes, and `teve` publishes the `data.emitted` facts to the session stream when the hook activity returns (after opening or clear hooks, or after `turn.settled` for turn hooks). Emitted `data.emitted` facts do not re-trigger hooks.
 - `ctx.getSandbox()` is not yet wired for hooks in `teve`; hooks run outside sandbox state patching.

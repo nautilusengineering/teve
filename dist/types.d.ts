@@ -1,5 +1,7 @@
 import type { InteractionCarry } from "./interactions.js";
+import type { Scope } from "./vendor/eve/protocol/session-events/envelope.js";
 import type { CallRequestedData, CallSettledData, CallStartedData } from "./vendor/eve/protocol/session-events/families/call.js";
+import type { DataEmittedData } from "./vendor/eve/protocol/session-events/families/data.js";
 import type { InteractionSettledData } from "./vendor/eve/protocol/session-events/families/interaction.js";
 import type { ResponseAdmittedData, ResponseSettledData, ResponseSubmittedData } from "./vendor/eve/protocol/session-events/families/response.js";
 import type { TurnPausedData } from "./vendor/eve/protocol/session-events/families/turn.js";
@@ -642,7 +644,10 @@ export type SessionEvent = InteractionEvent | {
     changeId: string;
     kind: "clear";
     outcome: "completed";
-} | TaskEvent;
+} | ({
+    type: "data.emitted";
+    scope?: Scope;
+} & DataEmittedData) | TaskEvent;
 export interface CancelIgnoredEvent {
     type: "cancel.ignored";
     id: string;
