@@ -986,19 +986,23 @@ async function loadAgent(
     connections: ResolvedConnectionDefinition[];
     tools: (readonly [string, AuthoredTool, string])[];
     restoreSandbox?: boolean;
+    check?: <T>(fn: () => T) => T;
   }): Promise<LoadedAgent> => {
     const { skills, connections } = parts;
-    const protectedConnections = validateConnections(connections);
+    const check = parts.check ?? (<T>(fn: () => T) => fn());
+    const protectedConnections = check(() => validateConnections(connections));
     const resolvedConnectionNames = connections.map((connection) => connection.connectionName);
     if (resolvedConnectionNames.length > 0) {
-      for (const [name, , source] of parts.tools) {
-        assertNotConnectionOwned({
-          connectionNames: resolvedConnectionNames,
-          name,
-          remedy: "Rename the tool or the connection.",
-          subject: `${source}: tool`,
-        });
-      }
+      check(() => {
+        for (const [name, , source] of parts.tools) {
+          assertNotConnectionOwned({
+            connectionNames: resolvedConnectionNames,
+            name,
+            remedy: "Rename the tool or the connection.",
+            subject: `${source}: tool`,
+          });
+        }
+      });
     }
     const immediateTools = parts.tools.filter(([, definition]) => definition.deferred !== true);
     const authoredDeferred = parts.tools.filter((entry): entry is readonly [string, ToolDefinition | WorkflowToolDefinition, string] =>
@@ -1292,7 +1296,7 @@ async function loadAgent(
         restore.source === `connection:${SEARCH_TOOL_NAME}` ||
         restore.source === `connection:${CALL_TOOL_NAME}` ||
         restore.source.startsWith("connection:");
-      const [instructions, skillResults, connectionResults, toolResults] = await Promise.all([
+      const settled = await Promise.allSettled([
         Promise.all(
           (restore === undefined ? instructionSources : []).map(async (source) => {
             if (isStaticInstruction(source)) return source;
@@ -1330,13 +1334,21 @@ async function loadAgent(
           })
         ),
       ]);
+      for (const item of settled) {
+        if (item.status === "rejected") throw item.reason;
+      }
+      const instructions = (settled[0] as PromiseFulfilledResult<InstructionEntry[]>).value;
+      const skillResults = (settled[1] as PromiseFulfilledResult<Skill[][]>).value;
+      const connectionResults = (settled[2] as PromiseFulfilledResult<ResolvedConnectionDefinition[][]>).value;
+      const toolResults = (settled[3] as PromiseFulfilledResult<{ source: DynamicFile<AuthoredTool>; entries: [string, AuthoredTool][] }[]>).value;
 
       const connections = [...staticConnections];
       const dynamicConnectionNames = new Set<string>();
       for (const connection of connectionResults.flat()) {
         if (dynamicConnectionNames.has(connection.connectionName)) {
-          turn.log(`${agentPath}: two dynamic connections are named "${connection.connectionName}". teve keeps the first.`);
-          continue;
+          validate(() => {
+            throw new Error(`${agentPath}: two dynamic connections are named "${connection.connectionName}".`);
+          });
         }
         dynamicConnectionNames.add(connection.connectionName);
         const index = connections.findIndex((candidate) => candidate.connectionName === connection.connectionName);
@@ -1380,7 +1392,7 @@ async function loadAgent(
         throw new Error(`${agentPath}: a tool has the name of the built-in ${SKILL_TOOL} tool.`);
       });
 
-      const built = await assemble({ model: selection.model, instructions, skills, connections, tools, restoreSandbox: restore?.sandbox });
+      const built = await assemble({ model: selection.model, instructions, skills, connections, tools, restoreSandbox: restore?.sandbox, check: validate });
       const { modelOptions, reasoning, maxOutputTokens, modelContextWindowTokens } = selection;
       const selectedCache = modelOptions?.promptCache;
       const effectiveCache = selectedCache === undefined ? promptCache : {

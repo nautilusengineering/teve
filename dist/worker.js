@@ -7,6 +7,7 @@ import { log } from "@temporalio/activity";
 import { bundleWorkflowCode, Runtime, Worker, } from "@temporalio/worker";
 import { gateway, wrapProvider } from "ai";
 import { createActivities } from "./activities.js";
+import { closeIdleMcpClients } from "./connections/runtime.js";
 import { fileMiddleware } from "./files.js";
 import { AgentRegistry, loadConfig } from "./loader.js";
 import { createModelActivities, workflowBundlerOptions } from "./model-activity.js";
@@ -90,7 +91,7 @@ export async function createTeveWorker(options) {
     const gatewayWindow = (modelId) => gatewayContextWindow(modelId, (reason) => log.warn("teve could not read the AI Gateway's list of models, so it does not know the context window.", {
         reason,
     }));
-    return Worker.create({
+    const worker = await Worker.create({
         connection: options.connection,
         namespace: options.namespace ?? "default",
         taskQueue: options.taskQueue ?? config.taskQueue ?? DEFAULT_TASK_QUEUE,
@@ -151,4 +152,14 @@ export async function createTeveWorker(options) {
             })),
         },
     });
+    const run = worker.run.bind(worker);
+    worker.run = async () => {
+        try {
+            return await run();
+        }
+        finally {
+            await closeIdleMcpClients();
+        }
+    };
+    return worker;
 }

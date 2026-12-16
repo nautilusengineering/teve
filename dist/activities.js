@@ -18,7 +18,7 @@ import { WithStartWorkflowOperation, WorkflowNotFoundError, WorkflowUpdateFailed
 import { deliverSegment, projectDynamicChannel, receiveDelivery, } from "./channels/deliver.js";
 import { UNKNOWN_WINDOW_THRESHOLD } from "./compaction.js";
 import { runClaudeTurn } from "./claude-code/turn.js";
-import { callConnection, PUBLIC_URL_ENV, startConnectionSignIn, } from "./connections/runtime.js";
+import { callConnection, connectionConfigFingerprint, PUBLIC_URL_ENV, startConnectionSignIn, } from "./connections/runtime.js";
 import { isAuthoredWorkflowTool, } from "./define.js";
 import { assertWorkflowToolBudget, normalizeJournalJson, validateToolQuestion, } from "./workflow-tool.js";
 import { DYNAMIC_RESULT_BYTES, DYNAMIC_SNAPSHOT_LIMIT, DYNAMIC_SNAPSHOT_PAGED, stepDelta } from "./dynamic-state.js";
@@ -326,11 +326,12 @@ export function createActivities(registry, options = {}) {
             : undefined;
         const dynamicConnectionMeta = isCatalog && agent.dynamicConnectionSources !== undefined
             ? {
-                connections: agent.connections.map(({ connectionName, url, description, approval }) => ({
-                    connectionName,
-                    url,
-                    description,
-                    ...(approval !== undefined && { approval: true }),
+                connections: agent.connections.map((connection) => ({
+                    connectionName: connection.connectionName,
+                    url: connection.url,
+                    description: connection.description,
+                    configDigest: connectionConfigFingerprint(connection),
+                    ...(connection.approval !== undefined && { approval: true }),
                 })),
                 memos: agent.dynamicConnectionSources.map((file) => [file, memos?.forSource(file)]),
             }

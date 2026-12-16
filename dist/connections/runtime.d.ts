@@ -8,6 +8,7 @@ import type { McpToolCatalogCache, SubscriptionSource } from "./shims/eve.js";
 import { type ResolvedConnectionDefinition, type SignInOutcome } from "./shims/eve.js";
 export type { SignInOutcome };
 export declare const PUBLIC_URL_ENV = "TEVE_PUBLIC_URL";
+export declare function connectionConfigFingerprint(connection: ResolvedConnectionDefinition): string;
 export declare class TeveMcpToolCatalogCache implements McpToolCatalogCache {
     #private;
     constructor(options?: {
@@ -20,6 +21,7 @@ export declare class TeveMcpToolCatalogCache implements McpToolCatalogCache {
     invalidate(connection: ResolvedConnectionDefinition): Promise<void>;
     clear(): void;
 }
+export declare function closeIdleMcpClients(): Promise<void>;
 export declare function clearConnectionRuntimeCaches(): Promise<void>;
 export interface ConnectionCaller {
     readonly agentRevision?: string;

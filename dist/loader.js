@@ -819,17 +819,20 @@ async function loadAgent(root, location, log, child, parentPolicy) {
     };
     const assemble = async (parts) => {
         const { skills, connections } = parts;
-        const protectedConnections = validateConnections(connections);
+        const check = parts.check ?? ((fn) => fn());
+        const protectedConnections = check(() => validateConnections(connections));
         const resolvedConnectionNames = connections.map((connection) => connection.connectionName);
         if (resolvedConnectionNames.length > 0) {
-            for (const [name, , source] of parts.tools) {
-                assertNotConnectionOwned({
-                    connectionNames: resolvedConnectionNames,
-                    name,
-                    remedy: "Rename the tool or the connection.",
-                    subject: `${source}: tool`,
-                });
-            }
+            check(() => {
+                for (const [name, , source] of parts.tools) {
+                    assertNotConnectionOwned({
+                        connectionNames: resolvedConnectionNames,
+                        name,
+                        remedy: "Rename the tool or the connection.",
+                        subject: `${source}: tool`,
+                    });
+                }
+            });
         }
         const immediateTools = parts.tools.filter(([, definition]) => definition.deferred !== true);
         const authoredDeferred = parts.tools.filter((entry) => entry[1].deferred === true && entry[1].execute !== undefined);
@@ -1109,7 +1112,7 @@ async function loadAgent(root, location, log, child, parentPolicy) {
                 restore.source === `connection:${SEARCH_TOOL_NAME}` ||
                 restore.source === `connection:${CALL_TOOL_NAME}` ||
                 restore.source.startsWith("connection:");
-            const [instructions, skillResults, connectionResults, toolResults] = await Promise.all([
+            const settled = await Promise.allSettled([
                 Promise.all((restore === undefined ? instructionSources : []).map(async (source) => {
                     if (isStaticInstruction(source))
                         return source;
@@ -1134,12 +1137,21 @@ async function loadAgent(root, location, log, child, parentPolicy) {
                     return { source, entries: validate(() => dynamicEntries(source, result, isToolDefinition)) };
                 })),
             ]);
+            for (const item of settled) {
+                if (item.status === "rejected")
+                    throw item.reason;
+            }
+            const instructions = settled[0].value;
+            const skillResults = settled[1].value;
+            const connectionResults = settled[2].value;
+            const toolResults = settled[3].value;
             const connections = [...staticConnections];
             const dynamicConnectionNames = new Set();
             for (const connection of connectionResults.flat()) {
                 if (dynamicConnectionNames.has(connection.connectionName)) {
-                    turn.log(`${agentPath}: two dynamic connections are named "${connection.connectionName}". teve keeps the first.`);
-                    continue;
+                    validate(() => {
+                        throw new Error(`${agentPath}: two dynamic connections are named "${connection.connectionName}".`);
+                    });
                 }
                 dynamicConnectionNames.add(connection.connectionName);
                 const index = connections.findIndex((candidate) => candidate.connectionName === connection.connectionName);
@@ -1187,7 +1199,7 @@ async function loadAgent(root, location, log, child, parentPolicy) {
                 validate(() => {
                     throw new Error(`${agentPath}: a tool has the name of the built-in ${SKILL_TOOL} tool.`);
                 });
-            const built = await assemble({ model: selection.model, instructions, skills, connections, tools, restoreSandbox: restore?.sandbox });
+            const built = await assemble({ model: selection.model, instructions, skills, connections, tools, restoreSandbox: restore?.sandbox, check: validate });
             const { modelOptions, reasoning, maxOutputTokens, modelContextWindowTokens } = selection;
             const selectedCache = modelOptions?.promptCache;
             const effectiveCache = selectedCache === undefined ? promptCache : {

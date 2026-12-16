@@ -18,6 +18,49 @@ const DEFAULT_CATALOG_TTL_MS = 5 * 60_000;
 const DEV_CATALOG_TTL_MS = 10_000;
 const DEFAULT_CATALOG_MAX_ENTRIES = 256;
 const CatalogScopeKey = new ContextKey("teve.mcpCatalogScope");
+function staticHeadersSummary(headers) {
+    if (headers === undefined)
+        return null;
+    if (typeof headers === "function")
+        return { dynamic: "fn", static: [] };
+    const staticEntries = [];
+    const dynamicNames = [];
+    for (const [name, value] of Object.entries(headers)) {
+        const lower = name.toLowerCase();
+        if (typeof value === "string")
+            staticEntries.push([lower, value]);
+        else
+            dynamicNames.push(lower);
+    }
+    staticEntries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    dynamicNames.sort();
+    return { dynamic: dynamicNames, static: staticEntries };
+}
+export function connectionConfigFingerprint(connection) {
+    const authorization = connection.authorization;
+    const authSummary = authorization === undefined
+        ? null
+        : typeof authorization === "function"
+            ? "resolver"
+            : {
+                connector: authorization.vercelConnect?.connector ?? null,
+                principalType: authorization.principalType,
+            };
+    const providedArgs = Object.keys(connection.toolCall?.providedArguments ?? {}).sort();
+    return createHash("sha256")
+        .update(JSON.stringify([
+        connection.connectionName,
+        connection.url,
+        connection.instanceId ?? null,
+        authSummary,
+        staticHeadersSummary(connection.headers),
+        connection.forwardPrincipal === true,
+        connection.protocolVersionDiscovery ?? null,
+        providedArgs,
+    ]))
+        .digest("base64url")
+        .slice(0, 22);
+}
 function staticHeadersFingerprint(headers) {
     if (headers === undefined || typeof headers === "function")
         return undefined;
@@ -49,16 +92,20 @@ async function resolveCatalogKey(connection, ctx) {
         const principalId = principal === undefined ? null : principalKey(principal);
         const callerScope = dynamicHeaders || typeof connection.authorization === "function"
             ? ["session", authKind, scope.sessionId, ctx.get(AuthKey) ?? null, principalId, connector]
-            : authKind === "none"
-                ? ["anonymous"]
-                : authKind === "app"
-                    ? ["app", connector]
-                    : ["user", principalId, connector];
+            : connection.forwardPrincipal === true
+                ? ["forwarded", authKind, ctx.get(AuthKey) ?? null, principalId, connector]
+                : authKind === "none"
+                    ? ["anonymous"]
+                    : authKind === "app"
+                        ? ["app", connector]
+                        : ["user", principalId, connector];
+        const providedArgs = Object.keys(connection.toolCall?.providedArguments ?? {}).sort();
         return createHash("sha256")
             .update(JSON.stringify([
             scope.agentRevision,
             connection.connectionName,
             connection.url,
+            providedArgs,
             staticHeadersDigest ?? null,
             callerScope,
         ]))
@@ -134,6 +181,9 @@ export class TeveMcpToolCatalogCache {
     }
 }
 const mcpToolCatalogCache = new TeveMcpToolCatalogCache();
+export async function closeIdleMcpClients() {
+    await mcpClientPool.closeIdle();
+}
 export async function clearConnectionRuntimeCaches() {
     mcpToolCatalogCache.clear();
     await mcpClientPool.closeIdle();
@@ -159,7 +209,7 @@ class Connections {
         if (this.sharing !== undefined) {
             const client = this.sharing.pool.acquire(this.sharing.scope, connection, {
                 catalogCache: this.sharing.catalogCache,
-                key: JSON.stringify([connection.connectionName, connection.url]),
+                key: connectionConfigFingerprint(connection),
             });
             this.pooled.add(client);
             this.clients.set(connectionName, client);

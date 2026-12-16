@@ -4,9 +4,16 @@ import { ApplicationFailure } from "@temporalio/common";
 import * as wf from "@temporalio/workflow";
 import type { Model, ModelActivities, ModelPart } from "./model-activity.js";
 
+export interface CompletedEagerToolCall {
+  readonly toolCallId: string;
+  readonly toolName: string;
+  readonly input: string;
+}
+
 export interface ActiveEagerModelStep {
   readonly stepId: string;
-  onEnd(outcome: "completed" | "failed", completedToolCallIds?: ReadonlySet<string>): Promise<void> | void;
+  onCompleted(completedCalls: readonly CompletedEagerToolCall[]): Promise<void> | void;
+  onStreamError(error: unknown): Promise<{ readonly retry: boolean; readonly note?: string }>;
 }
 
 export interface ActivityModelOptions extends wf.ActivityOptions {
@@ -15,11 +22,27 @@ export interface ActivityModelOptions extends wf.ActivityOptions {
   eagerStep?: () => ActiveEagerModelStep | undefined;
 }
 
+function isRetryableStreamError(error: unknown): boolean {
+  if (wf.isCancellation(error)) return false;
+  if (error instanceof wf.ActivityFailure && error.cause instanceof ApplicationFailure) {
+    return !error.cause.nonRetryable || error.cause.type === "EagerStreamInterrupted";
+  }
+  if (error instanceof ApplicationFailure) {
+    return !error.nonRetryable || error.type === "EagerStreamInterrupted";
+  }
+  return true;
+}
+
 /** Models whose calls run in the `invokeModel` and `invokeModelStreaming` activities, with these options. */
 export function activityModels({ streamingTopic, eagerStep, ...options }: ActivityModelOptions): {
   languageModel(modelId: string): Model;
 } {
+  const maxStreamAttempts = options.retry?.maximumAttempts ?? 3;
   const activities = wf.proxyActivities<ModelActivities>(options);
+  const eagerActivities =
+    eagerStep === undefined
+      ? activities
+      : wf.proxyActivities<ModelActivities>({ ...options, retry: { ...options.retry, maximumAttempts: 1 } });
   return {
     languageModel: (modelId) => ({
       specificationVersion: "v4",
@@ -44,25 +67,49 @@ export function activityModels({ streamingTopic, eagerStep, ...options }: Activi
         if (streamingTopic === undefined) {
           throw ApplicationFailure.nonRetryable("This model cannot stream. Pass `streamingTopic` to `activityModels`.");
         }
-        const activeEager = eagerStep?.();
+        let activeEager = eagerStep?.();
         let result: Awaited<ReturnType<ModelActivities["invokeModelStreaming"]>>;
-        try {
-          result = await activities.invokeModelStreaming({
-            modelId,
-            options,
-            streamingTopic,
-            ...(activeEager !== undefined && { eager: { stepId: activeEager.stepId } }),
-          });
-        } catch (error) {
-          if (activeEager !== undefined) await activeEager.onEnd("failed");
-          throw error;
-        }
-        if (activeEager !== undefined) {
-          const completedToolCallIds = new Set<string>();
-          for (const item of result.content) {
-            if (item.type === "tool-call") completedToolCallIds.add(item.toolCallId);
+        if (activeEager === undefined) {
+          result = await activities.invokeModelStreaming({ modelId, options, streamingTopic });
+        } else {
+          let attemptOptions = options;
+          for (let attempt = 1; ; attempt += 1) {
+            try {
+              result = await eagerActivities.invokeModelStreaming({
+                modelId,
+                options: attemptOptions,
+                streamingTopic,
+                eager: { stepId: activeEager.stepId },
+              });
+              break;
+            } catch (error) {
+              if (wf.isCancellation(error)) {
+                await activeEager.onStreamError(error);
+                throw error;
+              }
+              const recovery = await activeEager.onStreamError(error);
+              if (!recovery.retry || !isRetryableStreamError(error) || attempt >= maxStreamAttempts) throw error;
+              if (recovery.note !== undefined) {
+                attemptOptions = {
+                  ...attemptOptions,
+                  prompt: [
+                    ...attemptOptions.prompt,
+                    { role: "user", content: [{ type: "text", text: recovery.note }] },
+                  ],
+                };
+              }
+              await wf.sleep(1_000 * attempt);
+              const nextEager = eagerStep?.();
+              if (nextEager === undefined) throw error;
+              activeEager = nextEager;
+            }
           }
-          await activeEager.onEnd("completed", completedToolCallIds);
+          const completedCalls = result.content.flatMap((item) =>
+            item.type === "tool-call"
+              ? [{ toolCallId: item.toolCallId, toolName: item.toolName, input: item.input }]
+              : []
+          );
+          await activeEager.onCompleted(completedCalls);
         }
         // The activity published the parts as they arrived. This stream gives the AI SDK the finished content.
         const stream = new ReadableStream<ModelPart>({

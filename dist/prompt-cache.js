@@ -1,3 +1,4 @@
+import { CHECKPOINT_MARKER } from "./compaction.js";
 import { anthropicNativeCompaction, holdsAnthropicCompaction } from "./vendor/eve/execution/compaction/anthropic.js";
 import { openaiNativeCompaction } from "./vendor/eve/execution/compaction/openai.js";
 import { prepareNativeCompactionRequest, resolveModelProfile, unreadableCompactionWarning, } from "./vendor/eve/execution/model-port/model-profile.js";
@@ -10,17 +11,42 @@ export function nativeCompactionProfileOf(kind) {
         return openaiNativeCompaction;
     return undefined;
 }
+function holdsOpenAICompaction(message) {
+    return (message.role === "assistant" &&
+        Array.isArray(message.content) &&
+        message.content.some((part) => part.type === "custom" && part.kind === "openai.compaction"));
+}
 export function hasNativeCompactionRecord(messages) {
-    for (const message of messages) {
-        if (holdsAnthropicCompaction(message))
-            return true;
-        if (message.role === "assistant" &&
-            Array.isArray(message.content) &&
-            message.content.some((part) => part.type === "custom" && part.kind === "openai.compaction")) {
-            return true;
+    return lastNativeCompactionIndex(messages) !== -1;
+}
+export function lastNativeCompactionIndex(messages) {
+    return messages.findLastIndex((message) => holdsAnthropicCompaction(message) || holdsOpenAICompaction(message));
+}
+export function nativeCompactionRecordIndex(profile, messages) {
+    if (profile?.nativeCompaction === "anthropic")
+        return messages.findLastIndex(holdsAnthropicCompaction);
+    if (profile?.nativeCompaction === "openai")
+        return messages.findLastIndex(holdsOpenAICompaction);
+    return -1;
+}
+export function canRunNativeCompaction(profile, messages) {
+    const at = nativeCompactionRecordIndex(profile, messages);
+    return at === -1 || messages.slice(at + 1).some((message) => message.role !== "user");
+}
+export function hasNativeCompactionTrigger(profile, providerOptions) {
+    return nativeCompactionProfileOf(profile?.nativeCompaction)?.isTrigger(providerOptions) === true;
+}
+export function compactionHeadLength(messages) {
+    const at = lastNativeCompactionIndex(messages);
+    if (at >= 0) {
+        if (messages[at + 1]?.role === "user" &&
+            messages[at + 1]?.content === CHECKPOINT_MARKER &&
+            messages[at + 2]?.role === "assistant") {
+            return at + 3;
         }
+        return at + 1;
     }
-    return false;
+    return Math.min(2, messages.length);
 }
 export function prepareModelCompactionRequest(profile, modelId, request) {
     const resolved = {
@@ -32,10 +58,11 @@ export function prepareModelCompactionRequest(profile, modelId, request) {
         nativeCompaction: nativeCompactionProfileOf(profile?.nativeCompaction),
         rejectsAssistantFinalPrompt: false,
     };
-    const warning = unreadableCompactionWarning(resolved, request.messages, {
+    const rawWarning = unreadableCompactionWarning(resolved, request.messages, {
         provider: resolved.provider,
         modelId,
     });
+    const warning = rawWarning?.replace(/\beve\b/g, "teve");
     const prepared = prepareNativeCompactionRequest(resolved, {
         messages: request.messages,
         providerOptions: request.providerOptions,

@@ -44,6 +44,11 @@ export type ModelCacheProfile = Pick<ModelProfile, "gateway" | "provider"> & {
 };
 export declare function nativeCompactionProfileOf(kind: NativeCompactionKind | undefined): NativeCompactionProfile | undefined;
 export declare function hasNativeCompactionRecord(messages: readonly ModelMessage[]): boolean;
+export declare function lastNativeCompactionIndex(messages: readonly ModelMessage[]): number;
+export declare function nativeCompactionRecordIndex(profile: ModelCacheProfile | undefined, messages: readonly ModelMessage[]): number;
+export declare function canRunNativeCompaction(profile: ModelCacheProfile | undefined, messages: readonly ModelMessage[]): boolean;
+export declare function hasNativeCompactionTrigger(profile: ModelCacheProfile | undefined, providerOptions: ModelProviderOptions | undefined): boolean;
+export declare function compactionHeadLength(messages: readonly ModelMessage[]): number;
 export declare function prepareModelCompactionRequest(profile: ModelCacheProfile | undefined, modelId: string, request: {
     readonly messages: readonly ModelMessage[];
     readonly providerOptions: ModelProviderOptions | undefined;

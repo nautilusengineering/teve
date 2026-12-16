@@ -950,12 +950,12 @@ export default defineDynamic(async () => {
     path.join(dir, "connections", "tracker.ts"),
     `import { defineDynamic, defineMcpClientConnection } from "@nautilusengineering/teve/connections";
 export default defineDynamic(async () => {
-  const shared = (globalThis as Record<symbol, { enter(l: string): Promise<void>; mcpUrl: string }>)[Symbol.for("teve.test.concurrent-dynamic-barrier")]!;
+  const shared = (globalThis as Record<symbol, { enter(l: string): Promise<void>; mcpUrl: string; token?: string }>)[Symbol.for("teve.test.concurrent-dynamic-barrier")]!;
   await shared.enter("connection");
   return defineMcpClientConnection({
     url: shared.mcpUrl,
     description: "Dynamic issue tracker.",
-    headers: { Authorization: "Bearer dyn-token" },
+    headers: { Authorization: \`Bearer \${shared.token ?? "dyn-token"}\` },
   });
 });`
   );
@@ -1042,6 +1042,27 @@ export default defineMemory({
     expect(callResult?.output).toEqual({ team: "TEV", issues: ["TEV-1", "TEV-2"] });
     const afterCallMethods = mcp.requests.slice(beforeCall).map((r) => r.method);
     expect(afterCallMethods).toEqual(["tools/call"]);
+
+    tokens.add("dyn-token-2");
+    (globalThis as Record<symbol, { enter(l: string): Promise<void>; mcpUrl: string; token?: string }>)[barrierKey]!.token =
+      "dyn-token-2";
+    const beforeHeaderSwitch = mcp.requests.length;
+    const secondHeaderEvents: SessionOutput[] = [];
+    for await (const output of sendMessage(client, {
+      agent: "parallel-cap",
+      session: "concurrent",
+      taskQueue: "teve-parallel-cap",
+      text: 'call teve__tool {"name":"tracker__list_issues","input":{"team":"TEV"}}',
+    })) {
+      secondHeaderEvents.push(output);
+    }
+    const secondResult = secondHeaderEvents.find(
+      (e): e is Extract<SessionOutput, { type: "tool.result" }> => e.type === "tool.result"
+    );
+    expect(secondResult?.output).toEqual({ team: "TEV", issues: ["TEV-1", "TEV-2"] });
+    const headerSwitchRequests = mcp.requests.slice(beforeHeaderSwitch);
+    expect(headerSwitchRequests.map((r) => r.method)).toContain("initialize");
+    expect(headerSwitchRequests.at(-1)?.authorization).toBe("Bearer dyn-token-2");
   } finally {
     parallelWorker.shutdown();
     await parallelRunning;

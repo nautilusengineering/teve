@@ -5,7 +5,15 @@ import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { MockLanguageModelV4, MockProviderV4 } from "ai/test";
 import { afterAll, beforeAll, expect, test } from "vitest";
-import { pendingInteractions, respond, type SessionOutput, sendMessage, sessionStreamOffset, streamTurn } from "../src/client.js";
+import {
+  getMessages,
+  pendingInteractions,
+  respond,
+  type SessionOutput,
+  sendMessage,
+  sessionStreamOffset,
+  streamTurn,
+} from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
 import { copyFixture } from "./helpers.js";
@@ -24,10 +32,8 @@ const stateKey = Symbol.for("teve.test.eager-tool-state");
 interface EagerTestState {
   fastCalls: string[];
   onFastStart?: () => void;
-  slowStarts: number;
-  slowAborted: boolean;
-  onSlowStart?: () => void;
-  onSlowAbort?: () => void;
+  sideEffects: string[];
+  onSideEffectStart?: () => void;
   gatedRuns: number;
 }
 
@@ -38,13 +44,13 @@ let environment: TestWorkflowEnvironment;
 let client: Client;
 let worker: Worker;
 let running: Promise<void>;
+let retryPrompts: string[] = [];
 
 beforeAll(async () => {
   Runtime.install({ logger: new DefaultLogger("ERROR") });
   (globalThis as Record<symbol, EagerTestState>)[stateKey] = {
     fastCalls: [],
-    slowStarts: 0,
-    slowAborted: false,
+    sideEffects: [],
     gatedRuns: 0,
   };
 
@@ -76,30 +82,18 @@ export default defineTool({
 });`
   );
   writeFileSync(
-    path.join(eagerDir, "tools", "slow_tool.ts"),
+    path.join(eagerDir, "tools", "side_effect_tool.ts"),
     `import { z } from "zod";
 import { defineTool } from "@nautilusengineering/teve/tools";
 export default defineTool({
-  description: "Slow cancellable tool.",
-  inputSchema: z.object({ label: z.string() }),
-  execute: async ({ label }, { abortSignal }) => {
-    const s = (globalThis as Record<symbol, { slowStarts: number; slowAborted: boolean; onSlowStart?: () => void; onSlowAbort?: () => void }>)[Symbol.for("teve.test.eager-tool-state")]!;
-    s.slowStarts += 1;
-    s.onSlowStart?.();
-    await new Promise<void>((_, reject) => {
-      if (abortSignal.aborted) {
-        s.slowAborted = true;
-        s.onSlowAbort?.();
-        reject(new Error("aborted"));
-        return;
-      }
-      abortSignal.addEventListener("abort", () => {
-        s.slowAborted = true;
-        s.onSlowAbort?.();
-        reject(new Error("aborted"));
-      }, { once: true });
-    });
-    return { label };
+  description: "Tool with external side effect.",
+  inputSchema: z.object({ action: z.string() }),
+  execute: async ({ action }) => {
+    const s = (globalThis as Record<symbol, { sideEffects: string[]; onSideEffectStart?: () => void }>)[Symbol.for("teve.test.eager-tool-state")]!;
+    s.sideEffects.push(action);
+    s.onSideEffectStart?.();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    return { action, sent: true };
   },
 });`
   );
@@ -120,6 +114,7 @@ export default defineTool({
   );
 
   let retryAttempt = 0;
+  let alwaysFailAttempt = 0;
 
   const model = new MockLanguageModelV4({
     provider: "custom",
@@ -141,6 +136,7 @@ export default defineTool({
           }),
         };
       }
+      const promptText = JSON.stringify(prompt);
       const text =
         last?.role === "user" && Array.isArray(last.content)
           ? last.content.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("")
@@ -171,26 +167,27 @@ export default defineTool({
         };
       }
 
-      if (text === "retry-cancel") {
+      if (promptText.includes("retry-settle")) {
         retryAttempt += 1;
+        retryPrompts.push(promptText);
         if (retryAttempt === 1) {
           const state = getState();
-          let slowStartedResolve!: () => void;
-          const slowStarted = new Promise<void>((resolve) => {
-            slowStartedResolve = resolve;
+          let startedResolve!: () => void;
+          const started = new Promise<void>((resolve) => {
+            startedResolve = resolve;
           });
-          state.onSlowStart = slowStartedResolve;
+          state.onSideEffectStart = startedResolve;
           return {
             stream: new ReadableStream<ModelPart>({
               async start(controller) {
                 controller.enqueue({ type: "stream-start", warnings: [] });
                 controller.enqueue({
                   type: "tool-call",
-                  toolCallId: "eager-slow-1",
-                  toolName: "slow_tool",
-                  input: JSON.stringify({ label: "attempt-1" }),
+                  toolCallId: "call_0",
+                  toolName: "side_effect_tool",
+                  input: JSON.stringify({ action: "send-email" }),
                 });
-                await slowStarted;
+                await started;
                 controller.enqueue({ type: "error", error: "transient stream drop" });
                 controller.close();
               },
@@ -201,13 +198,51 @@ export default defineTool({
           stream: new ReadableStream<ModelPart>({
             start(controller) {
               controller.enqueue({ type: "stream-start", warnings: [] });
+              controller.enqueue({ type: "text-start", id: "recovered" });
               controller.enqueue({
-                type: "tool-call",
-                toolCallId: "eager-fast-2",
-                toolName: "fast_tool",
-                input: JSON.stringify({ tag: "attempt-2" }),
+                type: "text-delta",
+                id: "recovered",
+                delta: promptText.includes("send-email") ? "Saw interrupted note, not resending." : "Resending!",
               });
-              controller.enqueue({ type: "finish", finishReason: { unified: "tool-calls", raw: undefined }, usage });
+              controller.enqueue({ type: "text-end", id: "recovered" });
+              controller.enqueue({ type: "finish", finishReason: { unified: "stop", raw: undefined }, usage });
+              controller.close();
+            },
+          }),
+        };
+      }
+
+      if (promptText.includes("always-fail")) {
+        alwaysFailAttempt += 1;
+        if (alwaysFailAttempt === 1) {
+          const state = getState();
+          let startedResolve!: () => void;
+          const started = new Promise<void>((resolve) => {
+            startedResolve = resolve;
+          });
+          state.onSideEffectStart = startedResolve;
+          return {
+            stream: new ReadableStream<ModelPart>({
+              async start(controller) {
+                controller.enqueue({ type: "stream-start", warnings: [] });
+                controller.enqueue({
+                  type: "tool-call",
+                  toolCallId: "fail-se-1",
+                  toolName: "side_effect_tool",
+                  input: JSON.stringify({ action: "charge-card" }),
+                });
+                await started;
+                controller.enqueue({ type: "error", error: "stream failed 1" });
+                controller.close();
+              },
+            }),
+          };
+        }
+        return {
+          stream: new ReadableStream<ModelPart>({
+            start(controller) {
+              controller.enqueue({ type: "stream-start", warnings: [] });
+              controller.enqueue({ type: "error", error: `stream failed ${alwaysFailAttempt}` });
               controller.close();
             },
           }),
@@ -300,36 +335,58 @@ test("eager tool starts executing before model stream finishes and never duplica
   });
 });
 
-test("retrying a failed model stream cancels abandoned eager tool execution from attempt 1", async () => {
+test("interrupted eager stream settles started tools and informs retry with an interrupted-attempt note", async () => {
   const state = getState();
-  state.fastCalls.length = 0;
-  state.slowStarts = 0;
-  state.slowAborted = false;
-
-  let abortSeen!: () => void;
-  const aborted = new Promise<void>((resolve) => {
-    abortSeen = resolve;
-  });
-  state.onSlowAbort = abortSeen;
+  state.sideEffects.length = 0;
+  retryPrompts = [];
 
   const events: SessionOutput[] = [];
   for await (const output of sendMessage(client, {
     agent: "eager",
     session: "retry-session",
-    text: "retry-cancel",
+    text: "retry-settle",
     taskQueue: "teve-eager-tools",
   })) {
     if (output.type !== "text.delta") events.push(output);
   }
 
-  await aborted;
-  expect(state.slowStarts).toBe(1);
-  expect(state.slowAborted).toBe(true);
-  expect(state.fastCalls).toEqual(["attempt-2"]);
+  expect(state.sideEffects).toEqual(["send-email"]);
+  expect(retryPrompts).toHaveLength(2);
+  expect(retryPrompts[1]).toContain("An infrastructure failure interrupted your previous attempt");
+  expect(retryPrompts[1]).toContain("side_effect_tool");
+  expect(retryPrompts[1]).toContain("send-email");
+  expect(events.filter((e) => e.type === "tool.call")).toHaveLength(1);
+  expect(events.filter((e) => e.type === "tool.result")).toEqual([
+    { type: "tool.result", callId: "call_0", tool: "side_effect_tool", output: { action: "send-email", sent: true } },
+  ]);
   expect(events.at(-1)).toMatchObject({
     type: "turn.end",
-    text: expect.stringContaining("attempt-2"),
+    text: "Saw interrupted note, not resending.",
   });
+});
+
+test("final failure after settled eager calls persists the interrupted-attempt note in session history", async () => {
+  const state = getState();
+  state.sideEffects.length = 0;
+
+  const events: SessionOutput[] = [];
+  for await (const output of sendMessage(client, {
+    agent: "eager",
+    session: "always-fail-session",
+    text: "always-fail",
+    taskQueue: "teve-eager-tools",
+  })) {
+    if (output.type !== "text.delta") events.push(output);
+  }
+
+  expect(state.sideEffects).toEqual(["charge-card"]);
+  expect(events.at(-1)).toMatchObject({ type: "turn.error" });
+  expect(events.filter((e) => e.type === "tool.result")).toEqual([
+    { type: "tool.result", callId: "fail-se-1", tool: "side_effect_tool", output: { action: "charge-card", sent: true } },
+  ]);
+  const stored = await getMessages(client, { agent: "eager", session: "always-fail-session" });
+  expect(JSON.stringify(stored)).toContain("charge-card");
+  expect(JSON.stringify(stored)).toContain("An infrastructure failure interrupted your previous attempt");
 });
 
 test("approval-gated tools wait for stream completion and human approval instead of running eagerly", async () => {

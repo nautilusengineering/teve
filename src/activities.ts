@@ -33,6 +33,7 @@ import { type ClaudeSdk, type ClaudeTurnInput, type ClaudeTurnResult, runClaudeT
 import {
   callConnection,
   type CompletedSignIn,
+  connectionConfigFingerprint,
   type ConnectionToolResult,
   PUBLIC_URL_ENV,
   type StartedSignIn,
@@ -591,11 +592,12 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       : undefined;
     const dynamicConnectionMeta = isCatalog && agent.dynamicConnectionSources !== undefined
       ? {
-          connections: agent.connections.map(({ connectionName, url, description, approval }) => ({
-            connectionName,
-            url,
-            description,
-            ...(approval !== undefined && { approval: true }),
+          connections: agent.connections.map((connection) => ({
+            connectionName: connection.connectionName,
+            url: connection.url,
+            description: connection.description,
+            configDigest: connectionConfigFingerprint(connection),
+            ...(connection.approval !== undefined && { approval: true }),
           })),
           memos: agent.dynamicConnectionSources.map((file) => [file, memos?.forSource(file)]),
         }

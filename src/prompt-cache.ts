@@ -2,6 +2,7 @@
 // Copyright 2026 Vercel, Inc., Apache-2.0; see src/vendor/eve/LICENSE.
 import type { Duration } from "@temporalio/common";
 import type { JSONValue, LanguageModel, ModelMessage, SystemModelMessage, ToolSet } from "ai";
+import { CHECKPOINT_MARKER } from "./compaction.js";
 import { anthropicNativeCompaction, holdsAnthropicCompaction } from "./vendor/eve/execution/compaction/anthropic.js";
 import { openaiNativeCompaction } from "./vendor/eve/execution/compaction/openai.js";
 import {
@@ -75,18 +76,59 @@ export function nativeCompactionProfileOf(kind: NativeCompactionKind | undefined
   return undefined;
 }
 
+function holdsOpenAICompaction(message: ModelMessage): boolean {
+  return (
+    message.role === "assistant" &&
+    Array.isArray(message.content) &&
+    message.content.some((part) => part.type === "custom" && part.kind === "openai.compaction")
+  );
+}
+
 export function hasNativeCompactionRecord(messages: readonly ModelMessage[]): boolean {
-  for (const message of messages) {
-    if (holdsAnthropicCompaction(message)) return true;
+  return lastNativeCompactionIndex(messages) !== -1;
+}
+
+export function lastNativeCompactionIndex(messages: readonly ModelMessage[]): number {
+  return messages.findLastIndex((message) => holdsAnthropicCompaction(message) || holdsOpenAICompaction(message));
+}
+
+export function nativeCompactionRecordIndex(
+  profile: ModelCacheProfile | undefined,
+  messages: readonly ModelMessage[],
+): number {
+  if (profile?.nativeCompaction === "anthropic") return messages.findLastIndex(holdsAnthropicCompaction);
+  if (profile?.nativeCompaction === "openai") return messages.findLastIndex(holdsOpenAICompaction);
+  return -1;
+}
+
+export function canRunNativeCompaction(
+  profile: ModelCacheProfile | undefined,
+  messages: readonly ModelMessage[],
+): boolean {
+  const at = nativeCompactionRecordIndex(profile, messages);
+  return at === -1 || messages.slice(at + 1).some((message) => message.role !== "user");
+}
+
+export function hasNativeCompactionTrigger(
+  profile: ModelCacheProfile | undefined,
+  providerOptions: ModelProviderOptions | undefined,
+): boolean {
+  return nativeCompactionProfileOf(profile?.nativeCompaction)?.isTrigger(providerOptions) === true;
+}
+
+export function compactionHeadLength(messages: readonly ModelMessage[]): number {
+  const at = lastNativeCompactionIndex(messages);
+  if (at >= 0) {
     if (
-      message.role === "assistant" &&
-      Array.isArray(message.content) &&
-      message.content.some((part) => part.type === "custom" && part.kind === "openai.compaction")
+      messages[at + 1]?.role === "user" &&
+      messages[at + 1]?.content === CHECKPOINT_MARKER &&
+      messages[at + 2]?.role === "assistant"
     ) {
-      return true;
+      return at + 3;
     }
+    return at + 1;
   }
-  return false;
+  return Math.min(2, messages.length);
 }
 
 export function prepareModelCompactionRequest(
@@ -110,10 +152,11 @@ export function prepareModelCompactionRequest(
     nativeCompaction: nativeCompactionProfileOf(profile?.nativeCompaction),
     rejectsAssistantFinalPrompt: false,
   };
-  const warning = unreadableCompactionWarning(resolved, request.messages, {
+  const rawWarning = unreadableCompactionWarning(resolved, request.messages, {
     provider: resolved.provider,
     modelId,
   });
+  const warning = rawWarning?.replace(/\beve\b/g, "teve");
   const prepared = prepareNativeCompactionRequest(resolved, {
     messages: request.messages,
     providerOptions: request.providerOptions as Parameters<typeof prepareNativeCompactionRequest>[1]["providerOptions"],

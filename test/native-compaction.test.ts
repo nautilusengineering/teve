@@ -57,6 +57,7 @@ let running: Promise<void>;
 
 let anthropicFailNative = false;
 let anthropicUnsigned = false;
+let openaiFailNative = false;
 let anthropicModel: MockLanguageModelV4;
 let openaiGatewayModel: MockLanguageModelV4;
 let plainModel: MockLanguageModelV4;
@@ -93,6 +94,15 @@ export default defineTool({
 });`
       );
     }
+  );
+
+  addAgent(
+    "openai-auto",
+    `import { defineAgent } from "@nautilusengineering/teve";
+export default defineAgent({
+  model: "openai/gpt-5.4",
+  compaction: { contextWindow: 4500, threshold: 0.5 },
+});`
   );
 
   addAgent(
@@ -185,6 +195,7 @@ export default defineAgent({
     doGenerate: async ({ prompt, providerOptions }) => {
       const openaiOpts = providerOptions?.openai as Record<string, unknown> | undefined;
       if (openaiOpts?.compactionTrigger === true) {
+        if (openaiFailNative) throw new Error("OpenAI native compaction unavailable.");
         return {
           content: [
             {
@@ -198,7 +209,12 @@ export default defineAgent({
           warnings: [],
         };
       }
-      throw new Error("Unexpected non-native generate call on OpenAI model.");
+      return {
+        content: [{ type: "text", text: "OpenAI text fallback summary." }],
+        finishReason: { unified: "stop", raw: "completed" },
+        usage: usageOf(prompt),
+        warnings: [],
+      };
     },
     doStream: async ({ prompt }) => {
       const last = prompt.at(-1);
@@ -441,4 +457,46 @@ test("switching providers strips unreadable native compaction blocks from the re
   expect(JSON.stringify(openaiCall.prompt)).not.toContain("Anthropic native summary.");
   const stored: ModelMessage[] = await getMessages(client, { agent: "switcher", session: "switch-1" });
   expect(JSON.stringify(stored)).toContain("sig-anthropic-1");
+});
+
+test("text compaction fallback after OpenAI native compaction keeps the native record intact", async () => {
+  openaiFailNative = false;
+  try {
+    for (const label of ["one", "two", "three"]) {
+      await runTurn("openai-auto", "oai-keep-1", long(label));
+    }
+    const nativeEvents = await runTurn("openai-auto", "oai-keep-1", "trigger native");
+    expect(nativeEvents.find((e) => e.type === "context.settled")).toMatchObject({
+      kind: "compaction",
+      outcome: "completed",
+      stage: "native",
+    });
+
+    openaiFailNative = true;
+    const fallbackEvents: SessionOutput[] = [];
+    for (const label of ["four", "five", "six", "seven"]) {
+      fallbackEvents.push(...(await runTurn("openai-auto", "oai-keep-1", long(label))));
+    }
+    expect(fallbackEvents.find((e) => e.type === "context.settled")).toMatchObject({
+      kind: "compaction",
+      outcome: "completed",
+      stage: "tail",
+    });
+
+    const stored = await getMessages(client, { agent: "openai-auto", session: "oai-keep-1" });
+    expect(stored[0]).toMatchObject({
+      role: "assistant",
+      content: [
+        {
+          type: "custom",
+          kind: "openai.compaction",
+          providerOptions: { openai: { encryptedContent: "enc-openai-1" } },
+        },
+      ],
+    });
+    expect(stored[1]).toEqual({ role: "user", content: CHECKPOINT_MARKER });
+    expect(stored[2]).toEqual({ role: "assistant", content: "OpenAI text fallback summary." });
+  } finally {
+    openaiFailNative = false;
+  }
 });
