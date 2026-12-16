@@ -48,7 +48,6 @@ export declare const READ_FROM_QUERY = "readFrom";
 export declare const EVENTS_QUERY = "events";
 export declare const STREAM_ITEMS_QUERY = "streamItems";
 export declare const CLAUDE_TRANSCRIPT_SIGNAL = "claudeTranscript";
-export declare const EAGER_TOOL_CALL_SIGNAL = "teve.eagerToolCall";
 export declare const CLAUDE_TOOL_UPDATE = "claudeTool";
 export declare const CLAUDE_SESSION_QUERY = "claudeSession";
 export declare const CLAUDE_CALL_QUERY = "claudeCall";
@@ -441,13 +440,6 @@ export interface ToolManifest {
  * at the start of every turn, so an edit to the agent folder applies to the
  * next message without changing workflow code.
  */
-export interface EagerToolCallSignal {
-    stepId: string;
-    attempt: number;
-    toolCallId: string;
-    toolName: string;
-    input: string;
-}
 export interface AgentManifest {
     allowClientTools?: true;
     clientToolCatalog?: {
@@ -499,7 +491,6 @@ export interface AgentManifest {
     structuredOutput?: "provider";
     cacheKeepWarm?: KeepWarmSettings;
     tasks?: TaskCatalog;
-    eagerToolExecution?: true;
 }
 export interface TurnRef {
     parent?: ParentSession;

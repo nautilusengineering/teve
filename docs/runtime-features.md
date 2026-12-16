@@ -1,6 +1,6 @@
 # Runtime performance and compaction features
 
-teve implements four runtime capabilities from `eve@1.16.0` on top of Temporal workflows and activities.
+teve implements three runtime capabilities from `eve@1.16.0` on top of Temporal workflows and activities.
 
 ## MCP schema caching and connection pooling
 
@@ -36,24 +36,3 @@ export default defineAgent({
 - `"native"`: requires a model that supports native compaction and fails if unsupported or if native compaction errors. Cannot be combined with `compaction.model`.
 - `"text"`: always summarizes with text compaction (preserving an existing native compaction record if the current model can read it).
 - Cross-provider model switches strip unreadable foreign native compaction records from outgoing requests and log a warning.
-
-## Experimental eager tool execution (`experimental.eagerToolExecution`)
-
-Opt in per native-harness agent in `agent.ts`:
-
-```ts
-import { defineAgent } from "@nautilusengineering/teve";
-
-export default defineAgent({
-  model: "claude-sonnet-4-6",
-  experimental: {
-    eagerToolExecution: true,
-  },
-});
-```
-
-- While `invokeModelStreaming` streams a model response, eligible `tool-call` parts signal the workflow run (`teve.eagerToolCall`, pinned to `(workflowId, runId)`) so tool activities begin immediately without waiting for stream completion.
-- Ineligible tools — approval-gated tools, `teve__tool`, workflow tools, authored workflow tools, client tools, subscription tools, provider-executed tools, and text-only steps — always wait for stream completion.
-- When `streamText` finishes, tool execution claims the matching eager promise by `(toolCallId, toolName, canonicalInput)` so eligible tools never run twice.
-- If a model stream fails after an eager tool has already started, `invokeModelStreaming` stops automatic activity retries; the workflow lets started eager calls settle cleanly, appends an interrupted-attempt note listing what ran (persisting it even if all retries fail), and retries only if no eager call opened an interactive sign-in.
-- **Rollout:** deploy workers carrying the updated `invokeModelStreaming` activity before enabling `experimental.eagerToolExecution: true`.

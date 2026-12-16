@@ -5,7 +5,7 @@ import { ApplicationFailure } from "@temporalio/common";
 import type { WorkerOptions } from "@temporalio/worker";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import type { wrapProvider } from "ai";
-import { EAGER_TOOL_CALL_SIGNAL, type EagerToolCallSignal, MODEL_RESTART } from "./types.js";
+import { MODEL_RESTART } from "./types.js";
 
 /** An AI SDK provider. It resolves a model ID to a model. */
 export type ModelProvider = ReturnType<typeof wrapProvider>;
@@ -23,12 +23,7 @@ type ProviderMetadata = NonNullable<Extract<ModelPart, { type: "reasoning-end" }
  */
 export interface ModelActivities {
   invokeModel(args: { modelId: string; options: ModelCall }): Promise<ModelResult>;
-  invokeModelStreaming(args: {
-    modelId: string;
-    options: ModelCall;
-    streamingTopic: string;
-    eager?: { stepId: string };
-  }): Promise<ModelResult>;
+  invokeModelStreaming(args: { modelId: string; options: ModelCall; streamingTopic: string }): Promise<ModelResult>;
 }
 
 const HEARTBEAT_INTERVAL_MS = 2_000;
@@ -51,7 +46,7 @@ export function createModelActivities(provider: ModelProvider): ModelActivities 
     },
 
     /** Publishes each part of the stream to the workflow's stream, and returns the assembled result. */
-    async invokeModelStreaming({ modelId, options, streamingTopic, eager }) {
+    async invokeModelStreaming({ modelId, options, streamingTopic }) {
       const context = Context.current();
       // Temporal delivers cancellation with the reply to a heartbeat. A heartbeat per part alone would not see
       // a stop while the provider still processes the prompt.
@@ -73,8 +68,6 @@ export function createModelActivities(provider: ModelProvider): ModelActivities 
         let response: Pick<NonNullable<ModelResult["response"]>, "id" | "timestamp" | "modelId"> | undefined;
         let finished = false;
         let failure: { error: unknown } | undefined;
-        let signaledEager = false;
-        const signalPromises: Promise<unknown>[] = [];
         const text = new Map<string, string>();
         const textMetadata = new Map<string, ProviderMetadata | undefined>();
         const noteText = (part: { id: string; providerMetadata?: ProviderMetadata }) =>
@@ -87,118 +80,80 @@ export function createModelActivities(provider: ModelProvider): ModelActivities 
         const noteReasoning = (part: { id: string; providerMetadata?: ProviderMetadata }) =>
           reasoningMetadata.set(part.id, mergeMetadata(reasoningMetadata.get(part.id), part.providerMetadata));
 
-        try {
-          for await (const part of streamed.stream) {
-            context.heartbeat();
-            events.publish(encoder.encode(JSON.stringify(part)));
+        for await (const part of streamed.stream) {
+          context.heartbeat();
+          events.publish(encoder.encode(JSON.stringify(part)));
 
-            switch (part.type) {
-              case "stream-start":
-                warnings.push(...part.warnings);
-                break;
-              case "text-start":
-                text.set(part.id, "");
-                noteText(part);
-                break;
-              case "text-delta":
-                text.set(part.id, (text.get(part.id) ?? "") + part.delta);
-                noteText(part);
-                break;
-              case "text-end": {
-                noteText(part);
-                const providerMetadata = textMetadata.get(part.id);
-                content.push({
-                  type: "text",
-                  text: text.get(part.id) ?? "",
-                  ...(providerMetadata !== undefined && { providerMetadata }),
-                });
-                text.delete(part.id);
-                textMetadata.delete(part.id);
-                break;
-              }
-              case "reasoning-start":
-                reasoning.set(part.id, "");
-                noteReasoning(part);
-                break;
-              case "reasoning-delta":
-                reasoning.set(part.id, (reasoning.get(part.id) ?? "") + part.delta);
-                noteReasoning(part);
-                break;
-              case "reasoning-end":
-                noteReasoning(part);
-                content.push({
-                  type: "reasoning",
-                  text: reasoning.get(part.id) ?? "",
-                  providerMetadata: reasoningMetadata.get(part.id),
-                });
-                reasoning.delete(part.id);
-                reasoningMetadata.delete(part.id);
-                break;
-              case "response-metadata":
-                response = { id: part.id, timestamp: part.timestamp, modelId: part.modelId };
-                break;
-              case "finish":
-                finishReason = part.finishReason;
-                usage = part.usage;
-                finished = true;
-                break;
-              case "error":
-                failure = { error: part.error };
-                break;
-              case "tool-call":
-                if (eager !== undefined && part.providerExecuted !== true) {
-                  const execution = context.info.workflowExecution;
-                  if (execution !== undefined) {
-                    try {
-                      const signal: EagerToolCallSignal = {
-                        stepId: eager.stepId,
-                        attempt: context.info.attempt,
-                        toolCallId: part.toolCallId,
-                        toolName: part.toolName,
-                        input: part.input,
-                      };
-                      signaledEager = true;
-                      signalPromises.push(
-                        context.client.workflow
-                          .getHandle(execution.workflowId, execution.runId)
-                          .signal(EAGER_TOOL_CALL_SIGNAL, signal)
-                          .catch(() => undefined)
-                      );
-                    } catch {
-                      undefined;
-                    }
-                  }
-                }
-                content.push(part);
-                break;
-              case "tool-result":
-              case "file":
-              case "source":
-              case "reasoning-file":
-              case "custom":
-              case "tool-approval-request":
-                content.push(part);
-                break;
+          switch (part.type) {
+            case "stream-start":
+              warnings.push(...part.warnings);
+              break;
+            case "text-start":
+              text.set(part.id, "");
+              noteText(part);
+              break;
+            case "text-delta":
+              text.set(part.id, (text.get(part.id) ?? "") + part.delta);
+              noteText(part);
+              break;
+            case "text-end": {
+              noteText(part);
+              const providerMetadata = textMetadata.get(part.id);
+              content.push({
+                type: "text",
+                text: text.get(part.id) ?? "",
+                ...(providerMetadata !== undefined && { providerMetadata }),
+              });
+              text.delete(part.id);
+              textMetadata.delete(part.id);
+              break;
             }
+            case "reasoning-start":
+              reasoning.set(part.id, "");
+              noteReasoning(part);
+              break;
+            case "reasoning-delta":
+              reasoning.set(part.id, (reasoning.get(part.id) ?? "") + part.delta);
+              noteReasoning(part);
+              break;
+            case "reasoning-end":
+              noteReasoning(part);
+              content.push({
+                type: "reasoning",
+                text: reasoning.get(part.id) ?? "",
+                providerMetadata: reasoningMetadata.get(part.id),
+              });
+              reasoning.delete(part.id);
+              reasoningMetadata.delete(part.id);
+              break;
+            case "response-metadata":
+              response = { id: part.id, timestamp: part.timestamp, modelId: part.modelId };
+              break;
+            case "finish":
+              finishReason = part.finishReason;
+              usage = part.usage;
+              finished = true;
+              break;
+            case "error":
+              failure = { error: part.error };
+              break;
+            case "tool-call":
+            case "tool-result":
+            case "file":
+            case "source":
+            case "reasoning-file":
+            case "custom":
+            case "tool-approval-request":
+              content.push(part);
+              break;
           }
-        } catch (error) {
-          if (signalPromises.length > 0) await Promise.allSettled(signalPromises);
-          if (signaledEager && !context.cancellationSignal.aborted) {
-            throw ApplicationFailure.nonRetryable(
-              error instanceof Error ? error.message : String(error),
-              "EagerStreamInterrupted"
-            );
-          }
-          throw error;
         }
-        if (signalPromises.length > 0) await Promise.allSettled(signalPromises);
 
         // The error is untyped, so the retry policy decides, as it does for an error that `doGenerate` throws.
         if (failure !== undefined) {
-          const message = `Model stream emitted an error part${finished ? "" : " and ended without a finish part"}: ${failure.error}`;
-          throw signaledEager
-            ? ApplicationFailure.nonRetryable(message, "EagerStreamInterrupted")
-            : ApplicationFailure.retryable(message);
+          throw ApplicationFailure.retryable(
+            `Model stream emitted an error part${finished ? "" : " and ended without a finish part"}: ${failure.error}`
+          );
         }
 
         return {

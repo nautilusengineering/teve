@@ -518,21 +518,6 @@ async function loadAgent(root, location, log, child, parentPolicy) {
     if (harness !== undefined && harness !== "claude-code") {
         throw new Error(`${relative}/${agentFile}: \`harness\` must be "claude-code" when it is set.`);
     }
-    let eagerToolExecution;
-    if (config.experimental !== undefined) {
-        const experimental = expectObjectRecord(config.experimental, `${relative}/${agentFile}: "experimental" must be an object.`);
-        expectOnlyKnownKeys(experimental, ["eagerToolExecution"], `${relative}/${agentFile}: In "experimental":`);
-        if (experimental.eagerToolExecution !== undefined) {
-            if (typeof experimental.eagerToolExecution !== "boolean") {
-                throw new Error(`${relative}/${agentFile}: "experimental.eagerToolExecution" must be a boolean.`);
-            }
-            if (experimental.eagerToolExecution && harness === "claude-code") {
-                throw new Error(`${relative}/${agentFile}: "experimental.eagerToolExecution" requires the native harness.`);
-            }
-            if (experimental.eagerToolExecution)
-                eagerToolExecution = true;
-        }
-    }
     const instructionSources = instructionFiles.map((file) => {
         const logicalPath = path.relative(root, file);
         if (file.endsWith(".md")) {
@@ -1034,7 +1019,6 @@ async function loadAgent(root, location, log, child, parentPolicy) {
                     summaryProviderOptions: providerOptions,
                 }),
                 ...(structuredOutput !== undefined && { structuredOutput }),
-                ...(eagerToolExecution === true && { eagerToolExecution }),
                 ...(memory.size > 0 && {
                     memory: [...memory].map(([slot, definition]) => memorySlotManifest(slot, definition)),
                 }),

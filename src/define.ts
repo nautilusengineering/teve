@@ -59,11 +59,6 @@ export interface AgentConfig {
    * harness.
    */
   harness?: Harness;
-  experimental?: ExperimentalAgentConfig;
-}
-
-export interface ExperimentalAgentConfig {
-  eagerToolExecution?: boolean;
 }
 
 export const MODEL_REASONING_LEVELS = ["provider-default", "none", "minimal", "low", "medium", "high", "xhigh"] as const;

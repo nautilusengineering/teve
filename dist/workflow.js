@@ -26,8 +26,8 @@ import { APPROVAL_ID_PREFIX, APPROVAL_OPTIONS, APPROVAL_TIMEOUT_MS, RELAY_ID_PRE
 import { KEEP_WARM_MAX_OUTPUT_TOKENS, keepWarmOptions, withoutLastAnswer } from "./keep-warm.js";
 import { canRunNativeCompaction, compactionHeadLength, hasNativeCompactionRecord, hasNativeCompactionTrigger, nativeCompactionProfileOf, nativeCompactionRecordIndex, prepareModelCompactionRequest, promptCaching, } from "./prompt-cache.js";
 import { invalidInput, schemaProblem } from "./json-schema.js";
-import { ANSWER_UPDATE, CACHE_TOPIC, CANCEL_UPDATE, CLEAR_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, CLAUDE_CALL_QUERY, CLAUDE_SESSION_QUERY, CLAUDE_TOOL_UPDATE, CLAUDE_TRANSCRIPT_LIMIT_BYTES, CLAUDE_TRANSCRIPT_SIGNAL, EAGER_TOOL_CALL_SIGNAL, DYNAMIC_FRAME_QUERY, EVENTS_QUERY, EVENTS_TOPIC, MAX_TOOL_RESULT_CHARS, MESSAGE_SIGNAL, MESSAGE_UPDATE, MESSAGES_QUERY, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, OPEN_QUESTION_QUERY, MODEL_TOPIC, READ_FROM_QUERY, REPLY_TEXT_PLACEHOLDER, replyMessageId, SANDBOX_STATE_QUERY, SIGN_IN_UPDATE, STREAM_ITEMS_QUERY, turnIdOf, workflowIdOfSession, } from "./types.js";
-import { catalogCallName, CALL_TOOL_NAME, SEARCH_TOOL_NAME } from "./connections/catalog-tools.js";
+import { ANSWER_UPDATE, CACHE_TOPIC, CANCEL_UPDATE, CLEAR_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, CLAUDE_CALL_QUERY, CLAUDE_SESSION_QUERY, CLAUDE_TOOL_UPDATE, CLAUDE_TRANSCRIPT_LIMIT_BYTES, CLAUDE_TRANSCRIPT_SIGNAL, DYNAMIC_FRAME_QUERY, EVENTS_QUERY, EVENTS_TOPIC, MAX_TOOL_RESULT_CHARS, MESSAGE_SIGNAL, MESSAGE_UPDATE, MESSAGES_QUERY, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, OPEN_QUESTION_QUERY, MODEL_TOPIC, READ_FROM_QUERY, REPLY_TEXT_PLACEHOLDER, replyMessageId, SANDBOX_STATE_QUERY, SIGN_IN_UPDATE, STREAM_ITEMS_QUERY, turnIdOf, workflowIdOfSession, } from "./types.js";
+import { catalogCallName, CALL_TOOL_NAME } from "./connections/catalog-tools.js";
 import { WEB_SEARCH_TOOL_ID } from "./tools/provider-tool-id.js";
 import { defaultToolModelOutput } from "./vendor/eve/tools/model-output.js";
 import { isToolResultViews, toolResultBudget } from "./tools/result.js";
@@ -677,62 +677,9 @@ function toolRuns(agent, events, sandbox, session, turn) {
     }
     return runs;
 }
-const MAX_INTERRUPTED_NOTED_CALLS = 20;
-const MAX_INTERRUPTED_INPUT_CHARS = 500;
-function stableJson(value) {
-    if (value === null || typeof value !== "object")
-        return JSON.stringify(value) ?? "undefined";
-    if (Array.isArray(value))
-        return `[${value.map((item) => stableJson(item)).join(",")}]`;
-    const entries = Object.entries(value)
-        .filter(([, entry]) => entry !== undefined)
-        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-    return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${stableJson(entry)}`).join(",")}}`;
-}
-function formatInterruptedAttemptNote(calls) {
-    if (calls.length === 0)
-        return undefined;
-    const lines = calls.slice(0, MAX_INTERRUPTED_NOTED_CALLS).map((call) => {
-        const serialized = call.input === undefined ? "" : (JSON.stringify(call.input) ?? "");
-        const input = serialized === ""
-            ? ""
-            : ` ${serialized.length <= MAX_INTERRUPTED_INPUT_CHARS ? serialized : `${serialized.slice(0, MAX_INTERRUPTED_INPUT_CHARS)}… (truncated)`}`;
-        const status = call.ok
-            ? "This call completed, but its result was lost when the step running it was interrupted."
-            : "This call failed before the step running it was interrupted.";
-        return `- ${call.name}${input}: ${status}`;
-    });
-    if (calls.length > MAX_INTERRUPTED_NOTED_CALLS) {
-        lines.push(`- ${calls.length - MAX_INTERRUPTED_NOTED_CALLS} more calls.`);
-    }
-    return [
-        "An infrastructure failure interrupted your previous attempt at this step before its results were saved. It made these tool calls:",
-        ...lines,
-        "Before repeating a call that changes anything outside this conversation, check whether it already took effect.",
-    ].join("\n");
-}
-function isEagerEligibleTool(agent, manifest) {
-    if (manifest === undefined)
-        return false;
-    if (manifest.providerTool !== undefined)
-        return false;
-    if (manifest.workflow !== undefined)
-        return false;
-    if (manifest.authoredWorkflow === true)
-        return false;
-    if (manifest.clientOutputSchema !== undefined)
-        return false;
-    if (manifest.subscription === true)
-        return false;
-    if (agent.approval === true || manifest.approval === true)
-        return false;
-    if (manifest.connection === true && manifest.name !== SEARCH_TOOL_NAME)
-        return false;
-    return true;
-}
-function buildTools(agent, events, sandbox, session, turn, textOnly, takeEager) {
+function buildTools(agent, events, sandbox, session, turn, textOnly) {
     const runs = toolRuns(agent, events, sandbox, session, turn);
-    const tools = Object.fromEntries(agent.tools.map((manifest) => [
+    return Object.fromEntries(agent.tools.map((manifest) => [
         manifest.name,
         manifest.providerTool !== undefined
             ? tool({
@@ -748,17 +695,7 @@ function buildTools(agent, events, sandbox, session, turn, textOnly, takeEager) 
                 execute: async (input, options) => {
                     if (textOnly)
                         throw new Error("A text-only step cannot run tools.");
-                    const eager = takeEager?.(options.toolCallId, manifest.name, input);
-                    let output;
-                    if (eager !== undefined) {
-                        const settled = await eager.promise;
-                        if (!settled.ok)
-                            throw settled.error;
-                        output = settled.output;
-                    }
-                    else {
-                        output = await runs.get(manifest.name)(input, options.toolCallId);
-                    }
+                    const output = await runs.get(manifest.name)(input, options.toolCallId);
                     if ((deferredTarget(manifest, input) ?? manifest).outputMode !== "views-v1")
                         return output;
                     return isToolResultViews(output) ? output.modelOutput : defaultToolModelOutput(output);
@@ -779,7 +716,6 @@ function buildTools(agent, events, sandbox, session, turn, textOnly, takeEager) 
                 }),
             }),
     ]));
-    return { tools, runs };
 }
 function claudeMessageOf(line) {
     if (line.type === "user")
@@ -1409,164 +1345,6 @@ export async function agentSession(input) {
             return undefined;
         }
     };
-    let eagerSeq = 0;
-    let eagerStepContext;
-    let activeEagerStep;
-    const drainEagerStep = async () => {
-        const step = activeEagerStep;
-        activeEagerStep = undefined;
-        if (step === undefined)
-            return;
-        step.closed = true;
-        for (const entry of step.entries.values())
-            entry.scope.cancel();
-        step.scope.cancel();
-        const pending = [...step.retired, ...[...step.entries.values()].map((entry) => entry.promise)];
-        step.entries.clear();
-        step.retired.length = 0;
-        if (pending.length > 0) {
-            await wf.CancellationScope.nonCancellable(() => Promise.allSettled(pending));
-        }
-    };
-    const takeEagerEntry = (toolCallId, toolName, input) => {
-        const step = activeEagerStep;
-        const entry = step?.entries.get(toolCallId);
-        if (step === undefined || entry === undefined)
-            return undefined;
-        step.entries.delete(toolCallId);
-        if (entry.toolName !== toolName || entry.canonicalInput !== stableJson(input)) {
-            entry.scope.cancel();
-            step.retired.push(entry.promise);
-            return undefined;
-        }
-        return entry;
-    };
-    const beginEagerStep = () => {
-        const ctx = eagerStepContext;
-        if (ctx === undefined || ctx.manifest.eagerToolExecution !== true || ctx.textOnly)
-            return undefined;
-        const step = {
-            stepId: `${ctx.turnRef.id}:${ctx.stepNumber}:${++eagerSeq}`,
-            closed: false,
-            openedSignIn: false,
-            manifest: ctx.manifest,
-            runs: ctx.runs,
-            scope: new wf.CancellationScope({ cancellable: true, parent: ctx.turnScope }),
-            entries: new Map(),
-            retired: [],
-            onInterruptedNote: ctx.onInterruptedNote,
-        };
-        activeEagerStep = step;
-        return {
-            stepId: step.stepId,
-            onCompleted: async (completedCalls) => {
-                step.closed = true;
-                const matched = new Map();
-                for (const call of completedCalls) {
-                    let parsed;
-                    try {
-                        parsed = call.input === "" ? {} : JSON.parse(call.input);
-                    }
-                    catch {
-                        continue;
-                    }
-                    matched.set(call.toolCallId, { toolName: call.toolName, canonicalInput: stableJson(parsed) });
-                }
-                const stale = step.retired.splice(0);
-                for (const [callId, entry] of [...step.entries]) {
-                    const expected = matched.get(callId);
-                    if (expected === undefined ||
-                        expected.toolName !== entry.toolName ||
-                        expected.canonicalInput !== entry.canonicalInput) {
-                        entry.scope.cancel();
-                        step.entries.delete(callId);
-                        stale.push(entry.promise);
-                    }
-                }
-                if (stale.length > 0) {
-                    await wf.CancellationScope.nonCancellable(() => Promise.allSettled(stale));
-                }
-            },
-            onStreamError: async (error) => {
-                step.closed = true;
-                if (activeEagerStep === step)
-                    activeEagerStep = undefined;
-                const cancelled = wf.isCancellation(error) || running?.cancelledBy !== undefined;
-                if (cancelled) {
-                    step.scope.cancel();
-                    for (const entry of step.entries.values())
-                        entry.scope.cancel();
-                    const all = [...step.retired, ...[...step.entries.values()].map((entry) => entry.promise)];
-                    step.entries.clear();
-                    step.retired.length = 0;
-                    if (all.length > 0)
-                        await wf.CancellationScope.nonCancellable(() => Promise.allSettled(all));
-                    return { retry: false };
-                }
-                const started = [...step.entries.values()];
-                step.entries.clear();
-                const retired = step.retired.splice(0);
-                if (retired.length > 0) {
-                    await wf.CancellationScope.nonCancellable(() => Promise.allSettled(retired));
-                }
-                if (started.length === 0) {
-                    return { retry: !step.openedSignIn };
-                }
-                const settled = await Promise.all(started.map((entry) => entry.promise));
-                const note = formatInterruptedAttemptNote(started.map((entry, index) => ({
-                    name: entry.toolName,
-                    input: entry.input,
-                    ok: settled[index].ok,
-                })));
-                if (note !== undefined)
-                    step.onInterruptedNote(note);
-                return { retry: !step.openedSignIn, ...(note !== undefined && { note }) };
-            },
-        };
-    };
-    const sessionProvider = activityModels({
-        streamingTopic: MODEL_TOPIC,
-        startToCloseTimeout: "10 minutes",
-        retry: { maximumAttempts: 3 },
-        cancellationType: wf.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
-        eagerStep: beginEagerStep,
-    });
-    wf.setHandler(wf.defineSignal(EAGER_TOOL_CALL_SIGNAL), (signal) => {
-        const step = activeEagerStep;
-        const turn = running;
-        if (step === undefined || step.closed || step.stepId !== signal.stepId)
-            return;
-        if (turn === undefined || turn.cancelledBy !== undefined)
-            return;
-        if (step.entries.has(signal.toolCallId))
-            return;
-        const manifest = step.manifest.tools.find((tool) => tool.name === signal.toolName);
-        if (!isEagerEligibleTool(step.manifest, manifest))
-            return;
-        const run = step.runs.get(signal.toolName);
-        if (run === undefined)
-            return;
-        let parsedInput;
-        try {
-            parsedInput = signal.input === "" ? {} : JSON.parse(signal.input);
-        }
-        catch {
-            return;
-        }
-        if (schemaProblem(manifest.inputSchema, parsedInput, "input") !== undefined)
-            return;
-        const callScope = new wf.CancellationScope({ cancellable: true, parent: step.scope });
-        const promise = callScope
-            .run(() => run(parsedInput, signal.toolCallId))
-            .then((output) => ({ ok: true, output }), (error) => ({ ok: false, error }));
-        step.entries.set(signal.toolCallId, {
-            toolName: signal.toolName,
-            input: parsedInput,
-            canonicalInput: stableJson(parsedInput),
-            scope: callScope,
-            promise,
-        });
-    });
     wf.setHandler(wf.defineSignal(HOOK_ACTION_SIGNAL), (action) => {
         if (action.type === "end") {
             hookEndSession ??= { hook: action.hook, ...(action.reason !== undefined && { reason: action.reason }) };
@@ -1739,8 +1517,6 @@ export async function agentSession(input) {
         };
         const key = inline?.key ?? name;
         const label = inline === undefined ? name : call.tool;
-        if (activeEagerStep !== undefined && !activeEagerStep.closed)
-            activeEagerStep.openedSignIn = true;
         signIns.set(key, open);
         let claimed = false;
         try {
@@ -1858,26 +1634,8 @@ export async function agentSession(input) {
                 if (open.callbackUrl !== undefined && delivering === undefined && running?.cancelledBy === undefined)
                     startDelivery();
             }
-            else if (!program && open.ending === undefined && wf.isCancellation(error)) {
-                if (running?.cancelledBy === undefined) {
-                    signIns.delete(key);
-                    if (open.callbackUrl !== undefined) {
-                        if (open.relayed)
-                            closeChildInteraction(open.attemptId, "withdrawn", open.decline);
-                        events.publish({
-                            type: "signin.settled",
-                            attemptId: open.attemptId,
-                            name: open.name,
-                            outcome: "withdrawn",
-                            reason: "cancelled",
-                        });
-                        if (delivering === undefined)
-                            startDelivery();
-                    }
-                }
-                else if (claimed && (inline !== undefined || open.relayed)) {
-                    endSignIn(open, "withdrawn", "cancelled");
-                }
+            else if (!program && claimed && (inline !== undefined || open.relayed) && wf.isCancellation(error)) {
+                endSignIn(open, "withdrawn", "cancelled");
             }
             throw error;
         }
@@ -2962,15 +2720,13 @@ export async function agentSession(input) {
         // patch marker.
         const fromProvider = outputSchema !== undefined && agent.structuredOutput === "provider";
         const replies = outputSchema !== undefined && !fromProvider;
-        const built = buildTools(agent, events, sandbox, tools, ref, textOnly, takeEagerEntry);
         return {
             caching,
             fromProvider,
             replies,
-            runs: built.runs,
             system: caching.system(agent.systemBlocks ?? agent.instructions, extraSystemNote),
             tools: caching.tools({
-                ...built.tools,
+                ...buildTools(agent, events, sandbox, tools, ref, textOnly),
                 ...(replies && { [REPLY_TOOL_NAME]: replyTool(outputSchema, tools.workingTasks) }),
             }),
             output: fromProvider ? Output.object({ schema: jsonSchema(outputSchema) }) : undefined,
@@ -3930,7 +3686,6 @@ export async function agentSession(input) {
             const asker = batch.findLast((message) => message.replyTo !== undefined && message.id !== undefined);
             let ended;
             const finished = [];
-            const interruptedNotes = [];
             const finishedSteps = new Set();
             let stopped = false;
             let measured = compaction;
@@ -4223,14 +3978,6 @@ export async function agentSession(input) {
                             throw new wf.CancelledFailure("The turn was cancelled.");
                         }
                     };
-                    let currentRuns = call.runs;
-                    let stepTextOnly = false;
-                    const recordInterruptedNote = (stepNumber, note) => {
-                        const message = { role: "user", content: note };
-                        interruptedNotes.push(message);
-                        const existing = injected.get(stepNumber) ?? [];
-                        injected.set(stepNumber, [...existing, message]);
-                    };
                     const segment = async (stepBase) => {
                         if (releasingMedia !== undefined)
                             await releasingMedia;
@@ -4242,20 +3989,11 @@ export async function agentSession(input) {
                         suffix = new Set();
                         rebased = undefined;
                         steering = experimental_createSteering();
-                        eagerStepContext = {
-                            manifest: effective,
-                            runs: currentRuns,
-                            textOnly: stepTextOnly,
-                            turnScope: turn.scope,
-                            turnRef: ref,
-                            stepNumber: stepBase,
-                            onInterruptedNote: (note) => recordInterruptedNote(stepBase, note),
-                        };
                         const result = streamText({
                             experimental_steering: steering,
                             // A workflow cannot download a file. The worker reads each file when it calls the model.
                             experimental_download: async (requests) => requests.map(() => null),
-                            model: sessionProvider.languageModel(agent.model),
+                            model: provider.languageModel(agent.model),
                             ...(!perStep && agent.reasoning !== undefined && { reasoning: agent.reasoning }),
                             ...(!perStep && agent.maxOutputTokens !== undefined && { maxOutputTokens: agent.maxOutputTokens }),
                             system: call.system,
@@ -4266,8 +4004,6 @@ export async function agentSession(input) {
                             ...(call.output !== undefined && { output: call.output }),
                             ...(!perStep && call.providerOptions !== undefined && { providerOptions: call.providerOptions }),
                             prepareStep: async ({ messages: given, steps: done, stepNumber: localStep, experimental_steeringMessages }) => {
-                                if (activeEagerStep !== undefined)
-                                    await drainEagerStep();
                                 const stepNumber = stepBase + localStep;
                                 const unread = (turn.approval ?? turn.prospectiveApproval)?.unreadSteering;
                                 const readSteers = [...(experimental_steeringMessages ?? [])];
@@ -4389,13 +4125,11 @@ export async function agentSession(input) {
                                     lastModelSnapshot = snapshot;
                                     offered = resolved;
                                     caching = current.caching;
-                                    currentRuns = current.runs;
-                                    stepTextOnly = textOnly;
                                     for (const name of Object.keys(call.tools))
                                         delete call.tools[name];
                                     Object.assign(call.tools, current.tools);
                                     settings = {
-                                        model: sessionProvider.languageModel(resolved.model),
+                                        model: provider.languageModel(resolved.model),
                                         instructions: current.system,
                                         providerOptions: current.providerOptions,
                                         maxOutputTokens: resolved.maxOutputTokens,
@@ -4456,15 +4190,6 @@ export async function agentSession(input) {
                                         }),
                                         messages: marked,
                                     };
-                                };
-                                eagerStepContext = {
-                                    manifest: effective,
-                                    runs: currentRuns,
-                                    textOnly: stepTextOnly,
-                                    turnScope: turn.scope,
-                                    turnRef: ref,
-                                    stepNumber,
-                                    onInterruptedNote: (note) => recordInterruptedNote(stepNumber, note),
                                 };
                                 const withSuffix = append.length === 0 ? next : [...next, ...append];
                                 const skipStrictNative = offered.compaction?.strategy === "native" && !canRunNativeCompaction(offered.modelProfile, own(next));
@@ -4558,7 +4283,6 @@ export async function agentSession(input) {
                                     pendingAnnouncements.delete(globalStep);
                                 }
                                 finished.push(...(step.experimental_steeringMessages ?? []), ...(injected.get(globalStep) ?? []), ...step.response.messages);
-                                interruptedNotes.length = 0;
                                 const { cacheReadTokens = 0, cacheWriteTokens = 0 } = step.usage.inputTokenDetails;
                                 if (cacheKeepWarm !== undefined && cacheReadTokens + cacheWriteTokens > 0) {
                                     warm = {
@@ -4580,18 +4304,11 @@ export async function agentSession(input) {
                                 failure = error;
                             },
                         });
-                        try {
-                            await result.consumeStream({
-                                onError: (error) => {
-                                    failure ??= error;
-                                },
-                            });
-                        }
-                        finally {
-                            if (activeEagerStep !== undefined)
-                                await drainEagerStep();
-                            eagerStepContext = undefined;
-                        }
+                        await result.consumeStream({
+                            onError: (error) => {
+                                failure ??= error;
+                            },
+                        });
                         awaitingTasks = taskIdentity !== undefined;
                         steering = undefined;
                         if (failure !== undefined)
@@ -4624,7 +4341,6 @@ export async function agentSession(input) {
                                 .slice(compacted.step)
                                 .flatMap((step, index) => [...(index === 0 ? [] : taken(step)), ...step.response.messages]));
                         }
-                        interruptedNotes.length = 0;
                         if (compactedMedia !== undefined) {
                             const referenced = toolMediaHandles(messages);
                             releaseMedia([...compactedMedia].filter((handle) => !referenced.has(handle)));
@@ -4694,8 +4410,6 @@ export async function agentSession(input) {
                         messages.push(...finished);
                 }
                 if (turn.cancelledBy === undefined) {
-                    if (interruptedNotes.length > 0)
-                        messages.push(...interruptedNotes);
                     tasks?.stopWorking("parent turn failed");
                     if (harness === "claude-code" && (asked !== undefined || signIns.size > 0)) {
                         asked = undefined;
@@ -4710,7 +4424,7 @@ export async function agentSession(input) {
                 }
                 else {
                     stopped = true;
-                    messages.push(...finished, ...interruptedNotes, ...turn.joined.flatMap((entry) => (finishedSteps.has(entry.step) ? [] : [entry.message])));
+                    messages.push(...finished, ...turn.joined.flatMap((entry) => (finishedSteps.has(entry.step) ? [] : [entry.message])));
                     if (asked?.answer !== undefined) {
                         const answered = asked.typed ?? (asked.answerId === undefined ? undefined : { id: asked.answerId, text: asked.answer });
                         if (answered !== undefined) {
@@ -4730,9 +4444,6 @@ export async function agentSession(input) {
                 }
             }
             finally {
-                if (activeEagerStep !== undefined)
-                    await drainEagerStep();
-                eagerStepContext = undefined;
                 interactions.closeAll("interrupted");
                 for (const id of dynamicFrames.keys())
                     discardSnapshot(id);

@@ -20,9 +20,6 @@ export interface ModelActivities {
         modelId: string;
         options: ModelCall;
         streamingTopic: string;
-        eager?: {
-            stepId: string;
-        };
     }): Promise<ModelResult>;
 }
 /** The activities that run a workflow's model calls on `provider`. */
