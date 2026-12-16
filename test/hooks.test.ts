@@ -3,21 +3,25 @@ import path from "node:path";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { sessionLineTranslator } from "../src/channels/session-lines.js";
 import { cancelTurn, sendMessage, sessionWorkflowId } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
 import {
   compactCursor,
   createHookLineTranslator,
+  type HookCheckpoint,
   readHook,
   runHookLinesSegment,
   runTurnHooksSegment,
 } from "../src/hooks/runtime.js";
-import { CLEAR_UPDATE, EVENTS_TOPIC, MODEL_RESTART, MODEL_TOPIC } from "../src/types.js";
-import { createStreamChecker, reply as replyParts, type StoredLine } from "../src/vendor/eve/public/events/index.js";
+import { CLEAR_UPDATE, EVENTS_TOPIC, MODEL_RESTART, MODEL_TOPIC, READ_FROM_QUERY, type ReadFrom } from "../src/types.js";
+import { conversationOf } from "../src/vendor/eve/client/index.js";
+import type { SessionStreamEvent } from "../src/vendor/eve/protocol/session-event.js";
+import { createStreamChecker, data as dataRows, latestData, reply as replyParts, type StoredLine } from "../src/vendor/eve/public/events/index.js";
 import { defineHook, type HookContext } from "../src/vendor/eve/public/hooks/index.js";
 import { emptySessionView } from "../src/vendor/eve/protocol/session-projection/fold.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
-import { copyFixture } from "./helpers.js";
+import { copyFixture, waitForSessionEvent } from "./helpers.js";
 import { createMockProvider } from "./mock-model.js";
 
 const encoder = new TextEncoder();
@@ -566,6 +570,334 @@ describe("hooks unit", () => {
     );
     expect(admittedClears).toEqual(["clear-1"]);
   });
+
+  test("ctx.emitData validates arguments, enforces bounds, and rejects post-settlement calls", async () => {
+    let staleCtx: HookContext<"turn.settled"> | undefined;
+    const errors: string[] = [];
+    const hook = readHook(
+      "agent/hooks/validate-data.ts",
+      "validate-data",
+      defineHook({
+        events: {
+          "delivery.admitted": (_event, ctx) => {
+            ctx.emitData("session.default", { ok: true });
+            ctx.emitData("turn.override", { ok: true }, { scope: "turn" });
+          },
+          "context.settled": (_event, ctx) => {
+            ctx.emitData("after.clear", true, { scope: "session" });
+            try {
+              ctx.emitData("bad.clear", true, { scope: "turn" });
+            } catch (error) {
+              errors.push((error as Error).message);
+            }
+          },
+          "session.ended": (_event, ctx) => {
+            ctx.emitData("ignored.on.end", true);
+          },
+          "turn.settled": (_event, ctx) => {
+            staleCtx = ctx;
+            const badCalls: Array<() => void> = [
+              () => ctx.emitData("", { ok: true }),
+              () => ctx.emitData("k", { ok: true }, { id: "" }),
+              () => ctx.emitData("k", { ok: true }, { scope: "bogus" as "session" }),
+              () => ctx.emitData("k", { ok: true }, [] as unknown as { id: string }),
+              () => ctx.emitData("k", Number.NaN as unknown as number),
+              () => ctx.emitData("k", "x".repeat(16 * 1024)),
+            ];
+            for (const call of badCalls) {
+              try {
+                call();
+              } catch (error) {
+                errors.push((error as Error).message);
+              }
+            }
+            ctx.emitData("inherited.turn", { step: 1 });
+            ctx.emitData("explicit.session", { step: 2 }, { id: "s1", scope: "session" });
+          },
+        },
+      }),
+    );
+
+    const opening = await runHookLinesSegment(
+      [hook],
+      "teve:weather:emit-1",
+      null,
+      {
+        kind: "opening",
+        agent: "weather",
+        turnId: "turn_0",
+        sequence: 0,
+        now: 1000,
+        model: "mock",
+        deliveries: [{ id: "d1", text: "hi", auth: ALICE }],
+        afterOffset: 1,
+        cursor: { offset: 0, line: 0, turns: 0, events: ["delivery.admitted", "turn.settled", "context.settled", "session.ended"] },
+        auth: { current: ALICE, initiator: ALICE },
+      },
+      new AbortController().signal,
+    );
+    expect(opening.emittedData).toEqual([
+      { kind: "session.default", value: { ok: true } },
+      { kind: "turn.override", value: { ok: true }, scope: { turnId: "turn_0" } },
+    ]);
+
+    async function* turnItems() {
+      yield { topic: EVENTS_TOPIC, offset: 1, data: { type: "turn.end", text: "done", at: 1100 } };
+    }
+    const settled = await runTurnHooksSegment(
+      [hook],
+      "teve:weather:emit-1",
+      null,
+      {
+        agent: "weather",
+        turnId: "turn_0",
+        sequence: 0,
+        cursor: opening.cursor,
+        auth: { current: ALICE, initiator: ALICE },
+        model: "mock",
+      },
+      turnItems(),
+      { abortSignal: new AbortController().signal },
+    );
+    expect(settled.emittedData).toEqual([
+      { kind: "inherited.turn", value: { step: 1 }, scope: { turnId: "turn_0" } },
+      { kind: "explicit.session", id: "s1", value: { step: 2 } },
+    ]);
+    expect(() => staleCtx?.emitData("late", true)).toThrow(/after its handler settled/);
+
+    const cleared = await runHookLinesSegment(
+      [hook],
+      "teve:weather:emit-1",
+      null,
+      {
+        kind: "clear",
+        agent: "weather",
+        changeId: "c1",
+        now: 1200,
+        afterOffset: 2,
+        cursor: settled.cursor,
+        auth: { current: ALICE, initiator: ALICE },
+      },
+      new AbortController().signal,
+    );
+    expect(cleared.emittedData).toEqual([{ kind: "after.clear", value: true }]);
+
+    const ended = await runHookLinesSegment(
+      [hook],
+      "teve:weather:emit-1",
+      null,
+      {
+        kind: "session.ended",
+        agent: "weather",
+        now: 1300,
+        outcome: "completed",
+        cursor: cleared.cursor,
+        auth: { current: ALICE, initiator: ALICE },
+      },
+      new AbortController().signal,
+    );
+    expect(ended.emittedData).toBeUndefined();
+
+    expect(errors).toEqual([
+      expect.stringMatching(/empty kind/),
+      expect.stringMatching(/empty id/),
+      expect.stringMatching(/invalid scope/),
+      expect.stringMatching(/invalid options/),
+      expect.stringMatching(/plain JSON/),
+      expect.stringMatching(/16 KiB item limit/),
+      expect.stringMatching(/scope "turn" outside a turn/),
+    ]);
+  });
+
+  test("ctx.emitData enforces item-count and total-byte caps, discards on throw, checkpoints, and updates ctx.view", async () => {
+    const capErrors: string[] = [];
+    const seenInView: unknown[] = [];
+    const manyHook = readHook(
+      "agent/hooks/caps.ts",
+      "caps",
+      defineHook({
+        events: {
+          "session.started": (_event, ctx) => {
+            for (let i = 0; i < 64; i += 1) ctx.emitData("k", i);
+            try {
+              ctx.emitData("k", 64);
+            } catch (error) {
+              capErrors.push((error as Error).message);
+            }
+          },
+        },
+      }),
+    );
+    const bytesHook = readHook(
+      "agent/hooks/bytes.ts",
+      "bytes",
+      defineHook({
+        events: {
+          "session.started": (_event, ctx) => {
+            const chunk = "a".repeat(15 * 1024);
+            for (let i = 0; i < 8; i += 1) ctx.emitData("big", chunk);
+            try {
+              ctx.emitData("big", chunk);
+            } catch (error) {
+              capErrors.push((error as Error).message);
+            }
+          },
+        },
+      }),
+    );
+    for (const h of [manyHook, bytesHook]) {
+      await runHookLinesSegment(
+        [h],
+        "teve:weather:caps",
+        null,
+        {
+          kind: "opening",
+          agent: "weather",
+          turnId: "turn_0",
+          sequence: 0,
+          now: 1000,
+          model: "mock",
+          deliveries: [{ id: "d1", text: "hi", auth: ALICE }],
+          afterOffset: 1,
+          cursor: { offset: 0, line: 0, turns: 0, events: ["session.started"] },
+          auth: { current: ALICE, initiator: ALICE },
+        },
+        new AbortController().signal,
+      );
+    }
+    expect(capErrors).toEqual([
+      expect.stringMatching(/64-item limit/),
+      expect.stringMatching(/128 KiB total limit/),
+    ]);
+
+    const goodHook = readHook(
+      "agent/hooks/a-good.ts",
+      "a-good",
+      defineHook({
+        events: {
+          "turn.started": (_event, ctx) => {
+            ctx.emitData("status", "started", { id: "s" });
+          },
+          "turn.settled": (event, ctx) => {
+            seenInView.push(latestData(ctx.view, "status", { turnId: event.data.turnId }));
+            ctx.emitData("status", "done", { id: "s" });
+          },
+        },
+      }),
+    );
+    const throwHook = readHook(
+      "agent/hooks/b-throw.ts",
+      "b-throw",
+      defineHook({
+        events: {
+          "turn.settled": (_event, ctx) => {
+            ctx.emitData("status", "dropped", { id: "s" });
+            throw new Error("boom");
+          },
+        },
+      }),
+    );
+
+    const checkpoints: HookCheckpoint[] = [];
+    async function* firstPart() {
+      yield { topic: EVENTS_TOPIC, offset: 0, data: { type: "message.user", id: "d1", text: "hi", at: 1000 } };
+      yield { topic: EVENTS_TOPIC, offset: 1, data: { type: "data.emitted", kind: "ignored", value: 1, at: 1050 } };
+    }
+    await expect(
+      runTurnHooksSegment(
+        [goodHook, throwHook],
+        "teve:weather:cp",
+        null,
+        {
+          agent: "weather",
+          turnId: "turn_0",
+          sequence: 0,
+          cursor: { offset: 0, line: 0, turns: 0, events: ["turn.started", "turn.settled"] },
+          auth: { current: ALICE, initiator: ALICE },
+          model: "mock",
+        },
+        firstPart(),
+        {
+          abortSignal: new AbortController().signal,
+          checkpoint: (state) => checkpoints.push(structuredClone(state)),
+        },
+      ),
+    ).rejects.toThrow(/ended before the turn settled/);
+
+    const lastCheckpoint = checkpoints.at(-1)!;
+    expect(lastCheckpoint.emittedData).toEqual([
+      { kind: "status", id: "s", value: "started", scope: { turnId: "turn_0" } },
+    ]);
+
+    async function* secondPart() {
+      yield { topic: EVENTS_TOPIC, offset: 2, data: { type: "turn.end", text: "ok", at: 1100 } };
+    }
+    const resumed = await runTurnHooksSegment(
+      [goodHook, throwHook],
+      "teve:weather:cp",
+      null,
+      {
+        agent: "weather",
+        turnId: "turn_0",
+        sequence: 0,
+        cursor: { offset: 0, line: 0, turns: 0, events: ["turn.started", "turn.settled"] },
+        auth: { current: ALICE, initiator: ALICE },
+        model: "mock",
+      },
+      secondPart(),
+      { abortSignal: new AbortController().signal, prior: lastCheckpoint },
+    );
+    expect(seenInView).toEqual(["started"]);
+    expect(resumed.emittedData).toEqual([
+      { kind: "status", id: "s", value: "started", scope: { turnId: "turn_0" } },
+      { kind: "status", id: "s", value: "done", scope: { turnId: "turn_0" } },
+    ]);
+    expect(resumed.error).toEqual({ hook: "b-throw", message: "boom", duringTurn: false });
+
+    const lineOf = sessionLineTranslator("s1");
+    const checker = createStreamChecker();
+    const streamEvents: SessionStreamEvent[] = [];
+    let pos = 0;
+    const startedAt = new Date(900).toISOString();
+    expect(checker.check({ at: startedAt, facts: [{ type: "session.started", data: {} }] }, pos)).toEqual([]);
+    streamEvents.push({
+      type: "session.started",
+      data: {},
+      meta: { at: startedAt, endOfLine: true, position: { line: pos, index: 0 } },
+    });
+    pos += 1;
+    const rawItems = [
+      { topic: EVENTS_TOPIC, offset: 0, data: { type: "message.user", id: "d1", text: "hi", at: 1000 } },
+      { topic: EVENTS_TOPIC, offset: 1, data: { type: "data.emitted", kind: "status", id: "s", value: "started", scope: { turnId: "turn_0" }, at: 1050 } },
+      { topic: EVENTS_TOPIC, offset: 2, data: { type: "turn.end", text: "ok", at: 1100 } },
+      { topic: EVENTS_TOPIC, offset: 3, data: { type: "data.emitted", kind: "follow_ups", value: ["next?"], scope: { turnId: "turn_0" }, at: 1200 } },
+      { topic: EVENTS_TOPIC, offset: 4, data: { type: "data.emitted", kind: "status", id: "s", value: "done", scope: { turnId: "turn_0" }, at: 1200 } },
+    ];
+    for (const item of rawItems) {
+      const line = lineOf(item);
+      if (line === undefined) continue;
+      expect(checker.check(line as StoredLine, pos)).toEqual([]);
+      if ("facts" in line) {
+        line.facts.forEach((fact, index) => {
+          streamEvents.push({
+            ...fact,
+            meta: { at: line.at, endOfLine: index === line.facts.length - 1, position: { line: pos, index } },
+          });
+        });
+      }
+      pos += 1;
+    }
+    const conversation = conversationOf(streamEvents);
+    const assistant = conversation.messages.find((message) => message.role === "assistant")!;
+    expect(assistant.parts.filter((part) => part.type === "data")).toEqual([
+      expect.objectContaining({ type: "data", kind: "status", id: "s", value: "done" }),
+      expect.objectContaining({ type: "data", kind: "follow_ups", value: ["next?"] }),
+    ]);
+    expect(dataRows(conversation.view, { turnId: "turn_0" }).map((row) => [row.kind, row.value])).toEqual([
+      ["status", "done"],
+      ["follow_ups", ["next?"]],
+    ]);
+  });
 });
 
 describe("hooks Temporal integration", () => {
@@ -806,6 +1138,31 @@ describe("hooks Temporal integration", () => {
       `,
     });
 
+    writeAgent("emitter", {
+      data: `
+        import { defineHook } from "@nautilusengineering/teve/hooks";
+        import { latestData } from "@nautilusengineering/teve/events";
+        const log = (k: string, v: unknown) => { const s = (globalThis as any).__teveHookTestLogs; (s[k] ??= []).push(v); };
+        export default defineHook({
+          events: {
+            "delivery.consumed": (event, ctx) => {
+              log(ctx.session.id + ":prior", latestData(ctx.view, "session.note", { id: "note" }) ?? null);
+              ctx.emitData("turn.open", { deliveryId: event.data.deliveryId });
+            },
+            "turn.settled": (event, ctx) => {
+              ctx.emitData("follow_ups", { prompts: ["follow " + event.data.turnId] });
+              ctx.emitData("session.note", { last: event.data.turnId }, { id: "note", scope: "session" });
+            },
+            "*": (event, ctx) => {
+              if ((event.type as string) === "data.emitted") {
+                log(ctx.session.id + ":recursive", event.type);
+              }
+            },
+          },
+        });
+      `,
+    });
+
     registry = new AgentRegistry(root);
     expect(await registry.load()).toEqual([]);
     const cli = temporalCliPath();
@@ -988,5 +1345,39 @@ describe("hooks Temporal integration", () => {
       outcome: "failed",
       error: { code: "TURN_FAILED", message: "missing credentials" },
     });
+  }, 60_000);
+
+  test("ctx.emitData publishes opening and post-turn facts to the session stream without re-triggering hooks", async () => {
+    const { client } = environment;
+    const session = "hook-emit-1";
+    const workflowId = sessionWorkflowId({ agent: "emitter", session });
+
+    const first = await runTurn({ agent: "emitter", session, text: "say hello", auth: ALICE });
+    expect(first).toMatchObject({ type: "turn.end", text: "hello" });
+
+    await waitForSessionEvent(
+      client,
+      workflowId,
+      (event) => event.type === "data.emitted" && event.kind === "session.note",
+    );
+
+    const handle = client.workflow.getHandle(workflowId);
+    const readAll = await handle.query<ReadFrom, [number]>(READ_FROM_QUERY, 0);
+    expect(readAll.end).toBeGreaterThan(readAll.start);
+
+    const second = await runTurn({ agent: "emitter", session, text: "say again", auth: ALICE });
+    expect(second).toMatchObject({ type: "turn.end", text: "again" });
+
+    await waitForSessionEvent(
+      client,
+      workflowId,
+      (event) =>
+        event.type === "data.emitted" &&
+        event.kind === "follow_ups" &&
+        (event.value as { prompts?: string[] }).prompts?.[0] === "follow turn_1",
+    );
+
+    expect(logs[`${workflowId}:prior`]).toEqual([null, { last: "turn_0" }]);
+    expect(logs[`${workflowId}:recursive`]).toBeUndefined();
   }, 60_000);
 });

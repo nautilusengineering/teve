@@ -3,7 +3,7 @@ import type { SessionAuthContext } from "../channels/shims/channel.js";
 import type { ParentSession } from "../execution/tasks/types.js";
 import type { DynamicMemoBank } from "../types.js";
 import type { AuthoringEventType } from "../vendor/eve/protocol/session-events/authoring.js";
-import type { Cause, ErrorInfo } from "../vendor/eve/protocol/session-events/envelope.js";
+import type { Cause, ErrorInfo, JsonValue, Scope } from "../vendor/eve/protocol/session-events/envelope.js";
 export declare const HOOK_ACTION_SIGNAL = "hookAction";
 /** Authored hook event keys, including the wildcard subscriber. */
 export type HookEventKey = AuthoringEventType | "*";
@@ -36,6 +36,12 @@ export interface HookContinuation {
 export interface HookEndRequest {
     readonly hook: string;
     readonly reason?: string;
+}
+export interface HookEmittedData {
+    readonly kind: string;
+    readonly id?: string;
+    readonly value: JsonValue;
+    readonly scope?: Scope;
 }
 /** Immediate control action sent from a running hook activity to its session workflow. */
 export type HookActionSignal = {
@@ -96,6 +102,7 @@ export type HookLinesInput = HookContextInput & ({
 });
 export interface HookLinesResult {
     readonly cursor: HookCursor;
+    readonly emittedData?: readonly HookEmittedData[];
     readonly cancel?: {
         readonly hook: string;
         readonly reason?: string;
@@ -115,6 +122,7 @@ export interface HookTurnInput extends HookContextInput {
 export interface HookTurnResult {
     readonly cursor: HookCursor;
     readonly continuations: readonly HookContinuation[];
+    readonly emittedData?: readonly HookEmittedData[];
     readonly cancel?: {
         readonly hook: string;
         readonly reason?: string;

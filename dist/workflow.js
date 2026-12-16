@@ -1302,6 +1302,19 @@ export async function agentSession(input) {
         ...(schedule !== undefined && { scheduled: true }),
         ...(child !== undefined && { parent: child.parent }),
     });
+    const publishHookData = (items) => {
+        if (items === undefined || items.length === 0)
+            return;
+        for (const item of items) {
+            events.publish({
+                type: "data.emitted",
+                kind: item.kind,
+                value: item.value,
+                ...(item.id !== undefined && { id: item.id }),
+                ...(item.scope !== undefined && { scope: item.scope }),
+            });
+        }
+    };
     const runClearHooks = async (ids) => {
         if (ids.length === 0 || hookCursor === undefined || !hasClearHooks(hookCursor.events))
             return;
@@ -1323,6 +1336,7 @@ export async function agentSession(input) {
             });
             if (result !== undefined) {
                 hookCursor = result.cursor;
+                publishHookData(result.emittedData);
                 if (result.end !== undefined)
                     hookEndSession ??= result.end;
             }
@@ -1336,6 +1350,7 @@ export async function agentSession(input) {
         try {
             const result = await active;
             hookCursor = result.cursor;
+            publishHookData(result.emittedData);
             return result;
         }
         catch (error) {
@@ -3852,6 +3867,7 @@ export async function agentSession(input) {
                                 afterOffset: streamEnd(),
                             });
                             hookCursor = opening.cursor;
+                            publishHookData(opening.emittedData);
                             startTurnHooks();
                             if (opening.error !== undefined)
                                 throw new Error(opening.error.message);

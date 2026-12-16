@@ -14,7 +14,8 @@ import { claimTool, getMessages, pendingInteractions, sendMessage, sessionStream
 import { createTeveHttpClient, createToolClaim, type ClientToolDeclaration } from "../src/http-client.js";
 import { temporalCliPath } from "../src/connect.js";
 import { CLEAR_UPDATE, MESSAGE_UPDATE, STREAM_ITEMS_QUERY } from "../src/types.js";
-import { Client as EveClient, transcriptOf } from "../src/vendor/eve/client/index.js";
+import { Client as EveClient, SessionStore, transcriptOf } from "../src/vendor/eve/client/index.js";
+import { detachSessionStore } from "../src/vendor/eve/client/session-store.js";
 import { openStreamBody } from "../src/vendor/eve/client/open-stream.js";
 import { EVE_MESSAGE_STREAM_VERSION, EVE_STREAM_VERSION_HEADER } from "../src/vendor/eve/protocol/session-http.js";
 import { DEVELOPMENT_WORKFLOW_SECRET_ENV } from "../src/vendor/eve/internal/application/dev-transport.js";
@@ -22,6 +23,7 @@ import { stampDevelopmentClientAddress } from "../src/vendor/eve/internal/http/d
 import { localDev } from "../src/vendor/eve/public/channels/auth.js";
 import type { SessionStreamEvent } from "../src/vendor/eve/protocol/session-event.js";
 import { createStreamChecker } from "../src/vendor/eve/protocol/session-events/checker.js";
+import { activeTurn, latestData } from "../src/vendor/eve/public/events/index.js";
 import type { StoredLine } from "../src/vendor/eve/protocol/session-events/envelope.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
 import { copyFixture, waitForSessionEvent } from "./helpers.js";
@@ -50,6 +52,22 @@ beforeAll(async () => {
   process.env.TEVE_DEV = "1";
   root = copyFixture();
   writeFileSync(path.join(root, "agents/waiter/agent.ts"), 'export default { model: "mock", allowClientTools: true };');
+  const emitterDir = path.join(root, "agents/emitter/hooks");
+  mkdirSync(emitterDir, { recursive: true });
+  writeFileSync(path.join(root, "agents/emitter/agent.ts"), 'export default { model: "mock" };');
+  writeFileSync(path.join(root, "agents/emitter/instructions.md"), "You are a test agent.");
+  writeFileSync(
+    path.join(emitterDir, "follow-ups.ts"),
+    `import { defineHook } from "@nautilusengineering/teve/hooks";
+export default defineHook({
+  events: {
+    "turn.settled": (event, ctx) => {
+      if (event.data.outcome !== "completed") return;
+      ctx.emitData("follow_ups", { items: ["Ask about " + event.data.turnId] }, { id: "chips" });
+    },
+  },
+});`,
+  );
   const dynamic = path.join(root, "agents/dynamic-client");
   mkdirSync(path.join(dynamic, "tools"), { recursive: true });
   writeFileSync(path.join(dynamic, "instructions.md"), "Use the tool requested by the test.");
@@ -982,3 +1000,63 @@ test("openStreamBody close does not cancel a stream whose reader holds the lock"
     fetchSpy.mockRestore();
   }
 });
+
+test("HTTP session stream delivers turn.settled ctx.emitData live and on resume", async () => {
+  const emitterServer = await serveChannels(
+    createChannelHandler({ registry, client: environment.client, devAgent: "emitter" }),
+    0,
+    "127.0.0.1",
+  );
+  const seenLive: unknown[] = [];
+  const store = new SessionStore({
+    baseUrl: urlOf(emitterServer),
+    followWhile: (view) =>
+      Boolean(activeTurn(view)) || latestData(view, "follow_ups", { turnId: "turn_0" }) === undefined,
+  });
+  store.setCallbacks({
+    onData: (item) => seenLive.push(item),
+  });
+  try {
+    await store.send({ message: "say hi" });
+    const deadline = Date.now() + 20_000;
+    while (seenLive.length === 0) {
+      if (Date.now() > deadline) throw new Error("Timed out waiting for live data.emitted.");
+      await setTimeout(25);
+    }
+    expect(seenLive).toEqual([
+      expect.objectContaining({
+        kind: "follow_ups",
+        id: "chips",
+        value: { items: ["Ask about turn_0"] },
+        scope: { turnId: "turn_0" },
+      }),
+    ]);
+    const assistant = store.snapshot.messages.find((message) => message.role === "assistant")!;
+    expect(assistant.parts.filter((part) => part.type === "data")).toEqual([
+      expect.objectContaining({
+        type: "data",
+        kind: "follow_ups",
+        id: "chips",
+        value: { items: ["Ask about turn_0"] },
+      }),
+    ]);
+
+    const sessionId = store.snapshot.session!.sessionId;
+    const settledIndex = store.snapshot.events.find((event) => event.type === "turn.settled")!.meta.position.line;
+    const emitterClient = new EveClient({ baseUrl: urlOf(emitterServer) });
+    const replayed: SessionStreamEvent[] = [];
+    for await (const event of emitterClient.sessions.attach(sessionId).stream({ follow: false, startIndex: settledIndex + 1 })) {
+      replayed.push(event);
+    }
+    expect(replayed).toContainEqual(
+      expect.objectContaining({
+        type: "data.emitted",
+        scope: { turnId: "turn_0" },
+        data: { kind: "follow_ups", id: "chips", value: { items: ["Ask about turn_0"] } },
+      }),
+    );
+  } finally {
+    detachSessionStore(store);
+    emitterServer.close();
+  }
+}, 60_000);

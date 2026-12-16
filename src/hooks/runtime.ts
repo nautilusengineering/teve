@@ -4,7 +4,7 @@ import { restoreTables, type StreamItem, textOf, translator } from "../channels/
 import type { SessionAuthContext } from "../channels/shims/channel.js";
 import { taskFact } from "../channels/task-facts.js";
 import { carriedDynamicMemos } from "../dynamic-state.js";
-import { dynamicMemos } from "../dynamic-step.js";
+import { dynamicMemos, plainJson } from "../dynamic-step.js";
 import { identified, samePrincipal } from "../interactions.js";
 import { utf8Length } from "../shared.js";
 import {
@@ -19,10 +19,13 @@ import { authoringEventTypes } from "../vendor/eve/protocol/session-events/autho
 import type {
   CommitLine,
   FactPosition,
+  JsonValue,
   Principal,
+  Scope,
   StoredLine,
   UserPart,
 } from "../vendor/eve/protocol/session-events/envelope.js";
+import type { EmitDataOptions } from "../vendor/eve/protocol/session-events/families/data.js";
 import type { DeliverySource } from "../vendor/eve/protocol/session-events/families/delivery.js";
 import type { TurnSettledData } from "../vendor/eve/protocol/session-events/families/turn.js";
 import { emptyPreviews, foldLine } from "../vendor/eve/protocol/session-projection/fold.js";
@@ -47,6 +50,7 @@ import type {
   HookContinuation,
   HookCursor,
   HookDelivery,
+  HookEmittedData,
   HookEndRequest,
   HookLinesInput,
   HookLinesResult,
@@ -57,6 +61,9 @@ import type {
 const VALID_EVENT_KEYS: ReadonlySet<string> = new Set<string>(["*", ...authoringEventTypes]);
 const HOOK_TABLES_MAX_BYTES = 48 * 1024;
 const HOOK_MEMOS_MAX_BYTES = 32 * 1024;
+const HOOK_DATA_ITEM_MAX_BYTES = 16 * 1024;
+const HOOK_DATA_MAX_ITEMS = 64;
+const HOOK_DATA_MAX_BYTES = 128 * 1024;
 const HOOK_MEMO_REVISION = "hooks";
 
 /** Validated hook module loaded from `agent/hooks/`. */
@@ -85,6 +92,7 @@ export interface HookCheckpoint {
   readonly cancel?: { readonly hook: string; readonly reason?: string };
   readonly end?: HookEndRequest;
   readonly continuations: readonly HookContinuation[];
+  readonly emittedData?: readonly HookEmittedData[];
   readonly error?: { readonly hook: string; readonly message: string; readonly duringTurn: boolean };
 }
 
@@ -94,6 +102,33 @@ const hookSlugOfCancel = (id: string | undefined): string | undefined =>
 const sourceNameOfChannel = (channel: DynamicChannel | null): string =>
   channel === null ? "direct" : channel.name ?? channel.kind;
 const plainJsonCopy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+const emittedDataSize = (entry: HookEmittedData): number => utf8Length(JSON.stringify(entry));
+
+function resolveEmittedScope(
+  event: EveEvent,
+  turnId: string | undefined,
+  requested: EmitDataOptions["scope"],
+  logicalPath: string,
+): Scope | undefined {
+  const inherited = "scope" in event ? event.scope : undefined;
+  if (requested === "session") return undefined;
+  if (requested === "turn") {
+    const targetTurnId = inherited?.turnId ?? turnId;
+    if (targetTurnId === undefined) {
+      throw new Error(
+        `Hook "${logicalPath}" called ctx.emitData() with scope "turn" outside a turn. Pass scope "session" or omit scope.`,
+      );
+    }
+    return { turnId: targetTurnId };
+  }
+  if (inherited === undefined) return undefined;
+  const scope: { turnId?: string; taskId?: string; runId?: string; changeId?: string } = {};
+  if (inherited.turnId !== undefined) scope.turnId = inherited.turnId;
+  if (inherited.taskId !== undefined) scope.taskId = inherited.taskId;
+  if (inherited.runId !== undefined) scope.runId = inherited.runId;
+  if (inherited.changeId !== undefined) scope.changeId = inherited.changeId;
+  return Object.keys(scope).length > 0 ? scope : undefined;
+}
 
 function principalOfAuth(auth: SessionAuthContext | null | undefined): Principal | undefined {
   if (auth == null) return undefined;
@@ -147,6 +182,7 @@ export function compactCursor(cursor: HookCursor): HookCursor {
           calls: openOnly(copy.calls),
           changes: {},
           children: {},
+          data: [],
           deliveries: openOnly(copy.deliveries),
           interactions: openOnly(copy.interactions),
           parts: {},
@@ -279,6 +315,9 @@ export function createHookLineTranslator(options: HookTranslatorOptions) {
 
     const event = item.data as TeveEvent;
     const atMs = event.at;
+    if (event.type === "data.emitted") {
+      return { lines: [], ended: false };
+    }
     if (event.type === "cancel.ignored") {
       return {
         lines: [commit(
@@ -409,6 +448,8 @@ interface RunnerState {
   cancel?: { readonly hook: string; readonly reason?: string };
   end?: HookEndRequest;
   continuations: HookContinuation[];
+  emittedData: HookEmittedData[];
+  emittedDataBytes: number;
   error?: { readonly hook: string; readonly message: string; readonly duringTurn: boolean };
 }
 
@@ -435,9 +476,10 @@ async function dispatchHookLine(
   line: HookLine,
   linePosition: number,
   duringTurn: boolean,
-): Promise<void> {
-  if (state.abortSignal.aborted) return;
+): Promise<number> {
+  if (state.abortSignal.aborted) return linePosition;
   foldLine(state.tables, line as StoredLine, linePosition, { retention: "operational", previews: state.previews });
+  let nextLine = linePosition + 1;
   const view = snapshotOf(state.tables, state.previews);
   const now = "at" in line ? new Date(line.at) : new Date();
 
@@ -469,7 +511,7 @@ async function dispatchHookLine(
   }
 
   for (const { hook, key, event, position } of invocations) {
-    if (state.abortSignal.aborted) return;
+    if (state.abortSignal.aborted) return nextLine;
     const handler = hook.definition.events[key] as
       | ((event: EveEvent, ctx: HookContext) => void | Promise<void>)
       | undefined;
@@ -483,6 +525,8 @@ async function dispatchHookLine(
     const requestedCancels: { readonly reason?: string }[] = [];
     const requestedEnds: HookEndRequest[] = [];
     const requestedContinuations: HookContinuation[] = [];
+    const requestedData: { readonly entry: HookEmittedData; readonly bytes: number }[] = [];
+    let requestedDataBytes = 0;
 
     const assertOpen = (method: string) => {
       if (!settled) return;
@@ -502,9 +546,49 @@ async function dispatchHookLine(
       requestedEnds.push(reason === undefined ? { hook: hook.slug } : { hook: hook.slug, reason });
     };
 
-    const emitData = (): void => {
+    const emitData = (kind: string, value: JsonValue, options?: EmitDataOptions): void => {
       assertOpen("emitData");
-      throw new Error(`Hook "${hook.logicalPath}" called ctx.emitData(), which teve does not support yet.`);
+      if (event.type === "session.ended") return;
+      if (typeof kind !== "string" || kind.length === 0) {
+        throw new TypeError(`Hook "${hook.logicalPath}" called ctx.emitData() with an empty kind.`);
+      }
+      if (options !== undefined && (typeof options !== "object" || options === null || Array.isArray(options))) {
+        throw new TypeError(`Hook "${hook.logicalPath}" called ctx.emitData() with invalid options.`);
+      }
+      if (options?.id !== undefined && (typeof options.id !== "string" || options.id.length === 0)) {
+        throw new TypeError(`Hook "${hook.logicalPath}" called ctx.emitData() with an empty id.`);
+      }
+      if (options?.scope !== undefined && options.scope !== "session" && options.scope !== "turn") {
+        throw new TypeError(
+          `Hook "${hook.logicalPath}" called ctx.emitData() with invalid scope "${String(options.scope)}". Expected "session" or "turn".`,
+        );
+      }
+      const copy = plainJson(value, `Hook "${hook.logicalPath}" ctx.emitData("${kind}") value`) as JsonValue;
+      const resolvedScope = resolveEmittedScope(event, state.turn?.id, options?.scope, hook.logicalPath);
+      const entry: HookEmittedData = {
+        kind,
+        ...(options?.id !== undefined && { id: options.id }),
+        value: copy,
+        ...(resolvedScope !== undefined && { scope: resolvedScope }),
+      };
+      const bytes = emittedDataSize(entry);
+      if (bytes > HOOK_DATA_ITEM_MAX_BYTES) {
+        throw new Error(
+          `Hook "${hook.logicalPath}" ctx.emitData("${kind}") exceeds its ${HOOK_DATA_ITEM_MAX_BYTES / 1024} KiB item limit.`,
+        );
+      }
+      if (state.emittedData.length + requestedData.length + 1 > HOOK_DATA_MAX_ITEMS) {
+        throw new Error(
+          `Hook "${hook.logicalPath}" ctx.emitData("${kind}") exceeds the ${HOOK_DATA_MAX_ITEMS}-item limit for one hook run.`,
+        );
+      }
+      if (state.emittedDataBytes + requestedDataBytes + bytes > HOOK_DATA_MAX_BYTES) {
+        throw new Error(
+          `Hook "${hook.logicalPath}" ctx.emitData("${kind}") exceeds the ${HOOK_DATA_MAX_BYTES / 1024} KiB total limit for one hook run.`,
+        );
+      }
+      requestedData.push({ entry, bytes });
+      requestedDataBytes += bytes;
     };
 
     const continueTurn = (message: MessageContent, options: HookContinueOptions = {}): HookContinueResult => {
@@ -554,7 +638,7 @@ async function dispatchHookLine(
     try {
       await handler(event, ctx);
       settled = true;
-      if (state.abortSignal.aborted) return;
+      if (state.abortSignal.aborted) return nextLine;
       // Apply queued commands only after the handler succeeds without throwing.
       if (requestedEnds.length > 0 && state.end === undefined) {
         state.end = requestedEnds[0];
@@ -579,9 +663,32 @@ async function dispatchHookLine(
         }
       }
       if (requestedContinuations.length > 0) state.continuations.push(...requestedContinuations);
+      if (requestedData.length > 0) {
+        const facts: EveEvent[] = [];
+        for (const { entry, bytes } of requestedData) {
+          state.emittedData.push(entry);
+          state.emittedDataBytes += bytes;
+          facts.push({
+            type: "data.emitted",
+            ...(entry.scope !== undefined && { scope: entry.scope }),
+            data: {
+              kind: entry.kind,
+              ...(entry.id !== undefined && { id: entry.id }),
+              value: entry.value,
+            },
+          });
+        }
+        foldLine(
+          state.tables,
+          { at: now.toISOString(), facts } as StoredLine,
+          nextLine,
+          { retention: "operational" },
+        );
+        nextLine += 1;
+      }
     } catch (error) {
       settled = true;
-      if (state.abortSignal.aborted) return;
+      if (state.abortSignal.aborted) return nextLine;
       const message = errorMessage(error);
       if (state.allowTurnErrors && state.error === undefined) {
         const isDuring = duringTurn && event.type !== "turn.settled";
@@ -600,6 +707,7 @@ async function dispatchHookLine(
       memos.close();
     }
   }
+  return nextLine;
 }
 
 const restoreMemoBank = (saved: DynamicMemoBank | undefined): DynamicMemoBank => ({
@@ -629,6 +737,8 @@ export async function runHookLinesSegment(
     abortSignal,
     allowTurnErrors: input.kind === "opening",
     continuations: [],
+    emittedData: [],
+    emittedDataBytes: 0,
   };
 
   let linePos = input.cursor.line;
@@ -695,8 +805,7 @@ export async function runHookLinesSegment(
 
   for (const line of lines) {
     if (abortSignal.aborted) break;
-    await dispatchHookLine(runner, line, linePos, input.kind === "opening");
-    linePos += 1;
+    linePos = await dispatchHookLine(runner, line, linePos, input.kind === "opening");
   }
 
   return {
@@ -710,6 +819,7 @@ export async function runHookLinesSegment(
       tables: plainJsonCopy(tables),
       memos: runner.memos,
     }),
+    ...(runner.emittedData.length > 0 && { emittedData: runner.emittedData }),
     ...(runner.cancel !== undefined && { cancel: runner.cancel }),
     ...(runner.end !== undefined && { end: runner.end }),
     ...(runner.error !== undefined && { error: { hook: runner.error.hook, message: runner.error.message } }),
@@ -734,6 +844,7 @@ export async function runTurnHooksSegment(
   const previews = restorePreviews(baseCursor.previews);
   let linePos = baseCursor.line;
 
+  const priorData = [...(options.prior?.emittedData ?? [])];
   const runner: RunnerState = {
     hooks,
     agent: input.agent,
@@ -751,6 +862,8 @@ export async function runTurnHooksSegment(
     cancel: options.prior?.cancel,
     end: options.prior?.end,
     continuations: [...(options.prior?.continuations ?? [])],
+    emittedData: priorData,
+    emittedDataBytes: priorData.reduce((sum, entry) => sum + emittedDataSize(entry), 0),
     error: options.prior?.error,
   };
 
@@ -794,8 +907,7 @@ export async function runTurnHooksSegment(
     const result = lineTranslator.translateItem(item);
     for (const line of result.lines) {
       if (options.abortSignal.aborted) break;
-      await dispatchHookLine(runner, line, linePos, true);
-      linePos += 1;
+      linePos = await dispatchHookLine(runner, line, linePos, true);
     }
     if (options.abortSignal.aborted) break;
     offset = item.offset + 1;
@@ -805,6 +917,7 @@ export async function runTurnHooksSegment(
       ...(runner.cancel !== undefined && { cancel: runner.cancel }),
       ...(runner.end !== undefined && { end: runner.end }),
       continuations: runner.continuations,
+      ...(runner.emittedData.length > 0 && { emittedData: runner.emittedData }),
       ...(runner.error !== undefined && { error: runner.error }),
     });
     if (ended) break;
@@ -822,6 +935,7 @@ export async function runTurnHooksSegment(
   return {
     cursor: snapshotCursor(offset, false),
     continuations: runner.end !== undefined ? [] : runner.continuations,
+    ...(runner.emittedData.length > 0 && { emittedData: runner.emittedData }),
     ...(runner.cancel !== undefined && { cancel: runner.cancel }),
     ...(runner.end !== undefined && { end: runner.end }),
     ...(runner.error !== undefined && { error: runner.error }),
