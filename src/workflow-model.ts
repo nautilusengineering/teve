@@ -4,13 +4,21 @@ import { ApplicationFailure } from "@temporalio/common";
 import * as wf from "@temporalio/workflow";
 import type { Model, ModelActivities, ModelPart } from "./model-activity.js";
 
+export interface ActiveEagerModelStep {
+  readonly stepId: string;
+  onEnd(outcome: "completed" | "failed", completedToolCallIds?: ReadonlySet<string>): Promise<void> | void;
+}
+
 export interface ActivityModelOptions extends wf.ActivityOptions {
   /** The topic of the workflow's stream that takes the parts of a streamed call. */
   streamingTopic?: string;
+  eagerStep?: () => ActiveEagerModelStep | undefined;
 }
 
 /** Models whose calls run in the `invokeModel` and `invokeModelStreaming` activities, with these options. */
-export function activityModels({ streamingTopic, ...options }: ActivityModelOptions): { languageModel(modelId: string): Model } {
+export function activityModels({ streamingTopic, eagerStep, ...options }: ActivityModelOptions): {
+  languageModel(modelId: string): Model;
+} {
   const activities = wf.proxyActivities<ModelActivities>(options);
   return {
     languageModel: (modelId) => ({
@@ -36,7 +44,26 @@ export function activityModels({ streamingTopic, ...options }: ActivityModelOpti
         if (streamingTopic === undefined) {
           throw ApplicationFailure.nonRetryable("This model cannot stream. Pass `streamingTopic` to `activityModels`.");
         }
-        const result = await activities.invokeModelStreaming({ modelId, options, streamingTopic });
+        const activeEager = eagerStep?.();
+        let result: Awaited<ReturnType<ModelActivities["invokeModelStreaming"]>>;
+        try {
+          result = await activities.invokeModelStreaming({
+            modelId,
+            options,
+            streamingTopic,
+            ...(activeEager !== undefined && { eager: { stepId: activeEager.stepId } }),
+          });
+        } catch (error) {
+          if (activeEager !== undefined) await activeEager.onEnd("failed");
+          throw error;
+        }
+        if (activeEager !== undefined) {
+          const completedToolCallIds = new Set<string>();
+          for (const item of result.content) {
+            if (item.type === "tool-call") completedToolCallIds.add(item.toolCallId);
+          }
+          await activeEager.onEnd("completed", completedToolCallIds);
+        }
         // The activity published the parts as they arrived. This stream gives the AI SDK the finished content.
         const stream = new ReadableStream<ModelPart>({
           start(controller) {
@@ -46,7 +73,11 @@ export function activityModels({ streamingTopic, ...options }: ActivityModelOpti
               if (item.type === "text") {
                 controller.enqueue({ type: "text-start", id });
                 controller.enqueue({ type: "text-delta", id, delta: item.text });
-                controller.enqueue({ type: "text-end", id });
+                controller.enqueue({
+                  type: "text-end",
+                  id,
+                  ...(item.providerMetadata !== undefined && { providerMetadata: item.providerMetadata }),
+                });
               } else if (item.type === "reasoning") {
                 controller.enqueue({ type: "reasoning-start", id });
                 controller.enqueue({ type: "reasoning-delta", id, delta: item.text });

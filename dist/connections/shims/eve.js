@@ -28,7 +28,8 @@ export function buildConnectionCallbackContext() {
     };
     return callback;
 }
-export const hasConnectionApproval = () => false;
+export const ConnectionApprovalActiveKey = new ContextKey("teve.connectionApprovalActive");
+export const hasConnectionApproval = () => contextStorage.getStore()?.get(ConnectionApprovalActiveKey) === true;
 export const readTurnPrincipals = () => undefined;
 export const FORWARDED_PRINCIPAL_HEADER = "eve-forwarded-principal";
 export function encodeForwardedPrincipalHeader(..._arguments) {

@@ -1,3 +1,4 @@
+export { defineDynamic } from "../define.js";
 export { defineMcpClientConnection, type McpClientConnectionDefinition } from "./define.js";
 export {
   type ConnectionAuthorizationChallenge,

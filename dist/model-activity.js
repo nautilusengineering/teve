@@ -55,7 +55,7 @@ import { fileURLToPath } from "node:url";
 import { Context } from "@temporalio/activity";
 import { ApplicationFailure } from "@temporalio/common";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
-import { MODEL_RESTART } from "./types.js";
+import { EAGER_TOOL_CALL_SIGNAL, MODEL_RESTART } from "./types.js";
 const HEARTBEAT_INTERVAL_MS = 2_000;
 const encoder = new TextEncoder();
 function mergeMetadata(existing, incoming) {
@@ -74,7 +74,7 @@ export function createModelActivities(provider) {
             return await provider.languageModel(modelId).doGenerate({ ...options, abortSignal: Context.current().cancellationSignal });
         },
         /** Publishes each part of the stream to the workflow's stream, and returns the assembled result. */
-        async invokeModelStreaming({ modelId, options, streamingTopic }) {
+        async invokeModelStreaming({ modelId, options, streamingTopic, eager }) {
             const context = Context.current();
             // Temporal delivers cancellation with the reply to a heartbeat. A heartbeat per part alone would not see
             // a stop while the provider still processes the prompt.
@@ -99,6 +99,8 @@ export function createModelActivities(provider) {
                     let finished = false;
                     let failure;
                     const text = new Map();
+                    const textMetadata = new Map();
+                    const noteText = (part) => textMetadata.set(part.id, mergeMetadata(textMetadata.get(part.id), part.providerMetadata));
                     const reasoning = new Map();
                     // A provider can put a reasoning block's metadata on any of its parts. Anthropic sends the thinking
                     // signature on a delta and redacted data on the start, and nothing on the end. The next call needs both
@@ -114,14 +116,24 @@ export function createModelActivities(provider) {
                                 break;
                             case "text-start":
                                 text.set(part.id, "");
+                                noteText(part);
                                 break;
                             case "text-delta":
                                 text.set(part.id, (text.get(part.id) ?? "") + part.delta);
+                                noteText(part);
                                 break;
-                            case "text-end":
-                                content.push({ type: "text", text: text.get(part.id) ?? "", providerMetadata: part.providerMetadata });
+                            case "text-end": {
+                                noteText(part);
+                                const providerMetadata = textMetadata.get(part.id);
+                                content.push({
+                                    type: "text",
+                                    text: text.get(part.id) ?? "",
+                                    ...(providerMetadata !== undefined && { providerMetadata }),
+                                });
                                 text.delete(part.id);
+                                textMetadata.delete(part.id);
                                 break;
+                            }
                             case "reasoning-start":
                                 reasoning.set(part.id, "");
                                 noteReasoning(part);
@@ -152,6 +164,29 @@ export function createModelActivities(provider) {
                                 failure = { error: part.error };
                                 break;
                             case "tool-call":
+                                if (eager !== undefined && part.providerExecuted !== true) {
+                                    const execution = context.info.workflowExecution;
+                                    if (execution !== undefined) {
+                                        try {
+                                            const signal = {
+                                                stepId: eager.stepId,
+                                                attempt: context.info.attempt,
+                                                toolCallId: part.toolCallId,
+                                                toolName: part.toolName,
+                                                input: part.input,
+                                            };
+                                            void context.client.workflow
+                                                .getHandle(execution.workflowId, execution.runId)
+                                                .signal(EAGER_TOOL_CALL_SIGNAL, signal)
+                                                .catch(() => undefined);
+                                        }
+                                        catch {
+                                            undefined;
+                                        }
+                                    }
+                                }
+                                content.push(part);
+                                break;
                             case "tool-result":
                             case "file":
                             case "source":

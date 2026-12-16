@@ -1,15 +1,70 @@
-import { resolveModelProfile } from "./vendor/eve/execution/model-port/model-profile.js";
+import { anthropicNativeCompaction, holdsAnthropicCompaction } from "./vendor/eve/execution/compaction/anthropic.js";
+import { openaiNativeCompaction } from "./vendor/eve/execution/compaction/openai.js";
+import { prepareNativeCompactionRequest, resolveModelProfile, unreadableCompactionWarning, } from "./vendor/eve/execution/model-port/model-profile.js";
 import { applyConversationCacheControl, applyLastToolCacheBreakpoint, applySystemCacheBreakpoint, mergeGatewayAutoCaching, omitGatewayAutoCaching, } from "./vendor/eve/execution/model-port/prompt-cache.js";
 export const ANTHROPIC_PROMPT_CACHE_TTLS = ["5m", "1h"];
+export function nativeCompactionProfileOf(kind) {
+    if (kind === "anthropic")
+        return anthropicNativeCompaction;
+    if (kind === "openai")
+        return openaiNativeCompaction;
+    return undefined;
+}
+export function hasNativeCompactionRecord(messages) {
+    for (const message of messages) {
+        if (holdsAnthropicCompaction(message))
+            return true;
+        if (message.role === "assistant" &&
+            Array.isArray(message.content) &&
+            message.content.some((part) => part.type === "custom" && part.kind === "openai.compaction")) {
+            return true;
+        }
+    }
+    return false;
+}
+export function prepareModelCompactionRequest(profile, modelId, request) {
+    const resolved = {
+        gateway: profile?.gateway ?? false,
+        provider: profile?.provider ?? "unknown",
+        anthropicCache: profile?.anthropicCache,
+        filesOutsideToolResults: false,
+        googleSearchDropsTools: false,
+        nativeCompaction: nativeCompactionProfileOf(profile?.nativeCompaction),
+        rejectsAssistantFinalPrompt: false,
+    };
+    const warning = unreadableCompactionWarning(resolved, request.messages, {
+        provider: resolved.provider,
+        modelId,
+    });
+    const prepared = prepareNativeCompactionRequest(resolved, {
+        messages: request.messages,
+        providerOptions: request.providerOptions,
+    });
+    return {
+        messages: prepared.messages,
+        providerOptions: prepared.providerOptions,
+        warning,
+    };
+}
 export function modelCacheProfile(model, promptCache) {
-    const { anthropicCache, gateway, provider } = resolveModelProfile(model, promptCache);
+    const { anthropicCache, gateway, nativeCompaction, provider } = resolveModelProfile(model, promptCache);
+    const nativeKind = nativeCompaction === anthropicNativeCompaction
+        ? "anthropic"
+        : nativeCompaction === openaiNativeCompaction
+            ? "openai"
+            : undefined;
     if (gateway && promptCache !== undefined && provider !== "anthropic") {
         const id = typeof model === "string" ? model : model.modelId;
         throw new Error(`modelOptions.promptCache applies to Anthropic models and to models that teve calls directly, but "${id}" routes through AI Gateway, which manages its own prompt caching. Remove promptCache.`);
     }
-    if (anthropicCache === undefined && !gateway)
+    if (anthropicCache === undefined && !gateway && nativeKind === undefined)
         return undefined;
-    return { gateway, provider, ...(anthropicCache !== undefined && { anthropicCache }) };
+    return {
+        gateway,
+        provider,
+        ...(anthropicCache !== undefined && { anthropicCache }),
+        ...(nativeKind !== undefined && { nativeCompaction: nativeKind }),
+    };
 }
 function systemMessage(parts) {
     const content = parts.filter((part) => part !== "").join("\n\n");

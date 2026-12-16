@@ -3,7 +3,7 @@
 import { ApplicationFailure } from "@temporalio/common";
 import * as wf from "@temporalio/workflow";
 /** Models whose calls run in the `invokeModel` and `invokeModelStreaming` activities, with these options. */
-export function activityModels({ streamingTopic, ...options }) {
+export function activityModels({ streamingTopic, eagerStep, ...options }) {
     const activities = wf.proxyActivities(options);
     return {
         languageModel: (modelId) => ({
@@ -29,7 +29,29 @@ export function activityModels({ streamingTopic, ...options }) {
                 if (streamingTopic === undefined) {
                     throw ApplicationFailure.nonRetryable("This model cannot stream. Pass `streamingTopic` to `activityModels`.");
                 }
-                const result = await activities.invokeModelStreaming({ modelId, options, streamingTopic });
+                const activeEager = eagerStep?.();
+                let result;
+                try {
+                    result = await activities.invokeModelStreaming({
+                        modelId,
+                        options,
+                        streamingTopic,
+                        ...(activeEager !== undefined && { eager: { stepId: activeEager.stepId } }),
+                    });
+                }
+                catch (error) {
+                    if (activeEager !== undefined)
+                        await activeEager.onEnd("failed");
+                    throw error;
+                }
+                if (activeEager !== undefined) {
+                    const completedToolCallIds = new Set();
+                    for (const item of result.content) {
+                        if (item.type === "tool-call")
+                            completedToolCallIds.add(item.toolCallId);
+                    }
+                    await activeEager.onEnd("completed", completedToolCallIds);
+                }
                 // The activity published the parts as they arrived. This stream gives the AI SDK the finished content.
                 const stream = new ReadableStream({
                     start(controller) {
@@ -39,7 +61,11 @@ export function activityModels({ streamingTopic, ...options }) {
                             if (item.type === "text") {
                                 controller.enqueue({ type: "text-start", id });
                                 controller.enqueue({ type: "text-delta", id, delta: item.text });
-                                controller.enqueue({ type: "text-end", id });
+                                controller.enqueue({
+                                    type: "text-end",
+                                    id,
+                                    ...(item.providerMetadata !== undefined && { providerMetadata: item.providerMetadata }),
+                                });
                             }
                             else if (item.type === "reasoning") {
                                 controller.enqueue({ type: "reasoning-start", id });

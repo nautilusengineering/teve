@@ -34,6 +34,7 @@ export const HANDOFF_REQUEST = `${SYSTEM_PROMPT}\n\n${CHECKPOINT_PROMPT}`;
 const CAPPED_RESULT_PREFIX = "[Truncated by teve: tool result reduced during context compaction. Re-run the tool if you need the full output.]\n\n";
 const NO_SUMMARY = "(The summary did not fit in the context window.)";
 const OMITTED_FILE_NOTE = "[teve: a file in this message was omitted during context compaction: it is too large for the context window.]";
+export const COMPACTION_STRATEGIES = ["auto", "native", "text"];
 export function compactionLimits(settings) {
     const window = settings.contextWindow;
     const threshold = window === undefined ? UNKNOWN_WINDOW_THRESHOLD : Math.max(1, Math.floor(window * settings.threshold));
@@ -134,7 +135,7 @@ export async function compactMessages(messages, state, limits, summarize, overhe
     }));
     const reachesTarget = (candidate) => estimateTokens(candidate) <= targetRoom;
     // A compaction that follows one that was not enough starts with the next smaller option.
-    const start = state.lastStage === undefined ? "tail" : state.lastStage === "tail" ? "text-tail" : "summary-only";
+    const start = state.lastStage === undefined || state.lastStage === "native" ? "tail" : state.lastStage === "tail" ? "text-tail" : "summary-only";
     if (start === "tail") {
         const verbatim = resumeAfter([...checkpointHead(summary), ...withoutReasoning(recent)], replay, room);
         if (reachesTarget(verbatim))

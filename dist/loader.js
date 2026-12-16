@@ -7,8 +7,9 @@ import { pathToFileURL } from "node:url";
 import { msToNumber } from "@temporalio/common/lib/time.js";
 import { asSchema, jsonSchema } from "ai";
 import { build, formatMessages } from "esbuild";
-import { DEFAULT_COMPACTION_THRESHOLD } from "./compaction.js";
+import { COMPACTION_STRATEGIES, DEFAULT_COMPACTION_THRESHOLD } from "./compaction.js";
 import { isAuthoredWorkflowTool, isDisabledTool, isDynamic, MODEL_REASONING_LEVELS, } from "./define.js";
+import { clearConnectionRuntimeCaches } from "./connections/runtime.js";
 import { checkDynamicDefinition, digest, DynamicDefinitionError, plainJson } from "./dynamic-step.js";
 import { CACHE_TTL_MS, KEEP_WARM_INTERVAL_MS, KEEP_WARM_MAX_IDLE_MS } from "./keep-warm.js";
 import { findProject } from "./project.js";
@@ -181,6 +182,9 @@ function defaultSandboxDefinition(logicalPath) {
     return { selector: defineSandbox(() => environment.open()), environment, logicalPath, revision: "default" };
 }
 const UNSUPPORTED_CONNECTION_FIELDS = ["experimental", "forwardPrincipal", "instanceKey", "toolCall"];
+const isConnectionDefinition = (value) => value !== null && typeof value === "object" && !Array.isArray(value) &&
+    typeof value.url === "string" &&
+    typeof value.description === "string";
 function readConnection(logicalPath, name, exported) {
     const definition = (exported ?? {});
     if (typeof definition.url !== "string" || typeof definition.description !== "string") {
@@ -368,17 +372,24 @@ function readStructuredOutput(logicalPath, config) {
 function readCompaction(logicalPath, config) {
     if (config.compaction === false)
         return undefined;
-    const { threshold = DEFAULT_COMPACTION_THRESHOLD, model, contextWindow } = config.compaction ?? {};
+    const { threshold = DEFAULT_COMPACTION_THRESHOLD, model, contextWindow, strategy } = config.compaction ?? {};
     if (typeof threshold !== "number" || !(threshold > 0 && threshold <= 1)) {
         throw new Error(`${logicalPath}: \`compaction.threshold\` must be a number above 0 and at most 1.`);
     }
     if (contextWindow !== undefined && !(Number.isInteger(contextWindow) && contextWindow > 0)) {
         throw new Error(`${logicalPath}: \`compaction.contextWindow\` must be a number of tokens.`);
     }
+    if (strategy !== undefined && !COMPACTION_STRATEGIES.includes(strategy)) {
+        throw new Error(`${logicalPath}: \`compaction.strategy\` must be "auto", "native", or "text"; received ${JSON.stringify(strategy)}.`);
+    }
+    if (strategy === "native" && model !== undefined) {
+        throw new Error(`${logicalPath}: \`compaction.strategy: "native"\` cannot be combined with \`compaction.model\`.`);
+    }
     return {
         threshold,
         ...(model !== undefined && { model }),
         ...(contextWindow !== undefined && { contextWindow }),
+        ...(strategy !== undefined && { strategy }),
     };
 }
 async function loadAgent(root, location, log, child, parentPolicy) {
@@ -507,6 +518,21 @@ async function loadAgent(root, location, log, child, parentPolicy) {
     if (harness !== undefined && harness !== "claude-code") {
         throw new Error(`${relative}/${agentFile}: \`harness\` must be "claude-code" when it is set.`);
     }
+    let eagerToolExecution;
+    if (config.experimental !== undefined) {
+        const experimental = expectObjectRecord(config.experimental, `${relative}/${agentFile}: "experimental" must be an object.`);
+        expectOnlyKnownKeys(experimental, ["eagerToolExecution"], `${relative}/${agentFile}: In "experimental":`);
+        if (experimental.eagerToolExecution !== undefined) {
+            if (typeof experimental.eagerToolExecution !== "boolean") {
+                throw new Error(`${relative}/${agentFile}: "experimental.eagerToolExecution" must be a boolean.`);
+            }
+            if (experimental.eagerToolExecution && harness === "claude-code") {
+                throw new Error(`${relative}/${agentFile}: "experimental.eagerToolExecution" requires the native harness.`);
+            }
+            if (experimental.eagerToolExecution)
+                eagerToolExecution = true;
+        }
+    }
     const instructionSources = instructionFiles.map((file) => {
         const logicalPath = path.relative(root, file);
         if (file.endsWith(".md")) {
@@ -534,21 +560,36 @@ async function loadAgent(root, location, log, child, parentPolicy) {
         }
         staticSkills.push(readSkill(logicalPath, slug, exported));
     }
-    const connections = connectionFiles
-        .toSorted()
-        .map((file) => readConnection(`${relative}/connections/${file}`, file.replace(MODULE_FILE, ""), modules.get(path.join(connectionsDir, file))?.exports.default));
-    const connectionNames = connections.map((connection) => connection.connectionName);
-    const protectedConnections = connections
-        .filter((connection) => connection.approval || approval || parentPolicy)
-        .map((connection) => connection.connectionName);
-    if (harness === "claude-code" && protectedConnections.length) {
-        throw new Error(`${relative}: connection approval requires the native harness.`);
-    }
-    for (const [slot] of memory) {
-        if (connectionNames.includes(slot)) {
-            throw new Error(`${relative}: the memory slot "${slot}" has the name of a connection. Rename one of them.`);
+    const staticConnections = [];
+    const dynamicConnections = [];
+    for (const file of connectionFiles.toSorted()) {
+        const slug = file.replace(MODULE_FILE, "");
+        const logicalPath = `${relative}/connections/${file}`;
+        const exported = modules.get(path.join(connectionsDir, file))?.exports.default;
+        if (isDynamic(exported)) {
+            if (!NAME.test(slug))
+                throw new Error(`Connection name "${slug}" must be letters, digits, "_" or "-".`);
+            dynamicConnections.push({ file: logicalPath, slug, dynamic: exported });
+            continue;
         }
+        staticConnections.push(readConnection(logicalPath, slug, exported));
     }
+    const validateConnections = (resolvedConnections) => {
+        const names = resolvedConnections.map((connection) => connection.connectionName);
+        const protectedNames = resolvedConnections
+            .filter((connection) => connection.approval || approval || parentPolicy)
+            .map((connection) => connection.connectionName);
+        if (harness === "claude-code" && protectedNames.length) {
+            throw new Error(`${relative}: connection approval requires the native harness.`);
+        }
+        for (const [slot] of memory) {
+            if (names.includes(slot)) {
+                throw new Error(`${relative}: the memory slot "${slot}" has the name of a connection. Rename one of them.`);
+            }
+        }
+        return protectedNames;
+    };
+    validateConnections(staticConnections);
     const schedules = readSchedules(location.name, scheduleFiles.map((file) => ({
         logicalPath: `${relative}/schedules/${file}`,
         slug: file.replace(/\.(md|ts|mts|js|mjs)$/, "").split(path.sep).join("/"),
@@ -576,10 +617,15 @@ async function loadAgent(root, location, log, child, parentPolicy) {
     }));
     const sources = child === undefined ? subscriptionSources(channels) : [];
     const subscriptionTools = sources.length === 0 ? [] : builtInSubscriptionTools;
-    const staticCatalog = catalogToolManifests({ connections: connections.length > 0, deferred: scheduleDeferred.size > 0, subscriptions: sources });
+    const staticCatalog = catalogToolManifests({
+        connections: staticConnections.length > 0,
+        deferred: scheduleDeferred.size > 0,
+        subscriptions: sources,
+    });
+    const staticConnectionNames = staticConnections.map((connection) => connection.connectionName);
     const readTool = (logicalPath, name, value, hasSkills) => {
         assertNotConnectionOwned({
-            connectionNames,
+            connectionNames: staticConnectionNames,
             name,
             remedy: "Rename the tool or the connection.",
             subject: `${logicalPath}: tool`,
@@ -772,14 +818,29 @@ async function loadAgent(root, location, log, child, parentPolicy) {
         return file === undefined ? undefined : digest(JSON.stringify([file, ...provenance.slice(1)]));
     };
     const assemble = async (parts) => {
-        const { skills } = parts;
+        const { skills, connections } = parts;
+        const protectedConnections = validateConnections(connections);
+        const resolvedConnectionNames = connections.map((connection) => connection.connectionName);
+        if (resolvedConnectionNames.length > 0) {
+            for (const [name, , source] of parts.tools) {
+                assertNotConnectionOwned({
+                    connectionNames: resolvedConnectionNames,
+                    name,
+                    remedy: "Rename the tool or the connection.",
+                    subject: `${source}: tool`,
+                });
+            }
+        }
         const immediateTools = parts.tools.filter(([, definition]) => definition.deferred !== true);
         const authoredDeferred = parts.tools.filter((entry) => entry[1].deferred === true && entry[1].execute !== undefined);
-        const deferred = new Map(scheduleDeferred);
-        const deferredTargets = [];
-        for (const [name, definition, source] of authoredDeferred) {
+        const compiledDeferred = await Promise.all(authoredDeferred.map(async ([name, definition, source]) => {
             const schema = toSchema(definition.inputSchema);
             const { $schema: _dialect, ...inputSchema } = (await schema.jsonSchema);
+            return { name, definition, schema, inputSchema, source };
+        }));
+        const deferred = new Map(scheduleDeferred);
+        const deferredTargets = [];
+        for (const { name, definition, schema, inputSchema, source } of compiledDeferred) {
             deferred.set(name, { definition, schema, inputSchema, source });
             if (harness !== "claude-code")
                 deferredTargets.push({
@@ -873,6 +934,9 @@ async function loadAgent(root, location, log, child, parentPolicy) {
             ...(configuredSandbox === undefined && dynamicTools.length > 0 && { dynamicToolSandbox: getSandbox }),
             channels,
             connections,
+            ...(dynamicConnections.length > 0 && {
+                dynamicConnectionSources: dynamicConnections.map(({ file }) => file),
+            }),
             schedules: schedules.collections,
             fixedSchedules: schedules.fixed,
             deferred,
@@ -967,6 +1031,7 @@ async function loadAgent(root, location, log, child, parentPolicy) {
                     summaryProviderOptions: providerOptions,
                 }),
                 ...(structuredOutput !== undefined && { structuredOutput }),
+                ...(eagerToolExecution === true && { eagerToolExecution }),
                 ...(memory.size > 0 && {
                     memory: [...memory].map(([slot, definition]) => memorySlotManifest(slot, definition)),
                 }),
@@ -982,7 +1047,11 @@ async function loadAgent(root, location, log, child, parentPolicy) {
     const isStaticInstruction = (source) => !("dynamic" in source);
     const { model } = config;
     const dynamicInstructions = instructionSources.some((source) => !isStaticInstruction(source));
-    const hasDynamic = typeof model !== "string" || dynamicInstructions || dynamicSkills.length > 0 || dynamicTools.length > 0;
+    const hasDynamic = typeof model !== "string" ||
+        dynamicInstructions ||
+        dynamicSkills.length > 0 ||
+        dynamicConnections.length > 0 ||
+        dynamicTools.length > 0;
     if (hasDynamic && dynamicDefinitions === undefined && (prepareStep !== undefined || stopWhen !== undefined)) {
         throw new Error(`${relative}/${agentFile}: step callbacks on a dynamic agent require explicit "dynamicDefinitions".`);
     }
@@ -1003,6 +1072,7 @@ async function loadAgent(root, location, log, child, parentPolicy) {
         model: typeof model === "string" ? model : DYNAMIC_MODEL,
         instructions: instructionSources.filter(isStaticInstruction),
         skills: staticSkills,
+        connections: staticConnections,
         tools: authored,
     });
     if (!hasDynamic) {
@@ -1035,7 +1105,11 @@ async function loadAgent(root, location, log, child, parentPolicy) {
                 model: { id: selection.model },
                 memo: turn.memo(file),
             });
-            const [instructions, skillResults, toolResults] = await Promise.all([
+            const restoreCatalog = restore === undefined ||
+                restore.source === `connection:${SEARCH_TOOL_NAME}` ||
+                restore.source === `connection:${CALL_TOOL_NAME}` ||
+                restore.source.startsWith("connection:");
+            const [instructions, skillResults, connectionResults, toolResults] = await Promise.all([
                 Promise.all((restore === undefined ? instructionSources : []).map(async (source) => {
                     if (isStaticInstruction(source))
                         return source;
@@ -1048,6 +1122,10 @@ async function loadAgent(root, location, log, child, parentPolicy) {
                     const result = await source.dynamic.resolve(context(source.file));
                     return validate(() => dynamicEntries(source, result, isSkillDefinition).map(([name, definition]) => readSkill(source.file, name, definition)));
                 })),
+                Promise.all((restoreCatalog ? dynamicConnections : []).map(async (source) => {
+                    const result = await source.dynamic.resolve(context(source.file));
+                    return validate(() => dynamicEntries(source, result, isConnectionDefinition).map(([name, definition]) => readConnection(source.file, name, definition)));
+                })),
                 Promise.all(dynamicTools.filter((source) => restore === undefined ||
                     source.file === restore.source ||
                     restore.source === `connection:${SEARCH_TOOL_NAME}` ||
@@ -1056,6 +1134,20 @@ async function loadAgent(root, location, log, child, parentPolicy) {
                     return { source, entries: validate(() => dynamicEntries(source, result, isToolDefinition)) };
                 })),
             ]);
+            const connections = [...staticConnections];
+            const dynamicConnectionNames = new Set();
+            for (const connection of connectionResults.flat()) {
+                if (dynamicConnectionNames.has(connection.connectionName)) {
+                    turn.log(`${agentPath}: two dynamic connections are named "${connection.connectionName}". teve keeps the first.`);
+                    continue;
+                }
+                dynamicConnectionNames.add(connection.connectionName);
+                const index = connections.findIndex((candidate) => candidate.connectionName === connection.connectionName);
+                if (index >= 0)
+                    connections[index] = connection;
+                else
+                    connections.push(connection);
+            }
             const skills = [...staticSkills];
             const dynamicNames = new Set();
             for (const skill of skillResults.flat()) {
@@ -1095,7 +1187,7 @@ async function loadAgent(root, location, log, child, parentPolicy) {
                 validate(() => {
                     throw new Error(`${agentPath}: a tool has the name of the built-in ${SKILL_TOOL} tool.`);
                 });
-            const built = await assemble({ model: selection.model, instructions, skills, tools, restoreSandbox: restore?.sandbox });
+            const built = await assemble({ model: selection.model, instructions, skills, connections, tools, restoreSandbox: restore?.sandbox });
             const { modelOptions, reasoning, maxOutputTokens, modelContextWindowTokens } = selection;
             const selectedCache = modelOptions?.promptCache;
             const effectiveCache = selectedCache === undefined ? promptCache : {
@@ -1235,6 +1327,7 @@ export class AgentRegistry {
         }));
         this.resolved.clear();
         this.memos.clear();
+        await clearConnectionRuntimeCaches();
         return results.flatMap((result) => (result.error ? [`${result.name}: ${result.error}`] : []));
     }
     async resolve(name, at) {

@@ -20,6 +20,7 @@ export const READ_FROM_QUERY = "readFrom";
 export const EVENTS_QUERY = "events";
 export const STREAM_ITEMS_QUERY = "streamItems";
 export const CLAUDE_TRANSCRIPT_SIGNAL = "claudeTranscript";
+export const EAGER_TOOL_CALL_SIGNAL = "teve.eagerToolCall";
 export const CLAUDE_TOOL_UPDATE = "claudeTool";
 export const CLAUDE_SESSION_QUERY = "claudeSession";
 export const CLAUDE_CALL_QUERY = "claudeCall";

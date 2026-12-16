@@ -124,7 +124,7 @@ export async function runCatalogTool(registry, tool, input, call, deferred, subs
 }
 async function connect(registry, connection) {
     const session = await completeConnectionSignIn(registry, connection);
-    const listing = await listConnectionTools(connection, session);
+    const listing = await listConnectionTools(connection, session, { refresh: true });
     if ("failure" in listing)
         throw new Error(listing.failure);
     if ("authorization" in listing)
@@ -138,16 +138,27 @@ async function connect(registry, connection) {
 async function callConnectionTool(registry, connection, toolName, input, call) {
     const session = await completeConnectionSignIn(registry, connection);
     const { auth, client, scoped } = session;
-    const listing = await listConnectionTools(connection, session);
-    if ("failure" in listing)
-        throw new Error(listing.failure);
-    if ("authorization" in listing)
-        return auth.handleError(listing.error, listing.authorization);
-    const tool = listing.tools.find((entry) => entry.name === toolName);
-    if (tool === undefined)
-        throw new Error(unknownToolMessage(connection, toolName, listing.tools));
-    const problem = schemaProblem(tool.inputSchema, input, "input");
-    if (problem !== undefined) {
+    let tool;
+    for (let attempt = 0;; attempt += 1) {
+        const listing = await listConnectionTools(connection, session, {
+            refresh: call.refreshMetadata === true || (attempt > 0 && client.toolMetadataFromCache === true),
+        });
+        const fromCache = client.toolMetadataFromCache === true;
+        if ("failure" in listing)
+            throw new Error(listing.failure);
+        if ("authorization" in listing)
+            return auth.handleError(listing.error, listing.authorization);
+        tool = listing.tools.find((entry) => entry.name === toolName);
+        if (tool === undefined) {
+            if (attempt === 0 && fromCache)
+                continue;
+            throw new Error(unknownToolMessage(connection, toolName, listing.tools));
+        }
+        const problem = schemaProblem(tool.inputSchema, input, "input");
+        if (problem === undefined)
+            break;
+        if (attempt === 0 && fromCache)
+            continue;
         throw new Error(`Invalid input: ${problem}. Signature: ${connectionToolSignature(connection, tool)}`);
     }
     if (connection.approval && !call.checkOperation)

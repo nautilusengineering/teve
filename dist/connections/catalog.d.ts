@@ -26,6 +26,7 @@ export declare function connectionIndex(connections: readonly ResolvedConnection
 export interface CatalogCall {
     readonly callId: string;
     readonly abortSignal: AbortSignal;
+    readonly refreshMetadata?: boolean;
     readonly checkOperation?: (connection: ResolvedConnectionDefinition, tool: ConnectionToolMetadata) => unknown;
 }
 export declare function deferredToolIndex(groups: readonly {

@@ -3,6 +3,7 @@ import type { Approval, ApprovalContext, ApprovalResponse, ApprovalResponseDecis
 import { APPROVAL_INPUT_BYTES, approvalMemoryKey, checkApprovalDefinition, evaluateApproval, parsePositiveDuration, type ApprovalClearance, type ApprovalMemory, type EvaluatedApproval } from "./approval/evaluation.js";
 import { catalogCallName, CALL_TOOL_NAME, SEARCH_TOOL_NAME } from "./connections/catalog-tools.js";
 import { type CatalogCall, subscriptionSources } from "./connections/catalog.js";
+import { ConnectionApprovalActiveKey } from "./connections/shims/eve.js";
 import { flattenToolModelOutput } from "./sandbox/builtin-tools.js";
 import { defaultToolModelOutput } from "./vendor/eve/tools/model-output.js";
 import { fromJSONSchema } from "zod";
@@ -83,6 +84,7 @@ import {
 } from "./hooks/types.js";
 import {
   type MemoryCapturePhase,
+  type MemoryDefinition,
   type MemoryScopeContext,
   memoryOperationId,
   qualifyMemoryTools,
@@ -236,6 +238,8 @@ export interface StartSignInInput {
   agent: string;
   connection: string;
   turnId: string;
+  turn?: TurnRef;
+  offering?: ToolOfferingReference;
   auth: SessionAuthContext | null;
   attemptId: string;
   /** The secret part of the callback URL. The session accepts only a callback that has it. */
@@ -585,7 +589,25 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
             memos: entry.source !== undefined ? memos?.forSource(entry.source) : undefined,
           }))
       : undefined;
-    const deferredMeta = deferredEntries !== undefined && deferredEntries.length > 0 ? deferredEntries : undefined;
+    const dynamicConnectionMeta = isCatalog && agent.dynamicConnectionSources !== undefined
+      ? {
+          connections: agent.connections.map(({ connectionName, url, description, approval }) => ({
+            connectionName,
+            url,
+            description,
+            ...(approval !== undefined && { approval: true }),
+          })),
+          memos: agent.dynamicConnectionSources.map((file) => [file, memos?.forSource(file)]),
+        }
+      : undefined;
+    const deferredMeta =
+      deferredEntries !== undefined && deferredEntries.length > 0
+        ? dynamicConnectionMeta !== undefined
+          ? { deferred: deferredEntries, dynamicConnections: dynamicConnectionMeta }
+          : deferredEntries
+        : dynamicConnectionMeta !== undefined
+          ? { dynamicConnections: dynamicConnectionMeta }
+          : undefined;
     return {
       snapshotId,
       revision,
@@ -743,13 +765,18 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       const prior = () => readDynamic<DynamicMemoBank | undefined>(snapshot, "memos");
       const memos = dynamicMemos(sessionId, dynamic.revision, prior, context.cancellationSignal);
       try {
-        const agent = baseline ? fixed : await resolveRegistry(name, frame, {
-          context: dynamicContext(name, sessionId, frame, channel, snapshot), memo: memos.memo, log: registry.log, optedIn: true,
-        }, fixed, binding);
+        const [agent, rawMemoryTools] = baseline
+          ? [fixed, []]
+          : await Promise.all([
+              resolveRegistry(name, frame, {
+                context: dynamicContext(name, sessionId, frame, channel, snapshot), memo: memos.memo, log: registry.log, optedIn: true,
+              }, fixed, binding),
+              resolveMemoryTools(fixed.memory, name, sessionId, frame.turn, context.cancellationSignal),
+            ]);
         if (agent.dynamic?.revision !== undefined && agent.dynamic.revision !== dynamic.revision) {
           throw new Error("The agent was reloaded during definition resolution.");
         }
-        const scoped = baseline ? new Map<string, LoadedTool>() : await memoryTools(agent, name, frame.turn);
+        const scoped = baseline ? new Map<string, LoadedTool>() : collectMemoryTools(agent, rawMemoryTools);
         const profiled = baseline ? fixed.manifest : await profileManifest(agent, name, frame.turn, scoped);
         const manifest: AgentManifest = {
           ...profiled,
@@ -793,9 +820,14 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
     channel: turn?.channel === undefined ? null : { name: turn.channel },
   });
 
-  async function scopedSlots(agent: LoadedAgent, name: string, sessionId: string, turn: TurnRef | null) {
+  async function scopedSlots(
+    memory: ReadonlyMap<string, MemoryDefinition>,
+    name: string,
+    sessionId: string,
+    turn: TurnRef | null,
+  ) {
     const slots = await Promise.all(
-      [...agent.memory].map(async ([slot, definition]) => {
+      [...memory].map(async ([slot, definition]) => {
         const scope = await resolveMemoryScope(slot, definition, scopeContext(name, sessionId, turn));
         return scope === null ? [] : [{ slot, definition, scope }];
       })
@@ -803,23 +835,40 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
     return slots.flat();
   }
 
-  /**
-   * The tools of an agent's memory slots for one turn, by qualified name. eve asks a provider for its tools
-   * on each turn, with the turn's scope, and again after a restart. So does each activity here.
-   */
-  async function memoryTools(agent: LoadedAgent, name: string, turn: TurnRef): Promise<Map<string, LoadedTool>> {
-    if (agent.memory.size === 0) return new Map();
-    const context = Context.current();
-    const sessionId = context.info.workflowExecution?.workflowId ?? "";
+  interface ResolvedMemorySlotTools {
+    readonly slot: string;
+    readonly definition: MemoryDefinition;
+    readonly made: Awaited<ReturnType<NonNullable<MemoryDefinition["provider"]["tools"]>>> | undefined;
+  }
+
+  async function resolveMemoryTools(
+    memory: ReadonlyMap<string, MemoryDefinition>,
+    name: string,
+    sessionId: string,
+    turn: TurnRef,
+    abortSignal: AbortSignal,
+  ): Promise<ResolvedMemorySlotTools[]> {
+    if (memory.size === 0) return [];
+    const slots = await scopedSlots(memory, name, sessionId, turn);
+    return await Promise.all(
+      slots.map(async ({ slot, definition, scope }) => ({
+        slot,
+        definition,
+        made: await definition.provider.tools?.({
+          memory: { scope, slot },
+          session: { id: sessionId, auth: { current: turn.auth } },
+          channel: turn.channel === undefined ? null : { name: turn.channel },
+          abortSignal,
+        }),
+      }))
+    );
+  }
+
+  function collectMemoryTools(agent: LoadedAgent, resolved: readonly ResolvedMemorySlotTools[]): Map<string, LoadedTool> {
+    if (resolved.length === 0) return new Map();
     const tools = new Map<string, LoadedTool>();
     const taken = new Set(agent.manifest.tools.map((tool) => tool.name));
-    for (const { slot, definition, scope } of await scopedSlots(agent, name, sessionId, turn)) {
-      const made = await definition.provider.tools?.({
-        memory: { scope, slot },
-        session: { id: sessionId, auth: { current: turn.auth } },
-        channel: turn.channel === undefined ? null : { name: turn.channel },
-        abortSignal: context.cancellationSignal,
-      });
+    for (const { slot, definition, made } of resolved) {
       for (const [qualified, tool] of qualifyMemoryTools(slot, definition, made)) {
         if (taken.has(qualified) || tools.has(qualified)) {
           const Failure = agent.dynamic === undefined ? Error : DynamicDefinitionError;
@@ -833,6 +882,17 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       }
     }
     return tools;
+  }
+
+  /**
+   * The tools of an agent's memory slots for one turn, by qualified name. eve asks a provider for its tools
+   * on each turn, with the turn's scope, and again after a restart. So does each activity here.
+   */
+  async function memoryTools(agent: LoadedAgent, name: string, turn: TurnRef): Promise<Map<string, LoadedTool>> {
+    if (agent.memory.size === 0) return new Map();
+    const context = Context.current();
+    const sessionId = context.info.workflowExecution?.workflowId ?? "";
+    return collectMemoryTools(agent, await resolveMemoryTools(agent.memory, name, sessionId, turn, context.cancellationSignal));
   }
 
   async function turnManifest(
@@ -1349,6 +1409,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
         const result = await callConnection(
           agent.connections,
           {
+            agentRevision: agent.authRevision,
             sessionId, turnId: args.turnId, auth: args.auth,
             steeredBy: args.session?.steeredBy, steeredByUnidentified: args.session?.steeredByUnidentified,
           },
@@ -1358,7 +1419,12 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
               : { tool: args.tool, input: args.input }),
             ...(args.completed !== undefined && { completed: args.completed }),
           },
-          { callId: args.callId, abortSignal: context.cancellationSignal, checkOperation },
+          {
+            callId: args.callId,
+            abortSignal: context.cancellationSignal,
+            checkOperation,
+            ...(args.connectionName !== undefined && { refreshMetadata: true }),
+          },
           {
             ...(args.tool === SEARCH_TOOL_NAME && !isInternalAgent(args.agent) && args.session?.parent === undefined && {
               subscriptions: subscriptionSources(agent.channels),
@@ -1422,7 +1488,10 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
                 }
               },
             },
-            prepare: (container) =>
+            prepare: (container) => {
+              if (args.connectionName !== undefined || args.approval !== undefined) {
+                container.set(ConnectionApprovalActiveKey, true);
+              }
               setScheduleCaller(container, {
                 host: scheduleHost(args.agent),
                 sessionId,
@@ -1431,7 +1500,8 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
                 initiator: args.session?.initiator ?? null,
                 steeredBy: args.session?.steeredBy,
                 steeredByUnidentified: args.session?.steeredByUnidentified,
-              }),
+              });
+            },
           }
         );
         if (args.programTool && result.error === undefined && result.signIn === undefined) {
@@ -1446,9 +1516,17 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
     },
 
     async startSignIn(args: StartSignInInput): Promise<StartedSignIn> {
-      const connection = registry
-        .get(args.agent)
-        .connections.find((candidate) => candidate.connectionName === args.connection);
+      const agent = args.offering !== undefined
+        ? await checkedOffering({
+            agent: args.agent,
+            tool: args.offering.toolName,
+            input: {},
+            callId: args.attemptId,
+            turn: args.turn,
+            offering: args.offering,
+          })
+        : await agentFor(args.agent, args.turn);
+      const connection = agent.connections.find((candidate) => candidate.connectionName === args.connection);
       if (!connection) {
         throw ApplicationFailure.nonRetryable(`Agent "${args.agent}" has no connection "${args.connection}".`);
       }
@@ -1479,8 +1557,17 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
         ...(loaded.approval && { policyRevision: loaded.approvalRevision() }),
       } : undefined;
       if (fixed.dynamic === undefined || turn === undefined || snapshot === undefined) {
-        const agent = await agentFor(name, turn, child, fixed);
-        const scoped = turn === undefined ? undefined : await memoryTools(agent, name, turn);
+        const [agent, rawMemoryTools] = await Promise.all([
+          agentFor(name, turn, child, fixed),
+          turn === undefined || fixed.memory.size === 0
+            ? Promise.resolve(undefined)
+            : (() => {
+                const context = Context.current();
+                const sessionId = context.info.workflowExecution?.workflowId ?? "";
+                return resolveMemoryTools(fixed.memory, name, sessionId, turn, context.cancellationSignal);
+              })(),
+        ]);
+        const scoped = rawMemoryTools === undefined ? undefined : collectMemoryTools(agent, rawMemoryTools);
         const profile = withTaskBudget(await profileManifest(agent, name, turn, scoped));
         const clientToolCatalog = catalogFor(agent);
         const manifest = clientToolCatalog === undefined ? profile : { ...profile, clientToolCatalog };
@@ -1573,8 +1660,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       const context = Context.current();
       const sessionId = context.info.workflowExecution?.workflowId ?? "";
       const fixed = registry.get(name);
-      const agent = fixed.dynamic ? fixed : await agentFor(name, turn, undefined, fixed);
-      const slots = await scopedSlots(agent, name, sessionId, turn);
+      const slots = await scopedSlots(fixed.memory, name, sessionId, turn);
       const recalled = await Promise.all(
         slots.map(async ({ slot, definition, scope }) => {
           const messages: RecalledMessage[] = readRecall(
@@ -1598,8 +1684,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       const context = Context.current();
       const sessionId = context.info.workflowExecution?.workflowId ?? "";
       const fixed = registry.get(name);
-      const agent = fixed.dynamic ? fixed : await agentFor(name, turn ?? undefined, undefined, fixed);
-      const slots = await scopedSlots(agent, name, sessionId, turn);
+      const slots = await scopedSlots(fixed.memory, name, sessionId, turn);
       await Promise.all(
         slots.map(async ({ slot, definition, scope }) => {
           // The workflow sends a turn with "turn.completed" and a compaction with "compaction.requested".

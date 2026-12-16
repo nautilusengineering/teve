@@ -1,6 +1,6 @@
 import type { Duration } from "@temporalio/common";
 import type { JSONValue, LanguageModel, ModelMessage, SystemModelMessage, ToolSet } from "ai";
-import { type ModelProfile } from "./vendor/eve/execution/model-port/model-profile.js";
+import { type ModelProfile, type NativeCompactionProfile } from "./vendor/eve/execution/model-port/model-profile.js";
 /**
  * Options for the agent's model, as in eve. The type is from
  * shared/agent-definition.ts in vercel/eve@08034cde67d2.
@@ -37,8 +37,20 @@ export interface AgentAnthropicPromptCacheDefinition {
 export type AnthropicPromptCacheTtl = "5m" | "1h";
 export type ModelProviderOptions = Record<string, Record<string, JSONValue>>;
 export declare const ANTHROPIC_PROMPT_CACHE_TTLS: readonly AnthropicPromptCacheTtl[];
+export type NativeCompactionKind = "anthropic" | "openai";
 export type ModelCacheProfile = Pick<ModelProfile, "gateway" | "provider"> & {
     anthropicCache?: NonNullable<ModelProfile["anthropicCache"]>;
+    nativeCompaction?: NativeCompactionKind;
+};
+export declare function nativeCompactionProfileOf(kind: NativeCompactionKind | undefined): NativeCompactionProfile | undefined;
+export declare function hasNativeCompactionRecord(messages: readonly ModelMessage[]): boolean;
+export declare function prepareModelCompactionRequest(profile: ModelCacheProfile | undefined, modelId: string, request: {
+    readonly messages: readonly ModelMessage[];
+    readonly providerOptions: ModelProviderOptions | undefined;
+}): {
+    readonly messages: ModelMessage[];
+    readonly providerOptions: ModelProviderOptions | undefined;
+    readonly warning: string | undefined;
 };
 export declare function modelCacheProfile(model: LanguageModel, promptCache: AgentPromptCacheDefinition | undefined): ModelCacheProfile | undefined;
 export declare function promptCaching(profile: ModelCacheProfile | undefined): {

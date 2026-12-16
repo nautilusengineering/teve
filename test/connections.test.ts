@@ -731,20 +731,53 @@ test("eve attaches approval to the resolved MCP call and keeps sign-in separate"
 test("MCP tools/list pagination discovers and calls tools beyond the first page", async () => {
   mcp.setPageSize(1);
   try {
+    const beforeSignIn = mcp.requests.length;
     await turn("paginated", callTool("tracker"), (asked) => comeBack(asked, "code=good"));
-    const before = mcp.requests.length;
-    const search = await turn("paginated", 'call teve__search {"query":"create an issue"}');
-    const found = of(search, "tool.result")[0]?.output as { results: { tool: string }[]; searched: number };
-    expect(found.searched).toBe(2);
-    expect(found.results[0]?.tool).toBe("tracker__create_issue");
-    expect(mcp.requests.slice(before).filter((req) => req.method === "tools/list")).toMatchObject([
+    expect(mcp.requests.slice(beforeSignIn).filter((req) => req.method === "tools/list")).toMatchObject([
       { method: "tools/list" },
       { method: "tools/list", params: { cursor: "1" } },
     ]);
 
+    const afterSignIn = mcp.requests.length;
+    const search = await turn("paginated", 'call teve__search {"query":"create an issue"}');
+    const found = of(search, "tool.result")[0]?.output as { results: { tool: string }[]; searched: number };
+    expect(found.searched).toBe(2);
+    expect(found.results[0]?.tool).toBe("tracker__create_issue");
+
     const call = await turn("paginated", callTool("tracker__create_issue", { title: "Paginated" }));
     expect(of(call, "tool.result")[0]?.output).toBe("Created Paginated.");
+
+    const followUp = mcp.requests.slice(afterSignIn);
+    expect(followUp.filter((req) => req.method === "initialize")).toEqual([]);
+    expect(followUp.filter((req) => req.method === "tools/list")).toEqual([]);
+    expect(followUp.filter((req) => req.method === "tools/call")).toHaveLength(1);
   } finally {
     mcp.setPageSize(undefined);
   }
+});
+
+test("MCP client pooling and schema caching isolate callers and sessions", async () => {
+  const alice = { ...requester, principalId: "pool-alice" };
+  const bob = { ...requester, principalId: "pool-bob" };
+  const sendAs = async (session: string, caller: typeof requester, text: string) => {
+    const events: Event[] = [];
+    for await (const event of sendMessage(client, { agent: "linker", session, auth: caller, text })) {
+      if (event.type !== "text.delta") events.push(event);
+      if (event.type === "signin.asked") await comeBack(event, "code=good");
+    }
+    return events;
+  };
+
+  await sendAs("pool-s1", alice, callTool("tracker"));
+  const beforeAliceCall = mcp.requests.length;
+  const aliceCall = await sendAs("pool-s1", alice, callTool("tracker__create_issue", { title: "Alice" }));
+  expect(of(aliceCall, "tool.result")[0]?.output).toBe("Created Alice.");
+  expect(mcp.requests.slice(beforeAliceCall).filter((req) => req.method === "initialize")).toEqual([]);
+  expect(mcp.requests.slice(beforeAliceCall).filter((req) => req.method === "tools/list")).toEqual([]);
+
+  const beforeBob = mcp.requests.length;
+  const bobEvents = await sendAs("pool-s1", bob, callTool("tracker__create_issue", { title: "Bob" }));
+  expect(of(bobEvents, "signin.asked")).toHaveLength(1);
+  expect(of(bobEvents, "tool.result")[0]?.output).toBe("Created Bob.");
+  expect(mcp.requests.slice(beforeBob).filter((req) => req.method === "initialize").length).toBeGreaterThanOrEqual(1);
 });
