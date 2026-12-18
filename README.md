@@ -188,6 +188,7 @@ In this repo, `pnpm example:claude-code` runs such an agent. The [reference](doc
 
 ## Read more
 
+- [Extensions](docs/extensions.md) shows how to mount eve’s code and git extensions or share your own tools and skills across agents.
 - [Reference](docs/reference.md): agent files, tool options, the sandbox, commands, environment variables, and the client and worker APIs.
 - [How teve works](docs/how-it-works.md): what a session is in Temporal, why an edit applies without a restart, how a sandbox runs, and the limits of this version.
 - [Contributing](CONTRIBUTING.md), [Agent guide](AGENTS.md), and [Security policy](SECURITY.md).

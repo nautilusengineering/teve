@@ -31,6 +31,7 @@ export interface FixedSchedule {
 export interface ScheduleFile {
   logicalPath: string;
   slug: string;
+  prefix?: string;
   exported?: unknown;
   markdown?: string;
 }
@@ -99,7 +100,7 @@ export function readSchedules(
   const deferredSets: { prefix: string; description?: string }[] = [];
   const slots = new Map<string, string>();
 
-  for (const { logicalPath, slug, exported, markdown } of files) {
+  for (const { logicalPath, slug, exported, markdown, prefix = "" } of files) {
     if (!isScheduleCollectionDefinition(exported)) {
       if (!COLLECTION_NAME.test(slug)) {
         throw new Error(
@@ -119,7 +120,7 @@ export function readSchedules(
     if (authored.approval !== undefined || scopes.some(([, scope]) => typeof scope === "object" && scope.approval !== undefined)) {
       throw new Error(`${logicalPath} sets \`approval\`, which teve does not support on schedule definitions.`);
     }
-    const name = authored.id ?? slug;
+    const name = authored.id === undefined ? slug : prefix + authored.id;
     if (!COLLECTION_NAME.test(name)) {
       throw new Error(
         `${logicalPath}: the name "${name}" must be 1 to 64 letters, digits, "_" and "-", with "/" only between segments. Rename the file or set \`id\`.`
@@ -130,12 +131,15 @@ export function readSchedules(
       authored.scopes === undefined
         ? [{ collection: name, definition: authored as DynamicSchedulesDefinition<any, any, any> }]
         : scopes.map(([scope, entry]) => ({
-            collection: namedScopeCollectionName(name, scope, entry),
+            collection: prefix + namedScopeCollectionName(name.slice(prefix.length), scope, entry),
             definition: namedScopeDefinition(authored, scope),
             scope,
             ...(typeof entry === "object" && entry.description !== undefined && { description: entry.description }),
           }));
     for (const member of members) {
+      if (prefix && !COLLECTION_NAME.test(member.collection)) {
+        throw new Error(`${logicalPath}: shorten the mounted schedule name "${member.collection}" to at most 64 characters.`);
+      }
       const taken = collections.get(member.collection);
       if (taken !== undefined) {
         throw new Error(

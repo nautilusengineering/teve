@@ -163,6 +163,7 @@ import {
   type ReadFrom,
   REPLY_TEXT_PLACEHOLDER,
   replyMessageId,
+  type SandboxPatch,
   type SandboxRecord,
   SANDBOX_STATE_QUERY,
   type ScheduleOccurrenceInput,
@@ -280,10 +281,15 @@ const { deliverToChannel } = wf.proxyActivities<TeveActivities>({
   retry: { maximumAttempts: 5 },
 });
 
-const { runHookLines } = wf.proxyActivities<TeveActivities>({
+const hookLineOptions = {
   startToCloseTimeout: "5 minutes",
   heartbeatTimeout: "30 seconds",
   retry: { maximumAttempts: 1 },
+} as const;
+const { runHookLines } = wf.proxyActivities<TeveActivities>(hookLineOptions);
+const { runHookLines: runSandboxOpening } = wf.proxyActivities<TeveActivities>({
+  ...hookLineOptions,
+  cancellationType: wf.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
 });
 
 const { runTurnHooks } = wf.proxyActivities<TeveActivities>({
@@ -366,6 +372,14 @@ interface SessionSandbox {
   record: SandboxRecord;
   session: string;
   toolQueue?: Promise<void>;
+}
+
+function applySandboxPatch(record: SandboxRecord, patch?: SandboxPatch) {
+  if (!patch) return;
+  if (patch.session !== undefined) record.session = patch.session;
+  Object.assign(record.readFiles, patch.readFiles);
+  if (patch.running === null) delete record.running;
+  else if (patch.running !== undefined) record.running = patch.running;
 }
 
 const provider = activityModels({
@@ -658,11 +672,7 @@ function toolRuns(
       const invokeInSandbox = async (call: RunToolInput) => {
         const invoke = call.inlineAuthPhase === undefined ? runSandboxTool : runSandboxToolOnce;
         const result = await invoke({ ...call, sandbox: sandbox.record, sandboxSession: sandbox.session });
-        if (result.sandbox?.session !== undefined) sandbox.record.session = result.sandbox.session;
-        Object.assign(sandbox.record.readFiles, result.sandbox?.readFiles);
-        const running = result.sandbox?.running;
-        if (running === null) delete sandbox.record.running;
-        else if (running !== undefined) sandbox.record.running = running;
+        applySandboxPatch(sandbox.record, result.sandbox);
         return result;
       };
 
@@ -4128,6 +4138,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
           sessionTimeout = child === undefined ? agent.sessionTimeout : Math.min(TASK_IDLE_MS, msToNumber(agent.sessionTimeout));
           eventHistoryBytes = agent.eventHistoryBytes ?? (child === undefined ? 0 : 128 * 1024);
           if (agent.sandbox) hasSandbox = true;
+          let projectInstructions: { key: string; content: string } | undefined;
           if (agent.hooks !== undefined && wf.patched("agent-hooks")) {
             const hookEvents = agent.hooks.events;
             hookCursor = hookCursor === undefined
@@ -4147,8 +4158,16 @@ export async function agentSession(input: SessionInput): Promise<void> {
               runningHooks.catch(() => undefined);
             };
             if (hasOpeningHooks(hookEvents)) {
-              const opening = await runHookLines({
+              const project = agent.hooks.project;
+              const open = agent.hooks.sandbox ? runSandboxOpening : runHookLines;
+              const opening = await open({
                 ...hookContext(hookCursor),
+                ...(agent.hooks.sandbox && {
+                  sandbox: {
+                    id: sandbox.session, session: sandbox.record.session,
+                    ...(project && !announcedInstructions.has(project) && { project }),
+                  },
+                }),
                 kind: "opening",
                 turnId: turn.id,
                 sequence,
@@ -4157,6 +4176,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 deliveries: hookDeliveries,
                 afterOffset: streamEnd(),
               });
+              applySandboxPatch(sandbox.record, opening.sandbox);
+              projectInstructions = opening.project;
               hookCursor = opening.cursor;
               publishHookData(opening.emittedData);
               startTurnHooks();
@@ -4175,7 +4196,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
               startTurnHooks(hookDeliveries);
             }
           }
-          const openingAnnouncements = pendingUserInstructions(agent.userInstructions);
+          const openingAnnouncements = pendingUserInstructions(projectInstructions
+            ? [...(agent.userInstructions ?? []), projectInstructions] : agent.userInstructions);
           const announced = openingAnnouncements.map(({ message }) => message);
           if (announced.length > 0) {
             messages.splice(heard, 0, ...announced);

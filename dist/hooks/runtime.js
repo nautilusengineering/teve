@@ -465,7 +465,12 @@ async function dispatchHookLine(state, line, linePosition, duringTurn) {
             now,
             occurrence: { idempotencyKey, abortSignal: state.abortSignal },
             memo: memos.memo(memoScope),
-            getSandbox: state.getSandbox ?? (() => Promise.reject(new Error("This agent has no sandbox."))),
+            getSandbox: async () => {
+                assertOpen("getSandbox");
+                if (!hook.extension || !state.getSandbox)
+                    throw new Error("Only extension opening hooks can access a configured sandbox.");
+                return state.getSandbox();
+            },
             cancel,
             end,
             emitData,
@@ -550,7 +555,7 @@ const restoreMemoBank = (saved) => ({
     revision: HOOK_MEMO_REVISION,
     entries: saved?.revision === HOOK_MEMO_REVISION ? { ...saved.entries } : {},
 });
-export async function runHookLinesSegment(hooks, sessionId, channel, input, abortSignal) {
+export async function runHookLinesSegment(hooks, sessionId, channel, input, abortSignal, getSandbox) {
     const tables = restoreTables(input.cursor.tables);
     const runner = {
         hooks,
@@ -564,6 +569,7 @@ export async function runHookLinesSegment(hooks, sessionId, channel, input, abor
         previews: emptyPreviews(),
         memos: restoreMemoBank(input.cursor.memos),
         abortSignal,
+        getSandbox,
         allowTurnErrors: input.kind === "opening",
         continuations: [],
         emittedData: [],
