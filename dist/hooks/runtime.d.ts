@@ -1,12 +1,15 @@
 import type { DynamicChannel } from "../define.js";
 import { type StreamItem } from "../channels/deliver.js";
+import { type DynamicMemoBank } from "../types.js";
 import type { SessionEvent as EveEvent } from "../vendor/eve/protocol/session-event.js";
 import type { StoredLine } from "../vendor/eve/protocol/session-events/envelope.js";
-import type { SessionView as Tables } from "../vendor/eve/protocol/session-projection/tables.js";
+import type { SessionPreviews, SessionView as Tables } from "../vendor/eve/protocol/session-projection/tables.js";
 import { type HookDefinition } from "../vendor/eve/definitions/authoring/hook.js";
+import type { RuntimeSandboxSession } from "../vendor/eve/shared/sandbox-session.js";
 import type { HookActionSignal, HookAuth, HookContinuation, HookCursor, HookDelivery, HookEmittedData, HookEndRequest, HookLinesInput, HookLinesResult, HookTurnInput, HookTurnResult } from "./types.js";
 /** Validated hook module loaded from `agent/hooks/`. */
 export interface LoadedHook {
+    readonly extension?: true;
     readonly slug: string;
     readonly logicalPath: string;
     readonly definition: HookDefinition;
@@ -64,10 +67,44 @@ export declare function createHookLineTranslator(options: HookTranslatorOptions)
         turns: number;
     };
 };
-export declare function runHookLinesSegment(hooks: readonly LoadedHook[], sessionId: string, channel: DynamicChannel | null, input: HookLinesInput, abortSignal: AbortSignal): Promise<HookLinesResult>;
+interface RunnerState {
+    readonly hooks: readonly LoadedHook[];
+    readonly agent: string;
+    readonly sessionId: string;
+    readonly turn: {
+        readonly id: string;
+        readonly sequence: number;
+    } | null;
+    readonly auth: HookAuth;
+    readonly channel: DynamicChannel | null;
+    readonly parent?: HookTurnInput["parent"];
+    readonly tables: Tables;
+    readonly previews: SessionPreviews;
+    memos: DynamicMemoBank;
+    readonly abortSignal: AbortSignal;
+    readonly getSandbox?: () => Promise<RuntimeSandboxSession>;
+    readonly onAction?: (action: HookActionSignal) => Promise<void> | void;
+    readonly allowTurnErrors: boolean;
+    cancelledByHook?: string;
+    cancel?: {
+        readonly hook: string;
+        readonly reason?: string;
+    };
+    end?: HookEndRequest;
+    continuations: HookContinuation[];
+    emittedData: HookEmittedData[];
+    emittedDataBytes: number;
+    error?: {
+        readonly hook: string;
+        readonly message: string;
+        readonly duringTurn: boolean;
+    };
+}
+export declare function runHookLinesSegment(hooks: readonly LoadedHook[], sessionId: string, channel: DynamicChannel | null, input: HookLinesInput, abortSignal: AbortSignal, getSandbox?: RunnerState["getSandbox"]): Promise<HookLinesResult>;
 export declare function runTurnHooksSegment(hooks: readonly LoadedHook[], sessionId: string, channel: DynamicChannel | null, input: HookTurnInput, items: AsyncIterable<StreamItem>, options: {
     readonly abortSignal: AbortSignal;
     readonly onAction?: (action: HookActionSignal) => Promise<void> | void;
     readonly checkpoint?: (state: HookCheckpoint) => void;
     readonly prior?: HookCheckpoint;
 }): Promise<HookTurnResult>;
+export {};

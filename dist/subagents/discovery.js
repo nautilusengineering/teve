@@ -3,8 +3,8 @@ import path from "node:path";
 const NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 export const internalAgentName = (parent, target) => `${parent}/subagents/${target}`;
 export const isInternalAgent = (name) => name.includes("/subagents/");
-export function specialistLocations(parent) {
-    const dir = path.join(parent.dir, "subagents");
+export function specialistDirectories(parent) {
+    const dir = path.join(parent, "subagents");
     if (!existsSync(dir))
         return [];
     return readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)).flatMap((entry) => {
@@ -21,7 +21,7 @@ export function specialistLocations(parent) {
             throw new Error(`${dir}/agent: "agent" is reserved for the root copy.`);
         if (!NAME.test(target))
             throw new Error(`${dir}/${target}: invalid subagent name.`);
-        return [{ target, location: { name: internalAgentName(parent.name, target), dir: path.join(dir, target) } }];
+        return [{ target, dir: path.join(dir, target) }];
     });
 }
 export function requireNativeTasks(harness) {

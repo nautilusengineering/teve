@@ -68,6 +68,7 @@ const HOOK_MEMO_REVISION = "hooks";
 
 /** Validated hook module loaded from `agent/hooks/`. */
 export interface LoadedHook {
+  readonly extension?: true;
   readonly slug: string;
   readonly logicalPath: string;
   readonly definition: HookDefinition;
@@ -628,7 +629,11 @@ async function dispatchHookLine(
       now,
       occurrence: { idempotencyKey, abortSignal: state.abortSignal },
       memo: memos.memo(memoScope),
-      getSandbox: state.getSandbox ?? (() => Promise.reject(new Error("This agent has no sandbox."))),
+      getSandbox: async () => {
+        assertOpen("getSandbox");
+        if (!hook.extension || !state.getSandbox) throw new Error("Only extension opening hooks can access a configured sandbox.");
+        return state.getSandbox();
+      },
       cancel,
       end,
       emitData,
@@ -721,6 +726,7 @@ export async function runHookLinesSegment(
   channel: DynamicChannel | null,
   input: HookLinesInput,
   abortSignal: AbortSignal,
+  getSandbox?: RunnerState["getSandbox"],
 ): Promise<HookLinesResult> {
   const tables = restoreTables(input.cursor.tables);
   const runner: RunnerState = {
@@ -735,6 +741,7 @@ export async function runHookLinesSegment(
     previews: emptyPreviews(),
     memos: restoreMemoBank(input.cursor.memos),
     abortSignal,
+    getSandbox,
     allowTurnErrors: input.kind === "opening",
     continuations: [],
     emittedData: [],

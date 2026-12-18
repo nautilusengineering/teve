@@ -1,3 +1,4 @@
+import { readProjectInstructions } from "./extensions.js";
 import { clientToolValue } from "./client-tool-schema.js";
 import type { Approval, ApprovalContext, ApprovalResponse, ApprovalResponseDecision, ConnectionToolAnnotations } from "./approval/definition.js";
 import { APPROVAL_INPUT_BYTES, approvalMemoryKey, checkApprovalDefinition, evaluateApproval, parsePositiveDuration, type ApprovalClearance, type ApprovalMemory, type EvaluatedApproval } from "./approval/evaluation.js";
@@ -1917,13 +1918,32 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       return await withHeartbeat(async (context) => {
         const loaded = registry.get(args.agent);
         const sessionId = context.info.workflowExecution?.workflowId ?? "";
-        return await runHookLinesSegment(
-          loaded.hooks,
-          sessionId,
-          hookChannelOf(loaded, args),
-          args,
-          context.cancellationSignal,
+        const opening = args.kind === "opening" ? args.sandbox : undefined;
+        const sandbox = loaded.sandbox;
+        const run = (getSandbox?: ToolContext["getSandbox"]) => runHookLinesSegment(
+          loaded.hooks, sessionId, hookChannelOf(loaded, args), args, context.cancellationSignal, getSandbox,
         );
+        if (!opening || !sandbox) return await run();
+        let connection: Promise<OpenedSandbox> | undefined;
+        const getSandbox = async () => (await (connection ??= sandbox.open(opening.id, opening.session))).sandbox;
+        try {
+          const result = await run(getSandbox);
+          const key = opening.project;
+          const content = key && key === loaded.manifest.hooks?.project && !result.error && !result.end && !result.cancel
+            ? await readProjectInstructions(getSandbox, context.cancellationSignal) : undefined;
+          const opened = await connection?.catch(() => undefined);
+          if (!opened) return result;
+          const session = opened.record();
+          const idleTimeoutMs = opened.running() ? sandbox.idleTimeoutMs(session) : undefined;
+          return {
+            ...result,
+            sandbox: { session, running: idleTimeoutMs === undefined ? null : { idleTimeoutMs } },
+            ...(content && key && { project: { key, content } }),
+          };
+        } finally {
+          const opened = await connection?.catch(() => undefined);
+          await opened?.close().catch(() => undefined);
+        }
       });
     },
 

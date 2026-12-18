@@ -1,14 +1,13 @@
 import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
-import type { AgentLocation } from "../project.js";
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
 export const internalAgentName = (parent: string, target: string) => `${parent}/subagents/${target}`;
 export const isInternalAgent = (name: string) => name.includes("/subagents/");
 
-export function specialistLocations(parent: AgentLocation): { target: string; location: AgentLocation }[] {
-  const dir = path.join(parent.dir, "subagents");
+export function specialistDirectories(parent: string): { target: string; dir: string }[] {
+  const dir = path.join(parent, "subagents");
   if (!existsSync(dir)) return [];
   return readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)).flatMap((entry) => {
     const target = entry.name;
@@ -21,7 +20,7 @@ export function specialistLocations(parent: AgentLocation): { target: string; lo
     }
     if (target === "agent") throw new Error(`${dir}/agent: "agent" is reserved for the root copy.`);
     if (!NAME.test(target)) throw new Error(`${dir}/${target}: invalid subagent name.`);
-    return [{ target, location: { name: internalAgentName(parent.name, target), dir: path.join(dir, target) } }];
+    return [{ target, dir: path.join(dir, target) }];
   });
 }
 

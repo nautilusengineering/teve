@@ -22,6 +22,7 @@ Paths are relative to the agent directory.
 | `instructions.md` | The system prompt. An agent needs this file, `instructions.ts`, or a file in `instructions/`. |
 | `instructions.ts` | The system prompt as a module, in place of `instructions.md`. Default-exports `defineInstructions({ content })`. |
 | `instructions/<name>.md`, `instructions/<name>.ts` | More parts of the system prompt. teve adds them after the file above, in the order of their names. |
+| `extensions/<name>.ts` | Mount a shared [extension](extensions.md) under the prefix `<name>__`. |
 | `tools/<name>.ts` | A tool named `<name>`. Default-exports `defineTool({ ... })`. |
 | `skills/<name>.md` | A skill named `<name>`. |
 | `skills/<name>/SKILL.md` | A skill named `<name>`, in its own directory. |
@@ -927,7 +928,6 @@ Write a `/` in a name as `%2F`. An unknown name answers `404` with the names in 
 - Without a `timezone`, eve uses UTC on Vercel and the process timezone elsewhere. teve uses UTC.
 - In eve, a session that a handler started records which schedule started it. In teve, such a session has no record of the schedule unless the send has `session: "new"`.
 - eve's `ctx.session.schedule` is not on a teve tool's `ctx`.
-- An extension cannot add schedules, because teve has no extensions.
 
 ## Dynamic schedules
 

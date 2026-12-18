@@ -1,8 +1,7 @@
-import type { AgentLocation } from "../project.js";
 export declare const internalAgentName: (parent: string, target: string) => string;
 export declare const isInternalAgent: (name: string) => boolean;
-export declare function specialistLocations(parent: AgentLocation): {
+export declare function specialistDirectories(parent: string): {
     target: string;
-    location: AgentLocation;
+    dir: string;
 }[];
 export declare function requireNativeTasks(harness: string | null | undefined): void;
