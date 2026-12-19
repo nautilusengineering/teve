@@ -17,6 +17,13 @@ const eveRoot = path.resolve(checkout);
 const eveSrc = path.join(eveRoot, "packages/eve/src");
 const out = path.join(repo, "src/vendor/eve");
 
+const EXTENSION_ENTRIES = [
+  "public/extension/index.ts",
+  "public/internal/git.ts",
+  "extensions/code/sandbox.ts",
+  "extensions/git/tools.ts",
+];
+
 const ENTRIES = [
   "tools/model-output.ts",
   "tools/provided/web-search.ts",
@@ -83,10 +90,7 @@ const ENTRIES = [
   "memory/file/provider.ts",
   "memory/file/backends/in-memory.ts",
   "public/hooks/index.ts",
-  "public/extension/index.ts",
-  "public/internal/git.ts",
-  "extensions/code/sandbox.ts",
-  "extensions/git/tools.ts",
+  ...EXTENSION_ENTRIES,
 ];
 
 const EXTENSIONS = {
@@ -315,9 +319,7 @@ function vendorExtension(name, dir) {
 const partial = Boolean(add || extensionsOnly);
 if (extensionsOnly) {
   for (const [name, dir] of Object.entries(EXTENSIONS)) vendorExtension(name, dir);
-  for (const entry of ["public/extension/index.ts", "public/internal/git.ts", "extensions/code/sandbox.ts", "extensions/git/tools.ts"]) {
-    vendor(path.join(eveSrc, entry));
-  }
+  for (const entry of EXTENSION_ENTRIES) vendor(path.join(eveSrc, entry));
 } else if (add) {
   vendor(path.join(eveSrc, add));
 } else {
