@@ -2,22 +2,35 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build, type Plugin } from "esbuild";
-import { defineDynamic, type ToolContext } from "./define.js";
+import { defineDynamic, type Dynamic } from "./define.js";
+import type { ExtensionDynamicContext } from "./extensions/shims/instructions.js";
 
-export async function readProjectInstructions(getSandbox: ToolContext["getSandbox"], signal: AbortSignal) {
+export type ProjectInstructions = Dynamic<unknown, ExtensionDynamicContext>;
+
+export async function readProjectInstructions(
+  project: ProjectInstructions,
+  context: Omit<ExtensionDynamicContext, "memo" | "messages">,
+  abortSignal: AbortSignal,
+): Promise<string | undefined> {
+  let failed = false;
   try {
-    const sandbox = await getSandbox();
-    for (const name of ["AGENTS.md", "CLAUDE.md"]) {
-      const result = await sandbox.run({ command: `if [ -f ${name} ]; then head -c 64001 < ${name}; fi`, signal });
-      if (result.exitCode !== 0) return;
-      if (!result.stdout.trim()) continue;
-      const bytes = Buffer.from(result.stdout);
-      const content = bytes.length > 64_000
-        ? bytes.subarray(0, 64_000).toString() + `\n[Truncated. Read ${name} for the rest.]` : result.stdout;
-      return `<project_instructions path="${name}">\n${content}\n</project_instructions>`;
-    }
+    const value = await project.resolve({
+      ...context,
+      messages: () => Promise.reject(new Error("ctx.messages() is not available to project instructions. Read the sandbox instead.")),
+      async memo(_key, run) {
+        try {
+          return await run({ abortSignal });
+        } catch (error) {
+          failed = true;
+          throw error;
+        }
+      },
+    });
+    if (value === null || value === undefined) return failed ? undefined : "";
+    const { content } = value as { content?: unknown };
+    return typeof content === "string" ? content : undefined;
   } catch {
-    signal.throwIfAborted();
+    return undefined;
   }
 }
 
@@ -30,7 +43,7 @@ export interface ExtensionMount {
 }
 
 const DECLARATION = /^extension\.m?[jt]s$/;
-const MODULE = /(?<!\.d)\.m?[jt]s$/;
+export const MODULE_FILE = /(?<!\.d)\.m?[jt]s$/;
 const IGNORED = /\.(test|spec)\./;
 
 function declarationIn(dir: string) {
@@ -51,8 +64,13 @@ function declarationOf(resolved: string, specifier: string) {
     const roots = pkg.teve?.extension ?? pkg.eve?.extension;
     if (!roots) return;
     for (const folder of [roots.dist, roots.source]) {
-      if (typeof folder !== "string") continue;
-      const entry = declarationIn(path.resolve(dir, folder));
+      if (typeof folder !== "string" || !folder) continue;
+      const candidate = path.resolve(dir, folder);
+      const rel = path.relative(dir, candidate);
+      if (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) {
+        throw new Error(`${specifier}: extension directory "${folder}" must stay inside the package.`);
+      }
+      const entry = declarationIn(candidate);
       if (entry) return entry;
     }
     throw new Error(`No extension declaration found in ${specifier}. Check the package's extension directory.`);
@@ -67,12 +85,12 @@ export async function discoverExtensions(dir: string): Promise<ExtensionMount[]>
     if (entry.name.startsWith(".") || IGNORED.test(entry.name)) continue;
     const full = path.join(folder, entry.name);
     const overrides = entry.isDirectory() ? full : undefined;
-    const file = overrides ? declarationIn(overrides) : MODULE.test(entry.name) ? full : undefined;
+    const file = overrides ? declarationIn(overrides) : MODULE_FILE.test(entry.name) ? full : undefined;
     if (!file) {
       if (overrides) throw new Error(`${full}/extension.ts is missing. Add a mount or remove the directory.`);
       continue;
     }
-    const name = overrides ? entry.name : entry.name.replace(MODULE, "");
+    const name = overrides ? entry.name : entry.name.replace(MODULE_FILE, "");
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,60}$/.test(name) || name.includes("__") || name === "eve" || name === "teve") {
       throw new Error(`${file}: invalid or reserved extension name "${name}". Rename the mount.`);
     }
@@ -121,11 +139,14 @@ function extensionImports(mount: ExtensionMount): Plugin {
     setup(builder) {
       builder.onResolve({ filter: /.*/ }, async (args) => {
         if (args.pluginData) return;
-        if (args.importer === mount.file && args.path === mount.specifier) return { path: mount.declaration };
+        const relative = args.path.startsWith(".") || path.isAbsolute(args.path);
+        if (args.path === mount.specifier && (!relative || args.importer === mount.file) && args.importer !== mount.declaration) {
+          return { path: mount.declaration };
+        }
         if (args.path === "eve/tools/approval") {
           return { path: fileURLToPath(import.meta.resolve("@nautilusengineering/teve/tools/approval")), external: true };
         }
-        if (args.path.startsWith(".") || path.isAbsolute(args.path)) return;
+        if (relative) return;
         const resolved = await builder.resolve(args.path, {
           kind: args.kind, resolveDir: args.resolveDir, importer: args.importer, pluginData: true,
         });
@@ -136,6 +157,23 @@ function extensionImports(mount: ExtensionMount): Plugin {
       });
     },
   };
+}
+
+function importErrorMessage(error: unknown): string {
+  if (!(error instanceof Error)) return "Check the extension configuration and its imports.";
+  if (error.message.startsWith("Extension config must validate synchronously")) {
+    return "Extension config must validate synchronously.";
+  }
+  if (error.message.startsWith("Invalid extension config:")) {
+    const paths = error.message
+      .slice("Invalid extension config:".length)
+      .split(";")
+      .map((part) => part.trim().match(/^([A-Za-z0-9_$.-]+):/)?.[1])
+      .filter((part): part is string => part !== undefined);
+    return paths.length > 0 ? `Invalid extension config. Check ${[...new Set(paths)].join(", ")}.` : "Invalid extension config.";
+  }
+  if ((error as NodeJS.ErrnoException).code === "ERR_MODULE_NOT_FOUND") return error.message;
+  return "Check the extension configuration and its imports.";
 }
 
 export async function importExtension(root: string, buildDir: string, mount: ExtensionMount, files: string[]) {
@@ -151,15 +189,14 @@ export async function importExtension(root: string, buildDir: string, mount: Ext
     bundle: true, platform: "node", format: "esm", target: "node24", metafile: true, logLevel: "silent",
     plugins: [extensionImports(mount)],
   });
-  const file = Object.keys(result.metafile.outputs)[0]!;
+  const file = Object.entries(result.metafile.outputs).find(([, output]) => output.entryPoint !== undefined)?.[0];
+  if (!file) throw new Error(`${path.relative(root, mount.file)}: failed to bundle extension.`);
   const loaded = await import(pathToFileURL(path.resolve(root, file)).href).catch((error: unknown) => {
-    const message = error instanceof Error && error.message.startsWith("Invalid extension config.")
-      ? error.message : "Check the extension configuration and its imports.";
-    throw new Error(`${path.relative(root, mount.file)}: ${message}`, { cause: error });
+    throw new Error(`${path.relative(root, mount.file)}: ${importErrorMessage(error)}`, { cause: error });
   });
   const handle = loaded.mount;
-  const bare = typeof handle === "function" && (handle[Symbol.for("teve.extension")] ||
-    typeof handle[Symbol.for("eve.extension-bind-validated")] === "function");
+  const bare = typeof handle === "function" &&
+    typeof handle[Symbol.for("eve.extension-bind-validated")] === "function";
   if (bare && handle.schema !== undefined) throw new Error(`${mount.file}: call the extension with its configuration.`);
   if (!bare && handle?.[Symbol.for("eve.mounted-extension")] !== true) {
     throw new Error(`${mount.file}: default-export a mounted extension.`);

@@ -1,4 +1,4 @@
-import { discoverExtensions, importExtension } from "./extensions.js";
+import { discoverExtensions, importExtension, MODULE_FILE } from "./extensions.js";
 import { authoredClientSchema } from "./client-tool-schema.js";
 import { checkApprovalDefinition, parseApprovalTimeout } from "./approval/evaluation.js";
 import { createHash } from "node:crypto";
@@ -40,7 +40,6 @@ import { defineSandbox } from "./vendor/eve/definitions/authoring/sandbox.js";
 import { DefaultSandbox } from "./vendor/eve/sandbox/providers/default.js";
 import { isSandboxEnvironment } from "./vendor/eve/context/sandbox-environment.js";
 import { normalizeAuthorizationSpec } from "./vendor/eve/shared/validate-authorization.js";
-const MODULE_FILE = /\.(ts|mts|js|mjs)$/;
 const TEST_FILE = /\.(test|spec)\./;
 const NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const SKILL_TOOL = "load_skill";
@@ -224,7 +223,7 @@ function findInstructionFiles(dir, relative, optional = false) {
         throw new Error(`${relative} has ${roots.join(" and ")}. Keep one of them.`);
     const folder = path.join(dir, "instructions");
     const inFolder = listFiles(folder)
-        .filter((name) => (name.endsWith(".md") || MODULE_FILE.test(name)) && !TEST_FILE.test(name) && !/\.d\.m?ts$/.test(name))
+        .filter((name) => (name.endsWith(".md") || MODULE_FILE.test(name)) && !TEST_FILE.test(name))
         .toSorted();
     const files = [...roots.map((name) => path.join(dir, name)), ...inFolder.map((name) => path.join(folder, name))];
     if (files.length === 0 && !optional)
@@ -417,12 +416,15 @@ function agentEntries(dir, relative, child, mount, override = false) {
     const prefix = mount ? `${mount.name}__` : "";
     const base = mount ? `${relative}/extensions/${mount.name}${override ? "/overrides" : ""}` : relative;
     const entry = (file, name) => ({
-        file, slug: prefix + name, logicalPath: `${base}/${path.relative(dir, file)}`, prefix, mount, override,
+        file,
+        slug: prefix + name.split(path.sep).join("/"),
+        logicalPath: `${base}/${path.relative(dir, file).split(path.sep).join("/")}`,
+        prefix, mount, override,
     });
     const entries = (slot, recursive = false) => {
         const folder = path.join(dir, slot);
-        const files = recursive ? listTree(folder) : listFiles(folder);
-        return files.filter((file) => !TEST_FILE.test(file) && !file.endsWith(".d.ts") && !file.endsWith(".d.mts"))
+        const files = recursive ? listTree(folder) : listFiles(folder).toSorted();
+        return files.filter((file) => !TEST_FILE.test(file) && !/\.d\.m?ts$/.test(file))
             .flatMap((file) => {
             if (!MODULE_FILE.test(file) && !(slot === "schedules" && file.endsWith(".md"))) {
                 if (!recursive)
@@ -490,9 +492,16 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
     const mounts = await discoverExtensions(location.dir);
     const entries = agentEntries(location.dir, relative, child);
     for (const mount of mounts) {
-        if (mount.overrides)
-            mergeEntries(entries, agentEntries(mount.overrides, relative, child, mount, true));
-        mergeEntries(entries, agentEntries(path.dirname(mount.declaration), relative, child, mount));
+        const base = agentEntries(path.dirname(mount.declaration), relative, child, mount);
+        const overrides = mount.overrides ? agentEntries(mount.overrides, relative, child, mount, true) : undefined;
+        if (overrides) {
+            mergeEntries(entries, { ...overrides, instructions: [] });
+            mergeEntries(entries, base);
+            entries.instructions.push(...overrides.instructions);
+        }
+        else {
+            mergeEntries(entries, base);
+        }
     }
     const { tools: toolFiles, channels: channelFiles, connections: connectionFiles, schedules: scheduleFiles, hooks: hookFiles, skills: skillFiles, instructions: instructionFiles, specialists, } = entries;
     if (child === "specialist" && (channelFiles.length > 0 || scheduleFiles.length > 0)) {
@@ -592,7 +601,8 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
     if (harness !== undefined && harness !== "claude-code") {
         throw new Error(`${relative}/${agentFile}: \`harness\` must be "claude-code" when it is set.`);
     }
-    const projects = instructionFiles.filter(({ mount, file, override, exported }) => mount?.specifier === "eve/extensions/code" && !override && /^project\.m?[jt]s$/.test(path.basename(file)) && isDynamic(exported));
+    const projects = instructionFiles.filter(({ mount, file, override, exported }) => (mount?.specifier === "@nautilusengineering/teve/extensions/code" || mount?.specifier === "eve/extensions/code") &&
+        !override && /^project\.m?[jt]s$/.test(path.basename(file)) && isDynamic(exported));
     const project = projects[0];
     const instructionSources = instructionFiles
         .filter((entry) => !projects.includes(entry))
@@ -871,7 +881,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
         ? getSandbox()
         : undefined;
     if (project && !configuredSandbox) {
-        throw new Error(`${relative}: eve/extensions/code needs a sandbox. Add sandbox.ts or set defaultTools: true on the agent.`);
+        throw new Error(`${relative}: the code extension needs a sandbox. Add sandbox.ts or set defaultTools: true on the agent.`);
     }
     const provenance = deploymentRevision(root, false);
     const authRevision = digest(JSON.stringify([bundledFiles, provenance]));
@@ -1015,6 +1025,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
             deferred,
             memory,
             hooks,
+            ...(configuredSandbox && project && { projectInstructions: project.exported }),
             ...(promptCache !== undefined && { promptCache }),
             ...(keepWarm !== undefined && { keepWarm }),
             ...(children.size > 0 && { children }),
@@ -1107,11 +1118,11 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
                 ...(memory.size > 0 && {
                     memory: [...memory].map(([slot, definition]) => memorySlotManifest(slot, definition)),
                 }),
-                ...(hooks.length > 0 && {
+                ...((hooks.length > 0 || (configuredSandbox && project)) && {
                     hooks: {
                         slugs: hooks.map(({ slug }) => slug),
-                        ...(sandbox && hooks.some((hook) => hook.extension) && { sandbox: true }),
-                        ...(sandbox && project && { project: project.logicalPath }),
+                        ...(configuredSandbox && (hooks.some((hook) => hook.extension) || project) && { sandbox: true }),
+                        ...(configuredSandbox && project && { project: project.logicalPath }),
                         events: [...new Set(hooks.flatMap(({ definition }) => Object.keys(definition.events)))],
                     },
                 }),

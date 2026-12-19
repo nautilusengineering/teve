@@ -4145,6 +4145,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
               ? { offset: turnStartOffset, line: 0, turns: sequence, events: hookEvents }
               : { ...hookCursor, events: hookEvents };
             const startTurnHooks = (deliveries?: readonly HookDelivery[]) => {
+              if (agent.hooks!.slugs.length === 0) return;
               const turnInputForHooks = {
                 ...hookContext(hookCursor!),
                 turnId: turn.id,
@@ -4157,15 +4158,18 @@ export async function agentSession(input: SessionInput): Promise<void> {
               );
               runningHooks.catch(() => undefined);
             };
-            if (hasOpeningHooks(hookEvents)) {
-              const project = agent.hooks.project;
+            const project = agent.hooks.project;
+            const needsProject = project !== undefined && !announcedInstructions.has(project);
+            if (hasOpeningHooks(hookEvents) || needsProject) {
               const open = agent.hooks.sandbox ? runSandboxOpening : runHookLines;
               const opening = await open({
                 ...hookContext(hookCursor),
                 ...(agent.hooks.sandbox && {
                   sandbox: {
-                    id: sandbox.session, session: sandbox.record.session,
-                    ...(project && !announcedInstructions.has(project) && { project }),
+                    id: sandbox.session,
+                    session: sandbox.record.session,
+                    ...(sandbox.record.running !== undefined && { running: sandbox.record.running }),
+                    ...(needsProject && { project }),
                   },
                 }),
                 kind: "opening",
@@ -4177,9 +4181,13 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 afterOffset: streamEnd(),
               });
               applySandboxPatch(sandbox.record, opening.sandbox);
-              projectInstructions = opening.project;
               hookCursor = opening.cursor;
               publishHookData(opening.emittedData);
+              if (agent.hooks.sandbox && wf.CancellationScope.current().consideredCancelled) {
+                await wf.CancellationScope.current().cancelRequested;
+              }
+              if (opening.project?.content === "") announcedInstructions.set(opening.project.key, "");
+              else projectInstructions = opening.project;
               startTurnHooks();
               if (opening.error !== undefined) throw new Error(opening.error.message);
               const cancelledHook = opening.end?.hook ?? opening.cancel?.hook;
@@ -4196,14 +4204,17 @@ export async function agentSession(input: SessionInput): Promise<void> {
               startTurnHooks(hookDeliveries);
             }
           }
-          const openingAnnouncements = pendingUserInstructions(projectInstructions
-            ? [...(agent.userInstructions ?? []), projectInstructions] : agent.userInstructions);
+          const openingAnnouncements = [
+            ...pendingUserInstructions(agent.userInstructions),
+            ...pendingUserInstructions(projectInstructions ? [projectInstructions] : undefined, userMessageTexts(messages)),
+          ];
           const announced = openingAnnouncements.map(({ message }) => message);
           if (announced.length > 0) {
             messages.splice(heard, 0, ...announced);
             heard += announced.length;
             commitUserInstructions(openingAnnouncements);
           }
+          if (projectInstructions !== undefined) announcedInstructions.set(projectInstructions.key, projectInstructions.content);
           const recalled =
             (agent.memory?.length ?? 0) > 0 ? await recallMemory({ agent: input.agent, turn: ref, sequence, input: turnInput }) : [];
           const ephemeralContext: ModelMessage[] = batch.flatMap((message) =>

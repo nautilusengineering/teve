@@ -143,6 +143,30 @@
       "types": "./dist/vendor/eve/public/hooks/index.d.ts",
       "default": "./dist/vendor/eve/public/hooks/index.js"
     },
+    "./extension": {
+      "types": "./dist/vendor/eve/public/extension/index.d.ts",
+      "default": "./dist/vendor/eve/public/extension/index.js"
+    },
+    "./extensions/code": {
+      "types": "./dist/vendor/eve/extensions/code/extension/extension.d.ts",
+      "default": "./dist/vendor/eve/extensions/code/extension/extension.js"
+    },
+    "./extensions/code/sandbox": {
+      "types": "./dist/vendor/eve/extensions/code/sandbox.d.ts",
+      "default": "./dist/vendor/eve/extensions/code/sandbox.js"
+    },
+    "./extensions/git": {
+      "types": "./dist/vendor/eve/extensions/git/extension/extension.d.ts",
+      "default": "./dist/vendor/eve/extensions/git/extension/extension.js"
+    },
+    "./extensions/git/tools": {
+      "types": "./dist/vendor/eve/extensions/git/tools.d.ts",
+      "default": "./dist/vendor/eve/extensions/git/tools.js"
+    },
+    "./extensions/git/sandbox": {
+      "types": "./dist/vendor/eve/extensions/git/extension/lib/sandbox.d.ts",
+      "default": "./dist/vendor/eve/extensions/git/extension/lib/sandbox.js"
+    },
     "./memory": {
       "types": "./dist/memory/index.d.ts",
       "default": "./dist/memory/index.js"
@@ -223,7 +247,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json && cp src/vendor/eve/LICENSE src/vendor/eve/NOTICE dist/vendor/eve/ && mkdir -p dist/vendor/durable-harness && cp src/vendor/durable-harness/LICENSE dist/vendor/durable-harness/ && pnpm --dir ui build",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && cp src/vendor/eve/LICENSE src/vendor/eve/NOTICE dist/vendor/eve/ && node -e \"import('node:fs').then(fs => fs.cpSync('src/vendor/eve/extensions', 'dist/vendor/eve/extensions', { recursive: true, filter: (p) => fs.statSync(p).isDirectory() || p.endsWith('.md') }))\" && mkdir -p dist/vendor/durable-harness && cp src/vendor/durable-harness/LICENSE dist/vendor/durable-harness/ && pnpm --dir ui build",
     "typecheck": "tsc --noEmit",
     "guard:invariants": "node scripts/guard-invariants.mjs",
     "lint:comments": "node scripts/lint-comments.mjs",
@@ -246,6 +270,7 @@
     "@temporalio/workflow": "1.24.0",
     "@temporalio/workflow-streams": "1.24.0",
     "@ungap/structured-clone": "1.4.0",
+    "@vercel/connect": "2.9.2",
     "@vercel/oidc": "4.0.9",
     "@vercel/sandbox": "4.0.0",
     "ai": "7.0.173",

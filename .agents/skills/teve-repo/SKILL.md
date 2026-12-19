@@ -38,6 +38,8 @@ Use this skill when developing inside a `teve` checkout. Do **not** use the cons
 ## Vendored upstream code
 
 - `src/vendor/eve/` is copied from `vercel/eve` via `scripts/vendor-eve.mjs`. Do not hand-edit copied files; keep `teve`-specific adaptations in `src/sandbox/shims/`, `src/channels/shims/`, `src/connections/shims/`, and `src/schedules/shims/`.
+- The copied files come from two eve commits. Each file's header names its commit. The extension files (`public/extension`, `extensions/code`, and `extensions/git`) come from `eve@1.20.0`, and the other files come from an older commit. To regenerate only the extension files, run `node scripts/vendor-eve.mjs <eve@1.20.0 checkout> --extensions`. A run without `--extensions` moves every file to the checkout's commit.
+- The script also edits copied text where teve cannot run eve's code as written. `EXTENSION_EDITS` in `scripts/vendor-eve.mjs` lists each edit, and the script fails when eve no longer contains the text.
 - `src/vendor/durable-harness/` carries its Apache-2.0 license notice; preserve all `LICENSE` and `NOTICE` files when running `pnpm build`.
 
 ## Running examples locally

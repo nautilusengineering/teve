@@ -1,18 +1,20 @@
 #!/usr/bin/env node
-// Regenerate Apache-2.0 eve sources with node scripts/vendor-eve.mjs <checkout> [--dry] [--add <entry>].
+// Regenerate Apache-2.0 eve sources with node scripts/vendor-eve.mjs <checkout> [--dry] [--add <entry>] [--extensions].
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const checkout = process.argv[2];
 const dry = process.argv.includes("--dry");
+const extensionsOnly = process.argv.includes("--extensions");
 const addIndex = process.argv.indexOf("--add");
 const add = addIndex === -1 ? undefined : process.argv[addIndex + 1];
 if (addIndex !== -1 && !add) throw new Error("Pass an eve source entry to --add.");
 if (!checkout) throw new Error("Pass the path to a vercel/eve checkout.");
-const eveSrc = path.join(path.resolve(checkout), "packages/eve/src");
+const eveRoot = path.resolve(checkout);
+const eveSrc = path.join(eveRoot, "packages/eve/src");
 const out = path.join(repo, "src/vendor/eve");
 
 const ENTRIES = [
@@ -81,7 +83,43 @@ const ENTRIES = [
   "memory/file/provider.ts",
   "memory/file/backends/in-memory.ts",
   "public/hooks/index.ts",
+  "public/extension/index.ts",
+  "public/internal/git.ts",
+  "extensions/code/sandbox.ts",
+  "extensions/git/tools.ts",
 ];
+
+const EXTENSIONS = {
+  code: "packages/eve-code/extension",
+  git: "packages/eve-git/extension",
+};
+
+const EXTENSION_SHIMS = {
+  "eve/instructions": "extensions/shims/instructions.ts",
+  "eve/tools": "extensions/shims/tools.ts",
+  "eve/context": "sandbox/shims/context.ts",
+  "eve/internal/git": "vendor/eve/public/internal/git.ts",
+  "@opentelemetry/api": "extensions/shims/otel.ts",
+};
+
+const EXTENSION_PACKAGES = {
+  "eve/extension": "@nautilusengineering/teve/extension",
+  "eve/sandbox": "@nautilusengineering/teve/sandbox",
+  "eve/sandbox/docker": "@nautilusengineering/teve/sandbox/docker",
+  "eve/sandbox/vercel": "@nautilusengineering/teve/sandbox/vercel",
+  "eve/hooks": "@nautilusengineering/teve/hooks",
+  "eve/skills": "@nautilusengineering/teve/skills",
+  "eve/tools/approval": "@nautilusengineering/teve/tools/approval",
+  "eve/connections": "@nautilusengineering/teve/connections",
+};
+
+const EXTENSION_EDITS = {
+  "extensions/code/extension/lib/project-instructions.ts": {
+    from: 'head -c ${MAX_BYTES + 1} -- "$f"',
+    to: 'head -c ${MAX_BYTES + 1} < "$f"',
+    changed: "the import paths, and the head command to read standard input because just-bash rejects `head --`",
+  },
+};
 
 if (add && !ENTRIES.includes(add)) throw new Error(`Unknown eve entry "${add}".`);
 
@@ -167,11 +205,19 @@ const PACKAGES = {
 const commit = execFileSync("git", ["-C", checkout, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
 const copied = new Map();
 
+function mapExtensionRelative(relative) {
+  const match = /^extensions\/([^/]+)\/extension\/(.+)$/.exec(relative);
+  if (!match || !EXTENSIONS[match[1]]) return undefined;
+  return { name: match[1], sub: match[2], src: path.join(eveRoot, EXTENSIONS[match[1]], match[2]) };
+}
+
 function resolveEve(from, spec) {
   const base = spec.startsWith("#") ? path.join(eveSrc, spec.slice(1)) : path.resolve(path.dirname(from), spec);
   const file = base.replace(/\.(js|ts)$/, ".ts");
-  // A specifier that names no file is sample code in a comment. Leave it alone.
-  return statSync(file, { throwIfNoEntry: false })?.isFile() ? file : undefined;
+  if (statSync(file, { throwIfNoEntry: false })?.isFile()) return file;
+  const rel = path.relative(eveSrc, file);
+  const ext = mapExtensionRelative(rel);
+  return ext && statSync(ext.src, { throwIfNoEntry: false })?.isFile() ? ext.src : undefined;
 }
 
 const toSpecifier = (fromFile, toFile) => {
@@ -179,12 +225,26 @@ const toSpecifier = (fromFile, toFile) => {
   return relative.startsWith(".") ? relative : `./${relative}`;
 };
 
+const header = (sourcePath, changed = "the import paths") =>
+  `// Copied from vercel/eve@${commit.slice(0, 12)}, ${sourcePath}.\n` +
+  `// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed ${changed}.\n`;
+
+function relativeOf(file) {
+  for (const [name, dir] of Object.entries(EXTENSIONS)) {
+    const root = path.join(eveRoot, dir);
+    if (file === root || file.startsWith(root + path.sep)) {
+      return path.join("extensions", name, "extension", path.relative(root, file));
+    }
+  }
+  return path.relative(eveSrc, file);
+}
+
 function vendor(file) {
-  const relative = path.relative(eveSrc, file);
+  const relative = relativeOf(file);
   if (copied.has(relative)) return;
   copied.set(relative, "");
   const target = path.join(out, relative);
-  if (add && relative !== add && statSync(target, { throwIfNoEntry: false })?.isFile()) {
+  if (add && !extensionsOnly && relative !== add && statSync(target, { throwIfNoEntry: false })?.isFile()) {
     copied.delete(relative);
     return;
   }
@@ -195,33 +255,87 @@ function vendor(file) {
       if (!spec.startsWith("#") && !spec.startsWith(".")) return match;
       const resolved = resolveEve(file, spec);
       if (!resolved) return match;
-      const shim = SHIMS[path.relative(eveSrc, resolved)];
+      const resolvedRel = relativeOf(resolved);
+      const shim = SHIMS[resolvedRel];
       if (shim) return `${lead}"${toSpecifier(target, path.join(repo, "src", shim))}"`;
-      vendor(resolved);
-      return `${lead}"${toSpecifier(target, path.join(out, path.relative(eveSrc, resolved)))}"`;
+      if (!resolvedRel.startsWith("extensions/")) vendor(resolved);
+      return `${lead}"${toSpecifier(target, path.join(out, resolvedRel))}"`;
     }
   );
-  copied.set(
-    relative,
-    `// Copied from vercel/eve@${commit.slice(0, 12)}, packages/eve/src/${relative}.\n` +
-      "// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.\n" +
-      source
-  );
+  copied.set(relative, header(`packages/eve/src/${relative}`) + source);
 }
 
-for (const entry of add ? [add] : ENTRIES) vendor(path.join(eveSrc, entry));
+function vendorExtension(name, dir) {
+  const root = path.join(eveRoot, dir);
+  const walk = (current) => {
+    for (const entry of readdirSync(current, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (/\.(test|spec)\./.test(entry.name) || entry.name.endsWith(".cjs")) continue;
+      const sub = path.relative(root, full);
+      const relative = path.join("extensions", name, "extension", sub);
+      const target = path.join(out, relative);
+      if (entry.name.endsWith(".md")) {
+        copied.set(relative, readFileSync(full, "utf8"));
+        continue;
+      }
+      if (!entry.name.endsWith(".ts")) continue;
+      let source = readFileSync(full, "utf8").replace(
+        /^import\s+([A-Za-z_$][\w$]*)\s+from\s+"([^"]+)\?raw";/gm,
+        (_match, ident, rawSpec) => {
+          const rawFile = path.resolve(path.dirname(full), rawSpec);
+          return `const ${ident} = ${JSON.stringify(readFileSync(rawFile, "utf8"))};`;
+        }
+      );
+      source = source.replace(
+        /(\bfrom\s+|\bimport\(\s*|^import\s+)"([^"]+)"/gm,
+        (match, lead, spec) => {
+          if (EXTENSION_PACKAGES[spec]) return `${lead}"${EXTENSION_PACKAGES[spec]}"`;
+          if (EXTENSION_SHIMS[spec]) return `${lead}"${toSpecifier(target, path.join(repo, "src", EXTENSION_SHIMS[spec]))}"`;
+          if (spec.startsWith(".")) return `${lead}"${spec.replace(/\.ts$/, ".js")}"`;
+          return match;
+        }
+      );
+      const edit = EXTENSION_EDITS[relative];
+      if (edit) {
+        if (!source.includes(edit.from)) {
+          throw new Error(`${dir}/${sub} no longer contains ${edit.from}. Update EXTENSION_EDITS in scripts/vendor-eve.mjs.`);
+        }
+        source = source.replace(edit.from, edit.to);
+      }
+      copied.set(relative, header(`${dir}/${sub}`, edit?.changed) + source);
+    }
+  };
+  walk(root);
+}
+
+const partial = Boolean(add || extensionsOnly);
+if (extensionsOnly) {
+  for (const [name, dir] of Object.entries(EXTENSIONS)) vendorExtension(name, dir);
+  for (const entry of ["public/extension/index.ts", "public/internal/git.ts", "extensions/code/sandbox.ts", "extensions/git/tools.ts"]) {
+    vendor(path.join(eveSrc, entry));
+  }
+} else if (add) {
+  vendor(path.join(eveSrc, add));
+} else {
+  for (const entry of ENTRIES) vendor(path.join(eveSrc, entry));
+  for (const [name, dir] of Object.entries(EXTENSIONS)) vendorExtension(name, dir);
+}
 
 const lines = [...copied.values()].reduce((sum, text) => sum + text.split("\n").length, 0);
 console.log(`${copied.size} files, ${lines} lines, from eve ${commit.slice(0, 12)}`);
 if (dry) {
   for (const relative of [...copied.keys()].sort()) console.log(`  ${relative}`);
 } else {
-  if (!add) rmSync(out, { recursive: true, force: true });
+  if (!partial) rmSync(out, { recursive: true, force: true });
   for (const [relative, text] of copied) {
     mkdirSync(path.dirname(path.join(out, relative)), { recursive: true });
     writeFileSync(path.join(out, relative), text);
   }
-  for (const name of add ? [] : ["LICENSE", "NOTICE"]) {
+  for (const name of partial ? [] : ["LICENSE", "NOTICE"]) {
     writeFileSync(path.join(out, name), readFileSync(path.join(checkout, name)));
   }
 }

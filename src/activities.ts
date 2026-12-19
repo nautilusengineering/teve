@@ -98,7 +98,7 @@ import {
   resolveMemoryScope,
 } from "./memory.js";
 import type { AgentPromptCacheDefinition, ModelCacheProfile } from "./prompt-cache.js";
-import type { OpenedSandbox, SandboxSessionEndReason, SandboxSessionState } from "./sandbox/runtime.js";
+import type { AgentSandbox, OpenedSandbox, SandboxSessionEndReason, SandboxSessionState } from "./sandbox/runtime.js";
 import { ContextContainer, contextStorage, SandboxKey } from "./sandbox/shims/context.js";
 import {
   dispatchFixedSchedule,
@@ -366,6 +366,39 @@ async function runWorkflowToolExecution(
     return { kind: "suspend", workflowSuspend: raced.kind === "suspend" ? raced.workflowSuspend : suspended! };
   }
   return raced;
+}
+
+function createSandboxTracker(
+  sandbox: AgentSandbox,
+  id: string,
+  record: Pick<SandboxRecord, "session" | "running">,
+) {
+  let opening: Promise<OpenedSandbox> | undefined;
+  return {
+    async get() {
+      opening ??= sandbox.open(id, record.session);
+      return (await opening).sandbox;
+    },
+    async patch(): Promise<SandboxPatch | undefined> {
+      if (opening === undefined) return undefined;
+      const changes: SandboxPatch = {};
+      const opened = await opening.catch(() => undefined);
+      const session = opened?.record();
+      if (opened && session?.generation !== record.session?.generation) changes.session = session;
+      const idleTimeoutMs =
+        opened === undefined || opened.running()
+          ? sandbox.idleTimeoutMs(opened === undefined ? record.session : (session ?? null))
+          : undefined;
+      if (idleTimeoutMs !== record.running?.idleTimeoutMs) {
+        changes.running = idleTimeoutMs === undefined ? null : { idleTimeoutMs };
+      }
+      return Object.keys(changes).length > 0 ? changes : undefined;
+    },
+    async close() {
+      const opened = await opening?.catch(() => undefined);
+      await opened?.close().catch(() => undefined);
+    },
+  };
 }
 
 export function createActivities(registry: AgentRegistry, options: ActivityOptions = {}) {
@@ -1106,13 +1139,14 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       publicUrl: process.env[PUBLIC_URL_ENV] || registry.publicUrl,
       phase: args.inlineAuthPhase,
     });
-    let opening: Promise<OpenedSandbox> | undefined;
+    const tracker = sandboxed && agent.sandbox
+      ? createSandboxTracker(agent.sandbox, sandboxed.session, sandboxed.record)
+      : undefined;
     const getSandbox = async () => {
-      if (!sandboxed || !agent.sandbox) {
+      if (!tracker) {
         throw new Error(`Agent "${args.agent}" has no sandbox. Add a sandbox.ts file to its directory.`);
       }
-      opening ??= agent.sandbox.open(sandboxed.session, sandboxed.record.session);
-      return (await opening).sandbox;
+      return await tracker.get();
     };
 
     const container = new ContextContainer();
@@ -1129,24 +1163,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       container.set(SandboxKey, { get: getSandbox });
     }
 
-    const patch = async (): Promise<SandboxPatch | undefined> => {
-      if (!sandboxed) return undefined;
-      const changes: SandboxPatch = {};
-      const opened = await opening?.catch(() => undefined);
-      const session = opened?.record();
-      if (opened && session?.generation !== sandboxed.record.session?.generation) changes.session = session;
-      if (opening !== undefined) {
-        // An open that failed may have started the sandbox, so it counts as running, as in eve.
-        const idleTimeoutMs =
-          opened === undefined || opened.running()
-            ? agent.sandbox?.idleTimeoutMs(opened === undefined ? sandboxed.record.session : (session ?? null))
-            : undefined;
-        if (idleTimeoutMs !== sandboxed.record.running?.idleTimeoutMs) {
-          changes.running = idleTimeoutMs === undefined ? null : { idleTimeoutMs };
-        }
-      }
-      return Object.keys(changes).length > 0 ? changes : undefined;
-    };
+    const patch = async (): Promise<SandboxPatch | undefined> => await tracker?.patch();
 
     // Temporal delivers cancellation with the reply to a heartbeat. Calls
     // scheduled before unsandboxed tools gained a heartbeat keep their old cadence.
@@ -1211,8 +1228,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       if (!stopped && (!sandboxed || !tool.builtin) && auth.inlineAuth === undefined) throw safe;
       return { ...auth, error: safe instanceof Error ? safe.message : String(safe), sandbox: await patch() };
     } finally {
-      const opened = await opening?.catch(() => undefined);
-      await opened?.close().catch(() => undefined);
+      await tracker?.close();
     }
   }
 
@@ -1918,31 +1934,42 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       return await withHeartbeat(async (context) => {
         const loaded = registry.get(args.agent);
         const sessionId = context.info.workflowExecution?.workflowId ?? "";
-        const opening = args.kind === "opening" ? args.sandbox : undefined;
         const sandbox = loaded.sandbox;
+        const channel = hookChannelOf(loaded, args);
         const run = (getSandbox?: ToolContext["getSandbox"]) => runHookLinesSegment(
-          loaded.hooks, sessionId, hookChannelOf(loaded, args), args, context.cancellationSignal, getSandbox,
+          loaded.hooks, sessionId, channel, args, context.cancellationSignal, getSandbox,
         );
-        if (!opening || !sandbox) return await run();
-        let connection: Promise<OpenedSandbox> | undefined;
-        const getSandbox = async () => (await (connection ??= sandbox.open(opening.id, opening.session))).sandbox;
+        if (args.kind !== "opening" || !args.sandbox || !sandbox) return await run();
+        const opening = args.sandbox;
+        const tracker = createSandboxTracker(sandbox, opening.id, opening);
         try {
-          const result = await run(getSandbox);
+          const result = await run(tracker.get);
           const key = opening.project;
-          const content = key && key === loaded.manifest.hooks?.project && !result.error && !result.end && !result.cancel
-            ? await readProjectInstructions(getSandbox, context.cancellationSignal) : undefined;
-          const opened = await connection?.catch(() => undefined);
-          if (!opened) return result;
-          const session = opened.record();
-          const idleTimeoutMs = opened.running() ? sandbox.idleTimeoutMs(session) : undefined;
+          const project = key !== undefined && key === loaded.manifest.hooks?.project ? loaded.projectInstructions : undefined;
+          const content = project && !context.cancellationSignal.aborted && !result.error && !result.end && !result.cancel
+            ? await readProjectInstructions(project, {
+                session: {
+                  id: sessionId,
+                  agent: args.agent,
+                  ...(args.parent !== undefined && { parent: args.parent }),
+                  name: sessionNameOfWorkflowId(sessionId, args.agent),
+                  auth: args.auth,
+                },
+                channel,
+                turn: { id: args.turnId, status: "running" },
+                now: new Date(args.now),
+                model: { id: args.model },
+                getSandbox: tracker.get,
+              }, context.cancellationSignal)
+            : undefined;
+          const sandboxPatch = await tracker.patch();
           return {
             ...result,
-            sandbox: { session, running: idleTimeoutMs === undefined ? null : { idleTimeoutMs } },
-            ...(content && key && { project: { key, content } }),
+            ...(sandboxPatch && { sandbox: sandboxPatch }),
+            ...(content !== undefined && key && { project: { key, content } }),
           };
         } finally {
-          const opened = await connection?.catch(() => undefined);
-          await opened?.close().catch(() => undefined);
+          await tracker.close();
         }
       });
     },

@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime } from "@temporalio/worker";
@@ -23,29 +23,14 @@ test("the code extension reads the session sandbox and announces project instruc
     writeFileSync(target, content);
   };
   try {
-    const installed = process.env.TEVE_TEST_EVE_DIR;
-    if (installed) {
-      mkdirSync(path.join(root, "node_modules"));
-      symlinkSync(installed, path.join(root, "node_modules/eve"));
-      write("extensions/git.ts", 'import git from "eve/extensions/git"; export default git({});');
-      write("extensions/restricted.ts", `
-        import git from "eve/extensions/git";
-        export default git({ github: {
-          connector: "github/example", principalType: "app", broker: async () => {}, authorize: () => false,
-        } });
-      `);
-    } else {
-      const pkg = "../../../node_modules/eve/";
-      write(pkg + "package.json", JSON.stringify({
-        name: "eve", type: "module", exports: { "./extensions/code": "./code/extension.js" },
-      }));
-      write(pkg + "code/extension.js", `
-        export default () => ({ [Symbol.for("eve.mounted-extension")]: true });
-      `);
-      write(pkg + "code/hooks/authenticate.js", 'export default { events: { "turn.started"() {} } };');
-      write(pkg + "code/instructions/project.js", 'export default { [Symbol.for("eve.dynamic")]: () => null };');
-    }
-    write("extensions/code/extension.ts", 'import code from "eve/extensions/code"; export default code({});');
+    write("extensions/git.ts", 'import git from "@nautilusengineering/teve/extensions/git"; export default git({});');
+    write("extensions/restricted.ts", `
+      import git from "@nautilusengineering/teve/extensions/git";
+      export default git({ github: {
+        connector: "github/example", principalType: "app", broker: async () => {}, authorize: () => false,
+      } });
+    `);
+    write("extensions/code/extension.ts", 'import code from "@nautilusengineering/teve/extensions/code"; export default code({});');
     write("extensions/code/hooks/prepare.ts", `
       export default { events: { async "turn.started"(_, ctx) {
         await (await ctx.getSandbox()).run({ command: "echo ready > prepared" });
@@ -62,18 +47,16 @@ test("the code extension reads the session sandbox and announces project instruc
     write("sandbox/workspace/CLAUDE.md", "Fallback convention B");
     const registry = new AgentRegistry(root);
     expect(await registry.load()).toEqual([]);
-    if (installed) {
-      const loaded = await registry.resolve("coder", {
-        sessionId: "teve:coder:example", turn: { id: "t", now: 0, auth: null },
-        messages: async () => [], abortSignal: new AbortController().signal,
-      });
-      expect(loaded.skills.map((s) => s.name)).toEqual(expect.arrayContaining(["code__investigate", "code__review", "git__pr"]));
-      expect(loaded.manifest.instructions).toContain("# Coding");
-      expect(loaded.tools.has("git__gh")).toBe(false);
-      expect(loaded.manifest.tools.find((tool) => tool.name === "restricted__gh")?.approval).toBe(true);
-      expect(JSON.stringify(loaded.manifest)).not.toContain("github/example");
-      expect(loaded.manifest.hooks?.slugs).toContain("code__authenticate");
-    }
+    const loaded = await registry.resolve("coder", {
+      sessionId: "teve:coder:example", turn: { id: "t", now: 0, auth: null },
+      messages: async () => [], abortSignal: new AbortController().signal,
+    });
+    expect(loaded.skills.map((s) => s.name)).toEqual(expect.arrayContaining(["code__investigate", "code__review", "git__pr"]));
+    expect(loaded.manifest.instructions).toContain("# Coding");
+    expect(loaded.tools.has("git__gh")).toBe(false);
+    expect(loaded.manifest.tools.find((tool) => tool.name === "restricted__gh")?.approval).toBe(true);
+    expect(JSON.stringify(loaded.manifest)).not.toContain("github/example");
+    expect(loaded.manifest.hooks?.slugs).toContain("code__authenticate");
     const worker = await createTeveWorker({ root, registry, connection: env.nativeConnection, provider: createMockProvider().provider });
     await worker.runUntil(async () => {
       const ref = { agent: "coder", session: "opening" };
@@ -90,9 +73,15 @@ test("the code extension reads the session sandbox and announces project instruc
         if (output.type === "tool.result" || output.type === "tool.error") denied.push(output);
       }
       expect(denied).toMatchObject([{ type: "tool.error", message: "Extension policy denied." }]);
+      const badGh = [];
+      for await (const output of sendMessage(env.client, { ...ref, text: 'call restricted__gh {"command":"gh pr list | cat","description":"list"}' })) {
+        if (output.type === "tool.result" || output.type === "tool.error") badGh.push(output);
+      }
+      expect(badGh).toMatchObject([{ type: "tool.error", message: expect.stringContaining("argv syntax only") }]);
       const messages = await getMessages(env.client, ref);
       const project = messages.filter((m) => m.role === "user" && typeof m.content === "string" && m.content.includes("project_instructions"));
       expect(project).toHaveLength(1);
+      expect(project[0]?.content).toContain("Project-specific instructions and guidelines:");
       expect(project[0]?.content).toContain("Project convention A");
       expect(project[0]?.content).not.toContain("Fallback convention B");
       for await (const output of sendMessage(env.client, { ...ref, text: 'call bash {"command":"rm AGENTS.md"}' })) {

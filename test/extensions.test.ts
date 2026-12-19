@@ -1,9 +1,13 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { MockActivityEnvironment } from "@temporalio/testing";
 import { afterEach, expect, test } from "vitest";
 import { z } from "zod";
+import { createActivities } from "../src/activities.js";
+import { readProjectInstructions } from "../src/extensions.js";
 import { defineExtension } from "../src/index.js";
 import { AgentRegistry, type LoadedAgent } from "../src/loader.js";
+import project from "../src/vendor/eve/extensions/code/extension/instructions/project.js";
 import { copyFixture } from "./helpers.js";
 
 const roots: string[] = [];
@@ -28,7 +32,7 @@ function fixture() {
 }
 
 const run = (agent: LoadedAgent, name: string, input = {}) => agent.tools.get(name)!.definition.execute!(input, {} as never);
-const api = JSON.stringify(path.resolve(import.meta.dirname, "../src/extension.ts"));
+const api = JSON.stringify(path.resolve(import.meta.dirname, "../src/vendor/eve/public/extension/index.ts"));
 const configured = `
   import { defineExtension } from ${api};
   import { z } from "zod";
@@ -36,14 +40,14 @@ const configured = `
 `;
 const tool = (value: string) => `export default { description: "Label", inputSchema: {}, execute: () => ${value} };`;
 
-test("config is typed, validated synchronously and kept out of diagnostics", () => {
+test("config is typed and validated synchronously", () => {
   const extension = defineExtension({ config: z.object({ count: z.number().default(4) }) });
-  expect(() => extension.config).toThrow(/Configure/);
-  extension({});
+  expect(extension.config.count).toBe(4);
+  extension({ count: 7 });
   const value: number = extension.config.count;
-  expect(value).toBe(4);
-  const invalid = defineExtension({ config: z.object({ pin: z.string().min(10, "secret") }) });
-  expect(() => invalid({ pin: "secret" })).toThrow(/^Invalid extension config. Check pin\.$/);
+  expect(value).toBe(7);
+  const required = defineExtension({ config: z.object({ pin: z.string().min(10, "too short") }) });
+  expect(() => required({ pin: "secret" })).toThrow(/Invalid extension config:.*pin/);
   const asyncSchema = defineExtension({ config: z.string().refine(async () => true) });
   expect(() => asyncSchema("secret")).toThrow(/synchronously/);
 });
@@ -114,6 +118,9 @@ test("directory overrides and root overrides replace files, while instruction fr
   expect(run(loaded, "load_skill", { name: "team__read" })).toBe("replacement");
   expect(loaded.manifest.instructions).toContain("Package instructions");
   expect(loaded.manifest.instructions).toContain("Mount instructions");
+  expect(loaded.manifest.instructions.indexOf("Package instructions")).toBeLessThan(
+    loaded.manifest.instructions.indexOf("Mount instructions")
+  );
   expect(loaded.hooks.map(({ slug }) => slug)).toEqual(["overrides/team__log", "team__log"]);
 });
 
@@ -184,7 +191,7 @@ test("rejects invalid mounts without replacing a working agent", async () => {
 });
 
 test("loads the declared distribution directory of an installed package and ignores declarations", async () => {
-  const { put, agent, registry } = fixture();
+  const { root, put, agent, registry } = fixture();
   const pkg = "node_modules/@test/labels/";
   put(pkg + "package.json", JSON.stringify({
     name: "@test/labels", exports: "./dist/index.mjs", eve: { extension: { dist: "./dist/extension" } },
@@ -196,4 +203,144 @@ test("loads the declared distribution directory of an installed package and igno
   agent("extensions/labels.ts", 'import labels from "@test/labels"; export default labels({ label: "working" });');
   expect(await registry.load()).toEqual([]);
   expect(run(registry.get("echo"), "labels__read")).toBe("working");
+  rmSync(path.join(root, "agents/echo/extensions/labels.ts"));
+  agent("extensions/labels/extension.ts", 'import labels from "@test/labels"; export default labels({ label: "override-ok" });');
+  agent("extensions/labels/tools/extra.ts", `import labels from "@test/labels"; ${tool("labels.config.label")}`);
+  expect(await registry.load()).toEqual([]);
+  expect(run(registry.get("echo"), "labels__extra")).toBe("override-ok");
+  put(pkg + "package.json", JSON.stringify({
+    name: "@test/labels", exports: "./dist/index.mjs", eve: { extension: { dist: "../../outside" } },
+  }));
+  expect((await registry.load()).join()).toContain("must stay inside the package");
+});
+
+test("surfaces safe config errors without leaking values", async () => {
+  const { root, put, agent, extension, registry } = fixture();
+  extension("extension.ts", `
+    import { defineExtension } from ${api};
+    import { z } from "zod";
+    export default defineExtension({ config: z.string().refine(async () => true) });
+  `);
+  agent("extensions/async.ts", 'import ext from "../../../shared/extension"; export default ext("secret");');
+  const asyncErrors = (await registry.load()).join();
+  expect(asyncErrors).toContain("synchronously");
+  expect(asyncErrors).not.toContain("secret");
+  rmSync(path.join(root, "agents/echo/extensions/async.ts"));
+  put("eve-like/extension.js", `export default () => { throw new Error("Invalid extension config: github.token: secret-value"); };`);
+  agent("extensions/pkg.ts", 'import ext from "../../../eve-like/extension"; export default ext({});');
+  const errors = (await registry.load()).join();
+  expect(errors).toContain("Invalid extension config. Check github.token.");
+  expect(errors).not.toContain("secret-value");
+  rmSync(path.join(root, "agents/echo/extensions/pkg.ts"));
+  put("node_modules/eve/package.json", JSON.stringify({
+    name: "eve", type: "module", exports: { "./extensions/code": "./code/extension.js" },
+  }));
+  put("node_modules/eve/code/extension.js", 'export default () => ({ [Symbol.for("eve.mounted-extension")]: true });');
+  put("node_modules/eve/code/instructions/project.js", 'export default { [Symbol.for("eve.dynamic")]: () => null };');
+  agent("agent.ts", 'import { defineAgent } from "@nautilusengineering/teve"; export default defineAgent({ model: "mock", defaultTools: true });');
+  agent("extensions/code.ts", 'import code from "eve/extensions/code"; export default code({});');
+  expect(await registry.load()).toEqual([]);
+  expect(registry.get("echo").manifest.hooks).toMatchObject({
+    slugs: [], sandbox: true, project: "agents/echo/extensions/code/instructions/project.js", events: [],
+  });
+});
+
+test("readProjectInstructions runs eve's reader and tells a missing file from a failed read", async () => {
+  const commands: string[] = [];
+  const read = (run: () => Promise<{ exitCode: number; stdout: string; stderr: string }>) =>
+    readProjectInstructions(project, {
+      session: { id: "teve:echo:test", agent: "echo", name: "test", auth: { current: null } },
+      channel: null,
+      turn: { id: "t1" },
+      now: new Date(0),
+      model: { id: "mock" },
+      getSandbox: async () => ({
+        resolvePath: (name: string) => `/workspace/${name}`,
+        run: async ({ command }: { command: string }) => {
+          commands.push(command);
+          return await run();
+        },
+      } as never),
+    }, new AbortController().signal);
+  expect(await read(async () => ({ exitCode: 0, stdout: "/workspace/AGENTS.md\nUse pnpm.\n", stderr: "" }))).toBe(
+    'Project-specific instructions and guidelines:\n\n<project_instructions path="/workspace/AGENTS.md">\nUse pnpm.\n\n</project_instructions>',
+  );
+  expect(commands[0]).toContain('head -c 64001 < "$f"');
+  expect(await read(async () => ({ exitCode: 0, stdout: "", stderr: "" }))).toBe("");
+  expect(await read(async () => ({ exitCode: 1, stdout: "", stderr: "boom" }))).toBeUndefined();
+  expect(await read(async () => { throw new Error("cancelled"); })).toBeUndefined();
+});
+
+test("opening hook records running state when sandbox open fails and preserves session on project-read abort", async () => {
+  const { agent, extension, registry } = fixture();
+  extension("extension.ts", `import { defineExtension } from ${api}; export default defineExtension();`);
+  agent("extensions/code/extension.ts", 'export { default } from "../../../../shared/extension";');
+  agent("extensions/code/hooks/open.ts", 'export default { events: { async "turn.started"(_e, ctx) { await ctx.getSandbox(); } } };');
+  agent("agent.ts", 'import { defineAgent } from "@nautilusengineering/teve"; export default defineAgent({ model: "mock", defaultTools: true });');
+  expect(await registry.load()).toEqual([]);
+  const loaded = registry.get("echo");
+  const env = new MockActivityEnvironment();
+  const baseInput = {
+    agent: "echo",
+    cursor: { offset: 0, line: 0, turns: 0, events: ["turn.started"] as const },
+    auth: { current: null, initiator: null },
+    kind: "opening" as const,
+    turnId: "t1",
+    sequence: 0,
+    now: 1,
+    model: "mock",
+    deliveries: [{ id: "d1", text: "hi", auth: null }],
+    afterOffset: 0,
+  };
+  let closeCount = 0;
+  const fakeRegistry = {
+    get: () => ({
+      ...loaded,
+      manifest: { ...loaded.manifest, hooks: { ...loaded.manifest.hooks!, project: "proj" } },
+      sandbox: {
+        open: async () => { throw new Error("open failed after start"); },
+        idleTimeoutMs: () => 5_000,
+      },
+    }),
+  } as unknown as typeof registry;
+  const failed = await env.run(createActivities(fakeRegistry).runHookLines, {
+    ...baseInput,
+    sandbox: { id: "s1", session: null, project: "proj" },
+  });
+  expect(failed).toMatchObject({
+    error: { message: expect.stringContaining("open failed after start") },
+    sandbox: { running: { idleTimeoutMs: 5_000 } },
+  });
+
+  const abortEnv = new MockActivityEnvironment();
+  const session = { generation: "g1", providerName: "mock", state: {}, stateProtocolVersion: 1 };
+  const abortingRegistry = {
+    get: () => ({
+      ...loaded,
+      projectInstructions: project,
+      manifest: { ...loaded.manifest, hooks: { ...loaded.manifest.hooks!, project: "proj" } },
+      sandbox: {
+        open: async () => ({
+          sandbox: {
+            resolvePath: (name: string) => `/workspace/${name}`,
+            run: async () => {
+              abortEnv.cancel();
+              throw new Error("aborted");
+            },
+          },
+          record: () => session,
+          running: () => true,
+          close: async () => { closeCount += 1; },
+        }),
+        idleTimeoutMs: () => 5_000,
+      },
+    }),
+  } as unknown as typeof registry;
+  const aborted = await abortEnv.run(createActivities(abortingRegistry).runHookLines, {
+    ...baseInput,
+    sandbox: { id: "s2", session: null, project: "proj" },
+  });
+  expect(aborted).toMatchObject({ sandbox: { session, running: { idleTimeoutMs: 5_000 } } });
+  expect(aborted).not.toHaveProperty("project");
+  expect(closeCount).toBe(1);
 });

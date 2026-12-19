@@ -110,7 +110,7 @@ export interface HookContextInput {
 export type HookLinesInput = HookContextInput & (
   | {
       readonly kind: "opening";
-      readonly sandbox?: { id: string; session: SandboxRecord["session"]; project?: string };
+      readonly sandbox?: Pick<SandboxRecord, "session" | "running"> & { readonly id: string; readonly project?: string };
       readonly turnId: string;
       readonly sequence: number;
       readonly now: number;

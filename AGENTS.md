@@ -74,7 +74,7 @@ Never hand-edit generated or vendored artifacts to silence a failure. Update the
 | --- | --- |
 | Any file under `src/` or `ui/` | Run `pnpm build` and commit updated `dist/` artifacts (required while consumers install via GitHub URL). |
 | `src/workflow.ts` or any workflow-bundled file | Run `pnpm vitest run test/replay.test.ts`. Guard command-order changes with `wf.patched(...)`, and record a new replay fixture when shipping a release that changes workflow commands. |
-| Vendored Eve files (`src/vendor/eve/`) | Run `node scripts/vendor-eve.mjs <path-to-eve-checkout>`, keep `LICENSE`/`NOTICE`, and fix any `pnpm typecheck` diagnostics in shims. |
+| Vendored Eve files (`src/vendor/eve/`) | Run `node scripts/vendor-eve.mjs <path-to-eve-checkout>`, keep `LICENSE`/`NOTICE`, and fix any `pnpm typecheck` diagnostics in shims. Check out the eve commit that the file headers name. The extension files (`public/extension`, `extensions/code`, and `extensions/git`) name a newer commit than the other files. To regenerate only the extension files, pass `--extensions`. A run without `--extensions` moves every file to the checkout's commit. |
 | Public exports in `package.json` | Run `pnpm build && pnpm guard:invariants` to confirm every `.js` and `.d.ts` entry resolves. |
 | Public docs under `docs/` | Keep every new Markdown page at or below **20,000 bytes** (~5,000 tokens) so coding agents can read it in a single tool call. Run `pnpm guard:invariants`. |
 

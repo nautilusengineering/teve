@@ -1,5 +1,7 @@
-import { type ToolContext } from "./define.js";
-export declare function readProjectInstructions(getSandbox: ToolContext["getSandbox"], signal: AbortSignal): Promise<string | undefined>;
+import { type Dynamic } from "./define.js";
+import type { ExtensionDynamicContext } from "./extensions/shims/instructions.js";
+export type ProjectInstructions = Dynamic<unknown, ExtensionDynamicContext>;
+export declare function readProjectInstructions(project: ProjectInstructions, context: Omit<ExtensionDynamicContext, "memo" | "messages">, abortSignal: AbortSignal): Promise<string | undefined>;
 export interface ExtensionMount {
     name: string;
     file: string;
@@ -7,6 +9,7 @@ export interface ExtensionMount {
     declaration: string;
     specifier: string;
 }
+export declare const MODULE_FILE: RegExp;
 export declare function discoverExtensions(dir: string): Promise<ExtensionMount[]>;
 export declare function importExtension(root: string, buildDir: string, mount: ExtensionMount, files: string[]): Promise<{
     file: string;

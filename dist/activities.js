@@ -131,6 +131,35 @@ async function runWorkflowToolExecution(definition, value, baseCtx, recorded, ca
     }
     return raced;
 }
+function createSandboxTracker(sandbox, id, record) {
+    let opening;
+    return {
+        async get() {
+            opening ??= sandbox.open(id, record.session);
+            return (await opening).sandbox;
+        },
+        async patch() {
+            if (opening === undefined)
+                return undefined;
+            const changes = {};
+            const opened = await opening.catch(() => undefined);
+            const session = opened?.record();
+            if (opened && session?.generation !== record.session?.generation)
+                changes.session = session;
+            const idleTimeoutMs = opened === undefined || opened.running()
+                ? sandbox.idleTimeoutMs(opened === undefined ? record.session : (session ?? null))
+                : undefined;
+            if (idleTimeoutMs !== record.running?.idleTimeoutMs) {
+                changes.running = idleTimeoutMs === undefined ? null : { idleTimeoutMs };
+            }
+            return Object.keys(changes).length > 0 ? changes : undefined;
+        },
+        async close() {
+            const opened = await opening?.catch(() => undefined);
+            await opened?.close().catch(() => undefined);
+        },
+    };
+}
 export function createActivities(registry, options = {}) {
     async function childFor(name, binding) {
         if (!isInternalAgent(name))
@@ -787,13 +816,14 @@ export function createActivities(registry, options = {}) {
             publicUrl: process.env[PUBLIC_URL_ENV] || registry.publicUrl,
             phase: args.inlineAuthPhase,
         });
-        let opening;
+        const tracker = sandboxed && agent.sandbox
+            ? createSandboxTracker(agent.sandbox, sandboxed.session, sandboxed.record)
+            : undefined;
         const getSandbox = async () => {
-            if (!sandboxed || !agent.sandbox) {
+            if (!tracker) {
                 throw new Error(`Agent "${args.agent}" has no sandbox. Add a sandbox.ts file to its directory.`);
             }
-            opening ??= agent.sandbox.open(sandboxed.session, sandboxed.record.session);
-            return (await opening).sandbox;
+            return await tracker.get();
         };
         const container = new ContextContainer();
         setScheduleCaller(container, {
@@ -808,25 +838,7 @@ export function createActivities(registry, options = {}) {
         if (sandboxed) {
             container.set(SandboxKey, { get: getSandbox });
         }
-        const patch = async () => {
-            if (!sandboxed)
-                return undefined;
-            const changes = {};
-            const opened = await opening?.catch(() => undefined);
-            const session = opened?.record();
-            if (opened && session?.generation !== sandboxed.record.session?.generation)
-                changes.session = session;
-            if (opening !== undefined) {
-                // An open that failed may have started the sandbox, so it counts as running, as in eve.
-                const idleTimeoutMs = opened === undefined || opened.running()
-                    ? agent.sandbox?.idleTimeoutMs(opened === undefined ? sandboxed.record.session : (session ?? null))
-                    : undefined;
-                if (idleTimeoutMs !== sandboxed.record.running?.idleTimeoutMs) {
-                    changes.running = idleTimeoutMs === undefined ? null : { idleTimeoutMs };
-                }
-            }
-            return Object.keys(changes).length > 0 ? changes : undefined;
-        };
+        const patch = async () => await tracker?.patch();
         // Temporal delivers cancellation with the reply to a heartbeat. Calls
         // scheduled before unsandboxed tools gained a heartbeat keep their old cadence.
         try {
@@ -893,8 +905,7 @@ export function createActivities(registry, options = {}) {
             return { ...auth, error: safe instanceof Error ? safe.message : String(safe), sandbox: await patch() };
         }
         finally {
-            const opened = await opening?.catch(() => undefined);
-            await opened?.close().catch(() => undefined);
+            await tracker?.close();
         }
     }
     const sandboxOf = (agent, state) => {
@@ -1565,32 +1576,42 @@ export function createActivities(registry, options = {}) {
             return await withHeartbeat(async (context) => {
                 const loaded = registry.get(args.agent);
                 const sessionId = context.info.workflowExecution?.workflowId ?? "";
-                const opening = args.kind === "opening" ? args.sandbox : undefined;
                 const sandbox = loaded.sandbox;
-                const run = (getSandbox) => runHookLinesSegment(loaded.hooks, sessionId, hookChannelOf(loaded, args), args, context.cancellationSignal, getSandbox);
-                if (!opening || !sandbox)
+                const channel = hookChannelOf(loaded, args);
+                const run = (getSandbox) => runHookLinesSegment(loaded.hooks, sessionId, channel, args, context.cancellationSignal, getSandbox);
+                if (args.kind !== "opening" || !args.sandbox || !sandbox)
                     return await run();
-                let connection;
-                const getSandbox = async () => (await (connection ??= sandbox.open(opening.id, opening.session))).sandbox;
+                const opening = args.sandbox;
+                const tracker = createSandboxTracker(sandbox, opening.id, opening);
                 try {
-                    const result = await run(getSandbox);
+                    const result = await run(tracker.get);
                     const key = opening.project;
-                    const content = key && key === loaded.manifest.hooks?.project && !result.error && !result.end && !result.cancel
-                        ? await readProjectInstructions(getSandbox, context.cancellationSignal) : undefined;
-                    const opened = await connection?.catch(() => undefined);
-                    if (!opened)
-                        return result;
-                    const session = opened.record();
-                    const idleTimeoutMs = opened.running() ? sandbox.idleTimeoutMs(session) : undefined;
+                    const project = key !== undefined && key === loaded.manifest.hooks?.project ? loaded.projectInstructions : undefined;
+                    const content = project && !context.cancellationSignal.aborted && !result.error && !result.end && !result.cancel
+                        ? await readProjectInstructions(project, {
+                            session: {
+                                id: sessionId,
+                                agent: args.agent,
+                                ...(args.parent !== undefined && { parent: args.parent }),
+                                name: sessionNameOfWorkflowId(sessionId, args.agent),
+                                auth: args.auth,
+                            },
+                            channel,
+                            turn: { id: args.turnId, status: "running" },
+                            now: new Date(args.now),
+                            model: { id: args.model },
+                            getSandbox: tracker.get,
+                        }, context.cancellationSignal)
+                        : undefined;
+                    const sandboxPatch = await tracker.patch();
                     return {
                         ...result,
-                        sandbox: { session, running: idleTimeoutMs === undefined ? null : { idleTimeoutMs } },
-                        ...(content && key && { project: { key, content } }),
+                        ...(sandboxPatch && { sandbox: sandboxPatch }),
+                        ...(content !== undefined && key && { project: { key, content } }),
                     };
                 }
                 finally {
-                    const opened = await connection?.catch(() => undefined);
-                    await opened?.close().catch(() => undefined);
+                    await tracker.close();
                 }
             });
         },
