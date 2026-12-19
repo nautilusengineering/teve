@@ -6,7 +6,7 @@ An extension shares tools, instructions, skills, hooks, connections, channels, s
 
 teve vendors `eve`'s Apache-2.0 code and git extensions (from `eve@1.20.0`), so you do not need to install `eve` separately.
 
-Keep your existing `agent/agent.ts` and instructions. Configure [a sandbox](reference.md#sandbox) with the repository in its workspace. For an agent using the default sandbox, set `defaultTools: true` in `defineAgent`. The sandbox supplies `bash`, `read_file`, `write_file`, and `edit_file`.
+Keep your existing `agent/agent.ts` and instructions. Configure [a sandbox](reference.md#sandbox) with the repository checked out in its workspace root. See [Prepare the sandbox](#prepare-the-sandbox). For an agent using the default sandbox, set `defaultTools: true` in `defineAgent`. The sandbox supplies `bash`, `read_file`, `write_file`, and `edit_file`.
 
 Mount the code extension in `agent/extensions/code.ts`.
 
@@ -32,6 +32,49 @@ export default git({});
 ```
 
 These mounts do not clone a repository, install CLIs, or grant credentials. For GitHub operations, provide a process sandbox with the appropriate repository, CLI tools, and authorization. Import sandbox helpers from `@nautilusengineering/teve/extensions/code/sandbox` (for example `installCodeTooling`) and `@nautilusengineering/teve/extensions/git/sandbox`, and import the `gh` tool helper from `@nautilusengineering/teve/extensions/git/tools`. See [eve's sandbox preparation and GitHub setup](https://eve.dev/docs/code-extension), keeping `defineSandbox`, `VercelSandbox`, and `DockerSandbox` imported from `@nautilusengineering/teve/sandbox*` so they share teve's sandbox context.
+
+### Prepare the sandbox
+
+Do these two things in the sandbox file:
+
+1. Check out the repository into the workspace root. The reader looks for `AGENTS.md` and `CLAUDE.md` in `/workspace`, not in a subdirectory. `git clone` refuses a directory that has files, so use `git init` and `git fetch`.
+2. Add `.eve-code` to `.git/info/exclude`. `installCodeTooling` writes its files to `.eve-code/` in the workspace root, which is your checkout. Without the exclusion, `git add -A` stages them.
+
+This sandbox file does both in a Vercel Sandbox. `mintToken` stands for your own function that returns a GitHub token.
+
+```ts
+import { authenticateGitHub, installCodeTooling } from "@nautilusengineering/teve/extensions/code/sandbox";
+import { defineSandbox } from "@nautilusengineering/teve/sandbox";
+import { VercelSandbox } from "@nautilusengineering/teve/sandbox/vercel";
+import { mintToken } from "./lib/github.js";
+
+const CHECK_OUT = `
+set -euo pipefail
+git init --quiet
+git remote add origin https://github.com/acme/app.git
+git fetch --quiet --depth 50 origin main
+git checkout --quiet -B main FETCH_HEAD
+echo .eve-code >> .git/info/exclude
+`;
+
+export const environment = VercelSandbox.environment({
+	prepare: async (sandbox) => {
+		const result = await sandbox.run({ command: CHECK_OUT });
+		if (result.exitCode !== 0) throw new Error(result.stderr);
+		await installCodeTooling(sandbox);
+	},
+});
+
+export default defineSandbox(async () => {
+	const sandbox = await environment.open();
+	await authenticateGitHub(sandbox, { token: await mintToken() });
+	return sandbox;
+});
+```
+
+- `prepare` runs once for each template. To fetch a private repository there, set a network policy that adds the token for the fetch, and set the policy back afterward.
+- `authenticateGitHub` makes the sandbox's firewall add the token to requests to `github.com` and `api.github.com`. The token does not enter the sandbox, and `git push` and `gh pr create` work from `bash`. A provider without a network policy needs `delivery: "command"`, which writes the token into the sandbox.
+- The `defineSandbox` function runs when teve creates the session's sandbox, not when teve resumes it. A token that expires stops working in a session that outlives it.
 
 ## Author a shared extension
 

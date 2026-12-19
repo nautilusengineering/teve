@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { MockActivityEnvironment } from "@temporalio/testing";
@@ -243,6 +244,14 @@ test("surfaces safe config errors without leaking values", async () => {
   expect(registry.get("echo").manifest.hooks).toMatchObject({
     slugs: [], sandbox: true, project: "agents/echo/extensions/code/instructions/project.js", events: [],
   });
+});
+
+test("an agent inside the repository mounts a built-in extension in a plain Node process", () => {
+  const { root, agent } = fixture();
+  agent("agent.ts", 'import { defineAgent } from "@nautilusengineering/teve"; export default defineAgent({ model: "mock", defaultTools: true });');
+  agent("extensions/code.ts", 'import code from "@nautilusengineering/teve/extensions/code"; export default code({});');
+  const cli = path.resolve(import.meta.dirname, "../bin/teve.js");
+  expect(execFileSync(process.execPath, [cli, "info"], { cwd: root, encoding: "utf8" })).toContain("code__investigate");
 });
 
 test("readProjectInstructions runs eve's reader and tells a missing file from a failed read", async () => {
