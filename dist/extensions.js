@@ -3,6 +3,15 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import { defineDynamic } from "./define.js";
+const PACKAGE = "@nautilusengineering/teve";
+async function resolveImport(builder, args) {
+    if (args.path === PACKAGE || args.path.startsWith(`${PACKAGE}/`)) {
+        return { path: fileURLToPath(import.meta.resolve(args.path)), external: false, errors: [] };
+    }
+    return await builder.resolve(args.path, {
+        kind: args.kind, resolveDir: args.resolveDir, importer: args.importer, pluginData: true,
+    });
+}
 export async function readProjectInstructions(project, context, abortSignal) {
     let failed = false;
     try {
@@ -102,9 +111,7 @@ export async function discoverExtensions(dir) {
             builder.onResolve({ filter: /.*/ }, async (args) => {
                 if (!args.importer || args.pluginData)
                     return;
-                const result = await builder.resolve(args.path, {
-                    kind: args.kind, resolveDir: args.resolveDir, importer: args.importer, pluginData: true,
-                });
+                const result = await resolveImport(builder, args);
                 if (result.errors.length)
                     return { errors: result.errors };
                 const declaration = result.external ? undefined : declarationOf(result.path, args.path);
@@ -146,13 +153,11 @@ function extensionImports(mount) {
                     return { path: mount.declaration };
                 }
                 if (args.path === "eve/tools/approval") {
-                    return { path: fileURLToPath(import.meta.resolve("@nautilusengineering/teve/tools/approval")), external: true };
+                    return { path: fileURLToPath(import.meta.resolve(`${PACKAGE}/tools/approval`)), external: true };
                 }
                 if (relative)
                     return;
-                const resolved = await builder.resolve(args.path, {
-                    kind: args.kind, resolveDir: args.resolveDir, importer: args.importer, pluginData: true,
-                });
+                const resolved = await resolveImport(builder, args);
                 if (resolved.errors.length)
                     return { errors: resolved.errors };
                 const local = resolved.path.startsWith(path.dirname(mount.declaration) + path.sep)
