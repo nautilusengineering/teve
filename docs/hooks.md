@@ -66,4 +66,4 @@ Calling `ctx.cancel()`, `ctx.end()`, `ctx.emitData()`, `ctx.continue()`, or `ctx
 - `teve` runs turn hooks in a session-scoped Temporal activity checkpointed via heartbeats, so hooks still receive `turn.settled` with `outcome: "cancelled"` when the turn is stopped.
 - Opening hooks (`session.started`, `delivery.admitted`, `turn.started`, `delivery.consumed`, or `*`) finish before the first model call so `ctx.cancel()` and `ctx.end()` prevent any model call.
 - `ctx.emitData()` updates `ctx.view` immediately after the handler finishes, and `teve` publishes the `data.emitted` facts to the session stream when the hook activity returns (after opening or clear hooks, or after `turn.settled` for turn hooks). Emitted `data.emitted` facts do not re-trigger hooks.
-- `ctx.getSandbox()` is not yet wired for hooks in `teve`; hooks run outside sandbox state patching.
+- [Extension hooks](extensions.md) can call `ctx.getSandbox()` during the opening event batch when the agent has a sandbox. Other hook calls have no sandbox access.

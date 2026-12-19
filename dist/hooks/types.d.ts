@@ -1,7 +1,7 @@
 import type { ChannelRecord } from "../channels/deliver.js";
 import type { SessionAuthContext } from "../channels/shims/channel.js";
 import type { ParentSession } from "../execution/tasks/types.js";
-import type { DynamicMemoBank } from "../types.js";
+import type { DynamicMemoBank, SandboxPatch, SandboxRecord } from "../types.js";
 import type { AuthoringEventType } from "../vendor/eve/protocol/session-events/authoring.js";
 import type { Cause, ErrorInfo, JsonValue, Scope } from "../vendor/eve/protocol/session-events/envelope.js";
 export declare const HOOK_ACTION_SIGNAL = "hookAction";
@@ -13,6 +13,8 @@ export declare const hasSessionEndHooks: (events: readonly HookEventKey[] | unde
 /** Summary of an agent's authored hooks exposed on the workflow manifest. */
 export interface HookManifest {
     readonly slugs: readonly string[];
+    readonly sandbox?: true;
+    readonly project?: string;
     readonly events: readonly HookEventKey[];
 }
 export interface HookAuth {
@@ -82,6 +84,10 @@ export interface HookContextInput {
 }
 export type HookLinesInput = HookContextInput & ({
     readonly kind: "opening";
+    readonly sandbox?: Pick<SandboxRecord, "session" | "running"> & {
+        readonly id: string;
+        readonly project?: string;
+    };
     readonly turnId: string;
     readonly sequence: number;
     readonly now: number;
@@ -101,6 +107,11 @@ export type HookLinesInput = HookContextInput & ({
     readonly error?: ErrorInfo;
 });
 export interface HookLinesResult {
+    readonly sandbox?: SandboxPatch;
+    readonly project?: {
+        key: string;
+        content: string;
+    };
     readonly cursor: HookCursor;
     readonly emittedData?: readonly HookEmittedData[];
     readonly cancel?: {

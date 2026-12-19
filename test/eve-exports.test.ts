@@ -12,6 +12,16 @@ const at = "2026-10-09T00:00:00.000Z";
 test("the built package resolves each new subpath by name", async () => {
   expect(Object.keys(await import("@nautilusengineering/teve/events"))).toEqual(expect.arrayContaining(["createStreamChecker", "isTerminal", "isCompleted", "foldEvents"]));
   expect(Object.keys(await import("@nautilusengineering/teve/hooks")).sort()).toEqual(["defineHook"]);
+  expect(Object.keys(await import("@nautilusengineering/teve/extension")).sort()).toEqual(["defineExtension"]);
+  expect(Object.keys(await import("@nautilusengineering/teve/extensions/code")).sort()).toEqual(["default"]);
+  expect(Object.keys(await import("@nautilusengineering/teve/extensions/code/sandbox")).sort()).toEqual([
+    "authenticateGitHub", "authenticateVercel", "installCodeTooling",
+  ]);
+  expect(Object.keys(await import("@nautilusengineering/teve/extensions/git")).sort()).toEqual(["default"]);
+  expect(Object.keys(await import("@nautilusengineering/teve/extensions/git/tools")).sort()).toEqual(["gh"]);
+  expect(Object.keys(await import("@nautilusengineering/teve/extensions/git/sandbox")).sort()).toEqual(
+    expect.arrayContaining(["DEFAULT_EVE_GIT_SANDBOX_IMAGE", "VERCEL_EVE_GIT_SANDBOX_IMAGE", "executeGitHubShell"])
+  );
   expect(Object.keys(await import("@nautilusengineering/teve/sessions")).sort()).toEqual(["EveError", "SessionNotActiveError"]);
   expect(Object.keys(await import("@nautilusengineering/teve/memory")).sort()).toEqual(["defineMemory", "defineMemoryProvider"]);
   expect(Object.keys(await import("@nautilusengineering/teve/memory/scope"))).toEqual(["byPrincipal"]);

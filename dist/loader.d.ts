@@ -1,3 +1,4 @@
+import { type ProjectInstructions } from "./extensions.js";
 import type { ChildBinding } from "./execution/tasks/types.js";
 import { type ModelMessage, type Schema } from "ai";
 import { type AgentConfig, type DynamicContext, type TeveConfig, type ToolDefinition, type ClientToolDefinition, type WorkflowToolDefinition } from "./define.js";
@@ -48,6 +49,7 @@ export interface LoadedAgent {
     hasDynamicTools?: true;
     memory: Map<string, MemoryDefinition>;
     hooks: LoadedHook[];
+    projectInstructions?: ProjectInstructions;
     promptCache?: AgentPromptCacheDefinition;
     keepWarm?: KeepWarmSettings;
     toolSourceDigest?: (source: string) => string | undefined;

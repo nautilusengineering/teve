@@ -15,6 +15,7 @@ export interface FixedSchedule {
 export interface ScheduleFile {
     logicalPath: string;
     slug: string;
+    prefix?: string;
     exported?: unknown;
     markdown?: string;
 }

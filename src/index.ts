@@ -57,3 +57,10 @@ export type * from "./approval/definition.js";
 
 export type { ClientToolDeclaration } from "./client-tool-schema.js";
 export type { TokenResult, ToolAuthDefinition, ToolAuthOptions, ToolAuthProvider } from "./tools/auth.js";
+
+export {
+  defineExtension,
+  type ExtensionHandle,
+  type MountedExtension,
+  type NoConfigExtensionHandle,
+} from "./vendor/eve/public/extension/index.js";
