@@ -36,3 +36,23 @@ export default defineAgent({
 - `"native"`: requires a model that supports native compaction and fails if unsupported or if native compaction errors. Cannot be combined with `compaction.model`.
 - `"text"`: always summarizes with text compaction (preserving an existing native compaction record if the current model can read it).
 - Cross-provider model switches strip unreadable foreign native compaction records from outgoing requests and log a warning.
+
+## Stop reading a turn (`signal`)
+
+`sendMessage`, `answerQuestion`, and `streamTurn` take a `signal` option. Pass it from a request that has a time limit:
+
+```ts
+for await (const output of sendMessage(client, {
+	agent: "weather",
+	session: "thread-42",
+	text: "Weather in Paris?",
+	deliveryId: "question-7",
+	signal: AbortSignal.timeout(60_000),
+})) {
+	console.log(output);
+}
+```
+
+- When the signal aborts, the iterator ends without a last value such as `turn.end`. It also ends while the turn has no output. `iterator.return()` waits for the next output.
+- The signal does not cancel the turn or the message. To stop the turn, call `cancelTurn`.
+- To read the turn later, call `streamTurn` with a saved offset and the message's `deliveryId`.

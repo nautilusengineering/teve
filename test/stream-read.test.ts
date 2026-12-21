@@ -8,7 +8,7 @@ import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { createActivities } from "../src/activities.js";
 import {
-  cancelTurn, endSession, type SendMessageOptions, type SessionOutput, sendMessage, sessionStreamOffset, sessionWorkflowId,
+  cancelTurn, endSession, type SendMessageOptions, type SessionOutput, sendMessage, sessionStreamOffset, sessionWorkflowId, streamTurn,
 } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
 import { readSessionStream } from "../src/session-stream.js";
@@ -208,6 +208,27 @@ test("a send that the session refuses stops its reader", async () => {
   await setTimeout(2_000);
 
   expect(described()).toBe(afterRefusal);
+  await endSession(client, ref);
+});
+
+test("an aborted signal ends a reader that has no output, and its message still runs", async () => {
+  const ref = { agent: "echo", session: "reader-signal" };
+  const hanging = sendMessage(client, { ...ref, text: "hang" });
+  await hanging.next();
+  const offset = await sessionStreamOffset(client, ref);
+
+  const started = Date.now();
+  expect(await turn(ref, "later", { deliveryId: "later", turnPolicy: "queue", signal: AbortSignal.timeout(500) })).toEqual([]);
+  expect(Date.now() - started).toBeLessThan(5_000);
+
+  expect(await cancelTurn(client, ref)).toEqual({ status: "accepted" });
+  const outputs: SessionOutput[] = [];
+  for await (const output of streamTurn(client, ref, offset, "later")) outputs.push(output);
+  expect(outputs.at(-1)).toMatchObject({ type: "turn.end", text: "You said: later" });
+  await hanging.return(undefined);
+
+  const idle = streamTurn(client, ref, await sessionStreamOffset(client, ref), undefined, { signal: AbortSignal.timeout(500) });
+  expect(await idle.next()).toEqual({ done: true, value: undefined });
   await endSession(client, ref);
 });
 

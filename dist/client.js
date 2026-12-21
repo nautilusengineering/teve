@@ -98,9 +98,10 @@ async function streamOffsetOf(client, workflowId, offset, mine) {
  * Yields the turn that `read` reads, and stops the reader when the send fails or the caller leaves. A repeated send
  * reads with the reader that `repeated` gives instead.
  */
-async function* turnOutputs(update, read, repeated) {
+async function* turnOutputs(update, read, repeated, signal) {
+    const reader = (read) => read(signal === undefined ? reading.signal : AbortSignal.any([reading.signal, signal]));
     let reading = new AbortController();
-    let outputs = read(reading.signal);
+    let outputs = reader(read);
     const stop = () => {
         reading.abort();
         void outputs.return(undefined).catch(() => undefined);
@@ -116,13 +117,15 @@ async function* turnOutputs(update, read, repeated) {
             if ("read" in first) {
                 stop();
                 reading = new AbortController();
-                outputs = first.read(reading.signal);
+                outputs = reader(first.read);
                 repeat = never;
                 continue;
             }
             if ("error" in first)
                 throw first.error;
             if (first.done) {
+                if (signal?.aborted)
+                    return;
                 const failure = await failed;
                 if (failure !== undefined)
                     throw failure.error;
@@ -193,7 +196,7 @@ export async function* sendMessage(client, options) {
         const event = outcomeEvent(outcome);
         return async function* () { yield event; };
     }, () => undefined);
-    yield* turnOutputs(update, readFrom(offset), repeated);
+    yield* turnOutputs(update, readFrom(offset), repeated, options.signal);
 }
 /** Durably admits a message and releases its Update slot before the turn completes. */
 export async function submitMessage(client, options) {
@@ -205,7 +208,7 @@ export async function submitMessage(client, options) {
 export function streamTurn(client, ref, offset, deliveryId, options = {}) {
     const begins = deliveryId === undefined ? undefined : (event) => (event.type === "message.user" && event.id === deliveryId) ||
         (event.type === "response.submitted" && event.deliveryId === deliveryId);
-    return readTurn(client, sessionWorkflowId(ref), offset, begins, options);
+    return readTurn(client, sessionWorkflowId(ref), offset, begins, options, options.signal);
 }
 /** Returns the current durable stream offset. Capture it before submitting a response. */
 export function sessionStreamOffset(client, ref) {
@@ -272,7 +275,7 @@ export async function* answerQuestion(client, options) {
             }],
         waitForStage: "ACCEPTED",
     });
-    yield* turnOutputs(update, (signal) => readTurn(client, workflowId, offset, undefined, options, signal));
+    yield* turnOutputs(update, (signal) => readTurn(client, workflowId, offset, undefined, options, signal), undefined, options.signal);
 }
 /**
  * Acknowledges cancellation of the targeted turn immediately. Follow the stream for the terminal

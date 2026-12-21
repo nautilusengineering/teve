@@ -94,6 +94,7 @@ interface SourceOptions<IncludeSources extends boolean> {
    * `modelOptions.providerOptions.anthropic.thinking` to `{ type: "adaptive", display: "summarized" }`.
    */
   includeReasoning?: boolean;
+  signal?: AbortSignal;
 }
 
 function modelOutput(data: unknown, decoder: TextDecoder, reasoning = false): ModelOutput | undefined {
@@ -266,11 +267,13 @@ async function* turnOutputs(
   update: WorkflowUpdateHandle<TurnOutcome>,
   read: TurnReader,
   repeated?: Promise<TurnReader | undefined>,
+  signal?: AbortSignal,
 ): AsyncGenerator<SessionOutput<boolean>> {
   type Failure = { error: unknown };
   type Repeat = { read: TurnReader };
+  const reader = (read: TurnReader) => read(signal === undefined ? reading.signal : AbortSignal.any([reading.signal, signal]));
   let reading = new AbortController();
-  let outputs = read(reading.signal);
+  let outputs = reader(read);
   const stop = () => {
     reading.abort();
     void outputs.return(undefined).catch(() => undefined);
@@ -289,12 +292,13 @@ async function* turnOutputs(
       if ("read" in first) {
         stop();
         reading = new AbortController();
-        outputs = first.read(reading.signal);
+        outputs = reader(first.read);
         repeat = never;
         continue;
       }
       if ("error" in first) throw first.error;
       if (first.done) {
+        if (signal?.aborted) return;
         const failure = await failed;
         if (failure !== undefined) throw failure.error;
         return;
@@ -375,7 +379,7 @@ export async function* sendMessage(client: Client, options: SendMessageOptions<b
     },
     () => undefined,
   );
-  yield* turnOutputs(update, readFrom(offset), repeated);
+  yield* turnOutputs(update, readFrom(offset), repeated, options.signal);
 }
 
 /** Durably admits a message and releases its Update slot before the turn completes. */
@@ -397,7 +401,7 @@ export function streamTurn(
   const begins = deliveryId === undefined ? undefined : (event: SessionEvent) =>
     (event.type === "message.user" && event.id === deliveryId) ||
     (event.type === "response.submitted" && event.deliveryId === deliveryId);
-  return readTurn(client, sessionWorkflowId(ref), offset, begins, options);
+  return readTurn(client, sessionWorkflowId(ref), offset, begins, options, options.signal);
 }
 
 /** Returns the current durable stream offset. Capture it before submitting a response. */
@@ -478,7 +482,7 @@ export async function* answerQuestion(client: Client, options: AnswerQuestionOpt
       }],
       waitForStage: "ACCEPTED",
     });
-  yield* turnOutputs(update, (signal) => readTurn(client, workflowId, offset, undefined, options, signal));
+  yield* turnOutputs(update, (signal) => readTurn(client, workflowId, offset, undefined, options, signal), undefined, options.signal);
 }
 
 /**
