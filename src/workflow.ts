@@ -438,6 +438,7 @@ function carryStream(
  * Copyright 2026 Vercel, Inc., Apache-2.0; see src/vendor/eve/LICENSE.
  */
 const CANCELLED_CALL_RESULT = "The turn was cancelled before this call finished.";
+const CANCELLED_TURN_NOTE = "[The turn was cancelled before it finished.]";
 
 type PromptCall = Pick<AskedQuestion, "callId" | "tool" | "interactionId"> & { program?: true };
 
@@ -4789,6 +4790,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
             ...finished,
             ...turn.joined.flatMap((entry) => (finishedSteps.has(entry.step) ? [] : [entry.message]))
           );
+          if (messages.at(-1)?.role === "user" && wf.patched("note-cancelled-turn")) {
+            messages.push({ role: "user", content: CANCELLED_TURN_NOTE });
+          }
           if (asked?.answer !== undefined) {
             const answered = asked.typed ?? (asked.answerId === undefined ? undefined : { id: asked.answerId, text: asked.answer });
             if (answered !== undefined) {
