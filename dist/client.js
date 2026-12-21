@@ -27,6 +27,18 @@ const ignoreNotFound = (error) => {
     throw error;
 };
 const refusal = (error) => error instanceof WorkflowUpdateFailedError && error.cause ? new Error(error.cause.message, { cause: error }) : error;
+async function beforeAbort(client, signal, run) {
+    if (signal === undefined)
+        return await run();
+    signal.throwIfAborted();
+    try {
+        return await client.connection.withAbortSignal(signal, run);
+    }
+    catch (error) {
+        signal.throwIfAborted();
+        throw error;
+    }
+}
 async function* readTurn(client, workflowId, offset, begins, options = {}, signal) {
     const decoder = new TextDecoder();
     let begun = begins === undefined;
@@ -124,8 +136,7 @@ async function* turnOutputs(update, read, repeated, signal) {
             if ("error" in first)
                 throw first.error;
             if (first.done) {
-                if (signal?.aborted)
-                    return;
+                signal?.throwIfAborted();
                 const failure = await failed;
                 if (failure !== undefined)
                     throw failure.error;
@@ -172,9 +183,12 @@ export async function* sendMessage(client, options) {
     const workflowId = sessionWorkflowId(options);
     const stream = WorkflowStreamClient.create(client, workflowId);
     const message = messageInput(options);
-    const description = await client.workflow.getHandle(workflowId).describe().catch(ignoreNotFound);
-    const offset = description?.status.name === "RUNNING" ? await stream.getOffset() : 0;
-    const update = await startMessage(client, workflowId, options, message);
+    const { offset, update } = await beforeAbort(client, options.signal, async () => {
+        const description = await client.workflow.getHandle(workflowId).describe().catch(ignoreNotFound);
+        const offset = description?.status.name === "RUNNING" ? await stream.getOffset() : 0;
+        options.signal?.throwIfAborted();
+        return { offset, update: await startMessage(client, workflowId, options, message) };
+    });
     let begun = false;
     const mine = (event) => (event.type === "message.user" && event.id === message.id) ||
         (event.type === "response.submitted" && event.deliveryId === message.id);
@@ -205,10 +219,12 @@ export async function submitMessage(client, options) {
     await update.result().catch((error) => { throw refusal(error); });
     return { deliveryId: message.id };
 }
-export function streamTurn(client, ref, offset, deliveryId, options = {}) {
+export async function* streamTurn(client, ref, offset, deliveryId, options = {}) {
     const begins = deliveryId === undefined ? undefined : (event) => (event.type === "message.user" && event.id === deliveryId) ||
         (event.type === "response.submitted" && event.deliveryId === deliveryId);
-    return readTurn(client, sessionWorkflowId(ref), offset, begins, options, options.signal);
+    options.signal?.throwIfAborted();
+    yield* readTurn(client, sessionWorkflowId(ref), offset, begins, options, options.signal);
+    options.signal?.throwIfAborted();
 }
 /** Returns the current durable stream offset. Capture it before submitting a response. */
 export function sessionStreamOffset(client, ref) {
@@ -264,16 +280,20 @@ export async function submitToolResult(client, options) {
 export async function* answerQuestion(client, options) {
     const workflowId = sessionWorkflowId(options);
     const stream = WorkflowStreamClient.create(client, workflowId);
-    const offset = await stream.getOffset();
-    const update = await client.workflow
-        .getHandle(workflowId)
-        .startUpdate(ANSWER_UPDATE, {
-        args: [{
-                callId: options.callId,
-                answer: options.answer,
-                ...(options.auth !== undefined && { auth: options.auth }),
-            }],
-        waitForStage: "ACCEPTED",
+    const { offset, update } = await beforeAbort(client, options.signal, async () => {
+        const offset = await stream.getOffset();
+        options.signal?.throwIfAborted();
+        const update = await client.workflow
+            .getHandle(workflowId)
+            .startUpdate(ANSWER_UPDATE, {
+            args: [{
+                    callId: options.callId,
+                    answer: options.answer,
+                    ...(options.auth !== undefined && { auth: options.auth }),
+                }],
+            waitForStage: "ACCEPTED",
+        });
+        return { offset, update };
     });
     yield* turnOutputs(update, (signal) => readTurn(client, workflowId, offset, undefined, options, signal), undefined, options.signal);
 }

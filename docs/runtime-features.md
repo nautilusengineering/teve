@@ -53,6 +53,7 @@ for await (const output of sendMessage(client, {
 }
 ```
 
-- When the signal aborts, the iterator ends without a last value such as `turn.end`. It also ends while the turn has no output. `iterator.return()` waits for the next output.
-- The signal does not cancel the turn or the message. To stop the turn, call `cancelTurn`.
+- When the signal aborts, the iterator throws the signal's reason, as a read in eve's client does. It also throws while the turn has no output. `iterator.return()` waits for the next output.
+- A signal that aborted before the send stops the message. An abort during the send can leave the message sent.
+- The signal does not cancel a turn. To stop the turn, call `cancelTurn`.
 - To read the turn later, call `streamTurn` with a saved offset and the message's `deliveryId`.
