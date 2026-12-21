@@ -38,6 +38,7 @@ interface SourceOptions<IncludeSources extends boolean> {
      * `modelOptions.providerOptions.anthropic.thinking` to `{ type: "adaptive", display: "summarized" }`.
      */
     includeReasoning?: boolean;
+    signal?: AbortSignal;
 }
 export interface SessionRef {
     agent: string;

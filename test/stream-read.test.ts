@@ -1,6 +1,6 @@
 import { rmSync } from "node:fs";
 import { setTimeout } from "node:timers/promises";
-import { Client, isGrpcCancelledError, isGrpcDeadlineError, QueryNotRegisteredError } from "@temporalio/client";
+import { Client, isGrpcCancelledError, isGrpcDeadlineError, QueryNotRegisteredError, WorkflowNotFoundError } from "@temporalio/client";
 import { CancelledFailure } from "@temporalio/common";
 import type { PollInput, PollResult } from "@temporalio/workflow-streams/workflow";
 import { MockActivityEnvironment, TestWorkflowEnvironment } from "@temporalio/testing";
@@ -8,7 +8,7 @@ import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { createActivities } from "../src/activities.js";
 import {
-  cancelTurn, endSession, type SendMessageOptions, type SessionOutput, sendMessage, sessionStreamOffset, sessionWorkflowId,
+  cancelTurn, endSession, type SendMessageOptions, type SessionOutput, sendMessage, sessionStreamOffset, sessionWorkflowId, streamTurn,
 } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
 import { readSessionStream } from "../src/session-stream.js";
@@ -209,6 +209,34 @@ test("a send that the session refuses stops its reader", async () => {
 
   expect(described()).toBe(afterRefusal);
   await endSession(client, ref);
+});
+
+test("an aborted signal rejects a reader that has no output, and its message still runs", async () => {
+  const ref = { agent: "echo", session: "reader-signal" };
+  const hanging = sendMessage(client, { ...ref, text: "hang" });
+  await hanging.next();
+  const offset = await sessionStreamOffset(client, ref);
+
+  const started = Date.now();
+  await expect(turn(ref, "later", { deliveryId: "later", turnPolicy: "queue", signal: AbortSignal.timeout(500) }))
+    .rejects.toThrow(expect.objectContaining({ name: "TimeoutError" }));
+  expect(Date.now() - started).toBeLessThan(5_000);
+
+  expect(await cancelTurn(client, ref)).toEqual({ status: "accepted" });
+  const outputs: SessionOutput[] = [];
+  for await (const output of streamTurn(client, ref, offset, "later")) outputs.push(output);
+  expect(outputs.at(-1)).toMatchObject({ type: "turn.end", text: "You said: later" });
+  await hanging.return(undefined);
+
+  const idle = streamTurn(client, ref, await sessionStreamOffset(client, ref), undefined, { signal: AbortSignal.timeout(500) });
+  await expect(idle.next()).rejects.toThrow(expect.objectContaining({ name: "TimeoutError" }));
+  await endSession(client, ref);
+});
+
+test("a signal that aborted before the send stops the message", async () => {
+  const ref = { agent: "echo", session: "never-sent" };
+  await expect(turn(ref, "hello", { signal: AbortSignal.abort(new Error("Left the page")) })).rejects.toThrow("Left the page");
+  await expect(client.workflow.getHandle(sessionWorkflowId(ref)).describe()).rejects.toThrow(WorkflowNotFoundError);
 });
 
 test("a reader reads what lands after the worker answered its Query, also when the session ends then", async () => {
