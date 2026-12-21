@@ -2473,11 +2473,12 @@ A cancel returns at once, before the turn has ended. The turn's end arrives wher
 
 After a cancel, the conversation that the model reads has these things from the turn:
 
-- Each message of the turn, including a message that joined it.
-- Each step that finished, with its tool calls and their results.
-- Each tool call that the cancel stopped, with the result `The turn was cancelled before this call finished.`
+- Each message of the turn, also one that joined it.
+- Each step that finished, with its tool calls and results.
+- Each tool call that it stopped, with the result `The turn was cancelled before this call finished.`
+- After a message that no finished step answered, `[The turn was cancelled before it finished.]`
 
-A model call that the cancel stopped leaves nothing in the conversation, and its text so far is not kept.
+A model call that the cancel stopped leaves no text.
 
 `turnId` names the turn to cancel, in the form that eve's stream gives it: `turn_0` for a session's first turn, `turn_1` for the next. A cancel that names another turn than the one that runs does nothing. Pass the turn that you saw, so that a cancel that arrives late stops no newer turn.
 
