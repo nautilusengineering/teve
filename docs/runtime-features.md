@@ -57,3 +57,23 @@ for await (const output of sendMessage(client, {
 - A signal that aborted before the send stops the message. An abort during the send can leave the message sent.
 - The signal does not cancel a turn. To stop the turn, call `cancelTurn`.
 - To read the turn later, call `streamTurn` with a saved offset and the message's `deliveryId`.
+
+## Take back a queued message (`withdrawMessage`)
+
+A message that waits behind a running turn can be taken back until a turn starts with it:
+
+```ts
+import { submitMessage, withdrawMessage } from "@nautilusengineering/teve/client";
+
+const ref = { agent: "weather", session: "thread-42" };
+const { deliveryId } = await submitMessage(client, { ...ref, text: "And tomorrow?", turnPolicy: "queue" });
+const { status } = await withdrawMessage(client, { ...ref, deliveryId });
+```
+
+- `"withdrawn"`: the message never runs, and a send that repeats its `deliveryId` does not queue it again. A repeated withdrawal gets the same answer.
+- `"not_queued"`: a turn has the message, or the session does not know it. To stop that turn, call `cancelTurn`.
+- To edit a queued message, withdraw it and send the new text once the status is `"withdrawn"`. The new message goes to the end of the queue.
+- With `auth`, only the caller who sent the message can withdraw it. Without `auth`, teve trusts your server.
+- A reader of the message ends with `turn.cancelled`. In eve's stream, the delivery settles as `ignored` with the reason `withdrawn`.
+- Over HTTP, send `{ "deliveryId": "..." }` to `POST /eve/v1/session/:sessionId/withdraw`. `createTeveHttpClient` has `withdrawMessage(sessionId, deliveryId)`, and `useTeveAgent` has `withdrawMessage(deliveryId)`.
+- Deploy the worker before the code that calls this. An earlier worker refuses the Update.

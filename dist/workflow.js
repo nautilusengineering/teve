@@ -26,7 +26,7 @@ import { APPROVAL_ID_PREFIX, APPROVAL_OPTIONS, APPROVAL_TIMEOUT_MS, RELAY_ID_PRE
 import { KEEP_WARM_MAX_OUTPUT_TOKENS, keepWarmOptions, withoutLastAnswer } from "./keep-warm.js";
 import { canRunNativeCompaction, compactionHeadLength, hasNativeCompactionRecord, hasNativeCompactionTrigger, nativeCompactionProfileOf, nativeCompactionRecordIndex, prepareModelCompactionRequest, promptCaching, } from "./prompt-cache.js";
 import { invalidInput, schemaProblem } from "./json-schema.js";
-import { ANSWER_UPDATE, CACHE_TOPIC, CANCEL_UPDATE, CLEAR_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, CLAUDE_CALL_QUERY, CLAUDE_SESSION_QUERY, CLAUDE_TOOL_UPDATE, CLAUDE_TRANSCRIPT_LIMIT_BYTES, CLAUDE_TRANSCRIPT_SIGNAL, DYNAMIC_FRAME_QUERY, EVENTS_QUERY, EVENTS_TOPIC, MAX_TOOL_RESULT_CHARS, MESSAGE_SIGNAL, MESSAGE_UPDATE, MESSAGES_QUERY, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, OPEN_QUESTION_QUERY, MODEL_TOPIC, READ_FROM_QUERY, REPLY_TEXT_PLACEHOLDER, replyMessageId, SANDBOX_STATE_QUERY, SIGN_IN_UPDATE, STREAM_ITEMS_QUERY, turnIdOf, workflowIdOfSession, } from "./types.js";
+import { ANSWER_UPDATE, CACHE_TOPIC, CANCEL_UPDATE, CLEAR_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, WITHDRAW_UPDATE, CLAUDE_CALL_QUERY, CLAUDE_SESSION_QUERY, CLAUDE_TOOL_UPDATE, CLAUDE_TRANSCRIPT_LIMIT_BYTES, CLAUDE_TRANSCRIPT_SIGNAL, DYNAMIC_FRAME_QUERY, EVENTS_QUERY, EVENTS_TOPIC, MAX_TOOL_RESULT_CHARS, MESSAGE_SIGNAL, MESSAGE_UPDATE, MESSAGES_QUERY, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, OPEN_QUESTION_QUERY, MODEL_TOPIC, READ_FROM_QUERY, REPLY_TEXT_PLACEHOLDER, replyMessageId, SANDBOX_STATE_QUERY, SIGN_IN_UPDATE, STREAM_ITEMS_QUERY, turnIdOf, workflowIdOfSession, } from "./types.js";
 import { catalogCallName, CALL_TOOL_NAME } from "./connections/catalog-tools.js";
 import { WEB_SEARCH_TOOL_ID } from "./tools/provider-tool-id.js";
 import { defaultToolModelOutput } from "./vendor/eve/tools/model-output.js";
@@ -3556,6 +3556,29 @@ export async function agentSession(input) {
         }
         events.publish({ type: "cancel.ignored", id });
         return { status: forThisTurn ? "accepted" : "no_active_turn" };
+    });
+    wf.setHandler(wf.defineUpdate(WITHDRAW_UPDATE), ({ deliveryId, auth }) => {
+        const earlier = settled.get(deliveryId);
+        if (earlier?.type === "cancelled" && earlier.withdrawn)
+            return { status: "withdrawn" };
+        const queue = [inbox, deferred].find((entries) => entries.some((entry) => entry.id === deliveryId));
+        const position = queue?.findIndex((entry) => entry.id === deliveryId) ?? -1;
+        const entry = queue?.[position];
+        if (queue === undefined || entry === undefined)
+            return { status: "not_queued" };
+        const sender = messageCaller(entry);
+        if (auth !== undefined && (identified(sender) || identified(auth)) && !samePrincipal(sender, auth)) {
+            throw wf.ApplicationFailure.nonRetryable("Only the sender can withdraw this message.", "InteractionForbidden");
+        }
+        queue.splice(position, 1);
+        const outcome = { type: "cancelled", withdrawn: true };
+        if (!entry.admissionOnly)
+            outcomes.set(deliveryId, outcome);
+        settled.set(deliveryId, outcome);
+        for (const oldest of [...settled.keys()].slice(0, -SETTLED_KEPT))
+            settled.delete(oldest);
+        events.publish({ type: "message.withdrawn", id: deliveryId });
+        return { status: "withdrawn" };
     });
     const clearConversation = (id) => {
         events.publish({ type: "context.started", changeId: id, kind: "clear" });

@@ -30,6 +30,9 @@ import {
   SUBMIT_TOOL_RESULT_UPDATE,
   type CancelInput,
   type CancelResult,
+  type WithdrawInput,
+  type WithdrawResult,
+  WITHDRAW_UPDATE,
   DEFAULT_TASK_QUEUE,
   EVENTS_QUERY,
   EVENTS_TOPIC,
@@ -60,6 +63,8 @@ export type {
   CacheEvent,
   CancelInput,
   CancelResult,
+  WithdrawInput,
+  WithdrawResult,
   FileRef,
   MessageInput,
   ReplyTo,
@@ -202,6 +207,7 @@ async function* readTurn(
   begins?: (event: SessionEvent) => boolean,
   options: SourceOptions<boolean> = {},
   signal?: AbortSignal,
+  deliveryId?: string,
 ): AsyncGenerator<SessionOutput<boolean>> {
   const decoder = new TextDecoder();
   let begun = begins === undefined;
@@ -214,6 +220,11 @@ async function* readTurn(
     }
     const published = item.data as PublishedEvent;
     if (published.type === "cancel.ignored") continue;
+    if (published.type === "message.withdrawn") {
+      if (begun || published.id !== deliveryId) continue;
+      yield { type: "turn.cancelled", id: published.id };
+      return;
+    }
     const { at: _at, channelProjected: _channelProjected, ...event } = published;
     begun ||= begins?.(event) ?? true;
     if (!begun) continue;
@@ -261,7 +272,8 @@ async function streamOffsetOf(client: Client, workflowId: string, offset: number
   const handle = client.workflow.getHandle(workflowId);
   for (let from = offset; ;) {
     const page = await handle.query<EventsPage, [number]>(EVENTS_QUERY, from);
-    const found = page.events.find(([, event]) => event.type !== "cancel.ignored" && mine(event));
+    const found = page.events.find(([, event]) =>
+      event.type !== "cancel.ignored" && event.type !== "message.withdrawn" && mine(event));
     if (found !== undefined) return found[0];
     if (page.next >= page.end || page.next <= from) return undefined;
     from = page.next;
@@ -375,7 +387,7 @@ export async function* sendMessage(client: Client, options: SendMessageOptions<b
     (event.type === "message.user" && event.id === message.id) ||
     (event.type === "response.submitted" && event.deliveryId === message.id);
   const begins = (event: SessionEvent) => (begun ||= mine(event));
-  const readFrom = (from: number): TurnReader => (signal) => readTurn(client, workflowId, from, begins, options, signal);
+  const readFrom = (from: number): TurnReader => (signal) => readTurn(client, workflowId, from, begins, options, signal, message.id);
   // A repeated ID gets the first send's outcome while its message is before `offset` or gone with an earlier run.
   // A new message is in the stream before its outcome, so a reader that lags behind still reads its turn. A failed
   // Query counts as no message, so the outcome is never lost. A message that submitMessage admitted has no outcome:
@@ -415,7 +427,7 @@ export async function* streamTurn(
     (event.type === "message.user" && event.id === deliveryId) ||
     (event.type === "response.submitted" && event.deliveryId === deliveryId);
   options.signal?.throwIfAborted();
-  yield* readTurn(client, sessionWorkflowId(ref), offset, begins, options, options.signal);
+  yield* readTurn(client, sessionWorkflowId(ref), offset, begins, options, options.signal, deliveryId);
   options.signal?.throwIfAborted();
 }
 
@@ -513,6 +525,14 @@ export async function cancelTurn(client: Client, options: SessionRef & CancelInp
     .getHandle(sessionWorkflowId(options))
     .executeUpdate<CancelResult, [CancelInput]>(CANCEL_UPDATE, {
       args: [{ ...(options.turnId !== undefined && { turnId: options.turnId }), ...(options.auth !== undefined && { auth: options.auth }) }],
+    });
+}
+
+export async function withdrawMessage(client: Client, options: SessionRef & WithdrawInput): Promise<WithdrawResult> {
+  return await client.workflow
+    .getHandle(sessionWorkflowId(options))
+    .executeUpdate<WithdrawResult, [WithdrawInput]>(WITHDRAW_UPDATE, {
+      args: [{ deliveryId: options.deliveryId, ...(options.auth !== undefined && { auth: options.auth }) }],
     });
 }
 

@@ -31,6 +31,7 @@ export declare function useTeveAgent({ httpClient, ...options }?: UseTeveAgentOp
         sessionId: string;
         deliveryId: string;
     }>;
+    withdrawMessage: (deliveryId: string, signal?: AbortSignal) => Promise<import("./types.js").WithdrawResult>;
     pendingInteractions: (signal?: AbortSignal) => Promise<import("./interactions.js").PendingInteraction[]>;
     claimTool: (interactionId: string, claim: string, signal?: AbortSignal) => Promise<import("./interactions.js").ClientToolReceipt>;
     submitToolResult: (interactionId: string, claim: string, result: ClientToolResult, signal?: AbortSignal) => Promise<import("./interactions.js").ClientToolReceipt>;

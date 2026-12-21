@@ -196,6 +196,14 @@ const SHIMS = {
   "dynamic/definition.ts": "hooks/shims/dynamic.ts",
 };
 
+const SOURCE_EDITS = {
+  "client/optimistic-message-submissions.ts": {
+    from: "if (row?.consumedAt !== undefined) this.#submissions.delete(id);",
+    to: 'if (row?.consumedAt !== undefined || row?.reason === "withdrawn") this.#submissions.delete(id);',
+    changed: "the import paths and drops a withdrawn message",
+  },
+};
+
 const PACKAGES = {
   "#compiled/@vercel/sandbox/index.js": "@vercel/sandbox",
   "#compiled/@vercel/oidc/index.js": "@vercel/oidc",
@@ -252,7 +260,7 @@ function vendor(file) {
     copied.delete(relative);
     return;
   }
-  const source = readFileSync(file, "utf8").replace(
+  let source = readFileSync(file, "utf8").replace(
     /(\bfrom\s+|\bimport\(\s*|^import\s+)"([^"]+)"/gm,
     (match, lead, spec) => {
       if (PACKAGES[spec]) return `${lead}"${PACKAGES[spec]}"`;
@@ -266,7 +274,14 @@ function vendor(file) {
       return `${lead}"${toSpecifier(target, path.join(out, resolvedRel))}"`;
     }
   );
-  copied.set(relative, header(`packages/eve/src/${relative}`) + source);
+  const edit = SOURCE_EDITS[relative];
+  if (edit) {
+    if (!source.includes(edit.from)) {
+      throw new Error(`${relative} no longer contains ${edit.from}. Update SOURCE_EDITS in scripts/vendor-eve.mjs.`);
+    }
+    source = source.replace(edit.from, edit.to);
+  }
+  copied.set(relative, header(`packages/eve/src/${relative}`, edit?.changed) + source);
 }
 
 function vendorExtension(name, dir) {
