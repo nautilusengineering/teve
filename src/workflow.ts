@@ -125,6 +125,10 @@ import {
   type CancelInput,
   type ClearInput,
   type CancelResult,
+  type MessageWithdrawnEvent,
+  type WithdrawInput,
+  type WithdrawResult,
+  WITHDRAW_UPDATE,
   type FixedScheduleInput,
   CLAUDE_CALL_QUERY,
   CLAUDE_SESSION_QUERY,
@@ -365,7 +369,7 @@ const SETTLED_KEPT = 32;
 const EVENTS_PAGE_BYTES = 256 * 1024;
 
 interface Events {
-  publish(event: SessionEvent | CancelIgnoredEvent, channelProjected?: true): void;
+  publish(event: SessionEvent | CancelIgnoredEvent | MessageWithdrawnEvent, channelProjected?: true): void;
 }
 
 interface SessionSandbox {
@@ -3855,6 +3859,26 @@ export async function agentSession(input: SessionInput): Promise<void> {
     }
     events.publish({ type: "cancel.ignored", id });
     return { status: forThisTurn ? "accepted" : "no_active_turn" };
+  });
+
+  wf.setHandler(wf.defineUpdate<WithdrawResult, [WithdrawInput]>(WITHDRAW_UPDATE), ({ deliveryId, auth }) => {
+    const earlier = settled.get(deliveryId);
+    if (earlier?.type === "cancelled" && earlier.withdrawn) return { status: "withdrawn" };
+    const queue = [inbox, deferred].find((entries) => entries.some((entry) => entry.id === deliveryId));
+    const position = queue?.findIndex((entry) => entry.id === deliveryId) ?? -1;
+    const entry = queue?.[position];
+    if (queue === undefined || entry === undefined) return { status: "not_queued" };
+    const sender = messageCaller(entry);
+    if (auth !== undefined && (identified(sender) || identified(auth)) && !samePrincipal(sender, auth)) {
+      throw wf.ApplicationFailure.nonRetryable("Only the sender can withdraw this message.", "InteractionForbidden");
+    }
+    queue.splice(position, 1);
+    const outcome = { type: "cancelled", withdrawn: true } as const;
+    if (!entry.admissionOnly) outcomes.set(deliveryId, outcome);
+    settled.set(deliveryId, outcome);
+    for (const oldest of [...settled.keys()].slice(0, -SETTLED_KEPT)) settled.delete(oldest);
+    events.publish({ type: "message.withdrawn", id: deliveryId });
+    return { status: "withdrawn" };
   });
 
   const clearConversation = (id: string) => {

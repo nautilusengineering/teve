@@ -36,6 +36,9 @@ export function sessionLineTranslator(sessionId, turns = 0, options) {
         if (event.type === "cancel.ignored") {
             facts.push({ type: "delivery.admitted", data: { deliveryId: event.id, source: SOURCE } }, { type: "delivery.settled", data: { deliveryId: event.id, outcome: "ignored" } });
         }
+        else if (event.type === "message.withdrawn") {
+            facts.push({ type: "delivery.admitted", data: { deliveryId: event.id, source: SOURCE } }, { type: "delivery.settled", data: { deliveryId: event.id, outcome: "ignored", reason: "withdrawn" } });
+        }
         else if (event.type === "message.user") {
             const deliveryId = event.id ?? `message_${item.offset}`;
             if (event.answers !== undefined)

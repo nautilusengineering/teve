@@ -46,6 +46,7 @@ export const CLAIM_TOOL_UPDATE = "claimTool";
 export const SUBMIT_TOOL_RESULT_UPDATE = "submitToolResult";
 export const CANCEL_UPDATE = "cancelTurn";
 export const CLEAR_UPDATE = "clearSession";
+export const WITHDRAW_UPDATE = "withdrawMessage";
 export const SIGN_IN_UPDATE = "completeSignIn";
 export const MESSAGES_QUERY = "messages";
 export const SANDBOX_STATE_QUERY = "sandboxState";
@@ -200,6 +201,15 @@ export interface CancelResult {
   status: "accepted" | "no_active_turn";
 }
 
+export interface WithdrawInput {
+  deliveryId: string;
+  auth?: SessionAuthContext | null;
+}
+
+export interface WithdrawResult {
+  status: "withdrawn" | "not_queued";
+}
+
 export interface ReadFrom {
   start: number;
   turns: number;
@@ -259,7 +269,7 @@ export type TurnOutcome =
   /** `data` is the answer of a turn whose message had an `outputSchema`. `text` is then empty. */
   | { type: "reply"; text: string; data?: unknown }
   | { type: "error"; message: string }
-  | { type: "cancelled" }
+  | { type: "cancelled"; withdrawn?: true }
   | ({ type: "question" } & AskedQuestion)
   | ({ type: "sign-in" } & AskedSignIn);
 
@@ -627,6 +637,11 @@ export interface CancelIgnoredEvent {
   id: string;
 }
 
+export interface MessageWithdrawnEvent {
+  type: "message.withdrawn";
+  id: string;
+}
+
 /**
  * What a session did to keep its prompt cache warm, with the time in
  * milliseconds. Only the stream's `cache` topic has these events.
@@ -655,7 +670,7 @@ export interface KeepWarmState {
   ended?: KeepWarmEnd;
 }
 
-export type PublishedEvent = (SessionEvent | CancelIgnoredEvent) & { at?: number; channelProjected?: true };
+export type PublishedEvent = (SessionEvent | CancelIgnoredEvent | MessageWithdrawnEvent) & { at?: number; channelProjected?: true };
 
 export interface SessionInput {
   agent: string;

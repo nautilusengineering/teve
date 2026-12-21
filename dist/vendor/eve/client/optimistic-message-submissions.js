@@ -43,7 +43,7 @@ export class OptimisticMessageSubmissions {
             const row = submission.deliveryId === undefined ? undefined : view.deliveries[submission.deliveryId];
             if (submission.turnId === undefined && row?.turnId !== undefined)
                 this.#submissions.set(id, { ...submission, turnId: row.turnId });
-            if (row?.consumedAt !== undefined)
+            if (row?.consumedAt !== undefined || row?.reason === "withdrawn")
                 this.#submissions.delete(id);
             else if ((row?.status === "settled" || view.session.status === "ended") &&
                 submission.error === undefined) {

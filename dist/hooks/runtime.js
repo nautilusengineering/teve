@@ -222,6 +222,12 @@ export function createHookLineTranslator(options) {
                 ended: false,
             };
         }
+        if (event.type === "message.withdrawn") {
+            return {
+                lines: [commit(atMs, { type: "delivery.admitted", data: { deliveryId: event.id, source: { channel: channelSource } } }, { type: "delivery.settled", data: { deliveryId: event.id, outcome: "ignored", reason: "withdrawn" } })],
+                ended: false,
+            };
+        }
         if (event.type === "message.user") {
             const deliveryId = event.id ?? `message_${item.offset}`;
             if (event.answers !== undefined)

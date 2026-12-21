@@ -28,6 +28,7 @@ export function useTeveAgent({ httpClient, ...options } = {}) {
         return sessionId.current;
     }, []);
     const pendingInteractions = useCallback((signal) => http.pendingInteractions(currentSession(), signal), [http, currentSession]);
+    const withdrawMessage = useCallback((deliveryId, signal) => http.withdrawMessage(currentSession(), deliveryId, signal), [http, currentSession]);
     const claimTool = useCallback((interactionId, claim, signal) => http.claimTool(currentSession(), interactionId, claim, signal), [http, currentSession]);
     const submitToolResult = useCallback(async (interactionId, claim, result, signal) => {
         const session = currentSession();
@@ -80,5 +81,5 @@ export function useTeveAgent({ httpClient, ...options } = {}) {
             await opening.current.catch(() => undefined);
         return sendOrdinary(message, sendOptions);
     }, [sendOrdinary]);
-    return { ...agent, send, sendWithClientTools, pendingInteractions, claimTool, submitToolResult };
+    return { ...agent, send, sendWithClientTools, withdrawMessage, pendingInteractions, claimTool, submitToolResult };
 }
