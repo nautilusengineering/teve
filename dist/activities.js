@@ -36,6 +36,7 @@ import { msToNumber } from "@temporalio/common/lib/time.js";
 import { artifactScope, releaseToolArtifactMedia, toolArtifactTarget, updateToolArtifactLease } from "./tool-artifacts.js";
 import { archiveToolClientResult, projectStoredToolResult } from "./tools/media-result.js";
 import { withToolMedia } from "./tools/read-file-media.js";
+import { callProgress, toolOutputOf } from "./tools/progress.js";
 import { readSessionStream } from "./session-stream.js";
 import { registerChannelSubscription, retireSessionSubscriptions as retireSubscriptions, stopChannelSubscription, } from "./subscriptions/client.js";
 import { deliveryIdempotencyKey } from "./subscriptions/keys.js";
@@ -865,7 +866,20 @@ export function createActivities(registry, options = {}) {
                         rawOutput = outcome.output;
                     }
                     else {
-                        rawOutput = await executeTool.call(definition, value, baseCtx);
+                        const progress = args.programTool
+                            ? undefined
+                            : callProgress(args.callId, context.cancellationSignal, (message) => log.warn(message, { tool: args.tool }));
+                        try {
+                            rawOutput = await toolOutputOf(executeTool.call(definition, value, baseCtx), (update) => {
+                                if (!authorization.safeOutput(update)) {
+                                    throw new Error("The tool put a credential in a progress update. Yield a status without it instead.");
+                                }
+                                progress?.publish(update);
+                            });
+                        }
+                        finally {
+                            await progress?.close();
+                        }
                     }
                     const auth = await authorization.interrupted();
                     if (auth.error !== undefined || auth.inlineAuth?.request || auth.inlineAuth?.started)
@@ -1123,7 +1137,7 @@ export function createActivities(registry, options = {}) {
                                 claude: agent.manifest.harness === "claude-code",
                             });
                             try {
-                                const output = await tool.definition.execute(checked ? checked.value : input, {
+                                const output = await toolOutputOf(tool.definition.execute(checked ? checked.value : input, {
                                     agent: args.agent,
                                     sessionId,
                                     session: toolSession(sessionId, args.session, args.turnId, args.auth),
@@ -1133,7 +1147,7 @@ export function createActivities(registry, options = {}) {
                                     getSandbox: () => Promise.reject(new Error("A deferred tool has no sandbox.")),
                                     getToken: authorization.getToken,
                                     requireAuth: authorization.requireAuth,
-                                });
+                                }));
                                 const auth = await authorization.interrupted();
                                 if (auth.error !== undefined)
                                     throw new Error(auth.error);

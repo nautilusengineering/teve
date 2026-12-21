@@ -82,6 +82,9 @@ export function sessionLineTranslator(sessionId, turns = 0, options) {
                 facts.push({ type: "context.settled", data: { changeId, kind: "clear", outcome: "completed", selects: null } }, { type: "delivery.settled", data: { deliveryId: changeId, outcome: "applied" } });
             }
         }
+        else if (event.type === "call.progress") {
+            return turn?.lines(item).lines[0];
+        }
         else if (turn !== undefined) {
             if (event.type === "tool.result" &&
                 tables.interactions[event.callId]?.status === "open" &&

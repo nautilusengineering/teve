@@ -273,6 +273,7 @@ export interface WorkflowToolDefinition<INPUT = any, OUTPUT = unknown> extends O
     readonly [AUTHORED_WORKFLOW_TOOL]: true;
     execute(input: INPUT, ctx: WorkflowToolContext): OUTPUT | Promise<OUTPUT>;
 }
+export type ToolResultOf<OUTPUT> = Awaited<OUTPUT> extends AsyncGenerator<infer YIELD, infer RETURN> ? ([RETURN] extends [void] ? YIELD : RETURN) : Awaited<OUTPUT>;
 export interface ToolDefinition<INPUT = any, OUTPUT = unknown> {
     approval?: Approval<INPUT>;
     /** Set false to keep the tool in the root session. */
@@ -282,10 +283,13 @@ export interface ToolDefinition<INPUT = any, OUTPUT = unknown> {
     inputSchema: FlexibleSchema<INPUT> | Record<string, unknown>;
     /** Validates the raw result when a code-mode program calls this tool. */
     outputSchema?: FlexibleSchema<OUTPUT> | Record<string, unknown>;
-    /** Runs in the worker as a Temporal activity. Return a JSON-serializable value. */
+    /**
+     * Runs in the worker as a Temporal activity. Return a JSON-serializable value. An `async *execute` publishes each
+     * value it yields as a `call.progress` event.
+     */
     execute(input: INPUT, ctx: ToolContext): OUTPUT | Promise<OUTPUT>;
     /** Projects the completed result for the model. The client receives the original result. */
-    toModelOutput?(output: Awaited<OUTPUT>, ctx: ToolModelOutputContext): ToolModelOutput | Promise<ToolModelOutput>;
+    toModelOutput?(output: ToolResultOf<OUTPUT>, ctx: ToolModelOutputContext): ToolModelOutput | Promise<ToolModelOutput>;
     /**
      * Claude Code may execute read-only calls concurrently. Set this only for side-effect-free,
      * non-interactive tools.

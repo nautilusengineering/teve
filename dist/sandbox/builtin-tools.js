@@ -1,3 +1,4 @@
+import { toolOutputOf } from "../tools/progress.js";
 import { invalidInput, schemaProblem } from "../json-schema.js";
 import bash from "../vendor/eve/tools/provided/bash.js";
 import editFile from "../vendor/eve/tools/provided/edit-file.js";
@@ -60,7 +61,7 @@ export function adapt(tool) {
     const definition = {
         ...raw,
         async execute(input, ctx) {
-            const output = await raw.execute(input, ctx);
+            const output = await toolOutputOf(raw.execute(input, ctx));
             if (tool.toModelOutput === undefined)
                 return output;
             return flattenToolModelOutput(await tool.toModelOutput(output, {
@@ -77,7 +78,7 @@ const SANDBOX_REQUIRED = Symbol.for("teve.sandbox-required");
 export const requiresSandbox = (definition) => definition[SANDBOX_REQUIRED] === true;
 export function sandboxTool(tool) {
     const definition = rawTool(tool);
-    definition.toModelOutput = tool.toModelOutput ?? defaultToolModelOutput;
+    definition.toModelOutput = (tool.toModelOutput ?? defaultToolModelOutput);
     return Object.assign(definition, { [EVE_TOOL]: true, [SANDBOX_REQUIRED]: true });
 }
 export const readFileTool = Object.assign(sandboxTool({
