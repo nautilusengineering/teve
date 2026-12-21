@@ -115,6 +115,7 @@ import { msToNumber } from "@temporalio/common/lib/time.js";
 import { artifactScope, releaseToolArtifactMedia, toolArtifactTarget, updateToolArtifactLease, type ToolArtifactStorage } from "./tool-artifacts.js";
 import { archiveToolClientResult, projectStoredToolResult } from "./tools/media-result.js";
 import { withToolMedia } from "./tools/read-file-media.js";
+import { callProgress, toolOutputOf } from "./tools/progress.js";
 import type { ScheduleHost } from "./schedules/shims/eve.js";
 import { readSessionStream } from "./session-stream.js";
 import {
@@ -1191,7 +1192,22 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
             if (outcome.kind === "suspend") return { workflowSuspend: outcome.workflowSuspend };
             rawOutput = outcome.output;
           } else {
-            rawOutput = await (executeTool as (input: unknown, ctx: ToolContext) => unknown).call(definition, value, baseCtx);
+            const progress = args.programTool
+              ? undefined
+              : callProgress(args.callId, context.cancellationSignal, (message) => log.warn(message, { tool: args.tool }));
+            try {
+              rawOutput = await toolOutputOf(
+                (executeTool as (input: unknown, ctx: ToolContext) => unknown).call(definition, value, baseCtx),
+                (update) => {
+                  if (!authorization.safeOutput(update)) {
+                    throw new Error("The tool put a credential in a progress update. Yield a status without it instead.");
+                  }
+                  progress?.publish(update);
+                },
+              );
+            } finally {
+              await progress?.close();
+            }
           }
           const auth = await authorization.interrupted();
           if (auth.error !== undefined || auth.inlineAuth?.request || auth.inlineAuth?.started) return auth;
@@ -1471,7 +1487,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
                   claude: agent.manifest.harness === "claude-code",
                 });
                 try {
-                  const output = await tool.definition.execute(checked ? checked.value : input, {
+                  const output = await toolOutputOf(tool.definition.execute(checked ? checked.value : input, {
                     agent: args.agent,
                     sessionId,
                     session: toolSession(sessionId, args.session, args.turnId, args.auth),
@@ -1481,7 +1497,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
                     getSandbox: () => Promise.reject(new Error("A deferred tool has no sandbox.")),
                     getToken: authorization.getToken,
                     requireAuth: authorization.requireAuth,
-                  });
+                  }));
                   const auth = await authorization.interrupted();
                   if (auth.error !== undefined) throw new Error(auth.error);
                   if (!authorization.safeOutput(output)) throw new Error("The tool returned a credential in its result.");

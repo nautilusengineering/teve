@@ -20,6 +20,7 @@ export type {
   ToolAskOptions,
   ToolContext,
   ToolDefinition,
+  ToolResultOf,
   ToolQuestion,
   ToolQuestionOption,
   ClientToolDefinition,
