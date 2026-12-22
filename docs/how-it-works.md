@@ -264,7 +264,7 @@ Three rules keep the updates safe across a continue-as-new, where Temporal start
 
 The new run carries the stream items of the last turn. If a task session clears the conversation before the next turn, the new run also carries the cleared turn when its encoded stream items fit within 128 KiB. A subscriber can then read the task and interaction settlements that the previous run published before the clear completed.
 
-The stream holds each part of each model call, and every item of a long session would pass Temporal's payload limit. The session events of the turns before the last one, such as messages, tool calls, tool results, and the end of each turn, are a small part of the stream. An agent with `eventHistoryBytes` keeps the newest of them: the run carries them in `history`, each with its offset, and the `events` Query answers from them before it reads the stream. The oldest events go when the kept events pass that number of bytes.
+The stream holds each part of each model call, and every item of a long session would pass Temporal's payload limit. The session events of the turns before the last one, such as messages, tool calls, tool results, and the end of each turn, are a small part of the stream. An agent with `eventHistoryBytes` keeps the newest of them: the run carries them in `history`, each with its offset, and the `events` Query answers from them before it reads the stream. The oldest events go when the kept events pass that number of bytes. One long answer can also pass the limit alone. When the next run's input is over 1.5 MB, the oldest items of the stream go first, and a reader from before the kept part starts at it.
 
 ## How a message joins a running turn
 

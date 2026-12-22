@@ -225,6 +225,22 @@ function carryStream(state, turnEnds, history, maxBytes, keepPreviousTurn = fals
     }
     return { stream, history: kept.slice(first) };
 }
+function dropOldestStreamToFit(input) {
+    const { carried } = input;
+    let excess = utf8Length(JSON.stringify(input)) - DYNAMIC_CARRY_BYTES;
+    if (carried === undefined || excess <= 0)
+        return input;
+    const { stream } = carried;
+    let drop = 0;
+    while (excess > 0 && drop < stream.log.length - 1) {
+        excess -= JSON.stringify(stream.log[drop]).length + 1;
+        drop += 1;
+    }
+    return {
+        ...input,
+        carried: { ...carried, stream: { ...stream, log: stream.log.slice(drop), base_offset: stream.base_offset + drop } },
+    };
+}
 /**
  * Cancellation text is adapted from harness/session-machine/transitions.ts in vercel/eve@08034cde67d2.
  * Copyright 2026 Vercel, Inc., Apache-2.0; see src/vendor/eve/LICENSE.
@@ -2919,7 +2935,7 @@ export async function agentSession(input) {
         const trimMemos = usesDynamicCarry && pagedDynamicBudgets();
         const trim = (tasks !== undefined || usesDynamicCarry) && boundAddedCarry();
         const memos = trimMemos || trim ? carriedDynamicMemos(dynamicMemos) : dynamicMemos;
-        await stream.continueAsNew((state) => [carry(state, true, memos, trim)]);
+        await stream.continueAsNew((state) => [dropOldestStreamToFit(carry(state, true, memos, trim))]);
     };
     // Register handlers after their state is initialized. Update-With-Start can invoke a handler
     // immediately.

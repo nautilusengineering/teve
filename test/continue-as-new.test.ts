@@ -233,6 +233,27 @@ test("a stream reader follows the session into its next runs, and a read from be
   expect(first.value?.offset).toBeGreaterThan(0);
 });
 
+test("an answer that streams more than one Temporal payload does not strand the session", async () => {
+  const workflowId = sessionWorkflowId({ agent: "echo", session: "wordy" });
+  const words = "a ".repeat(14_000).trim();
+  const runs = new Set<string>();
+  for (let index = 0; index < 5; index++) {
+    expect((await turn("echo", "wordy", words)).at(-1)).toEqual({ type: "turn.end", text: `You said: ${words}` });
+    runs.add(await runId("echo", "wordy"));
+  }
+  expect(runs.size).toBeGreaterThan(1);
+
+  const stream = (await carried("echo", "wordy"))?.stream;
+  expect(JSON.stringify(stream).length).toBeLessThan(1536 * 1024);
+  for await (const { data, offset } of readSessionStream(client, workflowId, [EVENTS_TOPIC], 1)) {
+    const event = data as PublishedEvent;
+    if (event.type !== "turn.end") continue;
+    expect(event.text).toBe(`You said: ${words}`);
+    expect(offset).toBeGreaterThan(stream?.base_offset ?? 0);
+    break;
+  }
+}, 40_000);
+
 test("a message that waits for its turn keeps the session in its run until the message has its answer", async () => {
   const runs = new Set<string>();
   for (let index = 0; index < 8; index++) {
