@@ -13,6 +13,7 @@ const DEGRADE_SLACK_CHARS = 64;
 const MIN_CLIP_CHARS = 40;
 const SUMMARY_REQUEST_SHARE = 0.9;
 const IMAGE_TOKENS = 4_784;
+const PREPARED_COMPACTION_CARRY_BYTES = 256 * 1024;
 export const CHECKPOINT_MARKER = "Summary of our conversation so far:";
 export const RESUMPTION_MESSAGE = "Continue.";
 const SYSTEM_PROMPT = `You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
@@ -43,6 +44,9 @@ export function compactionLimits(settings) {
         threshold,
         target: Math.min(threshold, Math.floor((window ?? UNKNOWN_WINDOW_THRESHOLD) * TARGET_SHARE)),
         summary: summaryWindow ?? window ?? UNKNOWN_WINDOW_THRESHOLD,
+        ...(settings.backgroundThreshold !== undefined && {
+            background: Math.floor((threshold * settings.backgroundThreshold) / settings.threshold),
+        }),
     };
 }
 const ratioOf = (state) => state.estimateRatio ?? DEFAULT_ESTIMATE_RATIO;
@@ -91,6 +95,24 @@ export function withMeasurement(state, call) {
 /** The state after a compaction: the prompt changed, so the provider's count no longer applies. */
 export function afterCompaction(state, stage) {
     return { ...(state.estimateRatio !== undefined && { estimateRatio: state.estimateRatio }), lastStage: stage };
+}
+export const conversationTokens = (messages, state, overhead = 0) => Math.ceil((estimateTokens(messages) + overhead) * ratioOf(state));
+export function startsWithMessages(messages, prefix) {
+    return (prefix.length <= messages.length &&
+        prefix.every((message, index) => {
+            const other = messages[index];
+            return message === other || JSON.stringify(message) === JSON.stringify(other);
+        }));
+}
+export function carriedCompaction(prepared, messages) {
+    const outcome = prepared?.outcome;
+    if (prepared === undefined || outcome === undefined || outcome === "failed")
+        return undefined;
+    if (utf8Length(JSON.stringify(outcome)) > PREPARED_COMPACTION_CARRY_BYTES)
+        return undefined;
+    if (!startsWithMessages(messages, prepared.prefix))
+        return undefined;
+    return { ...outcome, profile: prepared.profile, covers: prepared.prefix.length };
 }
 export class CompactionOverLimitError extends Error {
     name = "CompactionOverLimitError";

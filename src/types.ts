@@ -616,6 +616,7 @@ export type SessionEvent =
       kind: "compaction";
       outcome: "completed" | "failed" | "cancelled";
       stage?: CompactionStage;
+      contextTokens?: number;
       message?: string;
     }
   | { type: "context.settled"; changeId: string; kind: "clear"; outcome: "completed" }
@@ -664,6 +665,13 @@ export interface SessionInput {
   carried?: CarriedState;
 }
 
+export interface CarriedPreparedCompaction {
+  messages: ModelMessage[];
+  stage: CompactionStage;
+  profile: string;
+  covers: number;
+}
+
 export interface CarriedState {
   messages: ModelMessage[];
   inbox: string[];
@@ -675,6 +683,7 @@ export interface CarriedState {
   turnEnds?: number[];
   history?: [offset: number, event: PublishedEvent][];
   compaction?: CompactionState;
+  preparedCompaction?: CarriedPreparedCompaction;
   dynamicCompactionProfile?: string;
   initiator?: SessionAuthContext | null;
   dynamicMemos?: DynamicMemoBank;

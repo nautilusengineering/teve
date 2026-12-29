@@ -199,6 +199,13 @@ describe("reloading", () => {
     expect(await registry.load()).toEqual([
       "echo: agents/echo/agent.ts: `compaction.threshold` must be a number above 0 and at most 1.",
     ]);
+    agent("{ threshold: 0.5, backgroundThreshold: 0.3 }");
+    expect(await registry.load()).toEqual([]);
+    expect(registry.get("echo").manifest.compaction).toEqual({ threshold: 0.5, backgroundThreshold: 0.3 });
+    agent("{ threshold: 0.5, backgroundThreshold: 0.5 }");
+    expect(await registry.load()).toEqual([
+      "echo: agents/echo/agent.ts: `compaction.backgroundThreshold` must be a number above 0 and below `compaction.threshold`.",
+    ]);
     agent("{ contextWindow: 0 }");
     expect(await registry.load()).toEqual([
       "echo: agents/echo/agent.ts: `compaction.contextWindow` must be a number of tokens.",

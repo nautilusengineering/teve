@@ -52,6 +52,8 @@ The summary is a model call of its own, through `generateText`. The `invokeModel
 
 When the turn ends, the workflow replaces its conversation with the compacted messages and what the model answered after them. A turn that fails leaves the conversation as it was, as it does without compaction.
 
+With `backgroundThreshold`, the same summary runs beside the turn on a copy of the messages. The workflow remembers which messages the copy had. At `threshold`, it checks that the conversation still starts with those messages, and only then puts the summary in their place. This one check covers a clear, a failed turn, and any other change to the earlier messages. A cancel of the turn that started the summary also cancels the summary. The workflow does not continue as a new run while a summary is being written, unless a dynamic budget requires it. A finished summary is part of the carried state when it has at most 256 KiB.
+
 A session that started before this version has no compaction until it continues as a new run. Temporal's `patched("compaction")` says whether a run started with compaction, and a run that did not replays exactly as it ran.
 
 The worker looks up the context window in the `loadAgent` activity, from the AI Gateway's public list of models. It asks the Gateway once an hour, and only when the Gateway resolves the project's models.

@@ -377,13 +377,17 @@ function readStructuredOutput(logicalPath, config) {
 function readCompaction(logicalPath, config) {
     if (config.compaction === false)
         return undefined;
-    const { threshold = DEFAULT_COMPACTION_THRESHOLD, afterTurnThreshold, model, maxOutputTokens, reasoning, contextWindow, strategy, } = config.compaction ?? {};
+    const { threshold = DEFAULT_COMPACTION_THRESHOLD, afterTurnThreshold, backgroundThreshold, model, maxOutputTokens, reasoning, contextWindow, strategy, } = config.compaction ?? {};
     if (typeof threshold !== "number" || !(threshold > 0 && threshold <= 1)) {
         throw new Error(`${logicalPath}: \`compaction.threshold\` must be a number above 0 and at most 1.`);
     }
     if (afterTurnThreshold !== undefined &&
         (typeof afterTurnThreshold !== "number" || !(afterTurnThreshold > 0 && afterTurnThreshold <= threshold))) {
         throw new Error(`${logicalPath}: \`compaction.afterTurnThreshold\` must be a number above 0 and at most \`compaction.threshold\`.`);
+    }
+    if (backgroundThreshold !== undefined &&
+        (typeof backgroundThreshold !== "number" || !(backgroundThreshold > 0 && backgroundThreshold < threshold))) {
+        throw new Error(`${logicalPath}: \`compaction.backgroundThreshold\` must be a number above 0 and below \`compaction.threshold\`.`);
     }
     if (maxOutputTokens !== undefined &&
         (!Number.isSafeInteger(maxOutputTokens) || maxOutputTokens <= 0)) {
@@ -405,6 +409,7 @@ function readCompaction(logicalPath, config) {
     return {
         threshold,
         ...(afterTurnThreshold !== undefined && { afterTurnThreshold }),
+        ...(backgroundThreshold !== undefined && { backgroundThreshold }),
         ...(model !== undefined && { model }),
         ...(maxOutputTokens !== undefined && { maxOutputTokens }),
         ...(reasoning !== undefined && { reasoning }),
