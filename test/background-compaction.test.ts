@@ -45,20 +45,28 @@ const serve = (extraArgs: string[]) => {
   let environment: TestWorkflowEnvironment;
   let worker: Worker;
   let running: Promise<void>;
+  const work = async () => {
+    worker = await createTeveWorker({ root, registry, connection: environment.nativeConnection, provider: mock.provider });
+    running = worker.run();
+  };
   beforeAll(async () => {
     const cli = temporalCliPath();
     environment = await TestWorkflowEnvironment.createLocal({
       server: { ...(cli ? { executable: { type: "existing-path", path: cli } } : {}), extraArgs },
     });
     client = environment.client;
-    worker = await createTeveWorker({ root, registry, connection: environment.nativeConnection, provider: mock.provider });
-    running = worker.run();
+    await work();
   });
   afterAll(async () => {
     worker.shutdown();
     await running;
     await environment.teardown();
   });
+  return async () => {
+    worker.shutdown();
+    await running;
+    await work();
+  };
 };
 
 beforeAll(async () => {
@@ -101,7 +109,7 @@ const turnsUntil = async (session: string, done: (outputs: SessionOutput[]) => b
 };
 
 describe("a summary prepared beside the turn", () => {
-  serve([]);
+  const restart = serve([]);
 
   test("is written before the threshold and replaces only the messages that it covers", async () => {
     const { labels: before } = await turnsUntil("swap", () => summaries === 1);
@@ -158,6 +166,20 @@ describe("a summary prepared beside the turn", () => {
     expect(outputs.at(-1)?.type).toBe("turn.end");
     expect(summaries).toBe(2);
     expect(JSON.stringify(await conversation("large"))).toContain("Truncated by teve");
+  });
+
+  test("survives a restart of the worker, before and after it is ready", async () => {
+    const release = holdSummaries();
+    await turnsUntil("restarted", () => summaries === 1);
+    const restarting = restart();
+    release();
+    await restarting;
+    expect(settled(await turn("restarted", "short"))).toBeUndefined();
+    await restart();
+    const { outputs } = await turnsUntil("restarted", (made) => settled(made) !== undefined, "later");
+    expect(settled(outputs)).toMatchObject({ outcome: "completed" });
+    expect(checkpoints(await conversation("restarted"))).toBe(1);
+    expect(summaries).toBe(1);
   });
 
   test("is dropped by a clear", async () => {

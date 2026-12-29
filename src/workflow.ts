@@ -51,6 +51,8 @@ import {
   type CompactionState,
   compactionLimits,
   type CompactionStage,
+  carriedCompaction,
+  type PreparedCompaction,
   compactMessages,
   conversationTokens,
   DEFAULT_COMPACTION_THRESHOLD,
@@ -2850,10 +2852,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
 
   type CompactedConversation = { messages: ModelMessage[]; stage: CompactionStage };
   type CompactionMoment = { turn: TurnRef; sequence: number; input: ModelMessage[]; step: number };
-  type BackgroundCompaction = {
-    prefix: ModelMessage[];
-    profile: string;
-    outcome?: CompactedConversation | "failed";
+  type BackgroundCompaction = PreparedCompaction & {
     settled?: Promise<void>;
     scope?: wf.CancellationScope;
   };
@@ -3253,13 +3252,6 @@ export async function agentSession(input: SessionInput): Promise<void> {
     }
   };
 
-  const carryPreparedCompaction = () => {
-    const outcome = background?.outcome;
-    if (background === undefined || outcome === undefined || outcome === "failed") return {};
-    if (!startsWithMessages(messages, background.prefix)) return {};
-    return { preparedCompaction: { ...outcome, profile: background.profile, covers: background.prefix.length } };
-  };
-
   const boundAddedCarry = () => wf.patched("bound-added-continue-state");
   const carry = (
     state: WorkflowStreamState, includeApprovals = true, memos = dynamicMemos, trimTasks = false,
@@ -3280,7 +3272,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       turnEnds,
       ...(Object.keys(compaction).length > 0 ? { compaction } : {}),
       ...(dynamicCompactionProfile !== undefined && { dynamicCompactionProfile }),
-      ...carryPreparedCompaction(),
+      preparedCompaction: carriedCompaction(background, messages),
       initiator: initiator ?? null,
       ...(includeApprovals && interactions.carry() !== undefined && { interactions: interactions.carry() }),
       ...(memos !== undefined && { dynamicMemos: memos }),

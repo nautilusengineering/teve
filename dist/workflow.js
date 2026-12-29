@@ -15,7 +15,7 @@ import { msToNumber } from "@temporalio/common/lib/time.js";
 import * as wf from "@temporalio/workflow";
 import { decodePayloadWire, encodePayloadWire, WorkflowStream, } from "@temporalio/workflow-streams/workflow";
 import { experimental_createSteering, generateText, jsonSchema, Output, stepCountIs, streamText, tool, } from "ai";
-import { afterCompaction, CHECKPOINT_MARKER, CompactionOverLimitError, compactionLimits, compactMessages, conversationTokens, DEFAULT_COMPACTION_THRESHOLD, estimateTokens, HANDOFF_REQUEST, inputTokenCount, shouldCompact, startsWithMessages, withMeasurement, } from "./compaction.js";
+import { afterCompaction, CHECKPOINT_MARKER, CompactionOverLimitError, compactionLimits, carriedCompaction, compactMessages, conversationTokens, DEFAULT_COMPACTION_THRESHOLD, estimateTokens, HANDOFF_REQUEST, inputTokenCount, shouldCompact, startsWithMessages, withMeasurement, } from "./compaction.js";
 import { EPHEMERAL_CONTEXT_MAX_BYTES, EPHEMERAL_CONTEXT_MAX_ITEMS, rootMessage, utf8Length, validateEphemeralContext, } from "./shared.js";
 import { clientToolDeclarations, clientToolValue } from "./client-tool-schema.js";
 import { withClientTools } from "./client-tool-turn.js";
@@ -2930,14 +2930,6 @@ export async function agentSession(input) {
                 return true;
         }
     };
-    const carryPreparedCompaction = () => {
-        const outcome = background?.outcome;
-        if (background === undefined || outcome === undefined || outcome === "failed")
-            return {};
-        if (!startsWithMessages(messages, background.prefix))
-            return {};
-        return { preparedCompaction: { ...outcome, profile: background.profile, covers: background.prefix.length } };
-    };
     const boundAddedCarry = () => wf.patched("bound-added-continue-state");
     const carry = (state, includeApprovals = true, memos = dynamicMemos, trimTasks = false) => ({
         agent: input.agent,
@@ -2952,7 +2944,7 @@ export async function agentSession(input) {
             turnEnds,
             ...(Object.keys(compaction).length > 0 ? { compaction } : {}),
             ...(dynamicCompactionProfile !== undefined && { dynamicCompactionProfile }),
-            ...carryPreparedCompaction(),
+            preparedCompaction: carriedCompaction(background, messages),
             initiator: initiator ?? null,
             ...(includeApprovals && interactions.carry() !== undefined && { interactions: interactions.carry() }),
             ...(memos !== undefined && { dynamicMemos: memos }),

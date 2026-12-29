@@ -19,6 +19,7 @@ const DEGRADE_SLACK_CHARS = 64;
 const MIN_CLIP_CHARS = 40;
 const SUMMARY_REQUEST_SHARE = 0.9;
 const IMAGE_TOKENS = 4_784;
+const PREPARED_COMPACTION_CARRY_BYTES = 256 * 1024;
 
 export const CHECKPOINT_MARKER = "Summary of our conversation so far:";
 export const RESUMPTION_MESSAGE = "Continue.";
@@ -168,6 +169,20 @@ export function startsWithMessages(messages: readonly ModelMessage[], prefix: re
       return message === other || JSON.stringify(message) === JSON.stringify(other);
     })
   );
+}
+
+export interface PreparedCompaction {
+  prefix: ModelMessage[];
+  profile: string;
+  outcome?: { messages: ModelMessage[]; stage: CompactionStage } | "failed";
+}
+
+export function carriedCompaction(prepared: PreparedCompaction | undefined, messages: readonly ModelMessage[]) {
+  const outcome = prepared?.outcome;
+  if (prepared === undefined || outcome === undefined || outcome === "failed") return undefined;
+  if (utf8Length(JSON.stringify(outcome)) > PREPARED_COMPACTION_CARRY_BYTES) return undefined;
+  if (!startsWithMessages(messages, prepared.prefix)) return undefined;
+  return { ...outcome, profile: prepared.profile, covers: prepared.prefix.length };
 }
 
 export type Summarize = (prompt: { system: string; prompt: string }) => Promise<string>;
