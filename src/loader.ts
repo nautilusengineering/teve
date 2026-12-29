@@ -528,6 +528,7 @@ function readCompaction(logicalPath: string, config: AgentConfig): CompactionSet
   const {
     threshold = DEFAULT_COMPACTION_THRESHOLD,
     afterTurnThreshold,
+    backgroundThreshold,
     model,
     maxOutputTokens,
     reasoning,
@@ -543,6 +544,14 @@ function readCompaction(logicalPath: string, config: AgentConfig): CompactionSet
   ) {
     throw new Error(
       `${logicalPath}: \`compaction.afterTurnThreshold\` must be a number above 0 and at most \`compaction.threshold\`.`
+    );
+  }
+  if (
+    backgroundThreshold !== undefined &&
+    (typeof backgroundThreshold !== "number" || !(backgroundThreshold > 0 && backgroundThreshold < threshold))
+  ) {
+    throw new Error(
+      `${logicalPath}: \`compaction.backgroundThreshold\` must be a number above 0 and below \`compaction.threshold\`.`
     );
   }
   if (
@@ -571,6 +580,7 @@ function readCompaction(logicalPath: string, config: AgentConfig): CompactionSet
   return {
     threshold,
     ...(afterTurnThreshold !== undefined && { afterTurnThreshold }),
+    ...(backgroundThreshold !== undefined && { backgroundThreshold }),
     ...(model !== undefined && { model }),
     ...(maxOutputTokens !== undefined && { maxOutputTokens }),
     ...(reasoning !== undefined && { reasoning }),

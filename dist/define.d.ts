@@ -73,6 +73,7 @@ export interface CompactionConfig {
     /** The share of the model's context window at which the session compacts, from 0 to 1. Default 0.9. */
     threshold?: number;
     afterTurnThreshold?: number;
+    backgroundThreshold?: number;
     /** The model that writes the summary. Default: the model of the turn. */
     model?: string;
     maxOutputTokens?: number;

@@ -43,6 +43,9 @@ export function compactionLimits(settings) {
         threshold,
         target: Math.min(threshold, Math.floor((window ?? UNKNOWN_WINDOW_THRESHOLD) * TARGET_SHARE)),
         summary: summaryWindow ?? window ?? UNKNOWN_WINDOW_THRESHOLD,
+        ...(settings.backgroundThreshold !== undefined && {
+            background: Math.floor((threshold * settings.backgroundThreshold) / settings.threshold),
+        }),
     };
 }
 const ratioOf = (state) => state.estimateRatio ?? DEFAULT_ESTIMATE_RATIO;
@@ -91,6 +94,14 @@ export function withMeasurement(state, call) {
 /** The state after a compaction: the prompt changed, so the provider's count no longer applies. */
 export function afterCompaction(state, stage) {
     return { ...(state.estimateRatio !== undefined && { estimateRatio: state.estimateRatio }), lastStage: stage };
+}
+export const conversationTokens = (messages, state, overhead = 0) => Math.ceil((estimateTokens(messages) + overhead) * ratioOf(state));
+export function startsWithMessages(messages, prefix) {
+    return (prefix.length <= messages.length &&
+        prefix.every((message, index) => {
+            const other = messages[index];
+            return message === other || JSON.stringify(message) === JSON.stringify(other);
+        }));
 }
 export class CompactionOverLimitError extends Error {
     name = "CompactionOverLimitError";

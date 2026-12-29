@@ -44,6 +44,8 @@ describe("when a session compacts", () => {
     });
     expect(compactionLimits({ threshold: 0.9 })).toEqual({ threshold: 100_000, target: 50_000, summary: 100_000 });
     expect(compactionLimits({ threshold: 0.9, contextWindow: 1_000_000, summaryContextWindow: 128_000 }).summary).toBe(128_000);
+    expect(compactionLimits({ threshold: 0.5, backgroundThreshold: 0.3, contextWindow: 200_000 }).background).toBe(60_000);
+    expect(compactionLimits({ threshold: 0.5, backgroundThreshold: 0.3 }).background).toBe(60_000);
   });
 
   test("an estimate counts four bytes for a token, and an image by its kind", () => {

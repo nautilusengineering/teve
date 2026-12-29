@@ -54,6 +54,7 @@ export type CompactionStrategy = (typeof COMPACTION_STRATEGIES)[number];
 export interface CompactionSettings {
   threshold: number;
   afterTurnThreshold?: number;
+  backgroundThreshold?: number;
   model?: string;
   maxOutputTokens?: number;
   reasoning?: ModelReasoning;
@@ -75,6 +76,7 @@ export interface CompactionLimits {
   threshold: number;
   target: number;
   summary: number;
+  background?: number;
 }
 
 export function compactionLimits(settings: CompactionSettings): CompactionLimits {
@@ -86,6 +88,9 @@ export function compactionLimits(settings: CompactionSettings): CompactionLimits
     threshold,
     target: Math.min(threshold, Math.floor((window ?? UNKNOWN_WINDOW_THRESHOLD) * TARGET_SHARE)),
     summary: summaryWindow ?? window ?? UNKNOWN_WINDOW_THRESHOLD,
+    ...(settings.backgroundThreshold !== undefined && {
+      background: Math.floor((threshold * settings.backgroundThreshold) / settings.threshold),
+    }),
   };
 }
 
@@ -150,6 +155,19 @@ export function withMeasurement(
 /** The state after a compaction: the prompt changed, so the provider's count no longer applies. */
 export function afterCompaction(state: CompactionState, stage: CompactionStage): CompactionState {
   return { ...(state.estimateRatio !== undefined && { estimateRatio: state.estimateRatio }), lastStage: stage };
+}
+
+export const conversationTokens = (messages: readonly ModelMessage[], state: CompactionState, overhead = 0): number =>
+  Math.ceil((estimateTokens(messages) + overhead) * ratioOf(state));
+
+export function startsWithMessages(messages: readonly ModelMessage[], prefix: readonly ModelMessage[]): boolean {
+  return (
+    prefix.length <= messages.length &&
+    prefix.every((message, index) => {
+      const other = messages[index];
+      return message === other || JSON.stringify(message) === JSON.stringify(other);
+    })
+  );
 }
 
 export type Summarize = (prompt: { system: string; prompt: string }) => Promise<string>;

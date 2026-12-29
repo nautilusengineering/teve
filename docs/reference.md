@@ -1220,6 +1220,7 @@ A session sends its conversation to the model on every model call. Before a mode
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `threshold` | `0.9` | The share of the context window at which the session compacts, above `0` and at most `1`. |
+| `backgroundThreshold` | Off | [Background compaction](./background-compaction.md). |
 | `model` | The model of the turn | The model that writes the summary. |
 | `contextWindow` | From the AI Gateway | The model's context window in tokens. |
 
@@ -1229,8 +1230,6 @@ export default defineAgent({
 	compaction: { threshold: 0.75 },
 });
 ```
-
-Set `compaction: false` to send every conversation whole.
 
 teve learns the context window from the AI Gateway's public list of models, when the Gateway resolves the agent's model. With a `provider` in the project config, or for a model that the Gateway does not list, set `contextWindow`. Without a context window, the session compacts at 100,000 tokens.
 
@@ -1243,7 +1242,7 @@ A compaction does these things:
 
 The request for a summary must fit the model that writes it. teve shortens long messages in the request, oldest first, and then leaves the oldest messages out with a note. With a `model` in `compaction`, teve looks up that model's context window too. A `model` that the Gateway does not list is taken to have the context window of the turn's model.
 
-When the instructions and the tools alone are over the threshold, the conversation has no room and the turn fails with a `turn.error`. Shorten the instructions, remove tools, or raise `threshold`.
+When the instructions and tools are over the threshold, the turn fails with a `turn.error`. Shorten the instructions, remove tools, or raise `threshold`.
 
 The compacted conversation starts with the user message `Summary of our conversation so far:` and the summary as the model's answer to it. `getMessages` returns the compacted conversation, so it no longer has the older messages. The session's stream still has the events of the last turn, and the `events` Query also returns [the events of earlier turns](#the-events-of-earlier-turns) that the agent keeps.
 
@@ -2324,7 +2323,7 @@ A turn iterator stops on completion, failure, cancellation, a question, or an in
 | `turn.error` | `message` | The turn failed. The session stays open. |
 | `turn.cancelled` | `id`, `clear` | A cancel stopped the turn, or a [clear](#clear-a-conversation) did. `id` is the ID of the cancel or of the clear. `clear` is `true` for a clear, and is missing for a cancel. The session stays open. |
 | `context.started` | `changeId`, `kind`, `inputTokens` | A [compaction](#compaction) started. `kind` is `"compaction"`. `inputTokens` is the count that started it. |
-| `context.settled` | `changeId`, `kind`, `outcome`, `stage`, `message` | The compaction ended. `outcome` is `"completed"`, `"failed"`, or `"cancelled"` when a cancel stopped the turn. `stage` says what stayed word for word: `"tail"` for the recent messages, `"text-tail"` for their text, `"summary-only"` for nothing. `message` is the error of a failed one. |
+| `context.settled` | `changeId`, `kind`, `outcome`, `stage`, `contextTokens`, `message` | The compaction ended. `outcome` is `"completed"`, `"failed"`, or `"cancelled"` when a cancel stopped the turn. `stage` says what stayed word for word: `"tail"` for the recent messages, `"text-tail"` for their text, `"summary-only"` for nothing. `contextTokens` estimates the rest. `message` is the error of a failed one. |
 | `question.asked` | `callId`, `tool`, `question` | The agent asked a question with `ask_question`, and the turn waits. `question` has the `prompt` and, for a choice, the `options`, each with a `label` and a `description`. |
 | `signin.asked` | `callId`, `tool`, `attemptId`, `name`, `callbackUrl`, and the challenge | A tool call needs a [sign-in](#sign-in) to the connection `name`, and the turn waits. The challenge is `displayName`, `url`, `userCode`, `expiresAt`, and `instructions`, each present when the provider gave it. |
 | `signin.settled` | `attemptId`, `name`, `outcome`, `reason` | The sign-in ended. `outcome` is `accepted`, `declined`, `failed`, `withdrawn`, or `expired`. |
