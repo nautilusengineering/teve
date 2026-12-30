@@ -1,3 +1,4 @@
+import type { DefinedModel } from "./model-credentials.js";
 import type { Approval, ApprovalPolicy } from "./approval/definition.js";
 import type { ParentSession } from "./execution/tasks/types.js";
 import type { TokenResult, ToolAuthOptions, ToolAuthProvider } from "./tools/auth.js";
@@ -26,7 +27,7 @@ export interface AgentConfig {
    * Resolved by the configured provider, or AI Gateway by default. A dynamic model is selected at the
    * configured cadence.
    */
-  model: string | Dynamic<string | DynamicModelSelection, ModelContext>;
+  model: string | DefinedModel | Dynamic<string | DefinedModel | DynamicModelSelection, ModelContext>;
   /** Enables durable dynamic definitions at turn opening or before each model step. */
   dynamicDefinitions?: "turn" | "step";
   prepareStep?: (ctx: StepPreparationContext) => StepPreparation | void | Promise<StepPreparation | void>;
@@ -65,7 +66,7 @@ export const MODEL_REASONING_LEVELS = ["provider-default", "none", "minimal", "l
 export type ModelReasoning = (typeof MODEL_REASONING_LEVELS)[number];
 
 export interface DynamicModelSelection {
-  model: string;
+  model: string | DefinedModel;
   reasoning?: ModelReasoning;
   modelContextWindowTokens?: number;
   modelOptions?: Pick<AgentModelOptionsDefinition, "providerOptions" | "promptCache">;

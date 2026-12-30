@@ -3,10 +3,12 @@ import { ApplicationFailure, defaultPayloadConverter } from "@temporalio/common"
 import { MockActivityEnvironment } from "@temporalio/testing";
 import { DefaultLogger } from "@temporalio/worker";
 import { decodePayloadWire } from "@temporalio/workflow-streams/workflow";
+import { wrapLanguageModel } from "ai";
 import { convertArrayToReadableStream, MockLanguageModelV4, MockProviderV4 } from "ai/test";
 import { afterEach, expect, test, vi } from "vitest";
 import { createModelActivities, type ModelCall, type ModelPart, type ModelResult } from "../src/model-activity.js";
-import { credentialModels, defineModel, type DefinedModel } from "../src/model-credentials.js";
+import { defineModel, isDefinedModel, modelSignInName, type DefinedModel } from "../src/model-credentials.js";
+import { callCredentialedModel, type CredentialedModelAttempt, type CredentialedModelCall } from "../src/credentialed-model-activity.js";
 
 const usage = {
   inputTokens: { total: 3, noCache: 3, cacheRead: 0, cacheWrite: 0 },
@@ -17,7 +19,7 @@ const finish: ModelPart = { type: "finish", finishReason: { unified: "stop", raw
 const options = { prompt: [], abortSignal: {} } as unknown as ModelCall;
 const call = { modelId: "mock", options, streamingTopic: "model" };
 
-function setup(model: MockLanguageModelV4, definitions?: DefinedModel[]) {
+function setup(model: MockLanguageModelV4) {
   const published: { topic: string; part: unknown }[] = [];
   const client = {
     withAbortSignal: (_signal: AbortSignal, run: () => unknown) => run(),
@@ -33,7 +35,7 @@ function setup(model: MockLanguageModelV4, definitions?: DefinedModel[]) {
     },
   } as unknown as Client;
   const environment = new MockActivityEnvironment({}, { logger: new DefaultLogger("ERROR"), client });
-  const activities = createModelActivities(new MockProviderV4({ languageModels: { mock: model } }), credentialModels(definitions));
+  const activities = createModelActivities(new MockProviderV4({ languageModels: { mock: model } }));
   return { activities, environment, published };
 }
 
@@ -172,39 +174,56 @@ test.each([
 const user = { authenticator: "test", principalType: "user", principalId: "same", issuer: "issuer", subject: "subject", attributes: { tenant: "a" } };
 const key = { id: "mock", authKey: "account" };
 
-test("one worker resolves a fresh model per user, tenant and attempt without returning provider credentials", async () => {
-  let calls = 0;
+function credentialed(definition: DefinedModel, fallback = streaming(finish)) {
+  const { environment, published } = setup(fallback);
+  const run = (caller: CredentialedModelCall["caller"] = user, streamingTopic?: string, steered?: true): Promise<CredentialedModelAttempt> =>
+    environment.run<[], CredentialedModelAttempt, () => Promise<CredentialedModelAttempt>>(async () => await callCredentialedModel({
+      agent: "mock", modelId: definition.id, credential: { name: modelSignInName(definition), revision: "rev" },
+      callId: "turn:model:1", snapshot: "turn:opening", turn: { id: "turn", auth: caller, now: 0 },
+      modelCall: { options, streamingTopic }, caller, steered,
+    }, definition, model => wrapLanguageModel({ model, middleware: [] }), undefined));
+  return { run, environment, published };
+}
+
+test("each call resolves credentials by tenant, issuer and user, while omitting transport metadata", async () => {
+  const tokens = new Map<string, string>();
   const definition = defineModel({
     ...key,
     auth: {
-      async getToken({ caller, principal, authKey, modelId }) {
-        expect(caller).toMatchObject({ authenticator: "test", subject: "subject" });
-        expect(principal).toMatchObject({ type: "user", id: caller.principalId, issuer: caller.issuer, attributes: caller.attributes });
-        expect([authKey, modelId]).toEqual(["account", "mock"]);
-        return { token: `test-key-${caller.attributes.tenant}-${++calls}` };
+      principalType: "user",
+      async getToken({ principal }) {
+        if (principal.type !== "user") throw new Error("Expected a user.");
+        const scope = [principal.attributes?.tenant, principal.issuer, principal.id].join("-");
+        let token = tokens.get(scope);
+        if (token === undefined) tokens.set(scope, token = `fixture-secret-${scope}`);
+        return { token };
       },
     },
     create: ({ token }) => new MockLanguageModelV4({
       doGenerate: async () => ({
-        content: [{ type: "text", text: token.slice("test-key-".length) }],
+        content: [{ type: "text", text: token.slice("fixture-secret-".length) }],
         usage, finishReason: { unified: "stop", raw: undefined }, warnings: [],
         request: { body: { token } }, response: { id: "ok", headers: { authorization: token } },
       }),
     }),
   });
-  const fallback = streaming(finish);
-  const { activities, environment } = setup(fallback, [definition]);
-  const generate = (tenant: string): Promise<ModelResult> => environment.run(activities.invokeModel, {
-    modelId: "mock", options, caller: { ...user, attributes: { tenant } },
-  });
-  const results = await Promise.all([generate("a"), generate("b")]);
-  results.push(await generate("a"));
-  expect(results.map(result => result.content)).toEqual(["a-1", "b-2", "a-3"].map(text => [{ type: "text", text }]));
-  expect(JSON.stringify(results)).not.toContain("test-key-");
-  expect(fallback.doGenerateCalls).toHaveLength(0);
+  const { run } = credentialed(definition);
+  const results = await Promise.all([
+    run(user),
+    run({ ...user, attributes: { tenant: "b" } }),
+    run({ ...user, issuer: "other" }),
+    run({ ...user, principalId: "another" }),
+    run(user),
+  ]);
+  expect(results.map(outcome => outcome.result?.content)).toEqual(
+    ["a-issuer-same", "b-issuer-same", "a-other-same", "a-issuer-another", "a-issuer-same"]
+      .map(text => [{ type: "text", text }]),
+  );
+  expect(tokens.size).toBe(4);
+  expect(JSON.stringify(results)).not.toContain("fixture-secret-");
 });
 
-test("credentialed streams omit raw payloads and transport metadata and reject secret-bearing events", async () => {
+test("credentialed streams omit raw payloads and reject secret-bearing events including split tokens", async () => {
   const token = "fake-test-secret";
   const parts: ModelPart[] = [{ type: "raw", rawValue: token }, { type: "text-start", id: "a" },
     { type: "text-delta", id: "a", delta: "hello" }, { type: "text-end", id: "a" }, finish];
@@ -218,56 +237,84 @@ test("credentialed streams omit raw payloads and transport metadata and reject s
       }),
     }),
   });
-  const { environment, activities, published } = setup(streaming(finish), [definition]);
-  const run = (): Promise<ModelResult> => environment.run(activities.invokeModelStreaming, { ...call, caller: user });
-  const result = await run();
-  expect(result.content).toEqual([{ type: "text", text: "hello" }]);
+  const { run, published, environment } = credentialed(definition);
+  const heartbeats = vi.fn();
+  environment.on("heartbeat", heartbeats);
+  const { result } = await run(user, "model");
+  expect(result?.content).toEqual([{ type: "text", text: "hello" }]);
   expect(JSON.stringify(result)).not.toContain(token);
-  for (const part of [{ type: "error", error: token }, { type: "text-delta", id: "a", delta: token }] as const) {
-    parts.splice(0, parts.length, part);
-    await expect(run()).rejects.toMatchObject({ message: "The credentialed model call failed." });
-  }
+  parts.splice(0, parts.length, { type: "error", error: token });
+  expect(await run(user, "model")).toMatchObject({ failure: { code: "MODEL_CALL_FAILED" } });
+  parts.splice(0, parts.length,
+    { type: "text-start", id: "a" },
+    { type: "text-delta", id: "a", delta: token.slice(0, 5) },
+    { type: "text-delta", id: "a", delta: token.slice(5) },
+    { type: "text-end", id: "a" }, finish);
+  expect(await run(user, "model")).toMatchObject({ failure: { code: "MODEL_CALL_FAILED" } });
+  expect(published).toHaveLength(4);
   expect(JSON.stringify(published)).not.toContain(token);
+  expect(heartbeats.mock.calls.every(args => args.length < 2 && args[0] === undefined)).toBe(true);
 });
 
-test("a protected ID never falls back to worker credentials for an absent, invalid or unauthorized user", async () => {
+test("a user model refuses absent, invalid and steered callers before reading a token", async () => {
   const fallback = streaming(finish);
   const getToken = vi.fn(async () => ({ token: "" }));
   const create = vi.fn(() => fallback);
-  const definition = defineModel({ ...key, auth: { getToken }, create });
-  const { environment, activities } = setup(fallback, [definition]);
-  for (const caller of [undefined, { ...user, principalType: "app" }, { ...user, principalId: " " }]) {
-    await expect(environment.run(activities.invokeModelStreaming, { ...call, caller })).rejects.toMatchObject({
-      nonRetryable: true, type: "ModelPrincipalRequired",
-    });
+  const { run } = credentialed(defineModel({ ...key, auth: { principalType: "user", getToken }, create }));
+  for (const caller of [null, { ...user, principalType: "app" }, { ...user, principalId: " " }]) {
+    expect(await run(caller, "model")).toMatchObject({ failure: { code: "MODEL_AUTHORIZATION_FAILED" } });
   }
+  expect(await run(user, undefined, true)).toMatchObject({ failure: { code: "MODEL_AUTHORIZATION_FAILED" } });
   expect(getToken).not.toHaveBeenCalled();
-  const denied = () => expect(environment.run(activities.invokeModel, { modelId: "mock", caller: user, options }))
-    .rejects.toMatchObject({ nonRetryable: true, message: "Could not authorize this model for the caller." });
-  await denied();
-  getToken.mockRejectedValueOnce(new Error("fake-test-secret"));
-  await denied();
-  const expired = { token: "fake-test-secret", expiresAt: 0 };
-  getToken.mockResolvedValueOnce(expired);
-  await denied();
+
+  const secret = "fake-test-secret";
+  expect(await run()).toMatchObject({ failure: { code: "MODEL_CREDENTIAL_FAILED" } });
+  getToken.mockRejectedValueOnce(new Error(secret));
+  expect(await run()).toMatchObject({ failure: { code: "MODEL_CREDENTIAL_FAILED" } });
+  getToken.mockResolvedValueOnce({ token: secret, expiresAt: 0 } as { token: string });
+  expect(await run()).toMatchObject({ failure: { code: "MODEL_CREDENTIAL_FAILED" } });
   expect(create).not.toHaveBeenCalled();
-  getToken.mockResolvedValueOnce({ token: "fake-test-secret" });
-  create.mockImplementationOnce(() => { throw new Error("fake-test-secret"); });
-  await denied();
-  getToken.mockResolvedValueOnce({ token: "fake-test-secret" });
+
+  getToken.mockResolvedValueOnce({ token: secret });
+  create.mockImplementationOnce(() => { throw new Error(secret); });
+  expect(await run()).toMatchObject({ failure: { code: "MODEL_CREATE_FAILED" } });
+  getToken.mockResolvedValueOnce({ token: secret });
   create.mockImplementationOnce(() => new MockLanguageModelV4({
-    doGenerate: async () => { throw new Error("fake-test-secret"); },
+    doGenerate: async () => { throw new Error(secret); },
   }));
-  await expect(environment.run(activities.invokeModel, { modelId: "mock", caller: user, options }))
-    .rejects.toMatchObject({ message: "The credentialed model call failed." });
-  expect(fallback.doGenerateCalls).toHaveLength(0);
-  expect(fallback.doStreamCalls).toHaveLength(0);
+  const failed = await run();
+  expect(failed).toMatchObject({ failure: { code: "MODEL_CALL_FAILED" } });
+  expect(JSON.stringify(failed)).not.toContain(secret);
 });
 
-test("model registration rejects invalid or conflicting definitions", () => {
+test("a provider 401 evicts and resolves once before retrying without exposing the rejected token", async () => {
+  const rejected = "rejected-fixture-secret";
+  const next = "renewed-fixture-secret";
+  const evict = vi.fn();
+  const getToken = vi.fn().mockResolvedValueOnce({ token: rejected }).mockResolvedValue({ token: next });
+  const create = vi.fn(({ token }: { token: string }) => streaming(...(token === rejected
+    ? [{ type: "error", error: Object.assign(new Error(token), { statusCode: 401 }) }] as ModelPart[]
+    : [finish])));
+  const { run, published } = credentialed(defineModel({ ...key, auth: { getToken, evict }, create }));
+  expect(await run(user, "model")).toHaveProperty("result");
+  expect(getToken).toHaveBeenCalledTimes(2);
+  expect(evict).toHaveBeenCalledTimes(1);
+  expect(create.mock.calls.flat().map(({ token }) => token)).toEqual([rejected, next]);
+  expect(published.map(({ part }) => part)).toHaveLength(1);
+  expect(JSON.stringify(published)).not.toContain(rejected);
+});
+
+test("the model definition keys sign-in by authKey or connector and validates the authoring contract", () => {
   const input = { ...key, auth: { getToken: async () => ({ token: "fake" }) }, create: () => streaming(finish) };
-  expect(() => defineModel({ ...input, id: " " })).toThrow();
-  expect(() => defineModel({ ...input, authKey: "bad key" })).toThrow();
-  expect(() => credentialModels([input as unknown as DefinedModel])).toThrow();
-  expect(() => credentialModels([defineModel(input), defineModel(input)])).toThrow();
+  expect(() => defineModel({ ...input, id: " " })).toThrow(/"id" field/);
+  expect(() => defineModel({ ...input, authKey: "bad key" })).toThrow(/"authKey" field/);
+  expect(() => defineModel({ ...input, authKey: undefined })).toThrow(/Set "authKey"/);
+  expect(() => defineModel({ ...input, auth: {} } as never)).toThrow(/"auth.getToken"/);
+  expect(isDefinedModel(input)).toBe(false);
+  const branded = defineModel({ ...input, authKey: undefined, auth: { ...input.auth, vercelConnect: { connector: "vendor/project" } } });
+  expect(isDefinedModel(branded)).toBe(true);
+  expect(isDefinedModel({ ...branded })).toBe(false);
+  expect(branded.auth.principalType).toBe("app");
+  expect(modelSignInName(branded)).toBe("eve__model__vendor_project");
+  expect(modelSignInName(defineModel(input))).toBe("eve__model__account");
 });

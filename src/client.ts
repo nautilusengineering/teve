@@ -249,7 +249,7 @@ function outcomeEvent(outcome: Exclude<TurnOutcome, { type: "admitted" }>): Sess
       return { type: "turn.end", ...ended };
     }
     case "error":
-      return { type: "turn.error", message: outcome.message };
+      return { type: "turn.error", message: outcome.message, ...(outcome.code !== undefined && { code: outcome.code }) };
     case "cancelled":
       return { type: "turn.cancelled" };
     case "question": {

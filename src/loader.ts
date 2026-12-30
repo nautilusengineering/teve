@@ -1,3 +1,4 @@
+import { isDefinedModel, modelSignInName, type DefinedModel } from "./model-credentials.js";
 import { discoverExtensions, importExtension, MODULE_FILE, type ExtensionMount, type ProjectInstructions } from "./extensions.js";
 import type { ChildBinding } from "./execution/tasks/types.js";
 import { authoredClientSchema } from "./client-tool-schema.js";
@@ -109,6 +110,7 @@ export interface LoadedAgent {
   approvalPolicyDigest?: string;
   manifest: AgentManifest;
   authRevision?: string;
+  credentialedModel?: DefinedModel;
   channels: Map<string, ChannelDefinition<any, any>>;
   connections: ResolvedConnectionDefinition[];
   dynamicConnectionSources?: readonly string[];
@@ -588,6 +590,9 @@ function readCompaction(logicalPath: string, config: AgentConfig): CompactionSet
       `${logicalPath}: \`compaction.strategy\` must be "auto", "native", or "text"; received ${JSON.stringify(strategy)}.`
     );
   }
+  if (model !== undefined && typeof model !== "string") {
+    throw new Error(`${logicalPath}: "compaction.model" takes a model ID.`);
+  }
   if (strategy === "native" && model !== undefined) {
     throw new Error(`${logicalPath}: \`compaction.strategy: "native"\` cannot be combined with \`compaction.model\`.`);
   }
@@ -753,7 +758,7 @@ async function loadAgent(
   }
 
   const config = modules.get(path.join(location.dir, agentFile))?.exports.default as AgentConfig | undefined;
-  if (typeof config?.model !== "string" && !isDynamic(config?.model)) {
+  if (typeof config?.model !== "string" && !isDefinedModel(config?.model) && !isDynamic(config?.model)) {
     throw new Error(`${relative}/${agentFile} must default-export defineAgent({ model }).`);
   }
   if (child === "specialist" && specialists.length > 0) throw new Error(`${relative}: nested subagents are unsupported.`);
@@ -1120,7 +1125,7 @@ async function loadAgent(
   };
 
   const assemble = async (parts: {
-    model: string;
+    model: string | DefinedModel;
     instructions: InstructionEntry[];
     skills: Skill[];
     connections: ResolvedConnectionDefinition[];
@@ -1130,6 +1135,10 @@ async function loadAgent(
   }): Promise<LoadedAgent> => {
     const { skills, connections } = parts;
     const check = parts.check ?? (<T>(fn: () => T) => fn());
+    const credentialedModel = typeof parts.model === "string" ? undefined : parts.model;
+    if (credentialedModel !== undefined && harness !== undefined) {
+      throw new Error("A credentialed model requires the native harness.");
+    }
     const protectedConnections = check(() => validateConnections(connections));
     const resolvedConnectionNames = connections.map((connection) => connection.connectionName);
     if (resolvedConnectionNames.length > 0) {
@@ -1246,6 +1255,7 @@ async function loadAgent(
       skills,
       tools,
       authRevision,
+      ...(credentialedModel !== undefined && { credentialedModel }),
       toolSourceDigest,
       toolBundleDigest,
       ...(policyDigest !== undefined && { approvalPolicyDigest: policyDigest }),
@@ -1278,7 +1288,10 @@ async function loadAgent(
           approvalExemptSignIns: connections.map(({ connectionName }) => connectionName),
         }),
         ...((hasProgram || targets.length > 0) && { tasks: { version: 1 as const, targets } }),
-        model: parts.model,
+        model: typeof parts.model === "string" ? parts.model : parts.model.id,
+        ...(credentialedModel !== undefined && {
+          modelCredential: { name: modelSignInName(credentialedModel), revision: authRevision },
+        }),
         instructions: instructionsText,
         ...(systemBlocks !== undefined && { systemBlocks }),
         ...(userInstructions.length > 0 && { userInstructions }),
@@ -1378,7 +1391,7 @@ async function loadAgent(
   const { model } = config;
   const dynamicInstructions = instructionSources.some((source) => !isStaticInstruction(source));
   const hasDynamic =
-    typeof model !== "string" ||
+    isDynamic(model) ||
     dynamicInstructions ||
     dynamicSkills.length > 0 ||
     dynamicConnections.length > 0 ||
@@ -1400,7 +1413,7 @@ async function loadAgent(
     ])),
   };
   const fixed = await assemble({
-    model: typeof model === "string" ? model : DYNAMIC_MODEL,
+    model: isDynamic(model) ? DYNAMIC_MODEL : model,
     instructions: instructionSources.filter(isStaticInstruction),
     skills: staticSkills,
     connections: staticConnections,
@@ -1420,7 +1433,7 @@ async function loadAgent(
       const agentPath = `${relative}/${agentFile}`;
       const { restore } = turn;
       const choose = async () => {
-        if (typeof model === "string") return model;
+        if (!isDynamic(model)) return model;
         const context = { ...turn.context, memo: turn.memo(agentPath) };
         if (turn.optedIn) Object.defineProperty(context, "model", { get() {
           throw new DynamicDefinitionError("ctx.model is available only after the model has been selected.");
@@ -1432,7 +1445,7 @@ async function loadAgent(
       const selection = validate(() => readSelection(chosen, agentPath, harness));
       const context = (file: string): DynamicContext => ({
         ...turn.context,
-        model: { id: selection.model },
+        model: { id: typeof selection.model === "string" ? selection.model : selection.model.id },
         memo: turn.memo(file),
       });
 
@@ -1598,10 +1611,14 @@ function deploymentRevision(root: string, required = true): unknown[] {
 
 function readSelection(value: unknown, file: string, harness: AgentConfig["harness"]): DynamicModelSelection {
   const label = `${file}: the function that chooses the model`;
-  const record = typeof value === "string" ? { model: value } :
-    expectObjectRecord(plainJson(value, label), `${label} must return a model ID or selection.`);
+  const raw = typeof value === "string" || isDefinedModel(value) ? { model: value } :
+    expectObjectRecord(value, `${label} must return a model ID or selection.`);
+  const model = raw.model;
+  const record = isDefinedModel(model)
+    ? { ...expectObjectRecord(plainJson({ ...raw, model: model.id }, label), label), model }
+    : expectObjectRecord(plainJson(raw, label), label);
   expectOnlyKnownKeys(record, ["model", "reasoning", "modelContextWindowTokens", "modelOptions", "maxOutputTokens"], label);
-  if (typeof record.model !== "string" || record.model.trim() === "") {
+  if (!isDefinedModel(record.model) && (typeof record.model !== "string" || record.model.trim() === "")) {
     throw new Error(`${label} must return a nonempty model ID.`);
   }
   const reasoning = record.reasoning;
@@ -1613,7 +1630,7 @@ function readSelection(value: unknown, file: string, harness: AgentConfig["harne
       throw new Error(`${label} must return a positive integer for "${key}".`);
     }
   }
-  if (harness === "claude-code" && Object.keys(record).length > 1) {
+  if (harness === "claude-code" && (typeof record.model !== "string" || Object.keys(record).length > 1)) {
     throw new Error(`${label} can only select a model ID on the Claude Code harness.`);
   }
   if (record.modelOptions === undefined) return record as unknown as DynamicModelSelection;
@@ -1621,7 +1638,7 @@ function readSelection(value: unknown, file: string, harness: AgentConfig["harne
   expectOnlyKnownKeys(options, ["promptCache", "providerOptions"], label);
   return {
     ...record as unknown as DynamicModelSelection,
-    modelOptions: readModelOptions(file, { model: record.model, modelOptions: options }),
+    modelOptions: readModelOptions(file, { model: typeof record.model === "string" ? record.model : record.model.id, modelOptions: options }),
   };
 }
 

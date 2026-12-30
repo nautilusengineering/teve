@@ -1,3 +1,4 @@
+import { type DefinedModel } from "./model-credentials.js";
 import { type ProjectInstructions } from "./extensions.js";
 import type { ChildBinding } from "./execution/tasks/types.js";
 import { type ModelMessage, type Schema } from "ai";
@@ -36,6 +37,7 @@ export interface LoadedAgent {
     approvalPolicyDigest?: string;
     manifest: AgentManifest;
     authRevision?: string;
+    credentialedModel?: DefinedModel;
     channels: Map<string, ChannelDefinition<any, any>>;
     connections: ResolvedConnectionDefinition[];
     dynamicConnectionSources?: readonly string[];

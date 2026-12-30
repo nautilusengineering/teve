@@ -1,3 +1,4 @@
+import type { ModelFailureCode } from "./model-credentials.js";
 import type { InteractionCarry } from "./interactions.js";
 import type { Scope } from "./vendor/eve/protocol/session-events/envelope.js";
 import type { CallRequestedData, CallSettledData, CallStartedData } from "./vendor/eve/protocol/session-events/families/call.js";
@@ -209,6 +210,7 @@ export interface AskedQuestion {
  * the person back to `callbackUrl`.
  */
 export interface AskedSignIn {
+    turnId?: string;
     callId: string;
     tool: string;
     attemptId: string;
@@ -254,6 +256,7 @@ export type TurnOutcome = {
 } | {
     type: "error";
     message: string;
+    code?: ModelFailureCode;
 } | {
     type: "cancelled";
     withdrawn?: true;
@@ -386,7 +389,7 @@ export interface DynamicDefinitionsManifest {
     channel?: DynamicChannel;
     memos?: DynamicMemoBank;
 }
-export type DynamicStepSettings = Pick<AgentManifest, "model" | "instructions" | "systemBlocks" | "userInstructions" | "sandbox" | "reasoning" | "maxOutputTokens" | "inlineToolAuth" | "compaction" | "modelProfile" | "providerOptions" | "summaryProviderOptions" | "approvalTimeoutMs">;
+export type DynamicStepSettings = Pick<AgentManifest, "model" | "modelCredential" | "instructions" | "systemBlocks" | "userInstructions" | "sandbox" | "reasoning" | "maxOutputTokens" | "inlineToolAuth" | "compaction" | "modelProfile" | "providerOptions" | "summaryProviderOptions" | "approvalTimeoutMs">;
 export interface DynamicStepDelta {
     revision?: string;
     settings?: Partial<DynamicStepSettings>;
@@ -456,6 +459,10 @@ export interface ToolManifest {
  * next message without changing workflow code.
  */
 export interface AgentManifest {
+    modelCredential?: {
+        name: string;
+        revision: string;
+    };
     allowClientTools?: true;
     clientToolCatalog?: {
         deferred: string[];
@@ -626,6 +633,7 @@ export type SessionEvent = InteractionEvent | {
 } | {
     type: "turn.error";
     message: string;
+    code?: ModelFailureCode;
 }
 /**
  * A cancel stopped the turn, or a clear did. `id` is the ID of the update

@@ -1,84 +1,48 @@
-import { ApplicationFailure } from "@temporalio/common";
-import type { SessionAuthContext } from "./channels/shims/channel.js";
-import type { Model } from "./model-activity.js";
-import type { TokenResult } from "./tools/auth.js";
-import { assertAuthKey } from "./vendor/eve/shared/validate-authorization.js";
+import type { LanguageModel } from "ai";
+import type { AuthorizationDefinition, TokenResult } from "./vendor/eve/shared/connection-types.js";
+import { assertAuthKey, normalizeAuthorizationSpec, sanitizeScopeSegment } from "./vendor/eve/shared/validate-authorization.js";
 
 const MODEL = Symbol.for("teve.model-definition");
 
+export type CredentialModel = Exclude<LanguageModel, string>;
+
 export interface ModelDefinition {
   readonly id: string;
-  readonly authKey: string;
-  readonly auth: {
-    readonly principalType?: "user";
-    getToken(request: {
-      readonly caller: SessionAuthContext;
-      readonly principal: { type: "user"; id: string; issuer: string; attributes: SessionAuthContext["attributes"] };
-      readonly connection: { url: string };
-      readonly authKey: string;
-      readonly modelId: string;
-    }): Promise<TokenResult>;
-  };
-  readonly create: (credential: TokenResult) => Model;
+  readonly auth: AuthorizationDefinition;
+  readonly authKey?: string;
+  readonly create: (credential: TokenResult) => CredentialModel;
 }
 
 export type DefinedModel = ModelDefinition & { readonly [MODEL]: true };
 
-export function defineModel({ id, authKey, auth, create }: ModelDefinition): DefinedModel {
-  if (typeof id !== "string" || !id.trim() || id !== id.trim()) throw new Error("defineModel requires a model ID.");
-  if (typeof authKey !== "string") throw new Error("defineModel requires an authKey.");
-  assertAuthKey(authKey, "defineModel authKey");
-  if (typeof auth?.getToken !== "function" || (auth.principalType !== undefined && auth.principalType !== "user")) {
-    throw new Error("defineModel requires a user credential resolver.");
+export function defineModel(definition: ModelDefinition): DefinedModel {
+  if (typeof definition.id !== "string" || definition.id.trim() === "") {
+    throw new Error('defineModel: The "id" field must be a non-empty string.');
   }
-  if (typeof create !== "function") throw new Error("defineModel requires a model factory.");
-  return Object.freeze({ id, authKey, auth, create, [MODEL]: true as const });
+  if (typeof definition.create !== "function") {
+    throw new Error('defineModel: The "create" field must be a function of the credential.');
+  }
+  const auth = normalizeAuthorizationSpec(definition.auth, "defineModel:", "auth");
+  const authKey = definition.authKey === undefined
+    ? undefined : assertAuthKey(definition.authKey, 'defineModel: The "authKey" field');
+  if (authKey === undefined && auth.vercelConnect === undefined) {
+    throw new Error('defineModel: Set "authKey" to key the credential: "auth" has no Vercel Connect connector.');
+  }
+  const model = { id: definition.id, auth, ...(authKey !== undefined && { authKey }), create: definition.create };
+  Object.defineProperty(model, MODEL, { value: true });
+  return model as DefinedModel;
 }
 
-export function credentialModels(definitions: readonly DefinedModel[] = []) {
-  const models = new Map<string, DefinedModel>();
-  for (const definition of definitions) {
-    if (definition?.[MODEL] !== true) throw new Error("Use defineModel for modelCredentials.");
-    if (models.has(definition.id)) throw new Error("Duplicate model ID in modelCredentials.");
-    models.set(definition.id, definition);
-  }
-  return models;
+export function isDefinedModel(value: unknown): value is DefinedModel {
+  return typeof value === "object" && value !== null && Reflect.get(value, MODEL) === true;
 }
 
-const nonblank = (value: unknown) => typeof value === "string" && value.trim() !== "";
-
-export async function resolveModelCredential(
-  definition: DefinedModel,
-  caller: SessionAuthContext | undefined,
-  wrap: (model: Model) => Model,
-): Promise<{ model: Model; check(json: string): void }> {
-  if (caller?.principalType !== "user" || !nonblank(caller.principalId) || !nonblank(caller.authenticator) ||
-      (caller.issuer !== undefined && !nonblank(caller.issuer)) || (caller.subject !== undefined && !nonblank(caller.subject)) ||
-      !caller.attributes || typeof caller.attributes !== "object" || Array.isArray(caller.attributes) ||
-      !Object.values(caller.attributes).every(value => typeof value === "string" ||
-        (Array.isArray(value) && value.every(item => typeof item === "string")))) {
-    throw ApplicationFailure.nonRetryable("This model requires an authenticated user.", "ModelPrincipalRequired");
-  }
-  try {
-    const credential = await definition.auth.getToken({
-      caller,
-      principal: { type: "user", id: caller.principalId, issuer: caller.issuer ?? caller.authenticator, attributes: caller.attributes },
-      connection: { url: "" },
-      authKey: definition.authKey,
-      modelId: definition.id,
-    });
-    if (!nonblank(credential?.token) || (credential.expiresAt !== undefined &&
-        (!Number.isFinite(credential.expiresAt) || credential.expiresAt <= Date.now()))) throw new Error();
-    const secret = JSON.stringify(credential.token).slice(1, -1);
-    const model = definition.create(credential);
-    if (typeof model?.doGenerate !== "function" || typeof model.doStream !== "function") throw new Error();
-    return {
-      model: wrap(model),
-      check(json: string) {
-        if (json.includes(secret)) throw new Error();
-      },
-    };
-  } catch {
-    throw ApplicationFailure.nonRetryable("Could not authorize this model for the caller.", "ModelCredentialFailed");
-  }
+export function modelSignInName(definition: DefinedModel): string {
+  return `eve__model__${definition.authKey ?? sanitizeScopeSegment(definition.auth.vercelConnect!.connector)}`;
 }
+
+export type ModelFailureCode =
+  | "MODEL_AUTHORIZATION_FAILED"
+  | "MODEL_CREDENTIAL_FAILED"
+  | "MODEL_CREATE_FAILED"
+  | "MODEL_CALL_FAILED";

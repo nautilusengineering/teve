@@ -1,3 +1,6 @@
+import { type CredentialedModelCall, type CredentialedModelAttempt } from "./credentialed-model-activity.js";
+import type { Model } from "./model-activity.js";
+import type { CredentialModel } from "./model-credentials.js";
 import type { ApprovalResponse, ApprovalResponseDecision, ConnectionToolAnnotations } from "./approval/definition.js";
 import { type ApprovalClearance, type ApprovalMemory, type EvaluatedApproval } from "./approval/evaluation.js";
 import { type ChildBinding } from "./execution/tasks/types.js";
@@ -71,6 +74,7 @@ export interface CaptureMemoryInput {
     step?: number;
 }
 export interface ActivityOptions {
+    wrapCredentialedModel?: (model: CredentialModel) => Model;
     toolArtifacts?: ToolArtifactStorage;
     modelProfile?: (modelId: string, promptCache: AgentPromptCacheDefinition | undefined) => ModelCacheProfile | undefined;
     keepsWarm?: (modelId: string) => boolean;
@@ -149,6 +153,7 @@ export declare function createActivities(registry: AgentRegistry, options?: Acti
     admitChild(agent: string, admission: import("./execution/tasks/types.js").ChildAdmission, request: RunToolInput): Promise<void>;
     readParentSteering(call: import("./execution/tasks/types.js").ChildCall, after: number): Promise<import("./execution/tasks/types.js").ChildSteering>;
     closeChild(binding: ChildBinding): Promise<void>;
+    invokeCredentialedModel(input: CredentialedModelCall): Promise<CredentialedModelAttempt>;
     runWorkflowProgramStep(input: ProgramStepInput): Promise<import("./execution/code-mode/types.js").ProgramStepResult>;
     receiveFromChannel({ agent, ...args }: ReceiveFromChannelInput): Promise<{
         state: unknown;

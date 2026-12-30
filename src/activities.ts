@@ -1,3 +1,6 @@
+import { callCredentialedModel, type CredentialedModelCall, type CredentialedModelAttempt } from "./credentialed-model-activity.js";
+import type { Model } from "./model-activity.js";
+import type { CredentialModel } from "./model-credentials.js";
 import { readProjectInstructions } from "./extensions.js";
 import { clientToolValue } from "./client-tool-schema.js";
 import type { Approval, ApprovalContext, ApprovalResponse, ApprovalResponseDecision, ConnectionToolAnnotations } from "./approval/definition.js";
@@ -201,6 +204,7 @@ export interface CaptureMemoryInput {
 }
 
 export interface ActivityOptions {
+  wrapCredentialedModel?: (model: CredentialModel) => Model;
   toolArtifacts?: ToolArtifactStorage;
   modelProfile?: (modelId: string, promptCache: AgentPromptCacheDefinition | undefined) => ModelCacheProfile | undefined;
   keepsWarm?: (modelId: string) => boolean;
@@ -470,7 +474,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       loaded.harness === "claude-code" && options.claudeTranscriptLimitBytes !== undefined
         ? { ...loaded, claudeTranscriptLimitBytes: options.claudeTranscriptLimitBytes }
         : loaded;
-    const modelProfile = loaded.harness === undefined ? cacheProfile(loaded.model, agent.promptCache) : undefined;
+    const modelProfile = loaded.harness === undefined && loaded.modelCredential === undefined ? cacheProfile(loaded.model, agent.promptCache) : undefined;
     const profiled: AgentManifest = modelProfile === undefined ? sized : { ...sized, modelProfile };
     const keepsWarm =
       agent.keepWarm !== undefined && modelProfile?.anthropicCache !== undefined && options.keepsWarm?.(loaded.model) === true;
@@ -1262,6 +1266,38 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
   };
 
   return {
+    async invokeCredentialedModel(input: CredentialedModelCall): Promise<CredentialedModelAttempt> {
+      return await withHeartbeat(async (context) => {
+        let configured: LoadedAgent | undefined;
+        try {
+          const fixed = registry.get(input.agent);
+          const dynamic = fixed.dynamic;
+          if (dynamic === undefined) {
+            configured = await agentFor(input.agent, input.turn, undefined, fixed);
+          } else {
+            const key = offeringKey(input.snapshot, dynamic.revision);
+            if (!offerings.has(key)) {
+              const stage = input.snapshot.endsWith(":opening") ? "opening" : "step";
+              await resolveDynamic(input.agent, fixed, input.snapshot, stage);
+            }
+            configured = offerings.get(key)?.agent;
+          }
+        } catch {
+          context.cancellationSignal.throwIfAborted();
+        }
+        const credential = configured?.manifest.modelCredential;
+        if (configured?.credentialedModel === undefined || credential?.revision !== input.credential.revision ||
+            credential.name !== input.credential.name || configured.manifest.model !== input.modelId) {
+          return { failure: { code: "MODEL_CREDENTIAL_FAILED", message: "The model definition changed during this turn." } };
+        }
+        if (options.wrapCredentialedModel === undefined) {
+          return { failure: { code: "MODEL_CREDENTIAL_FAILED", message: "This worker cannot run credentialed models." } };
+        }
+        return await callCredentialedModel(
+          input, configured.credentialedModel, options.wrapCredentialedModel, process.env[PUBLIC_URL_ENV] || registry.publicUrl,
+        );
+      });
+    },
     async runWorkflowProgramStep(input: ProgramStepInput) {
       const { runWorkflowProgramStep } = await import("./execution/code-mode/sandbox.js");
       return runWorkflowProgramStep(input, Context.current().cancellationSignal);

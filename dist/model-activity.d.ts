@@ -1,7 +1,6 @@
 import type { WorkerOptions } from "@temporalio/worker";
 import type { wrapProvider } from "ai";
 import type { SessionAuthContext } from "./channels/shims/channel.js";
-import { type DefinedModel } from "./model-credentials.js";
 /** An AI SDK provider. It resolves a model ID to a model. */
 export type ModelProvider = ReturnType<typeof wrapProvider>;
 /** An AI SDK language model. */
@@ -27,7 +26,8 @@ export interface ModelActivities {
     }): Promise<ModelResult>;
 }
 /** The activities that run a workflow's model calls on `provider`. */
-export declare function createModelActivities(provider: ModelProvider, credentials?: ReadonlyMap<string, DefinedModel>, wrap?: (model: Model) => Model): ModelActivities;
+export declare function createModelActivities(provider: ModelProvider): ModelActivities;
+export declare function streamModel(model: () => Model, options: ModelCall, streamingTopic: string, safeOutput?: (value: unknown) => boolean): Promise<ModelResult>;
 /**
  * Bundler options for every worker that loads `workflow.ts`. They put the Web API polyfills first in the
  * bundle, because `ai` reads `TransformStream` when it is evaluated and the workflow sandbox has none.

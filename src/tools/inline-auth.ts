@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { ApplicationFailure } from "@temporalio/common";
 import { callerAuth, PUBLIC_URL_ENV, startConnectionSignIn, type ConnectionCaller } from "../connections/runtime.js";
 import { SIGN_IN_DECLINED } from "../connections/shims/eve.js";
+import { taskOwner } from "../execution/tasks/table.js";
 import type { ToolContext } from "../define.js";
 import { AuthKey, ContextContainer, setSteeredBy } from "../sandbox/shims/context.js";
 import {
@@ -31,15 +32,18 @@ type InlineAuthInput = {
   interactive: boolean;
   claude: boolean;
   phase?: InlineAuthPhase;
+  modelScope?: string;
 };
 
-class PauseForAuthorization extends Error {}
+export class PauseForAuthorization extends Error {}
+
+export class ModelAuthorizationUnavailable extends Error {}
 
 const tokenRequired = "The tool's provider requires authorization. Authorize it before asking to run this tool again.";
 const tokenRejected = "The tool's provider rejected the token immediately after authorization.";
 
 function checkedToken(result: TokenResult): TokenResult {
-  if (typeof result?.token !== "string" || result.token.length === 0 ||
+  if (typeof result?.token !== "string" || result.token.trim().length === 0 ||
     (result.expiresAt !== undefined && (!Number.isFinite(result.expiresAt) || result.expiresAt <= Date.now()))) {
     throw new Error("The tool's provider returned a missing or expired token.");
   }
@@ -85,8 +89,11 @@ export function inlineToolAuthorization(input: InlineAuthInput) {
       setSteeredBy(context, input.caller.steeredBy, input.caller.steeredByUnidentified);
     }
     const principal = resolveConnectionPrincipal(input.tool, authorization, context);
-    const name = INLINE_SIGN_IN_PREFIX + digest([input.agent, input.tool, principalKey(principal), key]);
-    const binding = digest([name, input.revision, input.caller.sessionId, input.caller.turnId, input.callId]);
+    const name = input.modelScope ?? INLINE_SIGN_IN_PREFIX + digest([input.agent, input.tool, principalKey(principal), key]);
+    const binding = digest([
+      name, input.revision, input.caller.sessionId, input.caller.turnId, input.callId,
+      ...(input.modelScope === undefined ? [] : [input.agent, input.tool, taskOwner(input.caller.auth)]),
+    ]);
     return {
       authorization, principal, connection: options?.connection ?? { url: "" },
       request: { name, binding, revision: input.revision },
@@ -101,6 +108,9 @@ export function inlineToolAuthorization(input: InlineAuthInput) {
     throw new Error(message);
   };
   const gate = (site: Site) => {
+    if (input.modelScope !== undefined && (!input.interactive || !supportsInteractiveAuthorization(site.authorization))) {
+      throw new ModelAuthorizationUnavailable();
+    }
     if (!supportsInteractiveAuthorization(site.authorization)) fail(tokenRequired);
     if (input.claude) fail("The Claude Code harness cannot start interactive tool sign-in.");
     if (!input.interactive) fail("Interactive tool sign-in is unavailable for this call.");
@@ -202,6 +212,9 @@ export function inlineToolAuthorization(input: InlineAuthInput) {
         await begin(site);
         throw new PauseForAuthorization();
       }
+      if (input.modelScope !== undefined && phase !== undefined && !matches(site)) {
+        return fail("The model definition changed during sign-in.");
+      }
       const key = site.request.name;
       const pending = cached.get(key);
       if (pending) {
@@ -220,6 +233,7 @@ export function inlineToolAuthorization(input: InlineAuthInput) {
         } catch (error) {
           if (terminal !== undefined) throw new Error(terminal);
           if (isConnectionAuthorizationRequiredError(error)) return stop(site);
+          if (input.modelScope !== undefined && isConnectionAuthorizationFailedError(error)) throw error;
           return fail("The tool's provider could not supply a token.");
         }
       })();
@@ -249,6 +263,14 @@ export function inlineToolAuthorization(input: InlineAuthInput) {
 
   return {
     ...methods,
+    async forget(provider: ToolAuthProvider) {
+      const site = siteFor(provider);
+      cached.delete(site.request.name);
+      try {
+        await site.authorization.evict?.({ principal: site.principal, connection: site.connection });
+      } catch {
+      }
+    },
     async interrupted() {
       if (challenge !== undefined) await challenge.catch(() => undefined);
       if (revoke !== undefined && outcome.request !== undefined) {

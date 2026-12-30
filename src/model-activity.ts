@@ -6,7 +6,6 @@ import type { WorkerOptions } from "@temporalio/worker";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import type { wrapProvider } from "ai";
 import type { SessionAuthContext } from "./channels/shims/channel.js";
-import { type DefinedModel, resolveModelCredential } from "./model-credentials.js";
 import { MODEL_RESTART } from "./types.js";
 
 /** An AI SDK provider. It resolves a model ID to a model. */
@@ -40,179 +39,166 @@ function mergeMetadata(existing: ProviderMetadata | undefined, incoming: Provide
 }
 
 /** The activities that run a workflow's model calls on `provider`. */
-export function createModelActivities(
-  provider: ModelProvider,
-  credentials: ReadonlyMap<string, DefinedModel> = new Map(),
-  wrap: (model: Model) => Model = (model) => model,
-): ModelActivities {
-  const failed = () => {
-    Context.current().cancellationSignal.throwIfAborted();
-    return ApplicationFailure.retryable("The credentialed model call failed.", "ModelCallFailed");
-  };
+export function createModelActivities(provider: ModelProvider): ModelActivities {
   return {
-    async invokeModel({ modelId, caller, options }) {
-      const definition = credentials.get(modelId);
-      if (definition) {
-        const { model, check } = await resolveModelCredential(definition, caller, wrap);
-        try {
-          const { content, structuredOutputText, finishReason, usage, warnings, providerMetadata, response } =
-            await model.doGenerate({ ...options, abortSignal: Context.current().cancellationSignal });
-          const result = {
-            content, structuredOutputText, finishReason, usage, warnings, providerMetadata,
-            ...(response && { response: { id: response.id, timestamp: response.timestamp, modelId: response.modelId } }),
-          };
-          check(JSON.stringify(result));
-          return result;
-        } catch {
-          throw failed();
-        }
-      }
-      // The workflow's abort signal does not survive the activity boundary. Temporal's cancellation stands in.
+    async invokeModel({ modelId, options }) {
       return await provider.languageModel(modelId).doGenerate({ ...options, abortSignal: Context.current().cancellationSignal });
     },
 
-    /** Publishes each part of the stream to the workflow's stream, and returns the assembled result. */
-    async invokeModelStreaming({ modelId, caller, options, streamingTopic }) {
-      const definition = credentials.get(modelId);
-      let scoped: Awaited<ReturnType<typeof resolveModelCredential>> | undefined;
-      const context = Context.current();
-      // Temporal delivers cancellation with the reply to a heartbeat. A heartbeat per part alone would not see
-      // a stop while the provider still processes the prompt.
-      const heartbeat = setInterval(() => context.heartbeat(), HEARTBEAT_INTERVAL_MS);
-      try {
-        if (definition) {
-          scoped = await resolveModelCredential(definition, caller, wrap);
-          context.cancellationSignal.throwIfAborted();
-        }
-        await using stream = WorkflowStreamClient.fromWithinActivity({ batchInterval: "100 milliseconds" });
-        const events = stream.topic(streamingTopic);
-        // A retry streams the step again from its start. Readers drop what the earlier attempts streamed.
-        if (context.info.attempt > 1) events.publish(encoder.encode(JSON.stringify({ type: MODEL_RESTART })));
-        const streamed = await (scoped ? scoped.model : provider.languageModel(modelId)).doStream({ ...options, abortSignal: context.cancellationSignal });
-
-        const content: ModelResult["content"] = [];
-        const warnings: ModelResult["warnings"] = [];
-        let finishReason: ModelResult["finishReason"] = { unified: "other", raw: undefined };
-        let usage: ModelResult["usage"] = {
-          inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
-          outputTokens: { total: undefined, text: undefined, reasoning: undefined },
-        };
-        let response: Pick<NonNullable<ModelResult["response"]>, "id" | "timestamp" | "modelId"> | undefined;
-        let finished = false;
-        let failure: { error: unknown } | undefined;
-        const text = new Map<string, string>();
-        const textMetadata = new Map<string, ProviderMetadata | undefined>();
-        const noteText = (part: { id: string; providerMetadata?: ProviderMetadata }) =>
-          textMetadata.set(part.id, mergeMetadata(textMetadata.get(part.id), part.providerMetadata));
-        const reasoning = new Map<string, string>();
-        // A provider can put a reasoning block's metadata on any of its parts. Anthropic sends the thinking
-        // signature on a delta and redacted data on the start, and nothing on the end. The next call needs both
-        // to replay the block.
-        const reasoningMetadata = new Map<string, ProviderMetadata | undefined>();
-        const noteReasoning = (part: { id: string; providerMetadata?: ProviderMetadata }) =>
-          reasoningMetadata.set(part.id, mergeMetadata(reasoningMetadata.get(part.id), part.providerMetadata));
-
-        for await (const part of streamed.stream) {
-          context.heartbeat();
-          if (scoped && part.type === "error") throw new Error();
-          if (scoped && part.type === "raw") continue;
-          const json = JSON.stringify(part);
-          scoped?.check(json);
-          events.publish(encoder.encode(json));
-
-          switch (part.type) {
-            case "stream-start":
-              warnings.push(...part.warnings);
-              break;
-            case "text-start":
-              text.set(part.id, "");
-              noteText(part);
-              break;
-            case "text-delta":
-              text.set(part.id, (text.get(part.id) ?? "") + part.delta);
-              noteText(part);
-              break;
-            case "text-end": {
-              noteText(part);
-              const providerMetadata = textMetadata.get(part.id);
-              content.push({
-                type: "text",
-                text: text.get(part.id) ?? "",
-                ...(providerMetadata !== undefined && { providerMetadata }),
-              });
-              text.delete(part.id);
-              textMetadata.delete(part.id);
-              break;
-            }
-            case "reasoning-start":
-              reasoning.set(part.id, "");
-              noteReasoning(part);
-              break;
-            case "reasoning-delta":
-              reasoning.set(part.id, (reasoning.get(part.id) ?? "") + part.delta);
-              noteReasoning(part);
-              break;
-            case "reasoning-end":
-              noteReasoning(part);
-              content.push({
-                type: "reasoning",
-                text: reasoning.get(part.id) ?? "",
-                providerMetadata: reasoningMetadata.get(part.id),
-              });
-              reasoning.delete(part.id);
-              reasoningMetadata.delete(part.id);
-              break;
-            case "response-metadata":
-              response = { id: part.id, timestamp: part.timestamp, modelId: part.modelId };
-              break;
-            case "finish":
-              finishReason = part.finishReason;
-              usage = part.usage;
-              finished = true;
-              break;
-            case "error":
-              failure = { error: part.error };
-              break;
-            case "tool-call":
-            case "tool-result":
-            case "file":
-            case "source":
-            case "reasoning-file":
-            case "custom":
-            case "tool-approval-request":
-              content.push(part);
-              break;
-          }
-        }
-
-        // The error is untyped, so the retry policy decides, as it does for an error that `doGenerate` throws.
-        if (failure !== undefined) {
-          throw ApplicationFailure.retryable(
-            `Model stream emitted an error part${finished ? "" : " and ended without a finish part"}: ${failure.error}`
-          );
-        }
-
-        if (scoped) {
-          const result = { content, finishReason, usage, warnings, response };
-          scoped.check(JSON.stringify(result));
-          return result;
-        }
-        return {
-          content,
-          finishReason,
-          usage,
-          warnings,
-          request: streamed.request,
-          response: response ? { ...response, ...streamed.response } : streamed.response,
-        };
-      } catch (error) {
-        if (scoped) throw failed();
-        throw error;
-      } finally {
-        clearInterval(heartbeat);
-      }
+    async invokeModelStreaming({ modelId, options, streamingTopic }) {
+      return await streamModel(() => provider.languageModel(modelId), options, streamingTopic);
     },
   };
+}
+
+export async function streamModel(
+  model: () => Model,
+  options: ModelCall,
+  streamingTopic: string,
+  safeOutput?: (value: unknown) => boolean,
+): Promise<ModelResult> {
+  const context = Context.current();
+  const heartbeat = safeOutput === undefined ? setInterval(() => context.heartbeat(), HEARTBEAT_INTERVAL_MS) : undefined;
+  try {
+    await using stream = WorkflowStreamClient.fromWithinActivity({ batchInterval: "100 milliseconds" });
+    const events = stream.topic(streamingTopic);
+    // A retry streams the step again from its start. Readers drop what the earlier attempts streamed.
+    if (context.info.attempt > 1) events.publish(encoder.encode(JSON.stringify({ type: MODEL_RESTART })));
+    const buffered: Uint8Array[] = [];
+    let bufferedBytes = 0;
+    const check = (value: unknown) => {
+      if (safeOutput !== undefined && !safeOutput(value)) throw new Error("Unsafe credentialed model output.");
+    };
+    const streamed = await model().doStream({ ...options, abortSignal: context.cancellationSignal });
+
+    const content: ModelResult["content"] = [];
+    const warnings: ModelResult["warnings"] = [];
+    let finishReason: ModelResult["finishReason"] = { unified: "other", raw: undefined };
+    let usage: ModelResult["usage"] = {
+      inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
+      outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+    };
+    let response: Pick<NonNullable<ModelResult["response"]>, "id" | "timestamp" | "modelId"> | undefined;
+    let finished = false;
+    let failure: { error: unknown } | undefined;
+    const text = new Map<string, string>();
+    const textMetadata = new Map<string, ProviderMetadata | undefined>();
+    const noteText = (part: { id: string; providerMetadata?: ProviderMetadata }) =>
+      textMetadata.set(part.id, mergeMetadata(textMetadata.get(part.id), part.providerMetadata));
+    const reasoning = new Map<string, string>();
+    const toolInput = new Map<string, string>();
+    // A provider can put a reasoning block's metadata on any of its parts. Anthropic sends the thinking
+    // signature on a delta and redacted data on the start, and nothing on the end. The next call needs both
+    // to replay the block.
+    const reasoningMetadata = new Map<string, ProviderMetadata | undefined>();
+    const noteReasoning = (part: { id: string; providerMetadata?: ProviderMetadata }) =>
+      reasoningMetadata.set(part.id, mergeMetadata(reasoningMetadata.get(part.id), part.providerMetadata));
+
+    for await (const part of streamed.stream) {
+      context.heartbeat();
+      if (safeOutput !== undefined && part.type === "error") throw part.error;
+      if (safeOutput !== undefined && part.type === "raw") continue;
+      check(part);
+      const encoded = encoder.encode(JSON.stringify(part));
+      if (safeOutput === undefined) events.publish(encoded);
+      else {
+        bufferedBytes += encoded.byteLength;
+        if (bufferedBytes > 4 * 1024 * 1024) throw new Error("The credentialed model stream is too large.");
+        buffered.push(encoded);
+      }
+
+      switch (part.type) {
+        case "stream-start":
+          warnings.push(...part.warnings);
+          break;
+        case "text-start":
+          text.set(part.id, "");
+          noteText(part);
+          break;
+        case "text-delta":
+          text.set(part.id, (text.get(part.id) ?? "") + part.delta);
+          noteText(part);
+          break;
+        case "text-end": {
+          noteText(part);
+          const providerMetadata = textMetadata.get(part.id);
+          content.push({
+            type: "text",
+            text: text.get(part.id) ?? "",
+            ...(providerMetadata !== undefined && { providerMetadata }),
+          });
+          text.delete(part.id);
+          textMetadata.delete(part.id);
+          break;
+        }
+        case "reasoning-start":
+          reasoning.set(part.id, "");
+          noteReasoning(part);
+          break;
+        case "reasoning-delta":
+          reasoning.set(part.id, (reasoning.get(part.id) ?? "") + part.delta);
+          noteReasoning(part);
+          break;
+        case "reasoning-end":
+          noteReasoning(part);
+          content.push({
+            type: "reasoning",
+            text: reasoning.get(part.id) ?? "",
+            providerMetadata: reasoningMetadata.get(part.id),
+          });
+          reasoning.delete(part.id);
+          reasoningMetadata.delete(part.id);
+          break;
+        case "response-metadata":
+          response = { id: part.id, timestamp: part.timestamp, modelId: part.modelId };
+          break;
+        case "finish":
+          finishReason = part.finishReason;
+          usage = part.usage;
+          finished = true;
+          break;
+        case "error":
+          failure = { error: part.error };
+          break;
+        case "tool-input-delta":
+          if (safeOutput !== undefined) toolInput.set(part.id, (toolInput.get(part.id) ?? "") + part.delta);
+          break;
+        case "tool-call":
+        case "tool-result":
+        case "file":
+        case "source":
+        case "reasoning-file":
+        case "custom":
+        case "tool-approval-request":
+          content.push(part);
+          break;
+      }
+    }
+
+    // The error is untyped, so the retry policy decides, as it does for an error that `doGenerate` throws.
+    if (failure !== undefined) {
+      throw ApplicationFailure.retryable(
+        `Model stream emitted an error part${finished ? "" : " and ended without a finish part"}: ${failure.error}`
+      );
+    }
+
+    if (safeOutput !== undefined) {
+      const result = { content, finishReason, usage, warnings, response };
+      check([result, [...toolInput.values()], [...text.values()], [...reasoning.values()]]);
+      for (const part of buffered) events.publish(part);
+      return result;
+    }
+    return {
+      content,
+      finishReason,
+      usage,
+      warnings,
+      request: streamed.request,
+      response: response ? { ...response, ...streamed.response } : streamed.response,
+    };
+  } finally {
+    if (heartbeat !== undefined) clearInterval(heartbeat);
+  }
 }
 
 const polyfills = fileURLToPath(new URL(`./polyfills-workflow.${import.meta.url.endsWith(".ts") ? "ts" : "js"}`, import.meta.url));

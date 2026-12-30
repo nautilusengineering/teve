@@ -1544,7 +1544,7 @@ export default defineDynamic(async (ctx) => {
 
 | Where | The function returns |
 | --- | --- |
-| `model` in `defineAgent` | A model ID or a `DynamicModelSelection` object (`{ model, modelOptions?, reasoning?, maxOutputTokens?, modelContextWindowTokens? }`). |
+| `model` in `defineAgent` | A model ID, a [credentialed model](runtime-features.md#model-credentials), or a `DynamicModelSelection` object (`{ model, modelOptions?, reasoning?, maxOutputTokens?, modelContextWindowTokens? }`). |
 | `instructions.ts`, `instructions/<name>.ts` | `defineInstructions({ content, role?, cache? })`, or `null` for no text. |
 | `skills/<name>.ts` | `defineSkill(...)` for a skill named `<name>`, an object of skills by name, or `null`. |
 | `tools/<name>.ts` | `defineTool(...)` or `defineWorkflowTool(...)` for a tool named `<name>`, an object of tools by name, or `null`. |

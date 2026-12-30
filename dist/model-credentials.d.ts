@@ -1,36 +1,18 @@
-import type { SessionAuthContext } from "./channels/shims/channel.js";
-import type { Model } from "./model-activity.js";
-import type { TokenResult } from "./tools/auth.js";
+import type { LanguageModel } from "ai";
+import type { AuthorizationDefinition, TokenResult } from "./vendor/eve/shared/connection-types.js";
 declare const MODEL: unique symbol;
+export type CredentialModel = Exclude<LanguageModel, string>;
 export interface ModelDefinition {
     readonly id: string;
-    readonly authKey: string;
-    readonly auth: {
-        readonly principalType?: "user";
-        getToken(request: {
-            readonly caller: SessionAuthContext;
-            readonly principal: {
-                type: "user";
-                id: string;
-                issuer: string;
-                attributes: SessionAuthContext["attributes"];
-            };
-            readonly connection: {
-                url: string;
-            };
-            readonly authKey: string;
-            readonly modelId: string;
-        }): Promise<TokenResult>;
-    };
-    readonly create: (credential: TokenResult) => Model;
+    readonly auth: AuthorizationDefinition;
+    readonly authKey?: string;
+    readonly create: (credential: TokenResult) => CredentialModel;
 }
 export type DefinedModel = ModelDefinition & {
     readonly [MODEL]: true;
 };
-export declare function defineModel({ id, authKey, auth, create }: ModelDefinition): DefinedModel;
-export declare function credentialModels(definitions?: readonly DefinedModel[]): Map<string, DefinedModel>;
-export declare function resolveModelCredential(definition: DefinedModel, caller: SessionAuthContext | undefined, wrap: (model: Model) => Model): Promise<{
-    model: Model;
-    check(json: string): void;
-}>;
+export declare function defineModel(definition: ModelDefinition): DefinedModel;
+export declare function isDefinedModel(value: unknown): value is DefinedModel;
+export declare function modelSignInName(definition: DefinedModel): string;
+export type ModelFailureCode = "MODEL_AUTHORIZATION_FAILED" | "MODEL_CREDENTIAL_FAILED" | "MODEL_CREATE_FAILED" | "MODEL_CALL_FAILED";
 export {};

@@ -3,7 +3,6 @@ import { type Logger, type NativeConnection, Worker, type WorkerOptions } from "
 import { type ActivityOptions } from "./activities.js";
 import { AgentRegistry } from "./loader.js";
 import { type Model, type ModelProvider } from "./model-activity.js";
-import { type DefinedModel } from "./model-credentials.js";
 export { type ChannelHandler, type ChannelHandlerOptions, createChannelHandler } from "./channels/host.js";
 export { emitToSubscriptionRoute } from "./subscriptions/client.js";
 export { SessionLineageMismatchError, SubscriptionCapacityError, SubscriptionRevokedError } from "./subscriptions/types.js";
@@ -29,7 +28,6 @@ export interface TeveWorkerOptions {
     taskQueue?: string;
     /** Overrides `provider` from `teve.config.ts`. */
     provider?: ModelProvider;
-    modelCredentials?: readonly DefinedModel[];
     /**
      * Models of the worker's own, by ID, such as a model that a ChatGPT plan pays for. An ID that it returns
      * nothing for goes to `provider`, or to the AI Gateway.

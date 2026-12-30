@@ -31,6 +31,10 @@
       "types": "./dist/worker.d.ts",
       "default": "./dist/worker.js"
     },
+    "./models": {
+      "types": "./dist/models/index.d.ts",
+      "default": "./dist/models/index.js"
+    },
     "./models/chatgpt": {
       "types": "./dist/models/chatgpt.d.ts",
       "default": "./dist/models/chatgpt.js"

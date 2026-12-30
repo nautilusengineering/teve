@@ -11,10 +11,16 @@ type InlineAuthInput = {
     interactive: boolean;
     claude: boolean;
     phase?: InlineAuthPhase;
+    modelScope?: string;
 };
+export declare class PauseForAuthorization extends Error {
+}
+export declare class ModelAuthorizationUnavailable extends Error {
+}
 export declare function inlineToolAuthorization(input: InlineAuthInput): {
     getToken: (provider: ToolAuthProvider, options?: ToolAuthOptions) => Promise<TokenResult>;
     requireAuth: (provider: ToolAuthProvider, options?: ToolAuthOptions) => never;
+    forget(provider: ToolAuthProvider): Promise<void>;
     interrupted(): Promise<{
         inlineAuth?: InlineAuthOutcome | undefined;
         error?: string | undefined;

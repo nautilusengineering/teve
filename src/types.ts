@@ -1,3 +1,4 @@
+import type { ModelFailureCode } from "./model-credentials.js";
 import type { InteractionCarry } from "./interactions.js";
 import type { Scope } from "./vendor/eve/protocol/session-events/envelope.js";
 import type { CallRequestedData, CallSettledData, CallStartedData } from "./vendor/eve/protocol/session-events/families/call.js";
@@ -236,6 +237,7 @@ export interface AskedQuestion {
  * the person back to `callbackUrl`.
  */
 export interface AskedSignIn {
+  turnId?: string;
   callId: string;
   tool: string;
   attemptId: string;
@@ -268,7 +270,7 @@ export type TurnOutcome =
   | ({ type: "awaiting-input" } & TurnPausedData)
   /** `data` is the answer of a turn whose message had an `outputSchema`. `text` is then empty. */
   | { type: "reply"; text: string; data?: unknown }
-  | { type: "error"; message: string }
+  | { type: "error"; message: string; code?: ModelFailureCode }
   | { type: "cancelled"; withdrawn?: true }
   | ({ type: "question" } & AskedQuestion)
   | ({ type: "sign-in" } & AskedSignIn);
@@ -401,7 +403,7 @@ export interface DynamicDefinitionsManifest {
 }
 
 export type DynamicStepSettings = Pick<AgentManifest,
-  "model" | "instructions" | "systemBlocks" | "userInstructions" | "sandbox" | "reasoning" | "maxOutputTokens" | "inlineToolAuth" |
+  "model" | "modelCredential" | "instructions" | "systemBlocks" | "userInstructions" | "sandbox" | "reasoning" | "maxOutputTokens" | "inlineToolAuth" |
   "compaction" | "modelProfile" | "providerOptions" | "summaryProviderOptions" | "approvalTimeoutMs">;
 
 export interface DynamicStepDelta {
@@ -471,6 +473,7 @@ export interface ToolManifest {
  * next message without changing workflow code.
  */
 export interface AgentManifest {
+  modelCredential?: { name: string; revision: string };
   allowClientTools?: true;
   clientToolCatalog?: { deferred: string[]; connectionPrefixes: string[]; policyRevision?: string };
   approval?: true;
@@ -613,7 +616,7 @@ export type SessionEvent =
   | { type: "tool.result"; callId: string; tool: string; output: unknown }
   | { type: "tool.error"; callId: string; tool: string; message: string }
   | { type: "turn.end"; text: string; data?: unknown }
-  | { type: "turn.error"; message: string }
+  | { type: "turn.error"; message: string; code?: ModelFailureCode }
   /**
    * A cancel stopped the turn, or a clear did. `id` is the ID of the update
    * that stopped it. `clear` is true when that update was a clear, and the

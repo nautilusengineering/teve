@@ -11,7 +11,6 @@ import { closeIdleMcpClients } from "./connections/runtime.js";
 import { fileMiddleware } from "./files.js";
 import { AgentRegistry, loadConfig } from "./loader.js";
 import { createModelActivities, workflowBundlerOptions } from "./model-activity.js";
-import { credentialModels } from "./model-credentials.js";
 import { gatewayContextWindow } from "./model-catalog.js";
 import { modelCacheProfile } from "./prompt-cache.js";
 import { setLogSink } from "./sandbox/shims/logging.js";
@@ -93,7 +92,6 @@ export async function createTeveWorker(options) {
     const gatewayWindow = (modelId) => gatewayContextWindow(modelId, (reason) => log.warn("teve could not read the AI Gateway's list of models, so it does not know the context window.", {
         reason,
     }));
-    const credentials = credentialModels(options.modelCredentials);
     const middleware = [
         fileMiddleware(registry),
         toolMediaMiddleware(toolArtifacts),
@@ -121,9 +119,8 @@ export async function createTeveWorker(options) {
         activities: {
             ...createActivities(registry, {
                 ...(toolArtifacts !== undefined && { toolArtifacts }),
+                wrapCredentialedModel: (model) => wrapLanguageModel({ model, middleware }),
                 modelProfile: (modelId, promptCache) => {
-                    if (credentials.has(modelId))
-                        return undefined;
                     let model;
                     try {
                         model = models.languageModel(modelId);
@@ -134,8 +131,6 @@ export async function createTeveWorker(options) {
                     return modelCacheProfile(model, promptCache);
                 },
                 keepsWarm: (modelId) => {
-                    if (credentials.has(modelId))
-                        return false;
                     try {
                         return takesKeepWarm(models.languageModel(modelId));
                     }
@@ -154,7 +149,7 @@ export async function createTeveWorker(options) {
             }),
             ...createModelActivities(
             // Hydrate files before choosing provider tools. Request-body middleware must be closest to the provider.
-            wrapProvider({ provider: models, languageModelMiddleware: middleware }), credentials, (model) => wrapLanguageModel({ model, middleware })),
+            wrapProvider({ provider: models, languageModelMiddleware: middleware })),
         },
     });
     const run = worker.run.bind(worker);
