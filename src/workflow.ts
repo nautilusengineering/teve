@@ -508,7 +508,6 @@ interface SessionTools {
   clientResult(call: Pick<RunToolInput, "callId" | "tool">, input: JSONValue, outputSchema: JsonSchema, started: () => void): Promise<JSONValue>;
   protocolTurnId(): string;
   workingTasks?(): boolean;
-  serializeSandbox?(): boolean;
   foregroundTasks?(): { runtime: TaskRuntime; identity: TurnIdentity } | undefined;
   pinToolWork?(request: RunToolInput): () => void;
   runTaskTool?(manifest: ToolManifest, request: RunToolInput, startTask?: StartTaskCall, programTools?: ProgramTools, offeredTasks?: AgentManifest["tasks"]): Promise<unknown>;
@@ -805,7 +804,7 @@ function toolRuns(
       };
 
       const runInSandbox = (call: RunToolInput) => {
-        if (!hasToolProgram && !session.serializeSandbox?.()) return invokeInSandbox(call);
+        if (!hasToolProgram) return invokeInSandbox(call);
         const scope = wf.CancellationScope.current();
         const pending = (sandbox.toolQueue ?? Promise.resolve()).then(() => {
           if (scope.consideredCancelled) throw new wf.CancelledFailure("Sandbox tool cancelled before dispatch.");
@@ -992,8 +991,7 @@ function toolRuns(
           };
           if (projectStartLabel && !gated) {
             const readsWorkflow = request.offering !== undefined || agent.dynamicDefinitions !== undefined || turn.parent !== undefined;
-            const resolveLabel = readsWorkflow && wf.patched("resolve-dynamic-tool-label-in-activity")
-              ? resolveToolStartLabel : resolveToolStartLabelLocally;
+            const resolveLabel = readsWorkflow ? resolveToolStartLabel : resolveToolStartLabelLocally;
             startLabel = await resolveLabel({ ...request, sessionState: session.stateSnapshot() }).catch((error: unknown) => {
               if (wf.isCancellation(error)) throw error;
               return undefined;
@@ -2691,7 +2689,6 @@ export async function agentSession(input: SessionInput): Promise<void> {
       return source;
     },
     pinToolWork,
-    serializeSandbox: () => beginForeground !== undefined && (tasks?.programs.size ?? 0) > 0,
     foregroundTasks() {
       if (beginForeground === undefined) return;
       if (taskIdentity === undefined) beginForeground();

@@ -435,9 +435,17 @@ export async function* streamTurn(
   const begins = deliveryId === undefined ? undefined : (event: SessionEvent) =>
     ((event.type === "message.user" || event.type === "message.reply") && event.id === deliveryId) ||
     (event.type === "response.submitted" && event.deliveryId === deliveryId);
-  options.signal?.throwIfAborted();
-  yield* readTurn(client, sessionWorkflowId(ref), offset, begins, options, options.signal, deliveryId);
-  options.signal?.throwIfAborted();
+  const workflowId = sessionWorkflowId(ref);
+  for (let begun = false, read: string | undefined; !begun;) {
+    const { runId } = await beforeAbort(client, options.signal, () => client.workflow.getHandle(workflowId).describe());
+    if (runId === read) return;
+    read = runId;
+    for await (const output of readTurn(client, workflowId, offset, begins, options, options.signal, deliveryId, runId)) {
+      begun = true;
+      yield output;
+    }
+    options.signal?.throwIfAborted();
+  }
 }
 
 /** Returns the current durable stream offset. Capture it before submitting a response. */

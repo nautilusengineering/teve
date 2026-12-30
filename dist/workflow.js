@@ -491,7 +491,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
             return result;
         };
         const runInSandbox = (call) => {
-            if (!hasToolProgram && !session.serializeSandbox?.())
+            if (!hasToolProgram)
                 return invokeInSandbox(call);
             const scope = wf.CancellationScope.current();
             const pending = (sandbox.toolQueue ?? Promise.resolve()).then(() => {
@@ -684,8 +684,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
                 };
                 if (projectStartLabel && !gated) {
                     const readsWorkflow = request.offering !== undefined || agent.dynamicDefinitions !== undefined || turn.parent !== undefined;
-                    const resolveLabel = readsWorkflow && wf.patched("resolve-dynamic-tool-label-in-activity")
-                        ? resolveToolStartLabel : resolveToolStartLabelLocally;
+                    const resolveLabel = readsWorkflow ? resolveToolStartLabel : resolveToolStartLabelLocally;
                     startLabel = await resolveLabel({ ...request, sessionState: session.stateSnapshot() }).catch((error) => {
                         if (wf.isCancellation(error))
                             throw error;
@@ -2358,7 +2357,6 @@ export async function agentSession(input) {
             return source;
         },
         pinToolWork,
-        serializeSandbox: () => beginForeground !== undefined && (tasks?.programs.size ?? 0) > 0,
         foregroundTasks() {
             if (beginForeground === undefined)
                 return;

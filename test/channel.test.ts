@@ -1,5 +1,6 @@
 import { rmSync, writeFileSync } from "node:fs";
-import type { Client } from "@temporalio/client";
+import { type Client, WorkflowUpdateFailedError } from "@temporalio/client";
+import { ApplicationFailure } from "@temporalio/common";
 import { MockActivityEnvironment, TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { afterAll, beforeAll, expect, test } from "vitest";
@@ -221,6 +222,15 @@ test("Session.reply posts once without typing or a model call and stays in assis
   await expect.poll(() => shown(thread).at(-1), { timeout: 20_000 }).toBe("You said: thanks");
   const prompt = mock.model.doStreamCalls.at(-1)!.prompt;
   expect(prompt.some((message) => message.role === "assistant" && JSON.stringify(message.content).includes(text))).toBe(true);
+});
+
+test("Session.reply reports a session that is closing as inactive", async () => {
+  const closing = new WorkflowUpdateFailedError("The update failed.",
+    ApplicationFailure.nonRetryable("The session is closing.", "SessionNotActive"));
+  const stub = { workflow: { getHandle: () => ({ executeUpdate: () => Promise.reject(closing) }) } } as unknown as Client;
+  const session = sessionOperations({ client: stub, agent: "waiter", channel: "chat", taskQueue: DEFAULT_TASK_QUEUE })
+    .attachSession("chat:test:closing");
+  await expect(session.reply("hello")).rejects.toBeInstanceOf(SessionNotActiveError);
 });
 
 test("Session.emitData reaches a session addressed by its channel thread, and not another channel's", async () => {
