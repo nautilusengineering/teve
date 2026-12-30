@@ -5448,8 +5448,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
             if (missingReply && !waiting && !resumeLength && (
               !safeToContinue || last === undefined || last.finishReason === "length" ||
               last.finishReason === "error" || last.finishReason === "content-filter" ||
-              replyRetries >= MAX_REPLY_RETRIES || stepBase + steps.length >= agent.maxSteps ||
-              await endsWithoutReply(offered, endingCalls)({ steps })
+              replyRetries >= MAX_REPLY_RETRIES || stepBase + steps.length >= agent.maxSteps || silent
             )) throw new MissingStructuredReplyError();
             if (resumeLength || waiting || missingReply) {
               if (steps.length === 0 || stepBase + steps.length >= agent.maxSteps) {
