@@ -46,6 +46,19 @@ teve executes authored workflow tools through a replay journal persisted in Temp
 - Each invocation is bounded to 64 journal entries, 64 KiB of carried journal state, and 1 MiB of cumulative journal bytes across resumptions. The entry limit is checked before `ctx.ask()` or `ctx.sleep()` suspends.
 - Roll out updated workflow workers before deploying agents that adopt `defineWorkflowTool`; an old workflow worker invoking a workflow tool without journal state fails fast with `WorkflowToolUnsupported`.
 
+## Tool activity labels
+
+`label.start` provides `call.requested.capability.label` before the tool starts.
+The approval activity projects it from validated input for gated calls. Other
+labeled calls use a local activity with a one-second deadline and no retries.
+The workflow has the resolved tool offering at that point, including deferred
+and program calls. Model streaming sees provider calls before that resolution
+and does not see calls made from inside programs.
+
+Label callbacks should be synchronous and side-effect free. If projection fails
+or produces no label, the call can proceed. Progress and completion callbacks
+run with the tool, where they can filter credentials obtained during execution.
+
 ## Configurable and indefinite approval expiry
 
 Approvals default to a 24-hour expiry (`APPROVAL_TIMEOUT_MS`). Override the expiry at the agent or tool level:

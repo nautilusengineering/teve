@@ -170,8 +170,14 @@ const resultOf = (outputs: SessionOutput[]) =>
 
 test.each(["fetcher", "coder"])("agent %s streams activity text separately from output", async (agent) => {
   const outputs = await run("labels", "labeled", { project: "Atlas" }, agent);
+  const requested = outputs.findIndex((event) => event.type === "call.requested");
+  expect(outputs[requested]).toMatchObject({
+    type: "call.requested", capability: { kind: "tool", name: "labeled", label: "Build Atlas" },
+  });
+  const started = outputs.findIndex((event) => event.type === "call.started");
+  expect(started).toBeGreaterThan(requested);
+  expect(outputs.findIndex((event) => event.type === "call.progress")).toBeGreaterThan(started);
   expect(outputs.filter((event) => event.type === "call.progress")).toMatchObject([
-    { output: null, label: "Build Atlas" },
     { output: { phase: "collecting" }, label: "Atlas is collecting" },
   ]);
   expect(resultOf(outputs)).toMatchObject({
@@ -196,7 +202,7 @@ test("credential labels retain the last safe text without failing the call", asy
   const outputs = await run("label-secret", "label_secret");
   expect(JSON.stringify(outputs)).not.toContain(SECRET);
   expect(JSON.stringify(outputs)).not.toContain(Buffer.from(SECRET).toString("base64"));
-  expect(outputs.filter((event) => event.type === "call.progress").map((event) => event.label)).toEqual(["Fetching", "Fetching"]);
+  expect(outputs.filter((event) => event.type === "call.progress").map((event) => event.label)).toEqual(["Fetching"]);
   expect(resultOf(outputs)).toMatchObject({ type: "tool.result", label: "Fetching", output: "done" });
 });
 
@@ -393,6 +399,14 @@ test("activity callbacks infer generator snapshots and the final return separate
       delta: (_input, partial) => partial.phase,
       complete: (_input, output) => String(output.rows),
     },
+  });
+});
+
+test("a start-only label infers its input before execute", () => {
+  defineTool({
+    description: "Report", inputSchema: z.object({ project: z.string() }),
+    label: { start: ({ project }) => project.toUpperCase() },
+    execute: ({ project }) => project,
   });
 });
 

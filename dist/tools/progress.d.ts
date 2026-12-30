@@ -1,5 +1,4 @@
 export interface ProgressPublisher {
-    start(label: string): void;
     publish(update: unknown, label?: string): void;
     close(): Promise<void>;
 }

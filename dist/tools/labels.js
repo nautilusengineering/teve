@@ -1,5 +1,4 @@
-export function toolLabels(definition, input, safe) {
-    let current;
+export function toolLabels(definition, input, safe = () => true, current) {
     const project = (phase, output) => {
         const labels = definition.label;
         const callback = labels && labels[phase];

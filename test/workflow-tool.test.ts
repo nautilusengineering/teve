@@ -781,6 +781,12 @@ export default defineWorkflowTool({
     const paused = await collect(sendMessage(client, { ...ref, text, auth, approvals: true }));
     expect(paused.at(-1)?.type).toBe("turn.paused");
     expect(paused).toContainEqual(expect.objectContaining({ type: "tool.call", tool: "deferred_release", input: { version: "v1" } }));
+    expect(paused).toContainEqual(expect.objectContaining({
+      type: "call.requested", capability: { kind: "tool", name: "deferred_release", label: "Apply v1" },
+    }));
+    expect(paused.findIndex((event) => event.type === "call.requested")).toBeLessThan(
+      paused.findIndex((event) => event.type === "interaction.opened"),
+    );
     expect(counters().preview).toBe(0);
     const [decision] = await pendingInteractions(client, ref, auth);
     expect(decision?.request.prompt).toBe("Review v1?");
@@ -789,7 +795,7 @@ export default defineWorkflowTool({
     const events = await collect(streamTurn(client, ref, offset));
     const question = events.find((e) => e.type === "question.asked");
     expect(question?.question.prompt).toBe("Confirm v1?");
-    expect(events).toContainEqual(expect.objectContaining({ type: "call.progress", label: "Apply v1" }));
+    expect(events.some((event) => event.type === "call.progress")).toBe(false);
     const completed = await collect(answerQuestion(client, { ...ref, callId: question!.interactionId!, answer: "yes" }));
     expect(completed).toContainEqual(expect.objectContaining({
       type: "tool.result", tool: "deferred_release", output: { applied: 1, by: "alice" }, label: "Applied v1 by alice",

@@ -33,9 +33,6 @@ export function callProgress(callId, signal, warn) {
         sentAt = Date.now();
     };
     return {
-        start(label) {
-            emit(null, label);
-        },
         publish(update, label) {
             const json = JSON.stringify(update);
             if (json === undefined || json === sent)

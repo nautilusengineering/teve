@@ -2,8 +2,7 @@ import type { ToolDefinition } from "../define.js";
 
 type Phase = "start" | "delta" | "complete";
 
-export function toolLabels(definition: Pick<ToolDefinition, "label">, input: unknown, safe: (value: unknown) => boolean) {
-  let current: string | undefined;
+export function toolLabels(definition: Pick<ToolDefinition, "label">, input: unknown, safe: (value: unknown) => boolean = () => true, current?: string) {
   const project = (phase: Phase, output: unknown) => {
     const labels = definition.label;
     const callback = labels && labels[phase];

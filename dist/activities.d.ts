@@ -39,6 +39,8 @@ export interface RunToolInput {
     approval?: ApprovalClearance;
     clientTool?: true;
     programTool?: true;
+    projectStartLabel?: true;
+    startLabel?: string;
     programAgent?: {
         target: string;
         input: unknown;
@@ -181,6 +183,7 @@ export declare function createActivities(registry: AgentRegistry, options?: Acti
     leaseToolArtifacts(idleMs: number, operation: "extend" | "close"): Promise<void>;
     closeDelegatedArtifactLease(workflowId: string, firstRunId: string, expiresAt: number): Promise<void>;
     releaseConversationMedia(handles: string[]): Promise<void>;
+    resolveToolStartLabel(args: RunToolInput): Promise<string | undefined>;
     runTool(args: RunToolInput): Promise<unknown>;
     runClaudeCodeTurn(args: ClaudeTurnInput): Promise<ClaudeTurnResult>;
     runSandboxTool({ sandbox, sandboxSession, ...args }: RunSandboxToolInput): Promise<SandboxToolResult>;

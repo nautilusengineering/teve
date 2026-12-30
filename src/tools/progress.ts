@@ -10,7 +10,6 @@ const isAsyncIterable = (value: unknown): value is AsyncIterable<unknown> =>
   typeof value === "object" && value !== null && typeof Reflect.get(value, Symbol.asyncIterator) === "function";
 
 export interface ProgressPublisher {
-  start(label: string): void;
   publish(update: unknown, label?: string): void;
   close(): Promise<void>;
 }
@@ -41,9 +40,6 @@ export function callProgress(callId: string, signal: AbortSignal, warn: (message
     sentAt = Date.now();
   };
   return {
-    start(label) {
-      emit(null, label);
-    },
     publish(update, label) {
       const json = JSON.stringify(update);
       if (json === undefined || json === sent) return;

@@ -75,6 +75,10 @@ const { evaluateToolApproval } = wf.proxyActivities({
     heartbeatTimeout: "15 seconds",
     retry: { maximumAttempts: 1 },
 });
+const { resolveToolStartLabel } = wf.proxyLocalActivities({
+    scheduleToCloseTimeout: "1 second",
+    retry: { maximumAttempts: 1 },
+});
 const { readParentSteering } = wf.proxyActivities({
     startToCloseTimeout: "5 seconds",
     scheduleToCloseTimeout: "15 seconds",
@@ -524,18 +528,22 @@ function toolRuns(agent, events, sandbox, session, turn) {
             const interactive = gated || clientSchema !== undefined || programOwner !== undefined;
             const call = { callId, tool: manifest.name };
             const visibility = manifest.activityLabel === "hidden" ? { hidden: true } : {};
+            const projectStartLabel = manifest.activityLabel === "dynamic" && wf.patched("tool-label-on-call-requested");
             let announced = false;
             let taskStarted = false;
-            const requested = (value) => {
+            let startLabel;
+            const requested = (value, label) => {
                 if (announced)
                     return;
                 if (clientSchema !== undefined && value !== undefined)
                     session.reserveClientTool(value, clientSchema);
                 announced = true;
+                startLabel = label;
                 events.publish({
                     type: "call.requested", callId, owner: programOwner === undefined ? { turnId: session.protocolTurnId() } : { callId: programOwner },
                     capability: {
                         ...visibility,
+                        ...(label !== undefined && { label }),
                         kind: manifest.workflow === "agent" ? "agent" : manifest.name === "load_skill" ? "skill" : "tool",
                         name: manifest.name === "load_skill" ? catalogCallName(value) ?? manifest.name : manifest.name,
                     },
@@ -553,8 +561,9 @@ function toolRuns(agent, events, sandbox, session, turn) {
                 }
             };
             const delegated = manifest.workflow === "agent" || manifest.program?.mode === "task";
+            const explicitRequest = projectStartLabel && !interactive && !resolution?.error;
             if (gated || !interactive || programOwner !== undefined) {
-                events.publish({ type: "tool.call", ...call, ...visibility, input, ...(delegated && { delegated: true }) }, interactive ? true : undefined);
+                events.publish({ type: "tool.call", ...call, ...visibility, input, ...(delegated && { delegated: true }) }, interactive || explicitRequest ? true : undefined);
             }
             try {
                 if (resolution?.error)
@@ -570,6 +579,13 @@ function toolRuns(agent, events, sandbox, session, turn) {
                     ...(deferredSource && { deferredSource }),
                     ...(programOwner !== undefined && { programTool: true }),
                 };
+                if (projectStartLabel && !gated) {
+                    startLabel = await resolveToolStartLabel(request).catch((error) => {
+                        if (wf.isCancellation(error))
+                            throw error;
+                        return undefined;
+                    });
+                }
                 if (clientSchema !== undefined) {
                     session.requireClientToolRequester();
                     let clearance;
@@ -607,7 +623,9 @@ function toolRuns(agent, events, sandbox, session, turn) {
                         if (!request.connectionOperation?.version)
                             throw new Error("Missing connection tool metadata.");
                     }
-                    const clearance = await session.approve({ ...request, session: session.toolSession() }, requested);
+                    const clearance = await session.approve({
+                        ...request, session: session.toolSession(), ...(projectStartLabel && { projectStartLabel: true }),
+                    }, requested);
                     if (session.cancelled())
                         throw new Error(CANCELLED_CALL_RESULT);
                     request.approval = clearance.approval;
@@ -621,10 +639,12 @@ function toolRuns(agent, events, sandbox, session, turn) {
                     else
                         events.publish(started);
                 }
-                else if (programOwner !== undefined) {
-                    requested(input);
+                else if (programOwner !== undefined || explicitRequest) {
+                    requested(input, startLabel);
                     events.publish({ type: "call.started", callId });
                 }
+                if (startLabel !== undefined)
+                    request.startLabel = startLabel;
                 const programTools = manifest.program?.tools === true ? {
                     catalog: programCatalog,
                     async call(target, value, nestedId) {
@@ -2247,7 +2267,7 @@ export async function agentSession(input) {
             finally {
                 held.evaluating--;
             }
-            requested(result.input);
+            requested(result.input, call.projectStartLabel ? result.startLabel : undefined);
             if (result.status === "denied")
                 throw approvalError(result.reason ?? "Tool execution was denied.");
             if (call.clientTool && held.messageEpoch !== messageEpoch) {

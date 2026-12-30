@@ -176,6 +176,8 @@ export interface RunToolInput {
   approval?: ApprovalClearance;
   clientTool?: true;
   programTool?: true;
+  projectStartLabel?: true;
+  startLabel?: string;
   programAgent?: { target: string; input: unknown };
   clientDeclaration?: { inputSchema: ToolManifest["inputSchema"]; policyRevision: string };
   inlineAuthMode?: "v1" | "v2";
@@ -1079,6 +1081,12 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
     throw ApplicationFailure.nonRetryable("The tool approval policy could not be evaluated.", "ApprovalPolicyError");
   }
 
+  async function resolveTool(args: RunToolInput, agent: LoadedAgent): Promise<LoadedTool | undefined> {
+    return args.deferredSource ? agent.deferred.get(args.tool) :
+      agent.tools.get(args.tool) ??
+      (args.turn === undefined || args.offering !== undefined ? undefined : (await memoryTools(agent, args.agent, args.turn)).get(args.tool));
+  }
+
   async function execute(
     args: RunToolInput,
     sandboxed?: { record: SandboxRecord; session: string }
@@ -1098,9 +1106,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
     if (args.inlineAuthPhase !== undefined && args.inlineAuthPhase.request.revision !== revision) {
       return { error: "The tool definition changed during sign-in. Request the tool again to start a new authorization." };
     }
-    const tool = args.deferredSource ? agent.deferred.get(args.tool) :
-      agent.tools.get(args.tool) ??
-      (args.turn === undefined || args.offering !== undefined ? undefined : (await memoryTools(agent, args.agent, args.turn)).get(args.tool));
+    const tool = await resolveTool(args, agent);
     if (!tool) throw ApplicationFailure.nonRetryable(`Agent "${args.agent}" has no tool "${args.tool}".`);
 
     const executeTool = tool.definition.execute;
@@ -1190,16 +1196,12 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
             requireAuth: authorization.requireAuth,
           };
           const definition = tool.definition;
-          const label = toolLabels(definition, value, authorization.safeOutput);
+          const label = toolLabels(definition, value, authorization.safeOutput, args.startLabel);
           const progress = args.programTool
             ? undefined
             : callProgress(args.callId, context.cancellationSignal, (message) => log.warn(message, { tool: args.tool }));
           let rawOutput: unknown;
           try {
-            if (progress && !args.inlineAuthPhase && !args.workflowTool?.entries.length) {
-              const start = label("start");
-              if (start) progress.start(start);
-            }
             if (isAuthoredWorkflowTool(definition)) {
               const outcome = await runWorkflowToolExecution(
                 definition, value, baseCtx, args.workflowTool!.entries, context.cancellationSignal,
@@ -1805,7 +1807,8 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
           const result = await evaluateApproval(policies, tool?.definition.approval, approvalContext(args, input), {
             memory, memoryKey, pending, recheck, agentDenyOnly: capability?.workflow === "program",
           });
-          return { ...result, input, fingerprint: checked };
+          const startLabel = args.projectStartLabel && !recheck && tool ? toolLabels(tool.definition, input)("start") : undefined;
+          return { ...result, input, fingerprint: checked, ...(startLabel !== undefined && { startLabel }) };
         } catch (error) {
           if (error instanceof ApplicationFailure) throw error;
           safePolicyFailure(error);
@@ -1873,6 +1876,16 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
     async releaseConversationMedia(handles: string[]): Promise<void> {
       const target = await artifactTarget(0);
       if (target) await releaseToolArtifactMedia(target, handles);
+    },
+
+    async resolveToolStartLabel(args: RunToolInput): Promise<string | undefined> {
+      const agent = args.offering === undefined ? await agentFor(args.agent, args.turn) : await checkedOffering(args);
+      const tool = await resolveTool(args, agent);
+      if (tool === undefined) return;
+      const checked = tool.schema.validate ? await tool.schema.validate(args.input) : undefined;
+      if (checked && !checked.success) return;
+      const value = checked ? checked.value : args.deferredSource ? await validatedApprovalInput(tool, args.input) : args.input;
+      return toolLabels(tool.definition, value)("start");
     },
 
     async runTool(args: RunToolInput): Promise<unknown> {
