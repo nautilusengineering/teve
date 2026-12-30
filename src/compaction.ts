@@ -126,6 +126,20 @@ export function inputTokenCount(messages: readonly ModelMessage[], state: Compac
   return inputTokens + (appended.length === 0 ? 0 : real(estimateTokens(appended)));
 }
 
+export function overflowLimits(
+  messages: readonly ModelMessage[],
+  state: CompactionState,
+  limits: CompactionLimits,
+  overhead: number
+): CompactionLimits {
+  const history = conversationTokens(messages, state);
+  return {
+    ...limits,
+    target: Math.min(limits.target, Math.ceil(history / 2 + overhead * ratioOf(state))),
+    summary: Math.min(limits.summary, Math.ceil(history * 0.75 + PROMPT_OVERHEAD_TOKENS * ratioOf(state))),
+  };
+}
+
 export function shouldCompact(
   messages: readonly ModelMessage[],
   state: CompactionState,

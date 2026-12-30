@@ -5,7 +5,7 @@ import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import type { ModelMessage } from "ai";
 import { convertArrayToReadableStream, MockLanguageModelV4, MockProviderV4 } from "ai/test";
-import { afterAll, beforeAll, expect, test } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, test, vi } from "vitest";
 import { getMessages, type SessionOutput, sendMessage } from "../src/client.js";
 import { CHECKPOINT_MARKER } from "../src/compaction.js";
 import { temporalCliPath } from "../src/connect.js";
@@ -243,6 +243,7 @@ export default defineAgent({
       "claude-sonnet-4-6": anthropicModel,
       "openai/gpt-5.4": openaiGatewayModel,
       "plain-model": plainModel,
+      mock: plainModel,
     },
   });
 
@@ -261,6 +262,10 @@ export default defineAgent({
     taskQueue: "teve-native-compaction",
   });
   running = worker.run();
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
 });
 
 afterAll(async () => {
@@ -499,4 +504,96 @@ test("text compaction fallback after OpenAI native compaction keeps the native r
   } finally {
     openaiFailNative = false;
   }
+});
+
+const overflow = { code: "context_length_exceeded", message: "private provider detail" };
+
+test("a provider overflow below the threshold retries with the native record and gateway pin", async () => {
+  await runTurn("openai-native", "overflow-native", "prior turn");
+  const stream = vi.spyOn(openaiGatewayModel, "doStream").mockRejectedValueOnce(overflow);
+  const events = await runTurn("openai-native", "overflow-native", "continue working");
+  expect(events.map((event) => event.type)).toEqual(["message.user", "context.started", "context.settled", "turn.end"]);
+  expect(events[2]).toMatchObject({ outcome: "completed", stage: "native" });
+  expect(stream).toHaveBeenCalledTimes(2);
+  const retry = stream.mock.calls[1]![0];
+  expect(retry.providerOptions).toMatchObject({ gateway: { only: ["openai"] } });
+  expect(JSON.stringify(retry.prompt)).toContain("openai.compaction");
+  expect(JSON.stringify(retry.prompt)).toContain("continue working");
+  expect(JSON.stringify(retry.prompt)).not.toContain("prior turn");
+});
+
+test("an early stream overflow compacts the completed tool result and resumes just that model step", async () => {
+  const big = (id: string, size: number) =>
+    streamParts([{ type: "tool-call", toolName: "big", toolCallId: id, input: JSON.stringify({ size }) }], [], "tool-calls");
+  const stream = vi.spyOn(plainModel, "doStream")
+    .mockResolvedValueOnce(big("before", 300))
+    .mockResolvedValueOnce(streamParts([{ type: "error", error: {
+      statusCode: 413, responseBody: JSON.stringify({ error: { message: "prompt is too long" } }),
+    } }], []))
+    .mockResolvedValueOnce(big("after", 5));
+  const summaries = vi.spyOn(plainModel, "doGenerate");
+  const events = await runTurn("compactor", "overflow-tools", "use both tools");
+  expect(events.map((event) => event.type)).toEqual([
+    "message.user", "tool.call", "tool.result", "context.started", "context.settled", "tool.call", "tool.result", "turn.end",
+  ]);
+  expect(events.filter((event) => event.type === "tool.call").map((event) => event.input)).toEqual([{ size: 300 }, { size: 5 }]);
+  expect(summaries).toHaveBeenCalledTimes(1);
+  expect(JSON.stringify(summaries.mock.calls[0]![0].prompt)).toContain("Tool big returned");
+  expect(stream).toHaveBeenCalledTimes(4);
+  for (const [call] of stream.mock.calls.slice(2)) {
+    expect(JSON.stringify(call.prompt)).toContain(CHECKPOINT_MARKER);
+    expect(JSON.stringify(call.prompt)).toContain("use both tools");
+  }
+  expect(JSON.stringify(stream.mock.calls[3]![0].prompt)).toContain("after");
+  const saved = await getMessages(client, { agent: "compactor", session: "overflow-tools" });
+  expect(saved[0]).toEqual({ role: "user", content: CHECKPOINT_MARKER });
+  expect(saved.at(-2)?.role).toBe("tool");
+});
+
+test("a second overflow is terminal and does not commit the rejected checkpoint", async () => {
+  const stream = vi.spyOn(plainModel, "doStream").mockRejectedValue(overflow);
+  const summary = vi.spyOn(plainModel, "doGenerate");
+  const events = await runTurn("compactor", "overflow-twice", "answer me");
+  expect(stream).toHaveBeenCalledTimes(2);
+  expect(summary).toHaveBeenCalledTimes(1);
+  expect(events.at(-1)).toEqual({ type: "turn.error", message: "The request exceeds the model's context window." });
+  expect(JSON.stringify(await getMessages(client, { agent: "compactor", session: "overflow-twice" }))).not.toContain(CHECKPOINT_MARKER);
+});
+
+test("a summary rejection cannot start another overflow recovery", async () => {
+  const stream = vi.spyOn(plainModel, "doStream").mockRejectedValue(overflow);
+  const summary = vi.spyOn(plainModel, "doGenerate").mockRejectedValue(overflow);
+  const events = await runTurn("compactor", "overflow-summary", "summarize");
+  expect(stream).toHaveBeenCalledTimes(1);
+  expect(summary).toHaveBeenCalledTimes(1);
+  expect(events.find((event) => event.type === "context.settled")).toMatchObject({ outcome: "failed" });
+  expect(events.at(-1)?.type).toBe("turn.error");
+});
+
+test("a model with compaction disabled does not retry an oversized request", async () => {
+  const stream = vi.spyOn(plainModel, "doStream").mockRejectedValue(overflow);
+  const events = await runTurn("plain", "overflow-disabled", "hello");
+  expect(stream).toHaveBeenCalledTimes(1);
+  expect(events.map((event) => event.type)).toEqual(["message.user", "turn.error"]);
+});
+
+test("overflow after output neither compacts nor restarts the stream", async () => {
+  const stream = vi.spyOn(plainModel, "doStream").mockResolvedValueOnce(streamParts([
+    { type: "text-start", id: "partial" },
+    { type: "text-delta", id: "partial", delta: "already sent" },
+    { type: "error", error: overflow },
+  ], []));
+  const events = await runTurn("compactor", "overflow-late", "hello");
+  expect(stream).toHaveBeenCalledTimes(1);
+  expect(events.map((event) => event.type)).toEqual(["message.user", "turn.error"]);
+});
+
+test("an overflow after a tool call part cannot execute or repeat that tool", async () => {
+  const stream = vi.spyOn(plainModel, "doStream").mockResolvedValueOnce(streamParts([
+    { type: "tool-call", toolName: "big", toolCallId: "incomplete", input: JSON.stringify({ size: 42 }) },
+    { type: "error", error: overflow },
+  ], []));
+  const events = await runTurn("compactor", "overflow-late-tool", "hello");
+  expect(stream).toHaveBeenCalledTimes(1);
+  expect(events.map((event) => event.type)).toEqual(["message.user", "turn.error"]);
 });

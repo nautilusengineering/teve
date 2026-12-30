@@ -2,11 +2,13 @@
 // Adapted from `src/provider.ts` of `@temporalio/ai-sdk` 1.24.0 (MIT, see NOTICE).
 import { ApplicationFailure } from "@temporalio/common";
 import * as wf from "@temporalio/workflow";
+import { convertToLanguageModelPrompt } from "ai/internal";
+import { MODEL_CONTEXT_OVERFLOW } from "./context-overflow.js";
 /** Models whose calls run in the `invokeModel` and `invokeModelStreaming` activities, with these options. */
 export function activityModels({ streamingTopic, ...options }) {
     const activities = wf.proxyActivities(options);
     return {
-        languageModel: (modelId) => ({
+        languageModel: (modelId, compact) => ({
             specificationVersion: "v4",
             provider: "temporal",
             modelId,
@@ -29,7 +31,32 @@ export function activityModels({ streamingTopic, ...options }) {
                 if (streamingTopic === undefined) {
                     throw ApplicationFailure.nonRetryable("This model cannot stream. Pass `streamingTopic` to `activityModels`.");
                 }
-                const result = await activities.invokeModelStreaming({ modelId, options, streamingTopic });
+                let result;
+                try {
+                    result = await activities.invokeModelStreaming({ modelId, options, streamingTopic });
+                }
+                catch (error) {
+                    if (compact === undefined ||
+                        !(error instanceof wf.ActivityFailure) ||
+                        !(error.cause instanceof ApplicationFailure) ||
+                        error.cause.type !== MODEL_CONTEXT_OVERFLOW ||
+                        !wf.patched("compact-on-model-context-overflow"))
+                        throw error;
+                    const retry = await compact();
+                    if (retry === undefined)
+                        throw error;
+                    const prompt = await convertToLanguageModelPrompt({
+                        prompt: retry,
+                        supportedUrls: {},
+                        download: async (requests) => requests.map(() => null),
+                        provider: "temporal",
+                    });
+                    result = await activities.invokeModelStreaming({
+                        modelId,
+                        options: { ...options, prompt, providerOptions: retry.providerOptions ?? options.providerOptions },
+                        streamingTopic,
+                    });
+                }
                 // The activity published the parts as they arrived. This stream gives the AI SDK the finished content.
                 const stream = new ReadableStream({
                     start(controller) {

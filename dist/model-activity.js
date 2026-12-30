@@ -55,9 +55,15 @@ import { fileURLToPath } from "node:url";
 import { Context } from "@temporalio/activity";
 import { ApplicationFailure } from "@temporalio/common";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
+import { isContextOverflow, MODEL_CONTEXT_OVERFLOW } from "./context-overflow.js";
 import { MODEL_RESTART } from "./types.js";
 const HEARTBEAT_INTERVAL_MS = 2_000;
 const encoder = new TextEncoder();
+function rejectOverflow(error, recoverable) {
+    if (isContextOverflow(error)) {
+        throw ApplicationFailure.nonRetryable("The request exceeds the model's context window.", recoverable ? MODEL_CONTEXT_OVERFLOW : "ModelContextLimit");
+    }
+}
 function mergeMetadata(existing, incoming) {
     if (incoming === undefined)
         return existing;
@@ -71,11 +77,18 @@ export function createModelActivities(provider) {
     return {
         async invokeModel({ modelId, options }) {
             // The workflow's abort signal does not survive the activity boundary. Temporal's cancellation stands in.
-            return await provider.languageModel(modelId).doGenerate({ ...options, abortSignal: Context.current().cancellationSignal });
+            try {
+                return await provider.languageModel(modelId).doGenerate({ ...options, abortSignal: Context.current().cancellationSignal });
+            }
+            catch (error) {
+                rejectOverflow(error, false);
+                throw error;
+            }
         },
         /** Publishes each part of the stream to the workflow's stream, and returns the assembled result. */
         async invokeModelStreaming({ modelId, options, streamingTopic }) {
             const context = Context.current();
+            let beforeOutput = context.info.attempt === 1;
             // Temporal delivers cancellation with the reply to a heartbeat. A heartbeat per part alone would not see
             // a stop while the provider still processes the prompt.
             const heartbeat = setInterval(() => context.heartbeat(), HEARTBEAT_INTERVAL_MS);
@@ -109,6 +122,10 @@ export function createModelActivities(provider) {
                     const noteReasoning = (part) => reasoningMetadata.set(part.id, mergeMetadata(reasoningMetadata.get(part.id), part.providerMetadata));
                     for await (const part of streamed.stream) {
                         context.heartbeat();
+                        if (part.type === "error")
+                            rejectOverflow(part.error, beforeOutput);
+                        if (part.type !== "stream-start" && part.type !== "response-metadata" && part.type !== "raw")
+                            beforeOutput = false;
                         events.publish(encoder.encode(JSON.stringify(part)));
                         switch (part.type) {
                             case "stream-start":
@@ -196,6 +213,11 @@ export function createModelActivities(provider) {
                     if (result_1)
                         await result_1;
                 }
+            }
+            catch (error) {
+                if (!context.cancellationSignal.aborted)
+                    rejectOverflow(error, beforeOutput);
+                throw error;
             }
             finally {
                 clearInterval(heartbeat);
