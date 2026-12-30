@@ -63,7 +63,7 @@ export interface LoadedAgent {
     };
     prepareStep?: AgentConfig["prepareStep"];
     stopWhen?: AgentConfig["stopWhen"];
-    resolve?: (turn: DynamicTurn) => Promise<LoadedAgent>;
+    resolve?: (turn: DynamicTurn, model?: ChildBinding["model"]) => Promise<LoadedAgent>;
     children?: Map<string, LoadedAgent>;
     specialist?: Pick<TaskTarget, "description" | "exposed">;
 }

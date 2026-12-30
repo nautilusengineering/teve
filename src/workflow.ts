@@ -5,6 +5,7 @@ import { FINAL_REPLY_TASK_SYSTEM_BLOCK, renderTaskWaitResult, TASK_APPROVAL_GUID
 import { callableInProgram } from "./execution/code-mode/catalog.js";
 import { executeProgramTool, type ProgramTools } from "./execution/dynamic-workflow/execute.js";
 import { TaskRuntime, reportChildOutcome } from "./execution/tasks/runtime.js";
+import { agentModelValidationSchema } from "./execution/tasks/schema.js";
 import { sameChild, sameTaskAuthScope, taskOwner } from "./execution/tasks/table.js";
 import { approvalExempt, isManagedTaskTool, taskTools } from "./execution/tasks/tools.js";
 import { validChildBinding } from "./execution/tasks/path.js";
@@ -270,8 +271,13 @@ const { evaluateToolApproval } = wf.proxyActivities<TeveActivities>({
   heartbeatTimeout: "15 seconds",
   retry: { maximumAttempts: 1 },
 });
-const { resolveToolStartLabel } = wf.proxyLocalActivities<TeveActivities>({
+const { resolveToolStartLabel: resolveToolStartLabelLocally } = wf.proxyLocalActivities<TeveActivities>({
   scheduleToCloseTimeout: "1 second",
+  retry: { maximumAttempts: 1 },
+});
+const { resolveToolStartLabel } = wf.proxyActivities<TeveActivities>({
+  startToCloseTimeout: "5 seconds",
+  scheduleToCloseTimeout: "10 seconds",
   retry: { maximumAttempts: 1 },
 });
 
@@ -498,7 +504,7 @@ interface SessionTools {
   serializeSandbox?(): boolean;
   foregroundTasks?(): { runtime: TaskRuntime; identity: TurnIdentity } | undefined;
   pinToolWork?(request: RunToolInput): () => void;
-  runTaskTool?(manifest: ToolManifest, request: RunToolInput, startTask?: StartTaskCall, programTools?: ProgramTools): Promise<unknown>;
+  runTaskTool?(manifest: ToolManifest, request: RunToolInput, startTask?: StartTaskCall, programTools?: ProgramTools, offeredTasks?: AgentManifest["tasks"]): Promise<unknown>;
   retainToolArtifacts(): void;
   runInlineStep(
     call: PromptCall, caller: ToolSessionRef,
@@ -555,8 +561,13 @@ async function runWorkflowTool(
   startTask?: StartTaskCall,
   programTools?: ProgramTools,
   program?: true,
+  offeredTasks?: AgentManifest["tasks"],
 ): Promise<unknown> {
-  const problem = schemaProblem(manifest.inputSchema, input, "input");
+  const schema = manifest.workflow === "agent" && (offeredTasks?.dynamicModels ||
+      (manifest.name === "agent" && "model" in (manifest.inputSchema.properties as object ?? {}) &&
+        wf.patched("validate-delegated-model-at-admission")))
+    ? agentModelValidationSchema(manifest.inputSchema) : manifest.inputSchema;
+  const problem = schemaProblem(schema, input, "input");
   if (problem !== undefined) throw invalidInput(problem);
   switch (manifest.workflow) {
     case "sleep": {
@@ -569,7 +580,7 @@ async function runWorkflowTool(
     case "program":
     case "task-wait":
     case "task-cancel":
-      if (session.runTaskTool !== undefined) return await session.runTaskTool(manifest, request, startTask, programTools);
+      if (session.runTaskTool !== undefined) return await session.runTaskTool(manifest, request, startTask, programTools, offeredTasks);
       throw new Error("Managed tasks are unavailable in this turn.");
     case "no_reply":
       if (session.workingTasks?.()) throw new Error("Wait for working tasks before ending the turn.");
@@ -914,6 +925,8 @@ function toolRuns(
             agent: agent.name,
             tool: manifest.name,
             input,
+            ...(agent.tasks?.targets.some((target) => target.models) &&
+              (manifest.workflow === "agent" || manifest.workflow === "program") && { delegatingModel: agent.model }),
             callId: call.callId,
             turn,
             ...(manifest.outputMode && { outputMode: manifest.outputMode }),
@@ -924,7 +937,10 @@ function toolRuns(
             ...(stepSnapshotId !== undefined && { stepSnapshotId }),
           };
           if (projectStartLabel && !gated) {
-            startLabel = await resolveToolStartLabel(request).catch((error: unknown) => {
+            const readsWorkflow = request.offering !== undefined || agent.dynamicDefinitions !== undefined || turn.parent !== undefined;
+            const resolveLabel = readsWorkflow && wf.patched("resolve-dynamic-tool-label-in-activity")
+              ? resolveToolStartLabel : resolveToolStartLabelLocally;
+            startLabel = await resolveLabel(request).catch((error: unknown) => {
               if (wf.isCancellation(error)) throw error;
               return undefined;
             });
@@ -1022,7 +1038,8 @@ function toolRuns(
           let label: string | undefined;
           if (manifest.subscription) output = await session.runSubscriptionTool(request);
           else if (manifest.workflow) {
-            output = await runWorkflowTool(manifest, input, call.callId, session, request, startTask, programTools, promptCall.program);
+            output = await runWorkflowTool(manifest, input, call.callId, session, request, startTask, programTools,
+              promptCall.program, agent.tasks?.dynamicModels ? agent.tasks : undefined);
           } else if (manifest.connection) {
             output = await session.callConnection(
               promptCall,
@@ -2558,7 +2575,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
       if (tasks !== undefined && taskIdentity !== undefined) return { runtime: tasks, identity: taskIdentity };
     },
     workingTasks: () => tasks?.working() === true,
-    async runTaskTool(manifest, request, startTask, programTools) {
+    async runTaskTool(manifest, request, startTask, programTools, offeredTasks) {
+      const targets = offeredTasks?.targets ?? taskCatalog?.targets;
+      const offeredIdentity = offeredTasks?.dynamicModels ? taskIdentity : undefined;
+      const offeredSchedule = taskSchedule;
       const value = request.input;
       if (tasks === undefined || taskIdentity === undefined) throw new Error("Managed tasks are unavailable in this turn.");
       if (manifest.workflow === "task-wait") {
@@ -2576,7 +2596,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
           throw new Error("The program was interrupted by a steering message.");
         }
         return await executeProgramTool(manifest.program, (value as { js: string }).js, request, {
-          runtime: tasks, identity: taskIdentity, targets: taskCatalog?.targets ?? [], schedule: taskSchedule,
+          runtime: tasks, identity: taskIdentity, targets: targets ?? [], schedule: taskSchedule,
           ask: (call, question) => tools.ask(
             { ...call, ...(wf.patched("clean-up-program-prompts") && { program: true }) }, question, true,
           ),
@@ -2591,7 +2611,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
             : beginForeground !== undefined) && { pinToolWork }),
           ...(request.approval !== undefined && {
             async callAgent(callId, host) {
-              const target = taskCatalog?.targets.find(({ name }) => name === host.target);
+              const target = targets?.find(({ name }) => name === host.target);
               if (target === undefined) throw new Error("This subagent is unavailable.");
               let started = false;
               let requested = false;
@@ -2608,8 +2628,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   programAgent: { target: target.name, input: host.input },
                 }, announce);
                 if (tools.cancelled()) throw new Error(CANCELLED_CALL_RESULT);
-                return await tasks!.callProgramChild(target, callId, host.input, taskIdentity!, { ...request, input: null },
-                  taskSchedule, (taskId) => {
+                return await tasks!.callProgramChild(target, callId, host.input, offeredIdentity ?? taskIdentity!, { ...request, input: null },
+                  offeredIdentity === undefined ? taskSchedule : offeredSchedule, (taskId) => {
                     started = true;
                     events.publish({ type: "call.started", callId, taskId, ...(clearance.clearedBy && { clearedBy: clearance.clearedBy }) });
                   }, liveDelegation(), childTurnAuth);
@@ -2624,9 +2644,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
           }),
         });
       }
-      const target = taskCatalog?.targets.find(({ name, exposed }) => exposed && name === manifest.name);
+      const target = targets?.find(({ name, exposed }) => exposed && name === manifest.name);
       if (target === undefined) throw new Error("This subagent was not offered for the turn.");
-      return await tasks.admit(target, request.callId, value as { message: string; taskId?: string }, taskIdentity, request, taskSchedule, undefined, startTask, liveDelegation(), childTurnAuth);
+      return await tasks.admit(target, request.callId, value as { message: string; taskId?: string; model?: string; reasoning?: string }, taskIdentity, request, taskSchedule, undefined, startTask, liveDelegation(), childTurnAuth);
     },
     retainToolArtifacts: () => { hasToolArtifacts = true; },
     cancelled: () => running?.cancelledBy !== undefined,
@@ -4528,7 +4548,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
             tasks.beginTurn(agent.tasks?.historyBytes, retainTaskResults);
           };
           if (!directReply && new Set(batchCallers.map(taskOwner)).size <= 1) {
-            if (hasProgram || tasks !== undefined || agent.tasks?.targets.some(({ exposed }) => exposed)) beginTasks();
+            if (hasProgram || tasks !== undefined || agent.tasks?.dynamicModels || agent.tasks?.targets.some(({ exposed }) => exposed)) beginTasks();
             const canDetach = hasProgram || agent.dynamicDefinitions?.perStep || agent.tools.some((tool) =>
               tool.authoredWorkflow || tool.builtinBash || tool.deferredTargets?.some((target) => target.authoredWorkflow)
             );

@@ -1,5 +1,5 @@
 import { AGENT_SERVE_TOOL_DESCRIPTION, TASK_CANCEL_DESCRIPTION, TASK_CANCEL_TASK_ID_DESCRIPTION, TASK_WAIT_DESCRIPTION, TASK_WAIT_TIMEOUT_DESCRIPTION, } from "./render.js";
-import { agentTaskSchema } from "./schema.js";
+import { agentModelSchema, agentTaskSchema, openAgentModelSchema } from "./schema.js";
 import { TASK_CANCEL, TASK_WAIT } from "./types.js";
 const TASK_READ = Symbol.for("teve.task-read");
 export const markTaskRead = (definition) => Object.assign(definition, { [TASK_READ]: true });
@@ -12,7 +12,7 @@ export function taskTools(catalog, hasProgram = false) {
     if (offered.length === 0 && !hasProgram)
         return [];
     return [
-        ...offered.map(({ name, description }) => workflowTool(name, "agent", `${description.trimEnd()} ${AGENT_SERVE_TOOL_DESCRIPTION}`.trimStart(), agentTaskSchema)),
+        ...offered.map(({ name, description, models, openModels }) => workflowTool(name, "agent", `${description.trimEnd()} ${AGENT_SERVE_TOOL_DESCRIPTION}`.trimStart(), models !== undefined ? agentModelSchema(models) : openModels !== undefined ? openAgentModelSchema() : agentTaskSchema)),
         workflowTool(TASK_WAIT, "task-wait", TASK_WAIT_DESCRIPTION, {
             type: "object", properties: { timeoutSeconds: { type: "integer", minimum: 1, description: TASK_WAIT_TIMEOUT_DESCRIPTION } },
             additionalProperties: false,

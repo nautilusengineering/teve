@@ -65,6 +65,8 @@ export declare class TaskRuntime {
     admit(target: TaskTarget, callId: string, input: {
         message: string;
         taskId?: string;
+        model?: string;
+        reasoning?: string;
         files?: readonly FileRef[];
         outputSchema?: Record<string, unknown>;
     }, identity: TurnIdentity, request: RunToolInput, schedule?: SessionSchedule, oneShot?: AgentTask, startTask?: (taskId: string) => void, live?: ChildAdmission["live"], turnAuth?: () => ChildTurnAuth | undefined): Promise<string>;

@@ -2671,6 +2671,8 @@ restrictions and resolves its own credentials. Child tools and dynamic
 definitions can read the parent session and original call in
 `ctx.session.parent`.
 
+See [delegated model selection](delegated-models.md).
+
 A turn that offers delegation also offers `eve__task_wait({ timeoutSeconds? })`
 and `eve__task_cancel({ taskId })`. Task results reach the model as
 `<task_result>` messages in the current turn. A turn stays open while its
@@ -2775,7 +2777,7 @@ result has the shape `{ result, logs }`. Both `console` and
 `globalThis.console` write to the same bounded program log.
 
 - `ctx.agents` lists the names and descriptions of authorized local agents, including specialists marked `tool: false`.
-- `ctx.agent(name, { message, outputSchema?, files? })` starts a fresh child. It returns text or a structured reply validated by the child. Files use `{ url, mediaType, filename? }` with HTTPS URLs and no embedded credentials. The child receives the turn's pinned caller and schedule restrictions.
+- `ctx.agent(name, { message, model?, reasoning?, outputSchema?, files? })` starts a child with the pinned caller and schedule restrictions. It returns text or a validated structured reply. Files use `{ url, mediaType, filename? }` with credential-free HTTPS URLs.
 - `ctx.ask({ prompt, title?, display?, options?, allowFreeform?, initialOptionId? })` uses the session's question and answer path. A second concurrent question fails with a catchable error. The result has a `status` of `answered`, `cancelled`, or `unavailable`. An answered result includes `optionId` or `text`.
 - `ctx.sleep(seconds)` starts a durable timer and returns `{ waitedSeconds }`.
 - `ctx.progress(value)` publishes a `call.progress` event carrying the JSON value in `output`.

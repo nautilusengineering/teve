@@ -10,6 +10,7 @@ import { defaultToolModelOutput } from "./vendor/eve/tools/model-output.js";
 import { fromJSONSchema } from "zod";
 import { approvalExempt, isManagedTaskTool, isTaskRead } from "./execution/tasks/tools.js";
 import { delegatedActivities } from "./subagents/session.js";
+import { agentModelValidationSchema } from "./execution/tasks/schema.js";
 import { isInternalAgent } from "./subagents/discovery.js";
 import { validChildBinding } from "./execution/tasks/path.js";
 import { CHILD_BINDING_QUERY, TASK_IDLE_MS, type ChildBinding } from "./execution/tasks/types.js";
@@ -166,6 +167,7 @@ import type { Answer } from "./vendor/eve/shared/input.js";
 
 export interface RunToolInput {
   conditionalEndsTurn?: true;
+  delegatingModel?: string;
   connectionName?: string;
   connectionOperation?: { version: string; annotations?: ConnectionToolAnnotations };
   deferredSource?: string;
@@ -738,6 +740,11 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       if ((ref.sourceDigest !== undefined && current.toolSourceDigest?.(ref.source) !== ref.sourceDigest) ||
           (ref.bundleDigest !== undefined && current.toolBundleDigest?.(ref.source) !== ref.bundleDigest) ||
           (ref.policyDigest !== undefined && current.approvalPolicyDigest !== ref.policyDigest)) throw mismatch();
+      const recordedTasks = recorded?.tasks?.dynamicModels ? recorded.tasks : undefined;
+      if (recorded !== undefined && recordedTasks !== undefined && ref.source === "task:agent") {
+        if (revision !== ref.revision || expected?.workflow !== "agent") throw mismatch();
+        return { ...current, manifest: { ...current.manifest, tasks: recordedTasks, tools: recorded.tools } };
+      }
       const definitionSnapshot = ref.definitionSnapshotId ?? ref.snapshotId;
       const cached = revision === ref.revision
         ? offerings.get(offeringKey(definitionSnapshot, ref.revision)) : undefined;
@@ -753,7 +760,11 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
         const manifest = await turnManifest(agent, args.agent, frame.turn, scoped);
         const rebuilt = manifest.tools.find((tool) => tool.name === args.tool);
         if (!rebuilt || !matches(toCandidate(rebuilt))) throw mismatch();
-        return { ...agent, tools: new Map([...agent.tools, ...scoped]) };
+        return {
+          ...agent,
+          tools: new Map([...agent.tools, ...scoped]),
+          ...(recordedTasks !== undefined && { manifest: { ...agent.manifest, tasks: recordedTasks } }),
+        };
       };
       if (ref.scope === "turn") {
         const frame = await readFrame(definitionSnapshot);
@@ -1899,7 +1910,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
           if (args.clientTool && clientTool?.clientOutputSchema === undefined) throw new Error("The client tool is unavailable.");
           const input = tool === undefined ? plainJson(args.input, "Delegated input") :
             await validatedApprovalInput(tool, args.input, clientTool);
-          if (tool === undefined && !(await fromJSONSchema(capability!.inputSchema).safeParseAsync(input)).success) {
+          if (tool === undefined && !(await fromJSONSchema(agentModelValidationSchema(capability!.inputSchema)).safeParseAsync(input)).success) {
             throw new Error("The proposed delegation input is invalid.");
           }
           const checked = fingerprint(args, input);

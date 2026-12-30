@@ -26,6 +26,8 @@ export type ProgramHostAction =
       readonly target: string;
       readonly input: {
         readonly message: string;
+        readonly model?: string;
+        readonly reasoning?: string;
         readonly outputSchema?: JsonObject;
         readonly files?: readonly FileRef[];
       };
