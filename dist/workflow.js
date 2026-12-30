@@ -78,13 +78,13 @@ const { evaluateToolApproval } = wf.proxyActivities({
     heartbeatTimeout: "15 seconds",
     retry: { maximumAttempts: 1 },
 });
-const { resolveToolStartLabel } = wf.proxyLocalActivities({
+const { resolveToolStartLabel: resolveToolStartLabelLocally } = wf.proxyLocalActivities({
     scheduleToCloseTimeout: "1 second",
     retry: { maximumAttempts: 1 },
 });
-const { resolveToolStartLabel: resolveOfferedToolStartLabel } = wf.proxyActivities({
-    startToCloseTimeout: "2 seconds",
-    scheduleToCloseTimeout: "5 seconds",
+const { resolveToolStartLabel } = wf.proxyActivities({
+    startToCloseTimeout: "5 seconds",
+    scheduleToCloseTimeout: "10 seconds",
     retry: { maximumAttempts: 1 },
 });
 const { readParentSteering } = wf.proxyActivities({
@@ -626,8 +626,9 @@ function toolRuns(agent, events, sandbox, session, turn) {
                     ...(stepSnapshotId !== undefined && { stepSnapshotId }),
                 };
                 if (projectStartLabel && !gated) {
-                    const resolveStartLabel = request.offering === undefined ? resolveToolStartLabel : resolveOfferedToolStartLabel;
-                    startLabel = await resolveStartLabel(request).catch((error) => {
+                    const readsWorkflow = request.offering !== undefined || agent.dynamicDefinitions !== undefined || turn.parent !== undefined;
+                    const resolveLabel = readsWorkflow ? resolveToolStartLabel : resolveToolStartLabelLocally;
+                    startLabel = await resolveLabel(request).catch((error) => {
                         if (wf.isCancellation(error))
                             throw error;
                         return undefined;
