@@ -1,5 +1,5 @@
 // Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/session-event-stream.ts.
-// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths and backported Eve 1.31 session lifecycle behavior.
 import type { SessionStoreTransport } from "./session-store-transport.js";
 import type { SessionStreamOptions } from "./types.js";
 import type { SessionStreamEvent } from "../protocol/session-event.js";
@@ -10,6 +10,7 @@ export interface SessionEventStreamOptions {
   readonly reconnect?: SessionStreamOptions["reconnect"];
   readonly onEvent: (event: SessionStreamEvent, historical: boolean) => void;
   readonly onError: (error: unknown) => void;
+  readonly onPosition?: (position: number) => void;
 }
 
 export class SessionEventStream {
@@ -30,6 +31,9 @@ export class SessionEventStream {
           onCaughtUp: () => {
             historical = false;
             this.#caughtUp.resolve();
+          },
+          onPosition: (position) => {
+            if (!this.#controller.signal.aborted) options.onPosition?.(position);
           },
           resolveHeaders: () => this.#headers,
           resolveReconnectPolicy: () => this.#reconnectPolicy,

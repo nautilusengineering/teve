@@ -5,6 +5,7 @@ export const FIXED_SCHEDULE_WORKFLOW = "fixedSchedule";
 /** Older clients send a message with this signal. `sendMessage` uses `MESSAGE_UPDATE`. */
 export const MESSAGE_SIGNAL = "message";
 export const MESSAGE_UPDATE = "sendMessage";
+export const REPLY_UPDATE = "postReply";
 export const ANSWER_UPDATE = "answerQuestion";
 export const RESPOND_UPDATE = "respond";
 export const PENDING_INTERACTIONS_QUERY = "pendingInteractions";
@@ -12,6 +13,7 @@ export const CLAIM_TOOL_UPDATE = "claimTool";
 export const SUBMIT_TOOL_RESULT_UPDATE = "submitToolResult";
 export const CANCEL_UPDATE = "cancelTurn";
 export const CLEAR_UPDATE = "clearSession";
+export const EMIT_DATA_UPDATE = "emitData";
 export const WITHDRAW_UPDATE = "withdrawMessage";
 export const SIGN_IN_UPDATE = "completeSignIn";
 export const MESSAGES_QUERY = "messages";

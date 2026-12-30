@@ -32,6 +32,7 @@ export function useEveAgent(options = {}) {
         }
         storeRef.current = new SessionStore({
             auth: options.auth,
+            operationId: options.operationId,
             headers: options.headers,
             baseUrl: resolveEveAgentBaseUrl({ agent: options.agent, baseUrl: options.baseUrl }),
             initialEvents: options.initialEvents,
@@ -79,7 +80,10 @@ export function useEveAgent(options = {}) {
             if (active)
                 setAutoResumePending(false);
         };
-        const timeout = setTimeout(() => void store.resume().then(finish, finish), 0);
+        const timeout = setTimeout(() => {
+            if (resumeOnMountRef.current)
+                void store.resume().then(finish, finish);
+        }, 0);
         return () => {
             active = false;
             clearTimeout(timeout);
@@ -90,8 +94,19 @@ export function useEveAgent(options = {}) {
     const clear = useCallback(() => store.clear(), [store]);
     const compact = useCallback(() => store.compact(), [store]);
     const newSession = useCallback(() => {
+        resumeOnMountRef.current = false;
+        setAutoResumePending(false);
         store.newSession();
         setPrewarmResetGeneration((generation) => generation + 1);
+    }, [store]);
+    const replaceSession = useCallback((nextSnapshot, replaceOptions) => {
+        const previous = store.snapshot;
+        const result = store.replaceSession(nextSnapshot, replaceOptions);
+        if (store.snapshot !== previous) {
+            resumeOnMountRef.current = false;
+            setAutoResumePending(false);
+        }
+        return result;
     }, [store]);
     const prewarm = useCallback(() => store.prewarm(), [store]);
     const resume = useCallback(() => store.resume(), [store]);
@@ -109,6 +124,7 @@ export function useEveAgent(options = {}) {
         clear,
         compact,
         newSession,
+        replaceSession,
         prewarm,
         end,
         respond,
@@ -121,6 +137,7 @@ export function useEveAgent(options = {}) {
         compact,
         follow,
         newSession,
+        replaceSession,
         prewarm,
         end,
         respond,

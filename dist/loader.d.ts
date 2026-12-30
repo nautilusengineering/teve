@@ -10,7 +10,7 @@ import { AgentSandbox } from "./sandbox/runtime.js";
 import { type MemoryDefinition } from "./memory.js";
 import { type LoadedHook } from "./hooks/runtime.js";
 import { type FixedSchedule, type LoadedSchedules } from "./schedules/load.js";
-import { type AgentManifest, type TurnRef } from "./types.js";
+import { type AgentManifest, type DeferredTarget, type TurnRef } from "./types.js";
 import { type TaskTarget } from "./execution/tasks/types.js";
 export interface Skill {
     name: string;
@@ -91,7 +91,15 @@ export interface ResolveTurn {
     dynamic?: DynamicTurn;
 }
 export declare function toSchema(input: ToolDefinition["inputSchema"]): Schema<unknown>;
+export declare function activityLabelOf(definition: AuthoredTool): {
+    activityLabel: "hidden";
+} | {
+    activityLabel: "dynamic";
+} | {
+    activityLabel?: undefined;
+};
 export declare function checkEndsTurn(definition: AuthoredTool, label: string, harness: AgentConfig["harness"]): void;
+export declare function endsTurnMode(definition: AuthoredTool, applies: boolean): DeferredTarget["endsTurn"];
 export declare const endsTurnDescription: (description: string, endsTurn: boolean) => string;
 /** Loads the optional `teve.config.ts` from the project root. */
 export declare function loadConfig(root: string): Promise<TeveConfig>;

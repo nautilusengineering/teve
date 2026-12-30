@@ -155,7 +155,7 @@ export class TaskRuntime {
     list(tasks, identity) {
         return tasks.filter((task) => !task.oneShot && !this.idleExpired(task) &&
             (identity === undefined || this.owned(task.binding.taskId, identity) !== undefined))
-            .map(({ binding, target }) => ({ id: binding.taskId, tool: target.name }));
+            .map(({ binding, target, label }) => ({ id: binding.taskId, tool: target.name, ...(label !== undefined && { label }) }));
     }
     listedWorking(identity) {
         return [...this.list(this.table.working(), identity), ...this.programs.listed(identity)];
@@ -240,6 +240,8 @@ export class TaskRuntime {
             this.checkProgramCapacity();
         const call = this.table.admit(task, callId, Date.now() + TASK_CALL_MS);
         this.callsThisTurn++;
+        if (started && !task.oneShot && request.startLabel !== undefined)
+            task.label = request.startLabel;
         const { binding } = task;
         if (started)
             this.publish({ type: "task.started", taskId: binding.taskId, name: target.name, kind: "agent", startedBy: { callId } });

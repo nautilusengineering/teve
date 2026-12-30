@@ -2,7 +2,7 @@
 // Adapted from `src/provider.ts` of `@temporalio/ai-sdk` 1.24.0 (MIT, see NOTICE).
 import { ApplicationFailure } from "@temporalio/common";
 import * as wf from "@temporalio/workflow";
-import type { Model, ModelActivities, ModelPart } from "./model-activity.js";
+import type { Model, ModelActivities, ModelPart, ModelResult } from "./model-activity.js";
 
 export interface ActivityModelOptions extends wf.ActivityOptions {
   /** The topic of the workflow's stream that takes the parts of a streamed call. */
@@ -10,10 +10,12 @@ export interface ActivityModelOptions extends wf.ActivityOptions {
 }
 
 /** Models whose calls run in the `invokeModel` and `invokeModelStreaming` activities, with these options. */
-export function activityModels({ streamingTopic, ...options }: ActivityModelOptions): { languageModel(modelId: string): Model } {
+export function activityModels({ streamingTopic, ...options }: ActivityModelOptions): {
+  languageModel(modelId: string, onStreaming?: (active: boolean) => void): Model;
+} {
   const activities = wf.proxyActivities<ModelActivities>(options);
   return {
-    languageModel: (modelId) => ({
+    languageModel: (modelId, onStreaming) => ({
       specificationVersion: "v4",
       provider: "temporal",
       modelId,
@@ -36,7 +38,13 @@ export function activityModels({ streamingTopic, ...options }: ActivityModelOpti
         if (streamingTopic === undefined) {
           throw ApplicationFailure.nonRetryable("This model cannot stream. Pass `streamingTopic` to `activityModels`.");
         }
-        const result = await activities.invokeModelStreaming({ modelId, options, streamingTopic });
+        let result: ModelResult;
+        onStreaming?.(true);
+        try {
+          result = await activities.invokeModelStreaming({ modelId, options, streamingTopic });
+        } finally {
+          onStreaming?.(false);
+        }
         // The activity published the parts as they arrived. This stream gives the AI SDK the finished content.
         const stream = new ReadableStream<ModelPart>({
           start(controller) {

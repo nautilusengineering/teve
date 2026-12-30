@@ -151,6 +151,7 @@ export interface ApprovalClearance {
 }
 
 export interface EvaluatedApproval extends ApprovalDecision {
+  startLabel?: string;
   fingerprint: string;
   input: import("ai").JSONValue;
 }

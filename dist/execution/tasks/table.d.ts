@@ -16,6 +16,7 @@ export interface AgentTask {
     binding: ChildBinding;
     target: Pick<TaskTarget, "name" | "agent">;
     streamParent?: string;
+    label?: string;
     owner: string;
     initiator: string;
     sequence: number;

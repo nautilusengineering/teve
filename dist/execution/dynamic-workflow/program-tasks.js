@@ -15,7 +15,7 @@ export class ProgramTasks {
     get size() { return this.running.size; }
     listed(identity) {
         return [...this.running.values()].filter((task) => task.background && (identity === undefined || this.owned(task, identity)))
-            .map(({ id, name }) => ({ id, tool: name }));
+            .map(({ id, name, label }) => ({ id, tool: name, ...(label !== undefined && { label }) }));
     }
     owned(task, identity) {
         return task.owner === taskOwner(identity.current) && task.initiator === taskOwner(identity.initiator);
@@ -45,7 +45,7 @@ export class ProgramTasks {
         const background = options.mode === "task";
         const id = background ? wf.uuid4() : callId;
         const task = {
-            id, name, owner: taskOwner(identity.current), initiator: taskOwner(identity.initiator),
+            id, name, label: options.label, owner: taskOwner(identity.current), initiator: taskOwner(identity.initiator),
             background, scope: new wf.CancellationScope(),
         };
         this.running.set(id, task);

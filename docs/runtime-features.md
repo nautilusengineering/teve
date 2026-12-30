@@ -105,3 +105,11 @@ const { status } = await withdrawMessage(client, { ...ref, deliveryId });
 - A reader of the message ends with `turn.cancelled`. In eve's stream, the delivery settles as `ignored` with the reason `withdrawn`.
 - Over HTTP, send `{ "deliveryId": "..." }` to `POST /eve/v1/session/:sessionId/withdraw`. `createTeveHttpClient` has `withdrawMessage(sessionId, deliveryId)`, and `useTeveAgent` has `withdrawMessage(deliveryId)`.
 - Deploy the worker before the code that calls this. An earlier worker refuses the Update.
+
+## Replace a saved client session
+
+`SessionStore` and `useTeveAgent` can swap a store-owned session in place with `replaceSession(snapshot)`. Pass `{ resume: true }` to catch up from the saved event cursor. Replacement aborts local requests and reads while server turns continue. If the client rejects the snapshot during hydration or attachment, the current session stays usable.
+
+An authenticated client can pass a non-empty `operationId` to retry initial HTTP session creation. Its verified identity, including issuer and tenant attributes, scopes the key. While the session is active, a retry returns the same session and delivery ID. Only the request that starts the session can supply its initial message. After retrying an idle create, send the first message to the returned session.
+
+Once the execution ends, the same key can start a fresh execution at the same named session URL. Use a new key to keep the sessions at separate URLs. Anonymous clients can create sessions by omitting `operationId`. If you implement `sessions.create` for the Next.js handler, make registration with the same session ID and owner idempotent so concurrent starts and reuse after end can both succeed.

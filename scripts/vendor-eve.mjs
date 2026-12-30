@@ -59,6 +59,8 @@ const ENTRIES = [
   "shared/delivery.ts",
   "shared/resolve-text.ts",
   "client/index.ts",
+  "client/session-store.ts",
+  "client/session-store-state.ts",
   "client/frameworks/react/use-eve-agent.ts",
   "public/channels/auth.ts",
   "channel/auth/result.ts",
@@ -125,7 +127,6 @@ const EXTENSION_EDITS = {
   },
 };
 
-if (add && !ENTRIES.includes(add)) throw new Error(`Unknown eve entry "${add}".`);
 
 const SHIMS = {
   "channel/agent-description.ts": "channels/shims/channel.ts",
@@ -196,13 +197,245 @@ const SHIMS = {
   "dynamic/definition.ts": "hooks/shims/dynamic.ts",
 };
 
+const replaceSessionChange = "the import paths and backported replaceSession from vercel/eve#8049";
+const replaceSessionExport = ["  CustomDataEvent,\n", "  CustomDataEvent,\n  ReplaceSessionOptions,\n"];
+const sessionLifecycleChange = "the import paths and backported Eve 1.31 session lifecycle behavior";
+const operationIdOption = "  readonly operationId?: string;\n";
+const onPositionOption = "  readonly onPosition?: (position: number) => void;\n";
+
 const SOURCE_EDITS = {
+  "client/conversation.ts": {
+    changed: sessionLifecycleChange,
+    replacements: [["  answer(answers:", `  discardUnacceptedAnswers(): void {
+    let changed = false;
+    for (const [id, pending] of this.#pendingAnswers) {
+      if (pending.deliveryId === undefined) {
+        this.#pendingAnswers.delete(id);
+        changed = true;
+      }
+    }
+    if (changed) this.#answersChanged();
+  }
+
+  answer(answers:`]],
+  },
+  "client/conversation-client.ts": {
+    changed: sessionLifecycleChange,
+    replacements: [["  closeStream(): void {", `  advancePosition(position: number): void {
+    this.#conversation.advancePosition(position);
+  }
+
+  discardUnacceptedAnswers(): void {
+    this.#conversation.discardUnacceptedAnswers();
+  }
+
+  closeStream(): void {`]],
+  },
   "client/optimistic-message-submissions.ts": {
-    from: "if (row?.consumedAt !== undefined) this.#submissions.delete(id);",
-    to: 'if (row?.consumedAt !== undefined || row?.reason === "withdrawn") this.#submissions.delete(id);',
-    changed: "the import paths and drops a withdrawn message",
+    replacements: [[
+      "if (row?.consumedAt !== undefined) this.#submissions.delete(id);",
+      'if (row?.consumedAt !== undefined || row?.reason === "withdrawn") this.#submissions.delete(id);',
+    ], ["  submit(input:", `  discardUnconfirmed(): void {
+    let changed = false;
+    for (const [id, submission] of this.#submissions) {
+      if (submission.deliveryId === undefined && submission.error === undefined) {
+        this.#submissions.delete(id);
+        changed = true;
+      }
+    }
+    if (changed) this.#publish();
+  }
+
+  submit(input:`]],
+    changed: sessionLifecycleChange + " and removes withdrawn messages",
+  },
+  "client/types.ts": {
+    changed: sessionLifecycleChange,
+    replacements: [["export interface CreateSessionOptions {\n", "export interface CreateSessionOptions {\n" + operationIdOption]],
+  },
+  "client/session.ts": {
+    changed: sessionLifecycleChange,
+    replacements: [
+      ["      canStreamInline ? 0 : undefined,\n", "      canStreamInline ? 0 : undefined,\n      input.operationId,\n"],
+      ["  const body = options.stubs === undefined ? undefined : JSON.stringify({ stubs: options.stubs });", `  const payload = { stubs: options.stubs, operationId: options.operationId };
+  const body = Object.values(payload).every((value) => value === undefined) ? undefined : JSON.stringify(payload);`],
+      ["  streamStartIndex?: number,\n", "  streamStartIndex?: number,\n  operationId?: string,\n"],
+      ["  if (stubs !== undefined) body.stubs = stubs;", "  if (stubs !== undefined) body.stubs = stubs;\n  if (operationId !== undefined) body.operationId = operationId;"],
+      ["\n  readonly onCaughtUp?: () => void;\n", "\n  readonly onCaughtUp?: () => void;\n" + onPositionOption],
+      ["    readonly onCaughtUp?: () => void;\n", "    readonly onCaughtUp?: () => void;\n  " + onPositionOption],
+      ["      onCaughtUp: options?.onCaughtUp,", `      onCaughtUp: options?.onCaughtUp,
+      onPosition: (position) => {
+        this.#advanceStreamIndex(position);
+        options?.onPosition?.(position);
+      },`],
+      ["      onCaughtUp: input.onCaughtUp,", "      onCaughtUp: input.onCaughtUp,\n      onPosition: input.onPosition,"],
+    ],
+  },
+  "client/session-store-transport.ts": {
+    changed: sessionLifecycleChange,
+    replacements: [
+      ["  readonly onCaughtUp: () => void;\n", "  readonly onCaughtUp: () => void;\n" + onPositionOption],
+      ["        onCaughtUp: options.onCaughtUp,", "        onCaughtUp: options.onCaughtUp,\n        onPosition: options.onPosition,"],
+    ],
+  },
+  "client/session-event-stream.ts": {
+    changed: sessionLifecycleChange,
+    replacements: [
+      ["  readonly onError: (error: unknown) => void;\n", "  readonly onError: (error: unknown) => void;\n" + onPositionOption],
+      ["          resolveHeaders: () => this.#headers,", `          onPosition: (position) => {
+            if (!this.#controller.signal.aborted) options.onPosition?.(position);
+          },
+          resolveHeaders: () => this.#headers,`],
+    ],
+  },
+  "client/index.ts": {
+    changed: replaceSessionChange,
+    replacements: [replaceSessionExport],
+  },
+  "client/session-store-state.ts": {
+    changed: replaceSessionChange + " and initial creation operation IDs",
+    replacements: [["export interface SessionStoreInit {\n", "export interface SessionStoreInit {\n" + operationIdOption], [
+      "  readonly prepareSend?: PrepareSend;\n}",
+      `  readonly prepareSend?: PrepareSend;
+}
+
+export interface ReplaceSessionOptions {
+  readonly resume?: boolean;
+}`,
+    ]],
+  },
+  "client/session-store.ts": {
+    changed: replaceSessionChange + " with Eve 1.31 session lifecycle behavior",
+    replacements: [
+      replaceSessionExport,
+      ["ClientSessionState, SendTurnPayload }", "ClientSessionState, SendTurnPayload, SessionSnapshot }"],
+      ["readonly #conversationClient:", "#conversationClient:"],
+      ["  #externalSession: boolean;", "  #operationId: string | undefined;\n  #operationIdStartedIdle = false;\n  #externalSession: boolean;"],
+      ["    this.#externalSession = init.session !== undefined;", "    this.#operationId = init.operationId;\n    this.#externalSession = init.session !== undefined;"],
+      ["  newSession(): void {", "  newSession(): void {\n    this.#clearOperationId();"],
+      ["      const activate = (session: SessionStoreTransport) => {", "      const activate = (session: SessionStoreTransport) => {\n        this.#clearOperationId();"],
+      ["        const { session } = await client!.sessions.create({ signal });", `        const operationId = this.#operationId;
+        if (operationId !== undefined) this.#operationIdStartedIdle = true;
+        const { session } = await client!.sessions.create({ operationId, signal });`],
+      ["      const { session, delivery } = await client!.sessions.create({", `      if (this.#operationId !== undefined && this.#operationIdStartedIdle) {
+        const { session } = await client!.sessions.create({ operationId: this.#operationId, signal });
+        throwIfAborted(lifetime.signal);
+        const transport = createHttpSessionTransport(session);
+        activate(transport);
+        throwIfAborted(signal);
+        this.#ensureStream(input);
+        return await transport.sendTurn(input);
+      }
+      const { session, delivery } = await client!.sessions.create({`],
+      ["        message: input.message,\n", "        message: input.message,\n        operationId: this.#operationId,\n"],
+      ["      const delivery = await this.#create(input);", "      const delivery = await this.#create(input);\n      throwIfAborted(input.signal);"],
+      [`        this.#callbacks.onSessionChange?.(this.#sessionState);
+        this.#followAgents();`, `        this.#callbacks.onSessionChange?.(this.#sessionState);
+        if (lifetime !== this.#controller) return;
+        this.#followAgents();`],
+      ["    this.#finishes = 0;\n    this.#abandonLine();", `    this.#finishes = 0;
+    this.#messageSubmissions.discardUnconfirmed();
+    this.#conversationClient.discardUnacceptedAnswers();
+    this.#abandonLine();`],
+      ['Omit<SessionEventStreamOptions, "onEvent" | "onError">', 'Omit<SessionEventStreamOptions, "onEvent" | "onError" | "onPosition">'],
+      ["      onError: (error) => {", `      onPosition: (position) => {
+        if (lifetime !== this.#controller) return;
+        const before = this.#conversationClient.view.position;
+        this.#conversationClient.advancePosition(position);
+        if (this.#conversationClient.view.position === before) return;
+        this.#callbacks.onSessionChange?.(this.#sessionState);
+        if (lifetime === this.#controller && !this.#inLine) this.#publish();
+      },
+      onError: (error) => {`],
+      ["  #observers = 0;", "  #observers = 0;\n  #replacing = false;"],
+      ["  #publish(force = false): void {", "  #publish(force = false): void {\n    if (this.#replacing) return;"],
+      ["  #clearSessionState(disposePrevious:", `  replaceSession(snapshot: SessionSnapshot, options?: ReplaceSessionOptions): Promise<void> {
+    if (this.#externalSession || this.#client === undefined) {
+      return Promise.reject(
+        new Error("replaceSession() requires a store backed by an eve Client."),
+      );
+    }
+    let stagedConversation: ConversationClient;
+    let stagedEvents: SessionStreamEvent[];
+    let stagedSession: SessionStoreTransport;
+    try {
+      stagedConversation = new ConversationClient(() => this.#publish());
+      stagedEvents = snapshot.events.filter((event) => stagedConversation.hydrate(event));
+      const attached = this.#client.sessions.attach(snapshot.session.sessionId, {
+        streamIndex: snapshot.session.streamIndex,
+        inbox: snapshot.session.inbox,
+      });
+      stagedSession = createHttpSessionTransport(attached);
+    } catch (error) {
+      return Promise.reject(toError(error));
+    }
+    this.#replacing = true;
+    try {
+      this.#clearOperationId();
+      this.#streamingWhenDetached = false;
+      this.#stop();
+      this.#clearSessionState(true);
+      this.#conversationClient = stagedConversation;
+      this.#events = stagedEvents;
+      this.#session = stagedSession;
+      this.#error = this.#recordedFailure();
+      if (this.#attached && !options?.resume) this.#followAgents();
+    } finally {
+      this.#replacing = false;
+    }
+    const lifetime = this.#controller;
+    this.#callbacks.onSessionChange?.(this.#sessionState);
+    if (lifetime !== this.#controller) return Promise.resolve();
+    if (options?.resume) return this.resume();
+    this.#publish();
+    return Promise.resolve();
+  }
+
+  #clearOperationId(): void {
+    this.#operationId = undefined;
+    this.#operationIdStartedIdle = false;
+  }
+
+  #clearSessionState(disposePrevious:`],
+    ],
+  },
+  "client/frameworks/react/use-eve-agent.ts": {
+    changed: replaceSessionChange + " and initial creation operation IDs",
+    replacements: [
+      ["  type SessionStoreCallbacks,", "  type ReplaceSessionOptions,\n  type SessionStoreCallbacks,"],
+      ["  SendTurnOptions,", "  SendTurnOptions,\n  SessionSnapshot,"],
+      ["export type { PrepareSend };", "export type { PrepareSend, ReplaceSessionOptions, SessionSnapshot };"],
+      ["  readonly auth?: ClientAuth;\n", "  readonly auth?: ClientAuth;\n" + operationIdOption],
+      ["      auth: options.auth,", "      auth: options.auth,\n      operationId: options.operationId,"],
+      ["  readonly newSession: () => void;", `  readonly newSession: () => void;
+  readonly replaceSession: (snapshot: SessionSnapshot, options?: ReplaceSessionOptions) => Promise<void>;`],
+      ["    const timeout = setTimeout(() => void store.resume().then(finish, finish), 0);", `    const timeout = setTimeout(() => {
+      if (resumeOnMountRef.current) void store.resume().then(finish, finish);
+    }, 0);`],
+      ["    store.newSession();", `    resumeOnMountRef.current = false;
+    setAutoResumePending(false);
+    store.newSession();`],
+      ["  const prewarm = useCallback", `  const replaceSession = useCallback(
+    (nextSnapshot: SessionSnapshot, replaceOptions?: ReplaceSessionOptions) => {
+      const previous = store.snapshot;
+      const result = store.replaceSession(nextSnapshot, replaceOptions);
+      if (store.snapshot !== previous) {
+        resumeOnMountRef.current = false;
+        setAutoResumePending(false);
+      }
+      return result;
+    },
+    [store],
+  );
+  const prewarm = useCallback`],
+      ["      newSession,\n", "      newSession,\n      replaceSession,\n"],
+    ],
   },
 };
+
+if (add && !ENTRIES.includes(add) && !Object.hasOwn(SOURCE_EDITS, add)) {
+  throw new Error(`Unknown eve entry "${add}".`);
+}
 
 const PACKAGES = {
   "#compiled/@vercel/sandbox/index.js": "@vercel/sandbox",
@@ -275,11 +508,11 @@ function vendor(file) {
     }
   );
   const edit = SOURCE_EDITS[relative];
-  if (edit) {
-    if (!source.includes(edit.from)) {
-      throw new Error(`${relative} no longer contains ${edit.from}. Update SOURCE_EDITS in scripts/vendor-eve.mjs.`);
+  for (const [from, to] of edit?.replacements ?? []) {
+    if (!source.includes(from)) {
+      throw new Error(`${relative} no longer contains ${from}. Update SOURCE_EDITS in scripts/vendor-eve.mjs.`);
     }
-    source = source.replace(edit.from, edit.to);
+    source = source.replaceAll(from, to);
   }
   copied.set(relative, header(`packages/eve/src/${relative}`, edit?.changed) + source);
 }

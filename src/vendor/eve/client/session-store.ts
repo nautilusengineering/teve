@@ -1,11 +1,12 @@
 // Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/session-store.ts.
-// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths and backported replaceSession from vercel/eve#8049 with Eve 1.31 session lifecycle behavior.
 import type { AppDataMap } from "../protocol/session-projection/public-view.js";
 import type { SessionStreamEvent } from "../protocol/session-event.js";
 import { throwIfAborted } from "./abort-signal.js";
 import { Client } from "./client.js";
 import type {
   CustomDataEvent,
+  ReplaceSessionOptions,
   SessionStoreCallbacks,
   SessionStoreInit,
   SessionStoreSnapshot,
@@ -35,10 +36,11 @@ import { recordedFailure, SessionFailedError } from "./recorded-failure-error.js
 import type { DeliveryReceipt } from "../protocol/delivery.js";
 import { toError } from "../shared/errors.js";
 import { waitWithSignal } from "../shared/wait-with-signal.js";
-import type { ClientSessionState, SendTurnPayload } from "./types.js";
+import type { ClientSessionState, SendTurnPayload, SessionSnapshot } from "./types.js";
 
 export type {
   CustomDataEvent,
+  ReplaceSessionOptions,
   SessionStoreCallbacks,
   SessionStoreInit,
   SessionStoreSnapshot,
@@ -56,16 +58,19 @@ export class SessionStore<TData extends AppDataMap = AppDataMap> {
   readonly #autoPrewarm: boolean;
   readonly #followChildStreams: NonNullable<SessionStoreInit["followAgents"]>;
   readonly #followWhile: NonNullable<SessionStoreInit["followWhile"]>;
+  #operationId: string | undefined;
+  #operationIdStartedIdle = false;
   #externalSession: boolean;
   readonly #subscribers = new Set<() => void>();
   readonly #turnWaiters = new Set<() => void>();
-  readonly #conversationClient: ConversationClient;
+  #conversationClient: ConversationClient;
   readonly #messageSubmissions: OptimisticMessageSubmissions;
   readonly #pending = new Set<Promise<string | undefined>>();
   readonly #accepted = new Set<string>();
   #attached = false;
   #mounted = false;
   #observers = 0;
+  #replacing = false;
   #streamingWhenDetached = false;
   #callbacks: SessionStoreCallbacks<TData> = {};
   #controller = new AbortController();
@@ -91,6 +96,7 @@ export class SessionStore<TData extends AppDataMap = AppDataMap> {
     this.#autoPrewarm = init.prewarm ?? false;
     this.#followChildStreams = init.followAgents ?? false;
     this.#followWhile = init.followWhile ?? (() => true);
+    this.#operationId = init.operationId;
     this.#externalSession = init.session !== undefined;
     this.#client = this.#externalSession
       ? undefined
@@ -405,12 +411,60 @@ export class SessionStore<TData extends AppDataMap = AppDataMap> {
   }
 
   newSession(): void {
+    this.#clearOperationId();
     this.#stop();
     this.#clearSessionState(!this.#externalSession);
     if (this.#attached) this.#followAgents();
     this.#callbacks.onSessionChange?.(this.#sessionState);
     this.#publish();
     if (this.#autoPrewarm && this.#attached) void this.prewarm().catch(() => {});
+  }
+
+  replaceSession(snapshot: SessionSnapshot, options?: ReplaceSessionOptions): Promise<void> {
+    if (this.#externalSession || this.#client === undefined) {
+      return Promise.reject(
+        new Error("replaceSession() requires a store backed by an eve Client."),
+      );
+    }
+    let stagedConversation: ConversationClient;
+    let stagedEvents: SessionStreamEvent[];
+    let stagedSession: SessionStoreTransport;
+    try {
+      stagedConversation = new ConversationClient(() => this.#publish());
+      stagedEvents = snapshot.events.filter((event) => stagedConversation.hydrate(event));
+      const attached = this.#client.sessions.attach(snapshot.session.sessionId, {
+        streamIndex: snapshot.session.streamIndex,
+        inbox: snapshot.session.inbox,
+      });
+      stagedSession = createHttpSessionTransport(attached);
+    } catch (error) {
+      return Promise.reject(toError(error));
+    }
+    this.#replacing = true;
+    try {
+      this.#clearOperationId();
+      this.#streamingWhenDetached = false;
+      this.#stop();
+      this.#clearSessionState(true);
+      this.#conversationClient = stagedConversation;
+      this.#events = stagedEvents;
+      this.#session = stagedSession;
+      this.#error = this.#recordedFailure();
+      if (this.#attached && !options?.resume) this.#followAgents();
+    } finally {
+      this.#replacing = false;
+    }
+    const lifetime = this.#controller;
+    this.#callbacks.onSessionChange?.(this.#sessionState);
+    if (lifetime !== this.#controller) return Promise.resolve();
+    if (options?.resume) return this.resume();
+    this.#publish();
+    return Promise.resolve();
+  }
+
+  #clearOperationId(): void {
+    this.#operationId = undefined;
+    this.#operationIdStartedIdle = false;
   }
 
   #clearSessionState(disposePrevious: boolean): void {
@@ -436,6 +490,8 @@ export class SessionStore<TData extends AppDataMap = AppDataMap> {
     this.#pending.clear();
     this.#posting = 0;
     this.#finishes = 0;
+    this.#messageSubmissions.discardUnconfirmed();
+    this.#conversationClient.discardUnacceptedAnswers();
     this.#abandonLine();
   }
 
@@ -458,9 +514,11 @@ export class SessionStore<TData extends AppDataMap = AppDataMap> {
     const signal = input?.signal ?? lifetime.signal;
     const promise = (async (): Promise<Delivery | undefined> => {
       const activate = (session: SessionStoreTransport) => {
+        this.#clearOperationId();
         this.#session = session;
         this.#error = undefined;
         this.#callbacks.onSessionChange?.(this.#sessionState);
+        if (lifetime !== this.#controller) return;
         this.#followAgents();
         this.#publish();
       };
@@ -479,14 +537,26 @@ export class SessionStore<TData extends AppDataMap = AppDataMap> {
         return undefined;
       }
       if (input?.message === undefined) {
-        const { session } = await client!.sessions.create({ signal });
+        const operationId = this.#operationId;
+        if (operationId !== undefined) this.#operationIdStartedIdle = true;
+        const { session } = await client!.sessions.create({ operationId, signal });
         throwIfAborted(lifetime.signal);
         activate(createHttpSessionTransport(session));
         return undefined;
       }
+      if (this.#operationId !== undefined && this.#operationIdStartedIdle) {
+        const { session } = await client!.sessions.create({ operationId: this.#operationId, signal });
+        throwIfAborted(lifetime.signal);
+        const transport = createHttpSessionTransport(session);
+        activate(transport);
+        throwIfAborted(signal);
+        this.#ensureStream(input);
+        return await transport.sendTurn(input);
+      }
       const { session, delivery } = await client!.sessions.create({
         ...input,
         message: input.message,
+        operationId: this.#operationId,
         signal,
       });
       throwIfAborted(lifetime.signal);
@@ -526,6 +596,7 @@ export class SessionStore<TData extends AppDataMap = AppDataMap> {
     if (this.#session === undefined) {
       if (input.message === undefined) throw new Error("Cannot answer before the session starts.");
       const delivery = await this.#create(input);
+      throwIfAborted(input.signal);
       this.#ensureStream(input);
       if (delivery === undefined)
         throw new Error("The session was created without accepting a message.");
@@ -536,7 +607,7 @@ export class SessionStore<TData extends AppDataMap = AppDataMap> {
   }
 
   #ensureStream(
-    options: Omit<SessionEventStreamOptions, "onEvent" | "onError"> = {},
+    options: Omit<SessionEventStreamOptions, "onEvent" | "onError" | "onPosition"> = {},
   ): SessionEventStream {
     if (this.#session === undefined)
       throw new Error("A session is required before opening its stream.");
@@ -548,6 +619,14 @@ export class SessionStore<TData extends AppDataMap = AppDataMap> {
       ...options,
       onEvent: (event, historical) => {
         if (lifetime === this.#controller) this.#acceptServerEvent(event, historical);
+      },
+      onPosition: (position) => {
+        if (lifetime !== this.#controller) return;
+        const before = this.#conversationClient.view.position;
+        this.#conversationClient.advancePosition(position);
+        if (this.#conversationClient.view.position === before) return;
+        this.#callbacks.onSessionChange?.(this.#sessionState);
+        if (lifetime === this.#controller && !this.#inLine) this.#publish();
       },
       onError: (error) => {
         if (lifetime !== this.#controller) return;
@@ -724,6 +803,7 @@ export class SessionStore<TData extends AppDataMap = AppDataMap> {
   }
 
   #publish(force = false): void {
+    if (this.#replacing) return;
     if (this.#resumePromise !== undefined && !force) return;
     if (this.#inLine) {
       if (this.#error === undefined && !this.#hasLocalObligation) return;

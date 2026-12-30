@@ -17,6 +17,7 @@ export declare class Conversation {
     observe(event: SessionStreamEvent): boolean;
     advancePosition(position: number): void;
     discardUncommitted(): void;
+    discardUnacceptedAnswers(): void;
     answer(answers: readonly Answer[]): {
         (): void;
         accept: (deliveryId: string) => void;

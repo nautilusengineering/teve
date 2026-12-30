@@ -26,6 +26,7 @@ export declare function renderTaskWaitResult(result: TaskWaitResult, waitedMs: n
 export interface ListedTask {
     readonly id: string;
     readonly tool: string;
+    readonly label?: string;
 }
 export declare function renderTasksNote(input: {
     readonly idle: readonly ListedTask[];

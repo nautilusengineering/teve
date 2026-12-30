@@ -1,3 +1,4 @@
+import { TURN_STATE_QUERY, TurnParticipants, type ActiveTurnSnapshot, type ActiveTurnWaitKind } from "./active-turn.js";
 import { approvalMemoryKey } from "./approval/evaluation.js";
 import { assertWorkflowToolBudget, workflowToolJournalBytes, type WorkflowToolJournalEntry } from "./workflow-tool.js";
 import { FINAL_REPLY_TASK_SYSTEM_BLOCK, renderTaskWaitResult, TASK_SYSTEM_BLOCK } from "./execution/tasks/render.js";
@@ -30,6 +31,7 @@ import {
   jsonSchema,
   type LogWarningsFunction,
   type ModelMessage,
+  NoSuchToolError,
   type PrepareStepResult,
   Output,
   type StopCondition,
@@ -37,6 +39,7 @@ import {
   stepCountIs,
   streamText,
   type SystemModelMessage,
+  type ToolCallRepairFunction,
   type ToolSet,
   tool,
 } from "ai";
@@ -90,6 +93,7 @@ import {
   type HookTurnResult,
 } from "./hooks/types.js";
 import type { ErrorInfo } from "./vendor/eve/protocol/session-events/envelope.js";
+import { isObject } from "./vendor/eve/shared/guards.js";
 import {
   applyStepDelta, carriedDynamicMemos, dynamicPage, type DynamicPageCursor,
   DYNAMIC_CARRY_BYTES, DYNAMIC_FRAME_BYTES, DYNAMIC_RUN_BYTES, DYNAMIC_SNAPSHOT_LIMIT, DYNAMIC_SNAPSHOT_PAGED,
@@ -124,6 +128,8 @@ import {
   type AskedSignIn,
   CANCEL_UPDATE,
   CLEAR_UPDATE,
+  EMIT_DATA_UPDATE,
+  type EmitDataInput,
   CLAIM_TOOL_UPDATE,
   SUBMIT_TOOL_RESULT_UPDATE,
   type CancelIgnoredEvent,
@@ -171,6 +177,8 @@ import {
   READ_FROM_QUERY,
   type ReadFrom,
   REPLY_TEXT_PLACEHOLDER,
+  REPLY_UPDATE,
+  type ReplyInput,
   replyMessageId,
   type SandboxPatch,
   type SandboxRecord,
@@ -193,7 +201,7 @@ import {
   type TurnRef,
   workflowIdOfSession,
 } from "./types.js";
-import { catalogCallName, CALL_TOOL_NAME } from "./connections/catalog-tools.js";
+import { catalogCallName, CALL_TOOL_NAME, SEARCH_TOOL_NAME } from "./connections/catalog-tools.js";
 import type { JsonValue as ProtocolJson } from "./vendor/eve/protocol/session-events/envelope.js";
 import { WEB_SEARCH_TOOL_ID } from "./tools/provider-tool-id.js";
 import { defaultToolModelOutput } from "./vendor/eve/tools/model-output.js";
@@ -204,6 +212,7 @@ import { REPLY_TOOL_NAME } from "./vendor/eve/protocol/reply-tool.js";
 import { askQuestionBody } from "./vendor/eve/tools/provided/ask-question-body.js";
 import { toInterruptibleModelOutput } from "./vendor/eve/tools/provided/interrupted.js";
 import { frameUntrustedSubscriptionMessage } from "./subscriptions/events.js";
+import { sessionData } from "./session-data.js";
 import { sameSubscriptionCaller } from "./subscriptions/identity.js";
 import { createSubscriptionRouteWorkflow } from "./subscriptions/route-workflow.js";
 import {
@@ -258,6 +267,16 @@ const { evaluateToolApproval } = wf.proxyActivities<TeveActivities>({
   heartbeatTimeout: "15 seconds",
   retry: { maximumAttempts: 1 },
 });
+const { resolveToolStartLabel: resolveToolStartLabelLocally } = wf.proxyLocalActivities<TeveActivities>({
+  scheduleToCloseTimeout: "1 second",
+  retry: { maximumAttempts: 1 },
+});
+const { resolveToolStartLabel } = wf.proxyActivities<TeveActivities>({
+  startToCloseTimeout: "5 seconds",
+  scheduleToCloseTimeout: "10 seconds",
+  retry: { maximumAttempts: 1 },
+});
+
 const { readParentSteering } = wf.proxyActivities<TeveActivities>({
   startToCloseTimeout: "5 seconds",
   scheduleToCloseTimeout: "15 seconds",
@@ -465,8 +484,10 @@ interface SessionTools {
   ask(call: PromptCall, question: ToolQuestion, exclusive?: boolean): Promise<ToolAnswer>;
   callConnection(call: PromptCall, run: RunConnection, signInContext?: SignInContext): Promise<unknown>;
   toolSession(): ToolSessionRef;
+  toolChannel(): RunToolInput["channel"];
+  retainToolStep(messages: readonly ModelMessage[]): { id: string; release: () => void };
   runSubscriptionTool(request: RunToolInput): Promise<unknown>;
-  approve(call: RunToolInput, requested: (input?: JSONValue) => void): Promise<{
+  approve(call: RunToolInput, requested: (input?: JSONValue, label?: string) => void): Promise<{
     approval: NonNullable<RunToolInput["approval"]>;
     clearedBy?: { policy: string } | { interactionId: string };
     input?: JSONValue;
@@ -482,10 +503,6 @@ interface SessionTools {
     call: PromptCall, caller: ToolSessionRef,
     run: (phase?: InlineAuthPhase) => Promise<SandboxToolResult>,
   ): Promise<SandboxToolResult>;
-  callInlineTool(
-    call: PromptCall, caller: ToolSessionRef,
-    run: (phase?: InlineAuthPhase) => Promise<SandboxToolResult>,
-  ): Promise<unknown>;
 }
 
 function isInlineToolResult(result: unknown, expectsLegacyEnvelope: boolean): result is SandboxToolResult {
@@ -602,11 +619,13 @@ function providerAnswer(schema: JsonSchema, text: string | undefined): { input: 
 }
 
 const endsWithoutReply =
-  (agent: AgentManifest): StopCondition<ToolSet> =>
+  (agent: AgentManifest, endingCalls: ReadonlySet<string>): StopCondition<ToolSet> =>
   ({ steps }) => {
     return steps.at(-1)?.toolResults.some((result) => {
       const tool = agent.tools.find(({ name }) => name === result.toolName);
-      return tool !== undefined && (tool.workflow === "no_reply" || tool.endsTurn || deferredTarget(tool, result.input)?.endsTurn);
+      if (tool === undefined) return false;
+      const mode = tool.endsTurn ?? deferredTarget(tool, result.input)?.endsTurn;
+      return tool.workflow === "no_reply" || mode === true || (mode === "conditional" && endingCalls.has(result.toolCallId));
     }) ?? false;
   };
 
@@ -633,10 +652,44 @@ function completedStep(step: StepResult<ToolSet>): ModelStepSummary {
   };
 }
 
-type ToolRun = (input: unknown, callId: string, programOwner?: string) => Promise<unknown>;
+type ToolRun = (
+  input: unknown, callId: string, programOwner?: string, stepSnapshotId?: string,
+) => Promise<unknown>;
 
 const deferredTarget = (manifest: ToolManifest, input: unknown) =>
   manifest.deferredTargets?.find((target) => target.name === catalogCallName(input));
+
+function deferredRoute(agent: AgentManifest, choice?: StepPreparation["toolChoice"]) {
+  if (choice === "none" || (typeof choice === "object" && choice.toolName !== CALL_TOOL_NAME)) return;
+  return agent.tools.find((tool) => tool.name === CALL_TOOL_NAME);
+}
+
+function repairDeferredToolCall(
+  route: () => ToolManifest | undefined,
+  authored: boolean,
+  schedules: boolean,
+): ToolCallRepairFunction<ToolSet> {
+  return async ({ toolCall, tools, error }) => {
+    const { toolName: name, providerExecuted } = toolCall;
+    const catalog = route();
+    if (!catalog || !NoSuchToolError.isInstance(error) || providerExecuted || Object.hasOwn(tools, name) ||
+        !Object.hasOwn(tools, catalog.name)) return null;
+    const target = authored ? deferredTarget(catalog, { name }) : undefined;
+    const schedule = schedules ? catalog.deferredScheduleTargets?.find((entry) => entry.name === name) : undefined;
+    if (schedule?.ambiguous || (schedule && target)) {
+      throw new Error(`"${name}" matches more than one catalog entry. Find an unambiguous name with ${SEARCH_TOOL_NAME}.`);
+    }
+    if (!target && !schedule) return null;
+    let input: unknown;
+    try {
+      input = toolCall.input.trim() === "" ? {} : JSON.parse(toolCall.input);
+    } catch {
+      return null;
+    }
+    if (!isObject(input)) return null;
+    return { ...toolCall, toolName: catalog.name, input: JSON.stringify({ name, input }) };
+  };
+}
 
 function toolRuns(
   agent: AgentManifest,
@@ -723,7 +776,7 @@ function toolRuns(
             const activity = phase === undefined ? invoke : runOnceWithoutSandbox;
             return (await activity(args)) as SandboxToolResult;
           });
-          if (result.workflowSuspend === undefined) return result.views ?? result.output;
+          if (result.workflowSuspend === undefined) return result;
           const { suspend, entries: added } = result.workflowSuspend;
           entries.push(...added);
           assertWorkflowToolBudget(entries, cumulativeBytes);
@@ -742,32 +795,34 @@ function toolRuns(
         }
       };
 
-      const runAuthoredTool = async (request: RunToolInput, call: PromptCall) => {
+      const runAuthoredTool = async (request: RunToolInput, call: PromptCall): Promise<SandboxToolResult> => {
         const caller = session.toolSession();
         const invoke = !agent.sandbox && wf.patched("ws4-tool-heartbeats") ? runHeartbeatingTool : runTool;
         const rawResults = wf.patched("raw-inline-tool-results");
-        if (!rawResults && !agent.inlineToolAuth) {
+        if (!rawResults && !agent.inlineToolAuth && !request.conditionalEndsTurn) {
           const args = { ...request, session: caller };
-          if (!agent.sandbox) return await invoke(args);
+          if (!agent.sandbox) return { output: await invoke(args) };
           const result = await runInSandbox(args);
           if (result.error !== undefined) throw new Error(result.error);
-          return result.views ?? result.output;
+          return result;
         }
 
         // Already dispatched calls from the earlier protocol can still return their recorded envelopes.
         const legacyMode = rawResults ? undefined : agent.inlineToolAuth === "v2" ? "v2" : "v1";
-        return await session.callInlineTool(call, caller, async (phase) => {
+        return await session.runInlineStep(call, caller, async (phase) => {
+          const envelope = manifest.activityLabel === "dynamic" && phase === undefined && !agent.sandbox ? "v2" : legacyMode;
           const args = {
             ...request, session: caller,
-            ...(legacyMode !== undefined && { inlineAuthMode: legacyMode }),
+            ...(envelope !== undefined && { inlineAuthMode: envelope }),
             ...(phase !== undefined && { inlineAuthPhase: phase }),
           } satisfies RunToolInput;
           if (agent.sandbox) return await runInSandbox(args);
           try {
             const activity = phase === undefined ? invoke : legacyMode === undefined ? runOnceWithoutSandbox : runToolOnce;
             const result = await activity(args);
-            if (phase !== undefined || legacyMode !== undefined) {
-              if (isInlineToolResult(result, legacyMode !== "v2")) return result;
+            if (request.conditionalEndsTurn) return result as SandboxToolResult;
+            if (phase !== undefined || envelope !== undefined) {
+              if (isInlineToolResult(result, envelope !== "v2")) return result;
             }
             return { output: result };
           } catch (error) {
@@ -783,7 +838,7 @@ function toolRuns(
         });
       };
 
-      const run: ToolRun = async (input, callId, programOwner) => {
+      const run: ToolRun = async (input, callId, programOwner, stepSnapshotId) => {
         const target = deferredTarget(manifest, input);
         const name = catalogCallName(input);
         const connection = target ? undefined : manifest.protectedConnections?.find((prefix) => name?.startsWith(`${prefix}__`));
@@ -797,7 +852,7 @@ function toolRuns(
             ...(target ?? { name: name!, connection: true, timeout: manifest.timeout, retries: 0 }),
             description: "", inputSchema: {}, offering: manifest.offering,
           }, { deferredSource: target?.source, connectionName: connection, error });
-          return resolved((input as { input?: unknown }).input ?? {}, callId, programOwner);
+          return resolved((input as { input?: unknown }).input ?? {}, callId, programOwner, stepSnapshotId);
         }
         const clientSchema = manifest.clientOutputSchema;
         const gated = connectionName !== undefined || (!approvalExempt(manifest) && (agent.approval || (manifest.approval && !manifest.connection)) &&
@@ -805,28 +860,41 @@ function toolRuns(
             !agent.approvalExemptSignIns?.includes(name ?? ""))));
         const interactive = gated || clientSchema !== undefined || programOwner !== undefined;
         const call = { callId, tool: manifest.name };
+        const visibility = manifest.activityLabel === "hidden" ? { hidden: true as const } : {};
+        const projectStartLabel = manifest.activityLabel === "dynamic" && wf.patched("tool-label-on-call-requested");
         let announced = false;
         let taskStarted = false;
-        const requested = (value?: JSONValue) => {
+        let startLabel: string | undefined;
+        const requested = (value?: JSONValue, label?: string) => {
           if (announced) return;
           if (clientSchema !== undefined && value !== undefined) session.reserveClientTool(value, clientSchema);
           announced = true;
+          startLabel = label;
           events.publish({
             type: "call.requested", callId, owner: programOwner === undefined ? { turnId: session.protocolTurnId() } : { callId: programOwner },
             capability: {
+              ...visibility,
+              ...(label !== undefined && { label }),
               kind: manifest.workflow === "agent" ? "agent" : manifest.name === "load_skill" ? "skill" : "tool",
               name: manifest.name === "load_skill" ? catalogCallName(value) ?? manifest.name : manifest.name,
             },
             ...(value !== undefined && { input: value as ProtocolJson }),
           });
         };
-        const completed = (output: unknown) => {
-          if (interactive && !taskStarted) events.publish({ type: "call.settled", callId, outcome: "completed", output: output as ProtocolJson });
-          if (gated || !interactive || taskStarted || programOwner !== undefined) events.publish({ type: "tool.result", ...call, output }, interactive ? true : undefined);
+        const completed = (output: unknown, label?: string) => {
+          const presentation = label === undefined ? {} : { label };
+          if (interactive && !taskStarted) events.publish({
+            type: "call.settled", callId, outcome: "completed", output: output as ProtocolJson, ...presentation,
+          });
+          if (gated || !interactive || taskStarted || programOwner !== undefined) {
+            events.publish({ type: "tool.result", ...call, output, ...presentation }, interactive ? true : undefined);
+          }
         };
         const delegated = manifest.workflow === "agent" || manifest.program?.mode === "task";
+        const explicitRequest = projectStartLabel && !interactive && !resolution?.error;
         if (gated || !interactive || programOwner !== undefined) {
-          events.publish({ type: "tool.call", ...call, input, ...(delegated && { delegated: true }) }, interactive ? true : undefined);
+          events.publish({ type: "tool.call", ...call, ...visibility, input, ...(delegated && { delegated: true }) },
+            interactive || explicitRequest ? true : undefined);
         }
         try {
           if (resolution?.error) throw resolution.error;
@@ -837,10 +905,20 @@ function toolRuns(
             callId: call.callId,
             turn,
             ...(manifest.outputMode && { outputMode: manifest.outputMode }),
+            ...(manifest.endsTurn === "conditional" && { conditionalEndsTurn: true }),
             ...(manifest.offering && { offering: manifest.offering }),
             ...(deferredSource && { deferredSource }),
             ...(programOwner !== undefined && { programTool: true }),
+            ...(stepSnapshotId !== undefined && { stepSnapshotId }),
           };
+          if (projectStartLabel && !gated) {
+            const readsWorkflow = request.offering !== undefined || agent.dynamicDefinitions !== undefined || turn.parent !== undefined;
+            const resolveLabel = readsWorkflow ? resolveToolStartLabel : resolveToolStartLabelLocally;
+            startLabel = await resolveLabel(request).catch((error: unknown) => {
+              if (wf.isCancellation(error)) throw error;
+              return undefined;
+            });
+          }
           if (clientSchema !== undefined) {
             session.requireClientToolRequester();
             let clearance: { input: JSONValue; clearedBy?: { policy: string } | { interactionId: string } };
@@ -879,7 +957,9 @@ function toolRuns(
               request.connectionOperation = inspection as RunToolInput["connectionOperation"];
               if (!request.connectionOperation?.version) throw new Error("Missing connection tool metadata.");
             }
-            const clearance = await session.approve({ ...request, session: session.toolSession() }, requested);
+            const clearance = await session.approve({
+              ...request, session: session.toolSession(), ...(projectStartLabel && { projectStartLabel: true }),
+            }, requested);
             if (session.cancelled()) throw new Error(CANCELLED_CALL_RESULT);
             request.approval = clearance.approval;
             const started = { type: "call.started" as const, callId, ...(clearance.clearedBy && { clearedBy: clearance.clearedBy }) };
@@ -889,10 +969,13 @@ function toolRuns(
                 events.publish({ ...started, taskId });
               };
             } else events.publish(started);
-          } else if (programOwner !== undefined) {
-            requested(input as JSONValue);
-            events.publish({ type: "call.started", callId });
+          } else if (programOwner !== undefined || explicitRequest) {
+            requested(input as JSONValue, startLabel);
+            if (!delegated) events.publish({ type: "call.started", callId });
           }
+          if (startLabel !== undefined) request.startLabel = startLabel;
+          const channel = session.toolChannel();
+          const step = channel === undefined ? request : { ...request, channel };
           const programTools: ProgramTools | undefined = manifest.program?.tools === true ? {
             catalog: programCatalog,
             async call(target, value, nestedId) {
@@ -901,26 +984,35 @@ function toolRuns(
               if (offered === undefined || run === undefined) throw new Error("That tool is not in the program catalog.");
               const problem = schemaProblem(offered.inputSchema, value, "input");
               if (problem !== undefined) throw invalidInput(problem);
-              return (await run(value, nestedId, callId) ?? null) as JSONValue;
+              return (await run(value, nestedId, callId, stepSnapshotId) ?? null) as JSONValue;
             },
           } : undefined;
           // Opted-in turns read their frozen requester even if another person submitted a message or response.
           const promptCall: PromptCall = programOwner !== undefined && wf.patched("clean-up-program-prompts")
             ? { ...call, program: true } : call;
           if (manifest.endsTurn && session.workingTasks?.()) throw new Error("Wait for working tasks before ending the turn.");
-          const output = manifest.subscription
-            ? await session.runSubscriptionTool(request)
-            : manifest.workflow
-              ? await runWorkflowTool(manifest, input, call.callId, session, request, startTask, programTools, promptCall.program)
-              : manifest.connection
-                ? await session.callConnection(
-                    promptCall,
-                    (extra) => runConnectionTool({ ...request, ...extra }),
-                    { turn: request.turn, offering: request.offering },
-                  )
-                : manifest.authoredWorkflow
-                  ? await runAuthoredWorkflowTool(request, promptCall)
-                  : await runAuthoredTool(request, promptCall);
+          let output: unknown;
+          let label: string | undefined;
+          if (manifest.subscription) output = await session.runSubscriptionTool(request);
+          else if (manifest.workflow) {
+            output = await runWorkflowTool(manifest, input, call.callId, session, request, startTask, programTools, promptCall.program);
+          } else if (manifest.connection) {
+            output = await session.callConnection(
+              promptCall,
+              (extra) => runConnectionTool({
+                ...(manifest.name === CALL_TOOL_NAME ? step : request), ...extra,
+                ...(manifest.deferredScheduleTargets?.some((entry) => entry.name === name && !entry.ambiguous)
+                  && { deferredSchedule: true }),
+              }),
+              { turn: request.turn, offering: request.offering },
+            );
+          } else {
+            const result = manifest.authoredWorkflow
+              ? await runAuthoredWorkflowTool(step, promptCall)
+              : await runAuthoredTool(step, promptCall);
+            output = result.views ?? result.output;
+            label = result.label;
+          }
           if (manifest.outputMode === "views-v1" && isToolResultViews(output)) {
             const raw = output;
             const views = budget(raw, !wf.patched("tool-result-budget-v2"));
@@ -938,10 +1030,10 @@ function toolRuns(
               ...(raw.attachments?.length && { attachments: raw.attachments }),
               ...(fullResult && { fullResult }),
             } : views.clientOutput;
-            completed(client);
+            completed(client, label);
             return programOwner === undefined ? views : raw.clientOutput;
           }
-          completed(output);
+          completed(output, label);
           return output;
         } catch (error) {
           const cancelled = session.cancelled() || wf.isCancellation(error);
@@ -989,11 +1081,16 @@ function buildTools(
         : tool({
             description: manifest.description,
             inputSchema: jsonSchema(manifest.inputSchema),
-            execute: async (input: unknown, options: { toolCallId: string }) => {
+            execute: async (input: unknown, options: { toolCallId: string; messages: readonly ModelMessage[] }) => {
               if (textOnly) throw new Error("A text-only step cannot run tools.");
-              const output = await (runs.get(manifest.name) as ToolRun)(input, options.toolCallId);
-              if ((deferredTarget(manifest, input) ?? manifest).outputMode !== "views-v1") return output;
-              return isToolResultViews(output) ? output.modelOutput : defaultToolModelOutput(output);
+              const snapshot = session.retainToolStep(options.messages);
+              try {
+                const output = await (runs.get(manifest.name) as ToolRun)(input, options.toolCallId, undefined, snapshot.id);
+                if ((deferredTarget(manifest, input) ?? manifest).outputMode !== "views-v1") return output;
+                return isToolResultViews(output) ? output.modelOutput : defaultToolModelOutput(output);
+              } finally {
+                snapshot.release();
+              }
             },
             ...(manifest.outputMode === "views-v1" && {
               toModelOutput: ({ output }: { output: unknown }) => output as ToolModelResult,
@@ -1072,6 +1169,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
   type Queued = Partial<MessageInput> & {
     text: string;
     received?: boolean;
+    reply?: true;
     deferredBySubscription?: true;
     hookContinuation?: true;
     hookSlugs?: readonly string[];
@@ -1213,11 +1311,13 @@ export async function agentSession(input: SessionInput): Promise<void> {
   let ending: "completed" | "expired" | "failed" = "failed";
   let continuing = false;
   let accepting = 0;
-  let acceptingSubscriptionEvents = true;
+  let acceptingEvents = true;
+  let emittedData = input.carried?.emittedData;
 
   // The harness of the session's first turn runs all its turns, because one loop cannot read the conversation
   // of the other. Null is teve's own loop. A run that an earlier version continued carried none.
   let harness: Harness | null | undefined = input.carried === undefined ? undefined : (input.carried.harness ?? null);
+  let claudeRepliesFrom = input.carried?.claudeRepliesFrom;
   let measuresClaude = false;
   const knowsClaude = () => {
     measuresClaude = wf.patched("claude-transcript-limit");
@@ -1306,6 +1406,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
         scope: wf.CancellationScope;
         cancelledBy?: string;
         hookFailure?: string;
+        participants: TurnParticipants;
+        taskWaiters: number;
+        modelRunning: boolean;
         joined: { step: number; message: ModelMessage }[];
         clears: string[];
         approval?: TurnApproval;
@@ -1398,8 +1501,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
     taskIdentity === undefined || taskOwner(messageCaller(message)) === taskOwner(taskIdentity.current);
   const hasMessage = () => {
     const steers = claudeTurn?.steers;
-    if (taskIdentity !== undefined) return inbox.some(matchesTaskCaller) || heldSteers.length > 0 || steered > 0;
-    return inbox.length > 0 || steered > 0 || (steers !== undefined && steers.waiting.length + steers.handed.size > 0);
+    if (steered > 0 || inbox.some((entry) => !entry.reply && matchesTaskCaller(entry))) return true;
+    if (taskIdentity !== undefined) return heldSteers.length > 0;
+    return steers !== undefined && steers.waiting.length + steers.handed.size > 0;
   };
 
   wf.setHandler(wf.defineSignal<[string]>(MESSAGE_SIGNAL), (text) => {
@@ -1536,6 +1640,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     const said: ModelMessage = { role: "user", content: userContent([...(message.context ?? []), text], message.files) };
     messages.push(said);
     steers.read.push(said);
+    running?.participants.join(messageCaller(message));
     events.publish({ type: "message.user", text: message.text, id: message.id });
     waiting.push(message.id);
     if (delivering === undefined) startDelivery([message.id]);
@@ -1640,6 +1745,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
   const steeringIdentities = new Map<ModelMessage, TurnIdentity>();
   const dynamicFrames = new Map<string, {
     frame?: DynamicFrame;
+    toolMessages?: readonly ModelMessage[];
     memos?: DynamicMemoBank;
     recorded?: AgentManifest;
     offered?: AgentManifest;
@@ -1661,7 +1767,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     const entry = dynamicFrames.get(id);
     if (entry === undefined) throw new Error("The dynamic step snapshot is no longer available.");
     if (part === "steps") return dynamicPage(entry.steps ?? [], cursor);
-    if (part === "messages") return dynamicPage(entry.frame?.messages ?? [], cursor);
+    if (part === "messages") return dynamicPage(entry.toolMessages ?? entry.frame?.messages ?? [], cursor);
     let value: unknown = entry[part];
     if (part === "frame" && entry.frame !== undefined) {
       const { messages: _messages, ...header } = entry.frame;
@@ -1691,7 +1797,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     ...(child !== undefined && { parent: child.parent }),
   });
 
-  const publishHookData = (items: readonly HookEmittedData[] | undefined) => {
+  const publishData = (items: readonly HookEmittedData[] | undefined) => {
     if (items === undefined || items.length === 0) return;
     for (const item of items) {
       events.publish({
@@ -1722,7 +1828,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       });
       if (result !== undefined) {
         hookCursor = result.cursor;
-        publishHookData(result.emittedData);
+        publishData(result.emittedData);
         if (result.end !== undefined) hookEndSession ??= result.end;
       }
     }
@@ -1735,7 +1841,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     try {
       const result = await active;
       hookCursor = result.cursor;
-      publishHookData(result.emittedData);
+      publishData(result.emittedData);
       return result;
     } catch (error) {
       if (wf.isCancellation(error)) throw error;
@@ -1820,7 +1926,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     }
   };
 
-  const startDelivery = (begins?: string[]) => {
+  const startDelivery = (begins?: string[], replyInitiator?: SessionAuthContext | null) => {
     if (channel === undefined) return;
     const stretch = {
       agent: input.agent, sessionId: info.workflowId, turnId,
@@ -1828,6 +1934,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         ? { ...channel, auth: currentTurnAuth() }
         : channel,
       ...(begins !== undefined && { begins }),
+      ...(replyInitiator !== undefined && { reply: { initiator: replyInitiator } }),
     };
     // A delivery tells the channel how its turn ended, also when a cancel ended it. So it runs in
     // the session's scope, where a cancel of the turn does not reach it.
@@ -2316,6 +2423,33 @@ export async function agentSession(input: SessionInput): Promise<void> {
 
   const taskWaitInterrupted = () => steered > 0 || heldSteers.length > 0;
   const taskWaitReady = () => tasks?.ready(taskIdentity) === true || tasks?.working() !== true || taskWaitInterrupted();
+  wf.setHandler(wf.defineQuery<ActiveTurnSnapshot>(TURN_STATE_QUERY), () => {
+    if (!running) return { status: "idle" };
+    const { id: turnId, participants: { caller, steeredBy } } = running;
+    const workingTasks = taskIdentity ? tasks?.listedWorking(taskIdentity) ?? [] : [];
+    const kinds = new Set(interactions.pending().filter((row) => row.turnId === turnId).map(({ request }) => request.kind));
+    const waitingOn: ActiveTurnWaitKind[] = [];
+    if (kinds.has("approval") || kinds.has("budget")) waitingOn.push("approval");
+    if (kinds.has("question") || (asked && asked.answer === undefined && !asked.forwardedAnswer && !asked.relayEnding)) {
+      waitingOn.push("question");
+    }
+    if (kinds.has("sign-in") || [...signIns.values()].some((open) =>
+      open.callbackUrl !== undefined && !open.callback && !open.decline && !open.relayEnding)) {
+      waitingOn.push("sign_in");
+    }
+    const paused = waitingOn.length > 0 ||
+      (workingTasks.length > 0 && (awaitingTasks || running.taskWaiters > 0) && !taskWaitReady());
+    if (workingTasks.length) waitingOn.push("tasks");
+    return {
+      status: paused && !running.modelRunning ? "paused" : "running",
+      turnId,
+      caller,
+      ...(steeredBy.length > 0 && { steeredBy }),
+      ...(waitingOn.length > 0 && { waitingOn }),
+      ...(workingTasks.length > 0 && { workingTasks }),
+    };
+  });
+
   const waitForTask = async () => {
     if (!taskWaitReady()) await wf.condition(taskWaitReady);
   };
@@ -2344,8 +2478,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     if (pin === undefined) dynamicFrames.delete(id);
     else pin.discarded = true;
   };
-  const pinProgramOffering = (offering: NonNullable<RunToolInput["offering"]>) => {
-    const ids = new Set([offering.snapshotId, offering.definitionSnapshotId ?? offering.snapshotId]);
+  const pinSnapshots = (ids: ReadonlySet<string>) => {
     for (const id of ids) {
       const pin = programSnapshots.get(id);
       if (pin === undefined) programSnapshots.set(id, { users: 1, discarded: false });
@@ -2361,12 +2494,39 @@ export async function agentSession(input: SessionInput): Promise<void> {
     };
   };
 
+  const pinProgramOffering = (offering: NonNullable<RunToolInput["offering"]>) =>
+    pinSnapshots(new Set([offering.snapshotId, offering.definitionSnapshotId ?? offering.snapshotId]));
+
+  let toolStepSequence = 0;
+  const endingCalls = new Set<string>();
   const tools: SessionTools = {
+    retainToolStep(messages) {
+      const id = `tool-step:${++toolStepSequence}`;
+      dynamicFrames.set(id, { toolMessages: messages });
+      const unpin = pinSnapshots(new Set([id]));
+      return { id, release: () => {
+        discardSnapshot(id);
+        unpin();
+      } };
+    },
+    toolChannel() {
+      const source = turnIdentity().channel;
+      if (source !== undefined && utf8Length(JSON.stringify(source)) > 32 * 1024) return null;
+      return source;
+    },
     workingTasks: () => tasks?.working() === true,
     async runTaskTool(manifest, request, startTask, programTools) {
       const value = request.input;
       if (tasks === undefined || taskIdentity === undefined) throw new Error("Managed tasks are unavailable in this turn.");
-      if (manifest.workflow === "task-wait") return await waitForTaskTool(tasks, taskIdentity, (value as { timeoutSeconds?: number }).timeoutSeconds);
+      if (manifest.workflow === "task-wait") {
+        const turn = running!;
+        turn.taskWaiters++;
+        try {
+          return await waitForTaskTool(tasks, taskIdentity, (value as { timeoutSeconds?: number }).timeoutSeconds);
+        } finally {
+          turn.taskWaiters--;
+        }
+      }
       if (manifest.workflow === "task-cancel") return tasks.cancel((value as { taskId: string }).taskId, taskIdentity);
       if (manifest.workflow === "program" && manifest.program?.version === 1) {
         if (manifest.program.mode === "execute" && (steered > 0 || heldSteers.length > 0)) {
@@ -2526,7 +2686,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
         const parent = await readParentSteering({ binding, callId, sequence }, after);
         // Parallel gates can finish their lookups out of order. Apply a newer snapshot only once.
         if (parent.generation > held.parentSteeringGeneration) {
-          for (const auth of parent.steeredBy) recordSteering(held, auth);
+          for (const auth of parent.steeredBy) {
+            recordSteering(held, auth);
+            turn.participants.join(auth);
+          }
           if (parent.steeredByUnidentified) recordSteering(held, null);
           held.parentSteeringGeneration = parent.generation;
         }
@@ -2541,7 +2704,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       } finally {
         held.evaluating--;
       }
-      requested(result.input);
+      requested(result.input, call.projectStartLabel ? result.startLabel : undefined);
       if (result.status === "denied") throw approvalError(result.reason ?? "Tool execution was denied.");
       if (call.clientTool && held.messageEpoch !== messageEpoch) {
         throw new Error("The client tool was withdrawn by a newer message.");
@@ -2747,11 +2910,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
         }
       }
       if (result.error !== undefined) throw new Error(result.error);
+      if (result.endsTurn === true) endingCalls.add(call.callId);
       return result;
-    },
-    async callInlineTool(call, caller, run) {
-      const result = await tools.runInlineStep(call, caller, run);
-      return result.views ?? result.output;
     },
     async ask({ program, ...call }, question, exclusive) {
       if (child !== undefined) forwardChildInteraction("question");
@@ -3297,6 +3457,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       ...(settled.size > 0 ? { settled: [...settled] } : {}),
       ...(withdrawals.size > 0 && { withdrawals: [...withdrawals] }),
       turnEnds,
+      ...(emittedData !== undefined && { emittedData }),
       ...(Object.keys(compaction).length > 0 ? { compaction } : {}),
       ...(dynamicCompactionProfile !== undefined && { dynamicCompactionProfile }),
       preparedCompaction: carriedCompaction(background, messages),
@@ -3308,6 +3469,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       ...carrySubscriptions(),
       ...(child !== undefined && { childSequence }),
       harness: harness ?? null,
+      ...(claudeRepliesFrom !== undefined && { claudeRepliesFrom }),
       ...(claude !== undefined
         ? {
             claude: {
@@ -3347,11 +3509,33 @@ export async function agentSession(input: SessionInput): Promise<void> {
   // immediately.
   const unfinishedPolicy = HandlerUnfinishedPolicy.ABANDON;
 
+  wf.setHandler(wf.defineUpdate<void, [EmitDataInput]>(EMIT_DATA_UPDATE), ({ data }) => {
+    emittedData ??= { count: 0, bytes: 0 };
+    emittedData.count++;
+    emittedData.bytes += utf8Length(JSON.stringify(data));
+    publishData([data]);
+  }, {
+    validator: (request) => {
+      if (!acceptingEvents || continuing || hookEndSession !== undefined || child !== undefined ||
+          request?.firstExecutionRunId !== info.firstExecutionRunId) {
+        throw wf.ApplicationFailure.nonRetryable("The session is not active.", "SessionNotActive");
+      }
+      if (request.auth !== undefined && !sameSubscriptionCaller(request.auth, initiator ?? null)) {
+        throw wf.ApplicationFailure.nonRetryable("Only the session owner can emit data.", "InteractionForbidden");
+      }
+      const data = sessionData(request.data);
+      if (Object.keys(request.data).some((key) => !Object.hasOwn(data, key))) throw new Error("Unexpected emitData fields.");
+      if ((emittedData?.count ?? 0) >= 64 || (emittedData?.bytes ?? 0) + utf8Length(JSON.stringify(data)) > 128 * 1024) {
+        throw new Error("emitData allows up to 64 events and 128 KiB between settled turns.");
+      }
+    },
+  });
+
   wf.setHandler(wf.defineUpdate<SessionSubscriptionAdmissionResult, [SessionSubscriptionDelivery]>(DELIVER_EVENT_UPDATE), (delivery) => {
     if (child !== undefined || delivery?.firstExecutionRunId !== info.firstExecutionRunId) {
       throw wf.ApplicationFailure.nonRetryable("The subscription belongs to a different session lineage.", SUBSCRIPTION_LINEAGE_MISMATCH_ERROR);
     }
-    if (!acceptingSubscriptionEvents) {
+    if (!acceptingEvents) {
       throw wf.ApplicationFailure.nonRetryable("The subscribed session is ending.", SUBSCRIPTION_REVOKED_ERROR);
     }
     const now = Date.now();
@@ -3427,27 +3611,59 @@ export async function agentSession(input: SessionInput): Promise<void> {
     }
   };
 
+  const validSender = (auth: MessageInput["auth"]) =>
+    auth == null ||
+    (typeof auth.principalId === "string" && typeof auth.principalType === "string" && typeof auth.authenticator === "string");
+
+  const priorOutcome = (id: string): TurnOutcome | undefined => {
+    if (withdrawals.size > 0) {
+      pruneWithdrawals();
+      if (withdrawals.has(id)) return { type: "cancelled", withdrawn: true };
+    }
+    return settled.get(id);
+  };
+  const admitted = (id: string) => {
+    const receipt = { type: "admitted" } as const;
+    settled.set(id, receipt);
+    for (const oldest of [...settled.keys()].slice(0, -SETTLED_KEPT)) settled.delete(oldest);
+    return receipt;
+  };
+
+  wf.setHandler(wf.defineUpdate<TurnOutcome, [ReplyInput]>(REPLY_UPDATE), ({ id, text, auth }) => {
+    const earlier = priorOutcome(id);
+    if (earlier !== undefined) return earlier;
+    if (continuing || !acceptingEvents || hookEndSession !== undefined) {
+      throw wf.ApplicationFailure.nonRetryable("The session is closing.", "SessionNotActive");
+    }
+    const reply = { id, text, auth, reply: true, admissionOnly: true } as const;
+    const replies = inbox.filter((entry) => entry.reply);
+    if (replies.length >= SESSION_QUEUE_MAX_COUNT || utf8Length(JSON.stringify([...replies, reply])) > SESSION_QUEUE_MAX_BYTES) {
+      throw wf.ApplicationFailure.nonRetryable("Too many replies are queued.", "InteractionConflict");
+    }
+    inbox.push(reply);
+    return admitted(id);
+  }, {
+    unfinishedPolicy,
+    validator: (reply) => {
+      if (child !== undefined) throw new Error("Send messages to a delegated session through its parent task.");
+      if (typeof reply?.id !== "string" || !reply.id || reply.id.length > 256 || !validSender(reply.auth)) {
+        throw new Error("A reply needs a valid delivery ID and sender.");
+      }
+      if (typeof reply.text !== "string" || !reply.text.trim()) throw new Error("reply() requires nonempty text.");
+    },
+  });
+
   wf.setHandler(
     wf.defineUpdate<TurnOutcome, [MessageInput]>(MESSAGE_UPDATE),
     async (message) => {
       const { id } = message;
-      if (withdrawals.size > 0) {
-        pruneWithdrawals();
-        if (withdrawals.has(id)) return { type: "cancelled", withdrawn: true };
-      }
-      const earlier = settled.get(id);
+      const earlier = priorOutcome(id);
       if (earlier !== undefined) return earlier;
       if (message.clientTools !== undefined) {
         checkDeclarationQueue();
         message = { ...message, clientTools: parseDeclarations(message) };
       }
-      const admitted = () => {
-        const receipt = { type: "admitted" } as const;
-        settled.set(id, receipt);
-        for (const oldest of [...settled.keys()].slice(0, -SETTLED_KEPT)) settled.delete(oldest);
-        return receipt;
-      };
-      const wait = () => message.admissionOnly ? admitted() : outcomeOf(id);
+      const wait = () => message.admissionOnly ? admitted(id) : outcomeOf(id);
       const auth = message.channel === undefined ? message.auth : message.channel.auth;
       if (running?.subscriptionEvent !== undefined &&
           !sameSubscriptionCaller(auth ?? null, running.subscriptionEvent.auth)) {
@@ -3470,7 +3686,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
         throw wf.ApplicationFailure.nonRetryable("Use an admission-only send while approval is pending.", "InteractionConflict");
       }
 
-      const explicitTurn = message.history !== undefined || message.outputSchema !== undefined || message.replyTo !== undefined ||
+      const handoffMismatch = message.matchSteeringCaller === true &&
+        !sameSubscriptionCaller(auth ?? null, currentTurnAuth() ?? null);
+      const explicitTurn = handoffMismatch || message.history !== undefined || message.outputSchema !== undefined || message.replyTo !== undefined ||
         message.clientTools !== undefined;
       const first = pending[0];
       const typedApproval = requester && identified(auth) && message.interactionTransport !== undefined &&
@@ -3492,11 +3710,12 @@ export async function agentSession(input: SessionInput): Promise<void> {
         return await wait();
       }
 
-      if (message.clientTools === undefined && asked !== undefined && asked.answer === undefined &&
+      if (!handoffMismatch && message.clientTools === undefined && asked !== undefined && asked.answer === undefined &&
           (!duringApproval || requester)) {
         const typed = answerFromText(message.text, { interactionId: asked.interactionId ?? asked.callId, request: asked.question });
         if (typed !== undefined) {
           Object.assign(asked, { answer: typed.optionId ?? typed.text, typed: message });
+          running?.participants.join(auth, "question-answer");
           if (message.channel !== undefined) asked.from = message.channel;
           if (!message.admissionOnly) waiting.push(id);
           return await wait();
@@ -3539,6 +3758,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
           inbox.push(entry);
         }
       };
+      const joinedKind = forceSteer || (!message.text && !message.files?.length) ? "context" : "message";
       if (turn === undefined && awaitingTasks && !ownTurn) {
         const waitingTurn = running;
         const text = await accept(message);
@@ -3549,6 +3769,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
           const steeredMessage = { role: "user" as const, content: userContent([...(message.context ?? []), text], message.files) };
           appendEphemeralContext(waitingTurn, message.ephemeralContext);
           if (waitingTurn !== undefined && waitingTurn.subscriptionSteeredBy === undefined) waitingTurn.subscriptionSteeredBy = auth ?? null;
+          waitingTurn?.participants.join(auth, joinedKind);
           recordSteering(waitingTurn?.approval ?? waitingTurn?.prospectiveApproval, auth, steeredMessage);
           joinHeldTurn(steeredMessage);
           events.publish({ type: "message.user", text: message.text, id });
@@ -3600,6 +3821,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         if (forceSteer && running === acceptedTurn) withdrawInteractions();
         const queueUnread = () => {
           if (awaitingTasks && taskIdentity !== undefined && running === acceptedTurn && running?.cancelledBy === undefined) {
+            acceptedTurn?.participants.join(auth, joinedKind);
             joinHeldTurn(steeredMessage);
             events.publish({ type: "message.user", text: message.text, id });
             if (!message.admissionOnly) waiting.push(id);
@@ -3608,12 +3830,13 @@ export async function agentSession(input: SessionInput): Promise<void> {
         const read = (outcome: Awaited<typeof delivery>) =>
           (outcome.type === "delivered" || outcome.reason === "removed-by-prepare-step") &&
           (acceptedTurn?.cancelledBy === undefined || !wf.patched("requeue-unread-steer-on-cancel"));
-        const receipt = message.admissionOnly ? admitted() : undefined;
+        const receipt = message.admissionOnly ? admitted(id) : undefined;
         if (receipt !== undefined) {
           detached = true;
           void delivery.then((outcome) => {
             steeringIdentities.delete(steeredMessage);
             if (read(outcome)) {
+              acceptedTurn?.participants.join(auth, joinedKind);
               acceptedTurn?.joined.push({ step: outcome.type === "delivered" ? base + outcome.stepNumber : -1, message: steeredMessage });
               events.publish({ type: "message.user", text: message.text, id });
               if (delivering === undefined) startDelivery([id]);
@@ -3626,6 +3849,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         if (read(outcome)) {
           // A message that a compaction took is in no step's own messages. Step -1 never finishes, so a cancelled turn keeps it.
           const step = outcome.type === "delivered" ? base + outcome.stepNumber : -1;
+          acceptedTurn?.participants.join(auth, joinedKind);
           acceptedTurn?.joined.push({ step, message: steeredMessage });
           events.publish({ type: "message.user", text: message.text, id });
           if (!message.admissionOnly) waiting.push(id);
@@ -3656,10 +3880,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         if (message.outputSchema !== undefined && (typeof message.outputSchema !== "object" || message.outputSchema === null)) {
           throw new Error("The `outputSchema` of a message is a JSON Schema object.");
         }
-        const names = (auth: MessageInput["auth"]) =>
-          auth == null ||
-          (typeof auth.principalId === "string" && typeof auth.principalType === "string" && typeof auth.authenticator === "string");
-        if (!names(message.auth)) {
+        if (!validSender(message.auth)) {
           throw new Error("The `auth` of a message needs a `principalId`, a `principalType`, and an `authenticator`.");
         }
         if (message.clientTools !== undefined) {
@@ -3683,7 +3904,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         if (replyTo.context !== undefined && !strings(replyTo.context)) {
           throw new Error("The `context` of a `replyTo` is a list of strings.");
         }
-        if (!names(replyTo.auth)) {
+        if (!validSender(replyTo.auth)) {
           throw new Error("The `auth` of a `replyTo` needs a `principalId`, a `principalType`, and an `authenticator`.");
         }
         const text: unknown = replyTo.text;
@@ -3757,18 +3978,14 @@ export async function agentSession(input: SessionInput): Promise<void> {
 
   wf.setHandler(
     wf.defineUpdate<TurnOutcome, [AnswerInput]>(ANSWER_UPDATE),
-    async ({ answer, channel: from, id, admissionOnly, ephemeralContext }) => {
+    async ({ answer, auth, channel: from, id, admissionOnly, ephemeralContext }) => {
       const key = answerKey();
       const earlier = settled.get(key);
       if (earlier !== undefined) return earlier;
+      running?.participants.join(from === undefined ? auth : from.auth, "question-answer");
       Object.assign(asked as Asked, { answer }, from !== undefined && { from }, id !== undefined && { answerId: id });
       appendEphemeralContext(running, ephemeralContext);
-      if (admissionOnly) {
-        const receipt = { type: "admitted" } as const;
-        settled.set(key, receipt);
-        for (const oldest of [...settled.keys()].slice(0, -SETTLED_KEPT)) settled.delete(oldest);
-        return receipt;
-      }
+      if (admissionOnly) return admitted(key);
       waiting.push(key);
       return await outcomeOf(key);
     },
@@ -4040,6 +4257,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     compaction = {};
     dropBackgroundCompaction();
     claude = undefined;
+    claudeRepliesFrom = undefined;
     warm = undefined;
     events.publish({ type: "context.settled", changeId: id, kind: "clear", outcome: "completed" });
   };
@@ -4107,8 +4325,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
         childInteractionError = undefined;
       } else if (inbox.length > 0 || deferred.length > 0) {
         hookContinuation = undefined;
-        const firstDeclaration = inbox.findIndex((message) => message.clientTools !== undefined);
-        const count = strictBatching ? 1 : firstDeclaration < 0 ? inbox.length : Math.max(1, firstDeclaration);
+        const separate = inbox.findIndex((message) => message.reply || message.clientTools !== undefined);
+        const count = strictBatching ? 1 : separate < 0 ? inbox.length : Math.max(1, separate);
         batch = inbox.length > 0 ? inbox.splice(0, count) : deferred.splice(0, 1);
       } else if (subscriptionQueue.length > 0) {
         hookContinuation = undefined;
@@ -4128,19 +4346,28 @@ export async function agentSession(input: SessionInput): Promise<void> {
       } else {
         continue;
       }
+      const directReply = batch[0]?.reply ? batch[0] : undefined;
       const declarationMessage = batch[0]?.clientTools === undefined ? undefined : batch[0];
       const clientDeclarations = declarationMessage?.clientTools;
       const ids = batch.flatMap((message) => (message.id === undefined ? [] : [message.id]));
       turnId = ids[0] ?? wf.uuid4();
       refused.clear();
       acceptedInline.clear();
+      const opener = batch[batch.length - 1]!;
+      const participants = new TurnParticipants(opener.hookContinuation && opener.auth === undefined
+        ? currentTurnAuth() : messageCaller(opener));
+      for (const message of batch.slice(0, -1)) participants.join(messageCaller(message));
+      for (const auth of admission?.turnAuth?.steeredBy ?? []) participants.join(auth);
       const turn: NonNullable<typeof running> = {
+        participants,
+        taskWaiters: 0,
+        modelRunning: false,
         id: turnIdOf(turnEnds.length),
         scope: new wf.CancellationScope(),
         joined: [],
         clears: [],
         ...(subscriptionEvent !== undefined && { subscriptionEvent }),
-        ...(batch[0]?.deferredBySubscription && { deferredCaller: { auth: messageCaller(batch[0]) } }),
+        ...((batch[0]?.deferredBySubscription || batch[0]?.reply) && { deferredCaller: { auth: messageCaller(batch[0]) } }),
       };
       running = turn;
       interactions.resetTurn();
@@ -4151,6 +4378,13 @@ export async function agentSession(input: SessionInput): Promise<void> {
       const batchCallers: (SessionAuthContext | null)[] = [];
       const hookDeliveries: HookDelivery[] = [];
       for (const message of batch) {
+        if (message.reply && message.id !== undefined) {
+          schedule = undefined;
+          if (initiator === undefined) initiator = currentTurnAuth();
+          hookDeliveries.push({ id: message.id, text: "", auth: currentTurnAuth(), reply: true });
+          events.publish({ type: "message.reply", id: message.id });
+          continue;
+        }
         const text = subscriptionEvent === undefined ? await accept(message) : message.text;
         if (initiator === undefined) initiator = admission?.turnAuth === undefined ? currentTurnAuth() : admission.turnAuth.initiator;
         if (batch.length > 1) batchCallers.push(messageCaller(message));
@@ -4180,10 +4414,14 @@ export async function agentSession(input: SessionInput): Promise<void> {
           auth: message.hookContinuation ? (message.auth ?? null) : messageCaller(message),
           ...(message.hookSlugs !== undefined && { hookSlugs: message.hookSlugs }),
         });
-        events.publish({ type: "message.user", text: message.text, ...(message.id !== undefined && { id: message.id }) });
+        events.publish({
+          type: "message.user", text: message.text,
+          ...(message.id !== undefined && { id: message.id }),
+          ...(message.metadata !== undefined && { metadata: message.metadata }),
+        });
         if (message.id !== undefined && !message.admissionOnly) waiting.push(message.id);
       }
-      if (ids.length > 0) startDelivery(ids);
+      if (ids.length > 0) startDelivery(ids, directReply ? initiator : undefined);
       const outputSchema = batch.findLast((message) => message.outputSchema !== undefined)?.outputSchema;
       const asker = batch.findLast((message) => message.replyTo !== undefined && message.id !== undefined);
       let ended: TurnEnding | undefined;
@@ -4216,9 +4454,11 @@ export async function agentSession(input: SessionInput): Promise<void> {
           });
           const historySize = wf.workflowInfo().historySize;
           // Temporal does not compare activity inputs on replay. test/replay.test.ts covers histories recorded on e8a05a9.
-          const agent = child === undefined && clientDeclarations === undefined
-            ? await loadAgent(input.agent, ref, openingId, historySize)
-            : await loadAgent(input.agent, ref, openingId, historySize, child ?? true);
+          const agent = directReply !== undefined
+            ? await loadAgent(input.agent, "reply")
+            : child === undefined && clientDeclarations === undefined
+              ? await loadAgent(input.agent, ref, openingId, historySize)
+              : await loadAgent(input.agent, ref, openingId, historySize, child ?? true);
           const hasProgram = agent.tools.some(({ workflow, program }) => workflow === "program" && program?.version === 1);
           if (hasProgram && (harness === "claude-code" || agent.harness === "claude-code")) {
             throw new Error("workflow() requires the native harness.");
@@ -4228,7 +4468,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
               throw new Error("Managed subagents require the native harness.");
             }
           }
-          if ((hasProgram || tasks !== undefined || agent.tasks?.targets.some(({ exposed }) => exposed)) &&
+          if (!directReply && (hasProgram || tasks !== undefined || agent.tasks?.targets.some(({ exposed }) => exposed)) &&
               new Set(batchCallers.map(taskOwner)).size <= 1) {
             tasks ??= new TaskRuntime(undefined, info, publishTask);
             taskIdentity = turnIdentity(messageCaller(batch[batch.length - 1]!));
@@ -4357,7 +4597,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
               });
               applySandboxPatch(sandbox.record, opening.sandbox);
               hookCursor = opening.cursor;
-              publishHookData(opening.emittedData);
+              publishData(opening.emittedData);
               if (agent.hooks.sandbox && wf.CancellationScope.current().consideredCancelled) {
                 await wf.CancellationScope.current().cancelRequested;
               }
@@ -4378,6 +4618,20 @@ export async function agentSession(input: SessionInput): Promise<void> {
             } else {
               startTurnHooks(hookDeliveries);
             }
+          }
+          if (directReply !== undefined) {
+            if (turn.scope.consideredCancelled) await turn.scope.cancelRequested;
+            const { text } = directReply;
+            if (harness === undefined && agent.harness === "claude-code") {
+              harness = agent.harness;
+              knowsClaude();
+            }
+            if (harness === "claude-code") claudeRepliesFrom ??= messages.length;
+            messages.push({ role: "assistant", content: text });
+            events.publish({ type: "turn.end", text });
+            ended = { type: "reply", text };
+            settle(ended);
+            return;
           }
           const openingAnnouncements = [
             ...pendingUserInstructions(agent.userInstructions),
@@ -4413,6 +4667,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
             // Native turns can resume from the session's messages after Claude Code exits. Claude Code requires its
             // own transcript to resume.
             harness = null;
+            claudeRepliesFrom = undefined;
             releaseClaudeImages(claude);
             claude = undefined;
           }
@@ -4423,9 +4678,15 @@ export async function agentSession(input: SessionInput): Promise<void> {
             }
             const announcedParts = announced.map((message) => ({ type: "text" as const, text: String(message.content) }));
             const ephemeralParts = turnEphemeral.map((message) => ({ type: "text" as const, text: String(message.content) }));
-            const prompt = [...announcedParts, ...ephemeralParts, ...said];
+            const priorReplies = claudeRepliesFrom === undefined ? [] : messages
+              .slice(claudeRepliesFrom, heard - announced.length)
+              .flatMap((message) => message.role === "assistant" && typeof message.content === "string"
+                ? [{ type: "text" as const, text: `Earlier in the conversation, the assistant said:\n${message.content}` }]
+                : []);
+            const prompt = [...announcedParts, ...ephemeralParts, ...priorReplies, ...said];
             if (legacyBudget) charge([agent, prompt], "The Claude Code turn request");
             const reply = await runInClaudeCode(agent, ref, turn.scope, prompt, messages.length - (heard - announced.length));
+            claudeRepliesFrom = undefined;
             const text = reply.silent ? "" : reply.text;
             if (text !== "") messages.push({ role: "assistant", content: text });
             if (measuresClaude && claude !== undefined && reply.contextTokens !== undefined) {
@@ -4475,6 +4736,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
           let lastModelSnapshot = openingId;
           let effective = openingCatalog;
           const perStep = descriptor?.perStep === true;
+          const canRepair = perStep || openingCatalog.tools.some((tool) => tool.deferredTargets?.length);
           const prepares = perStep || descriptor?.prepare === true;
           if (descriptor !== undefined) {
             const matchingProfile = !perStep && dynamicCompactionProfile === compactionProfileOf(agent);
@@ -4506,6 +4768,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
               throw new wf.CancelledFailure("The turn was cancelled.");
             }
           };
+          const onStreaming = (active: boolean) => { turn.modelRunning = active; };
           const segment = async (stepBase: number): Promise<number> => {
             if (releasingMedia !== undefined) await releasingMedia;
             checkTaskTurnCancellation();
@@ -4517,11 +4780,18 @@ export async function agentSession(input: SessionInput): Promise<void> {
             suffix = new Set();
             rebased = undefined;
             steering = experimental_createSteering();
+            let directive: StepPreparation | undefined;
+            const repairAuthored = canRepair && wf.patched("repair-deferred-tool-calls");
+            const repairSchedules = (perStep || openingCatalog.tools.some((tool) => tool.deferredScheduleTargets?.length))
+              && wf.patched("repair-deferred-schedule-calls");
             const result = streamText({
               experimental_steering: steering,
+              repairToolCall: repairAuthored || repairSchedules
+                ? repairDeferredToolCall(() => deferredRoute(effective, directive?.toolChoice), repairAuthored, repairSchedules)
+                : undefined,
               // A workflow cannot download a file. The worker reads each file when it calls the model.
               experimental_download: async (requests) => requests.map(() => null),
-              model: provider.languageModel(agent.model),
+              model: provider.languageModel(agent.model, onStreaming),
               ...(!perStep && agent.reasoning !== undefined && { reasoning: agent.reasoning }),
               ...(!perStep && agent.maxOutputTokens !== undefined && { maxOutputTokens: agent.maxOutputTokens }),
               system: call.system,
@@ -4532,6 +4802,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
               ...(call.output !== undefined && { output: call.output }),
               ...(!perStep && call.providerOptions !== undefined && { providerOptions: call.providerOptions }),
               prepareStep: async ({ messages: given, steps: done, stepNumber: localStep, experimental_steeringMessages }) => {
+                endingCalls.clear();
                 const stepNumber = stepBase + localStep;
                 const unread = (turn.approval ?? turn.prospectiveApproval)?.unreadSteering;
                 const readSteers: ModelMessage[] = [...(experimental_steeringMessages ?? [])];
@@ -4566,7 +4837,6 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   compaction = withMeasurement(compaction, { inputTokens: previous.usage.inputTokens, prompt, overhead });
                 }
                 let settings: PrepareStepResult<ToolSet>;
-                let directive: StepPreparation | undefined;
                 if (prepares && descriptor !== undefined) {
                   for (const steer of experimental_steeringMessages ?? []) {
                     stepIdentity = steeringIdentities.get(steer) ?? stepIdentity;
@@ -4647,7 +4917,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   for (const name of Object.keys(call.tools)) delete call.tools[name];
                   Object.assign(call.tools, current.tools);
                   settings = {
-                    model: provider.languageModel(resolved.model),
+                    model: provider.languageModel(resolved.model, onStreaming),
                     instructions: current.system,
                     providerOptions: current.providerOptions,
                     maxOutputTokens: resolved.maxOutputTokens,
@@ -4790,7 +5060,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
               },
               stopWhen: descriptor?.stop === true && outputSchema === undefined && asker === undefined
                 ? async (options) => {
-                    if (childInteractionError !== undefined || stepCountIs(agent.maxSteps - stepBase)(options) || await endsWithoutReply(offered)(options)) return true;
+                    if (childInteractionError !== undefined || stepCountIs(agent.maxSteps - stepBase)(options) || await endsWithoutReply(offered, endingCalls)(options)) return true;
                     const last = options.steps.at(-1);
                     if (last === undefined || last.finishReason === "error" || last.content.some(({ type }) => type === "tool-error")) {
                       return false;
@@ -4813,7 +5083,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 : [
                     stepCountIs(agent.maxSteps - stepBase),
                     ...(child === undefined ? [] : [() => childInteractionError !== undefined]),
-                    perStep ? (options) => endsWithoutReply(offered)(options) : endsWithoutReply(agent),
+                    perStep ? (options) => endsWithoutReply(offered, endingCalls)(options) : endsWithoutReply(agent, endingCalls),
                     ...(replies ? [endsWithReply] : []),
                   ],
               onStepEnd: (step) => {
@@ -4918,7 +5188,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
               return steps.length;
             }
             awaitingTasks = false;
-            const silent = await endsWithoutReply(offered)({ steps });
+            const silent = await endsWithoutReply(offered, endingCalls)({ steps });
             const text = silent || reply !== undefined ? "" : (steps.at(-1)?.text ?? "");
             const answer = reply === undefined ? {} : { data: reply.input as unknown };
             events.publish({ type: "turn.end", text, ...answer });
@@ -5021,6 +5291,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       }
       running = undefined;
       turnEnds.push(streamEnd());
+      emittedData = undefined;
       if (warm !== undefined) warm.since = Date.now();
       const clearedIds = turn.clears.splice(0);
       for (const id of clearedIds) clearConversation(id);
@@ -5148,7 +5419,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     }
     throw error;
   } finally {
-    acceptingSubscriptionEvents = false;
+    acceptingEvents = false;
     if (!continuing && hookCursor !== undefined && hasSessionEndHooks(hookCursor.events)) {
       await wf.CancellationScope.nonCancellable(() =>
         runHookLines({

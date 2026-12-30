@@ -1,7 +1,7 @@
 import { type Client } from "@temporalio/client";
 import { type MessageInput } from "../types.js";
 import type { MessageContent } from "../vendor/eve/shared/message-content.js";
-import { type AttachSessionFn, type ChannelResolveSession, type RouteSessionCreator } from "./shims/channel.js";
+import { type AttachSessionFn, type ChannelResolveSession, type RouteSessionCreator, type SessionAuthContext } from "./shims/channel.js";
 export interface SessionHost {
     client: Client;
     agent: string;
@@ -12,11 +12,14 @@ export interface SessionHost {
     protectedInteractions?: boolean;
     runtimeInteractions?: boolean;
     beforeSessionStart?: (sessionId: string) => Promise<void>;
+    canReuseSession?: (sessionId: string) => Promise<boolean>;
 }
 export declare const withSessionHost: <T>(host: SessionHost, route: () => T) => T;
 export declare function currentSessionHost(): SessionHost;
+export declare const operationSessionToken: (caller: SessionAuthContext, operationId: string) => string;
+export declare const operationDeliveryId: (sessionId: string) => string;
 /** Restrict a caller-supplied session ID to this channel before attaching a workflow handle. */
-export declare const isOwnSession: (host: Pick<SessionHost, "channel">, sessionId: string) => boolean;
+export declare function isOwnSession(host: Pick<SessionHost, "channel">, sessionId: string, caller: SessionAuthContext): boolean;
 export declare function messageParts(message: MessageContent, host: Pick<SessionHost, "agent" | "channel">): Pick<MessageInput, "text" | "files">;
 export interface SessionOperations {
     attachSession: AttachSessionFn;

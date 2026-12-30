@@ -1,3 +1,4 @@
+import { TURN_STATE_QUERY, type ActiveTurnSnapshot } from "./active-turn.js";
 import { createHash, randomUUID } from "node:crypto";
 import { taskOwner } from "./execution/tasks/table.js";
 import type { ChildOpened } from "./execution/tasks/types.js";
@@ -9,10 +10,11 @@ import {
   WorkflowUpdateFailedError,
   type WorkflowUpdateHandle,
 } from "@temporalio/client";
-import type { Workflow } from "@temporalio/common";
+import { ApplicationFailure, type Workflow } from "@temporalio/common";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import type { LanguageModelStreamPart, ModelMessage } from "ai";
-import type { SessionAuthContext } from "./channels/shims/channel.js";
+import { SessionNotActiveError, type SessionAuthContext } from "./channels/shims/channel.js";
+import { sessionData } from "./session-data.js";
 import {
   identified, principalTuple, responseSignature, type PendingInteraction, type RespondInput, type RespondReceipt,
   type ClaimToolInput, type ClientToolReceipt, type ClientToolResult, type SubmitToolResultInput,
@@ -26,6 +28,8 @@ import {
   type AnswerInput,
   CANCEL_UPDATE,
   CLEAR_UPDATE,
+  EMIT_DATA_UPDATE,
+  type EmitDataInput,
   CLAIM_TOOL_UPDATE,
   SUBMIT_TOOL_RESULT_UPDATE,
   type CancelInput,
@@ -74,6 +78,7 @@ export type {
   TurnPolicy,
 } from "./types.js";
 
+export type { ActiveTurnSnapshot, ActiveTurnTaskSummary, ActiveTurnWaitKind } from "./active-turn.js";
 export type { PendingInteraction, RespondInput, RespondReceipt, Answer, ClientToolReceipt, ClientToolResult };
 
 export { type ChannelFile, channelFileUrl } from "./file-ref.js";
@@ -385,7 +390,7 @@ export async function* sendMessage(client: Client, options: SendMessageOptions<b
   });
   let begun = false;
   const mine = (event: SessionEvent) =>
-    (event.type === "message.user" && event.id === message.id) ||
+    ((event.type === "message.user" || event.type === "message.reply") && event.id === message.id) ||
     (event.type === "response.submitted" && event.deliveryId === message.id);
   const begins = (event: SessionEvent) => (begun ||= mine(event));
   const readFrom = (from: number): TurnReader => (signal) =>
@@ -426,7 +431,7 @@ export async function* streamTurn(
   client: Client, ref: SessionRef, offset: number, deliveryId?: string, options: SourceOptions<boolean> = {},
 ): AsyncGenerator<SessionOutput<boolean>> {
   const begins = deliveryId === undefined ? undefined : (event: SessionEvent) =>
-    (event.type === "message.user" && event.id === deliveryId) ||
+    ((event.type === "message.user" || event.type === "message.reply") && event.id === deliveryId) ||
     (event.type === "response.submitted" && event.deliveryId === deliveryId);
   const workflowId = sessionWorkflowId(ref);
   for (let begun = false, read: string | undefined; !begun;) {
@@ -444,6 +449,28 @@ export async function* streamTurn(
 /** Returns the current durable stream offset. Capture it before submitting a response. */
 export function sessionStreamOffset(client: Client, ref: SessionRef): Promise<number> {
   return WorkflowStreamClient.create(client, sessionWorkflowId(ref)).getOffset();
+}
+
+export async function emitData(
+  client: Client, options: SessionRef & EmitDataInput["data"] & Pick<EmitDataInput, "auth">,
+): Promise<void> {
+  const data = sessionData(options);
+  const handle = client.workflow.getHandle(sessionWorkflowId(options));
+  try {
+    const { raw, status } = await handle.describe();
+    const firstExecutionRunId = raw.workflowExecutionInfo?.firstRunId;
+    if (status.name !== "RUNNING") throw new SessionNotActiveError();
+    if (!firstExecutionRunId) throw new Error("Temporal did not return the first execution run ID.");
+    await handle.executeUpdate<void, [EmitDataInput]>(EMIT_DATA_UPDATE, {
+      args: [{ data, firstExecutionRunId, ...(options.auth !== undefined && { auth: options.auth }) }],
+    });
+  } catch (error) {
+    if (error instanceof WorkflowNotFoundError ||
+        (error instanceof WorkflowUpdateFailedError && error.cause instanceof ApplicationFailure && error.cause.type === "SessionNotActive")) {
+      throw new SessionNotActiveError();
+    }
+    throw refusal(error);
+  }
 }
 
 /** Lists open interactions without using a Temporal Update slot. */
@@ -556,6 +583,11 @@ export async function clearSession(client: Client, ref: SessionRef & Pick<Cancel
   const handle = client.workflow.getHandle(sessionWorkflowId(ref));
   if (ref.auth === undefined) await handle.executeUpdate<void, []>(CLEAR_UPDATE);
   else await handle.executeUpdate<void, [Pick<CancelInput, "auth">]>(CLEAR_UPDATE, { args: [{ auth: ref.auth }] });
+}
+
+export async function getTurnState(client: Client, ref: SessionRef): Promise<ActiveTurnSnapshot> {
+  const handle = client.workflow.getHandle(sessionWorkflowId(ref));
+  return (await handle.query<ActiveTurnSnapshot>(TURN_STATE_QUERY).catch(ignoreNotFound)) ?? { status: "idle" };
 }
 
 /** The session's conversation so far, as AI SDK messages. */

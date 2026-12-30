@@ -66,7 +66,9 @@ import { readProgramSigningKeys } from "./execution/code-mode/signing-keys.js";
 import { programOptions } from "./execution/code-mode/tool.js";
 import { isTaskRead, taskTools } from "./execution/tasks/tools.js";
 import { TASK_CANCEL, TASK_WAIT, type TaskTarget } from "./execution/tasks/types.js";
-import { assertNotConnectionOwned, assertStaticConnectionOwnership } from "./vendor/eve/shared/connection-ownership.js";
+import {
+  assertNotConnectionOwned, assertStaticConnectionOwnership, connectionToolName,
+} from "./vendor/eve/shared/connection-ownership.js";
 import { defineSandbox } from "./vendor/eve/definitions/authoring/sandbox.js";
 import { DefaultSandbox } from "./vendor/eve/sandbox/providers/default.js";
 import { isSandboxEnvironment, type SandboxSelector } from "./vendor/eve/context/sandbox-environment.js";
@@ -248,13 +250,27 @@ export function toSchema(input: ToolDefinition["inputSchema"]): Schema<unknown> 
   return jsonSchema(input as Parameters<typeof jsonSchema>[0]);
 }
 
+export function activityLabelOf(definition: AuthoredTool) {
+  try {
+    const label = definition.label;
+    if (label === false) return { activityLabel: "hidden" as const };
+    if (label) return { activityLabel: "dynamic" as const };
+  } catch {}
+  return {};
+}
+
 export function checkEndsTurn(definition: AuthoredTool, label: string, harness: AgentConfig["harness"]): void {
-  if (definition.endsTurn !== undefined && typeof definition.endsTurn !== "boolean") {
-    throw new Error(`${label}: "endsTurn" must be a boolean. teve does not take eve's function form.`);
+  if (definition.endsTurn !== undefined && typeof definition.endsTurn !== "boolean" && typeof definition.endsTurn !== "function") {
+    throw new Error(`${label}: "endsTurn" must be a boolean or a function.`);
   }
   if (definition.endsTurn && (harness === "claude-code" || definition.execute === undefined || workflowToolKind(definition))) {
     throw new Error(`${label}: "endsTurn" requires a tool that executes on the native harness.`);
   }
+}
+
+export function endsTurnMode(definition: AuthoredTool, applies: boolean): DeferredTarget["endsTurn"] {
+  if (!applies || !definition.endsTurn) return undefined;
+  return typeof definition.endsTurn === "function" ? "conditional" : true;
 }
 
 export const endsTurnDescription = (description: string, endsTurn: boolean) =>
@@ -1156,14 +1172,21 @@ async function loadAgent(
       })
     );
     const deferred = new Map<string, DeferredTool>(scheduleDeferred);
+    const deferredScheduleTargets = [...scheduleDeferred.keys()].map((name) => ({
+      name,
+      ...(resolvedConnectionNames.some((connection) => name === connection || name.startsWith(connectionToolName(connection, "")))
+        && { ambiguous: true as const }),
+    }));
     const deferredTargets: DeferredTarget[] = [];
     for (const { name, definition, schema, inputSchema, source } of compiledDeferred) {
       deferred.set(name, { definition, schema, inputSchema, source });
+      const endsTurn = endsTurnMode(definition, child === undefined);
       if (harness !== "claude-code") deferredTargets.push({
         name, source, timeout: definition.timeout ?? "5 minutes", retries: definition.retries ?? 0,
         ...(isAuthoredWorkflowTool(definition) && { authoredWorkflow: true }),
-        ...(definition.endsTurn && child === undefined && { endsTurn: true }),
+        ...(endsTurn && { endsTurn }),
         ...(definition.approval !== undefined && { approval: true }),
+        ...activityLabelOf(definition),
         ...(definition.toModelOutput && { outputMode: "views-v1" }),
         ...(definition.readOnly === true && { readOnly: true }),
       });
@@ -1294,6 +1317,9 @@ async function loadAgent(
             ...(tool.name === CALL_TOOL_NAME && protectedConnections.length > 0 && {
               protectedConnections, approval: true as const,
             }),
+            ...(tool.name === CALL_TOOL_NAME && harness !== "claude-code" && deferredScheduleTargets.length > 0 && {
+              deferredScheduleTargets,
+            }),
             ...(tool.name === CALL_TOOL_NAME && deferredTargets.length > 0 && {
               deferredTargets,
               ...(deferredTargets.some((target) => target.approval) && { approval: true as const }),
@@ -1330,10 +1356,10 @@ async function loadAgent(
               }
               const { $schema: _dialect, ...inputSchema } = schema as Record<string, unknown>;
               const program = programOptions(tool.definition);
-              const endsTurn = tool.definition.endsTurn === true && child === undefined;
+              const endsTurn = endsTurnMode(tool.definition, child === undefined);
               return {
                 name,
-                description: endsTurnDescription(tool.definition.description, endsTurn),
+                description: endsTurnDescription(tool.definition.description, endsTurn === true),
                 inputSchema,
                 timeout: tool.definition.timeout ?? "5 minutes",
                 retries: tool.definition.retries ?? 0,
@@ -1344,7 +1370,8 @@ async function loadAgent(
                 ...(program !== undefined && { program }),
                 ...(isTaskRead(tool.definition) && { taskRead: true as const }),
                 ...(tool.definition.readOnly === true && { readOnly: true as const }),
-                ...(endsTurn && { endsTurn: true as const }),
+                ...(endsTurn && { endsTurn }),
+                ...activityLabelOf(tool.definition),
                 ...(tool.definition.toModelOutput && { outputMode: "views-v1" as const }),
               };
             })

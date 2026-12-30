@@ -46,6 +46,19 @@ teve executes authored workflow tools through a replay journal persisted in Temp
 - Each invocation is bounded to 64 journal entries, 64 KiB of carried journal state, and 1 MiB of cumulative journal bytes across resumptions. The entry limit is checked before `ctx.ask()` or `ctx.sleep()` suspends.
 - Roll out updated workflow workers before deploying agents that adopt `defineWorkflowTool`; an old workflow worker invoking a workflow tool without journal state fails fast with `WorkflowToolUnsupported`.
 
+## Tool activity labels
+
+`label.start` provides `call.requested.capability.label` before the tool starts.
+The approval activity projects it from validated input for gated calls. Other
+labeled calls use a local activity with a one-second deadline and no retries.
+The workflow has the resolved tool offering at that point, including deferred
+and program calls. Model streaming sees provider calls before that resolution
+and does not see calls made from inside programs.
+
+Label callbacks should be synchronous and side-effect free. If projection fails
+or produces no label, the call can proceed. Progress and completion callbacks
+run with the tool, where they can filter credentials obtained during execution.
+
 ## Configurable and indefinite approval expiry
 
 Approvals default to a 24-hour expiry (`APPROVAL_TIMEOUT_MS`). Override the expiry at the agent or tool level:
@@ -115,6 +128,7 @@ export default defineTool({
 - `toModelOutput` and `availableInSubagents: false` work on deferred authored tools.
 - On the native harness, `defineWorkflowTool` can be deferred. Tool and agent approval policies see the target and its validated arguments. The session stream reports the target name and the tool’s result. The model keeps `teve__tool` in its history and receives any `toModelOutput` projection.
 - Approval runs before execution. Use `ctx.ask()` inside the workflow when a person needs to review a computed preview. Put side effects inside idempotent `ctx.step()` calls. Deferred client tools, built-in workflow tools, sandbox tools and code-mode programs remain unsupported.
+- If the model calls a known deferred authored tool or schedule operation by its exact name, the native harness can recover it through the active `teve__tool` route. Catalog calls keep their existing input validation, caller scope, and approval rules. Lazy MCP entries, including connection sign-in, still use explicit catalog calls, and a schedule name in a connection's namespace cannot be repaired.
 - Deploy all workers before enabling deferred approvals or workflow tools. Old histories without recorded targets retain their original dispatch path.
 
 ### Per-dynamic-model `modelOptions`
@@ -140,3 +154,10 @@ const worker = await createTeveWorker({
 ```
 
 Omit `outputPath` to receive an in-memory `{ code: string }` bundle. Any custom `webpackConfigHook` runs before teve's polyfill entry hook so workflow sandbox polyfills always stay first.
+
+## Active turn task summaries
+
+`getTurnState(client, { agent, session })` reads status, principals, waits,
+and working tasks through a Temporal Query. An absent session reports `idle`.
+Working tasks report the task ID, tool name, and the public activity label
+from the call that started the task, when one was provided.

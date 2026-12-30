@@ -6,6 +6,8 @@ import { Client } from "./vendor/eve/client/client.js";
 import type { ClientOptions } from "./vendor/eve/client/types.js";
 import type { MessageContent } from "./vendor/eve/shared/message-content.js";
 import type { ClientContextValue } from "./channels/eve.js";
+export { SessionStore, type ReplaceSessionOptions } from "./vendor/eve/client/session-store.js";
+export type { SessionSnapshot } from "./vendor/eve/client/types.js";
 export type { ClientToolDeclaration, ClientToolReceipt, ClientToolResult, PendingInteraction };
 export interface ClientToolMessageOptions {
     clientContext?: ClientContextValue;

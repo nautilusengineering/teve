@@ -12,6 +12,7 @@ interface FollowSessionOptions extends SessionStreamOptions {
     readonly headers?: Readonly<Record<string, string>>;
     readonly opened?: PendingStream;
     readonly onCaughtUp?: () => void;
+    readonly onPosition?: (position: number) => void;
     readonly resolveReconnectPolicy?: () => SessionStreamOptions["reconnect"];
     readonly resolveHeaders?: () => Readonly<Record<string, string>> | undefined;
 }

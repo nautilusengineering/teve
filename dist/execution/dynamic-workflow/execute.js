@@ -4,7 +4,7 @@ import { driveProgram } from "./workflow.js";
 export function executeProgramTool(options, js, request, { runtime, identity, targets, schedule, ask, publish, cancelled, startTask, callAgent, liveDelegation, childTurnAuth, programTools, pinOffering }) {
     const startedAtMs = Date.now();
     runtime.checkProgramCapacity();
-    return runtime.programs.run(request.tool, request.callId, identity, options, (programId, progress) => {
+    return runtime.programs.run(request.tool, request.callId, identity, { ...options, label: request.startLabel }, (programId, progress) => {
         const release = request.offering === undefined ? undefined : pinOffering?.(request.offering);
         const result = driveProgram({
             programId, step: 0, js, startedAtMs, maxSubagents: options.maxSubagents,

@@ -10,7 +10,7 @@ import { type Client, WithStartWorkflowOperation, WorkflowContinuedAsNewError } 
 import { MockActivityEnvironment, TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import {
-  cancelTurn, claimTool, clearSession, createToolClaim, pendingInteractions, respond, sendMessage, sessionStreamOffset,
+  cancelTurn, claimTool, clearSession, createToolClaim, getTurnState, pendingInteractions, respond, sendMessage, sessionStreamOffset,
   submitToolResult,
   sessionWorkflowId, streamTurn, submitMessage, type SessionOutput, type SessionRef,
 } from "../src/client.js";
@@ -304,7 +304,7 @@ describe("durable approvals", () => {
     for (const [file, source] of Object.entries({
       agent: 'export { default } from "@nautilusengineering/teve/tools/agent";',
       read_task: 'export { default } from "@nautilusengineering/teve/tools/read_task";',
-      work: 'import { workflow } from "@nautilusengineering/teve/tools/workflow"; export default workflow();',
+      work: 'import { workflow } from "@nautilusengineering/teve/tools/workflow"; export default { ...workflow(), label: { start: () => "Prepare report" } };',
       foreground: 'import { workflow } from "@nautilusengineering/teve/tools/workflow"; export default workflow({ mode: "execute" });',
       gate: gateSource().replace(
         /request: \(\) => [^\n]+/,
@@ -498,6 +498,17 @@ describe("durable approvals", () => {
     const runId = (await handle.describe()).runId;
     const other = { ...auth, principalId: "other" };
     expect(await submitMessage(client, { ...ref, auth: other, approvals: true, text: "say another turn" })).toMatchObject({ deliveryId: expect.any(String) });
+    const observed = await managedEvents(session);
+    const task = observed.find((event) => event.type === "task.started");
+    expect(task).toBeDefined();
+    const callId = task!.startedBy.callId;
+    expect(observed).toContainEqual(expect.objectContaining({
+      type: "call.requested", callId, capability: { kind: "tool", name: "work", label: "Prepare report" },
+    }));
+    expect(await getTurnState(client, ref)).toEqual({
+      status: "paused", turnId: "turn_0", caller: { type: "user", id: "requester", issuer: "expected" },
+      waitingOn: ["approval", "tasks"], workingTasks: [{ id: task!.taskId, tool: "work", label: "Prepare report" }],
+    });
     expect((await handle.describe()).runId).toBe(runId);
     expect(await managedEvents(session)).not.toContainEqual(expect.objectContaining({ type: "message.user", text: "say another turn" }));
     const offset = await sessionStreamOffset(client, ref);

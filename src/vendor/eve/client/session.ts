@@ -1,5 +1,5 @@
 // Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/session.ts.
-// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths and backported Eve 1.31 session lifecycle behavior.
 import type { SessionHandle } from "../shared/session.js";
 import type { SessionStreamEvent } from "../protocol/session-event.js";
 import { throwIfAborted } from "./abort-signal.js";
@@ -55,6 +55,7 @@ interface FollowSessionOptions extends SessionStreamOptions {
   readonly headers?: Readonly<Record<string, string>>;
   readonly opened?: PendingStream;
   readonly onCaughtUp?: () => void;
+  readonly onPosition?: (position: number) => void;
   readonly resolveReconnectPolicy?: () => SessionStreamOptions["reconnect"];
   readonly resolveHeaders?: () => Readonly<Record<string, string>> | undefined;
 }
@@ -96,6 +97,7 @@ export class ClientSession implements SessionHandle {
       undefined,
       undefined,
       canStreamInline ? 0 : undefined,
+      input.operationId,
     );
     const acceptedAt = Date.now();
     const { deliveryId, early, sessionId } = await acceptTurnResponse(context, response);
@@ -367,6 +369,10 @@ export class ClientSession implements SessionHandle {
       headers: options?.headers,
       opened: options?.opened,
       onCaughtUp: options?.onCaughtUp,
+      onPosition: (position) => {
+        this.#advanceStreamIndex(position);
+        options?.onPosition?.(position);
+      },
       resolveHeaders: options?.resolveHeaders,
       resolveReconnectPolicy: options?.resolveReconnectPolicy,
       signal: options?.signal,
@@ -387,6 +393,7 @@ export class ClientSession implements SessionHandle {
 
   #readStream(input: {
     readonly onCaughtUp?: () => void;
+    readonly onPosition?: (position: number) => void;
     readonly opened?: PendingStream;
     readonly resolveReconnectPolicy?: () => SessionStreamOptions["reconnect"];
     readonly follow?: boolean;
@@ -398,6 +405,7 @@ export class ClientSession implements SessionHandle {
   }): AsyncIterable<FollowedEvent> {
     return followStreamIterable({
       onCaughtUp: input.onCaughtUp,
+      onPosition: input.onPosition,
       opened: input.opened,
       follow: input.follow,
       baseUrl: this.#context.baseUrl,
@@ -435,6 +443,7 @@ async function postSessionSend(
   inbox?: string,
   onSent?: () => void,
   streamStartIndex?: number,
+  operationId?: string,
 ): Promise<{
   readonly response: Response;
   readonly timing: Omit<ClientSendReceipt, "deliveryId">;
@@ -475,7 +484,8 @@ async function postCreateSession(
   options: CreateSessionOptions,
 ): Promise<Response> {
   const headers = await context.resolveHeaders(options.headers);
-  const body = options.stubs === undefined ? undefined : JSON.stringify({ stubs: options.stubs });
+  const payload = { stubs: options.stubs, operationId: options.operationId };
+  const body = Object.values(payload).every((value) => value === undefined) ? undefined : JSON.stringify(payload);
   if (body !== undefined) headers.set("content-type", "application/json");
   const response = await fetch(createClientUrl(context.baseUrl, EVE_SESSION_ROUTE_PATH), {
     body,
@@ -504,6 +514,7 @@ async function postTurn(
   inbox?: string,
   onSent?: () => void,
   streamStartIndex?: number,
+  operationId?: string,
 ): Promise<Response> {
   const body = createMessageBody(input, requireMessage);
   if (body === null) {
@@ -514,6 +525,7 @@ async function postTurn(
     );
   }
   if (stubs !== undefined) body.stubs = stubs;
+  if (operationId !== undefined) body.operationId = operationId;
   if (inbox !== undefined) body.inbox = inbox;
 
   const headers = await context.resolveHeaders(input.headers);

@@ -19,9 +19,10 @@ import { type FixedScheduleRun, type OccurrenceInput } from "./schedules/runtime
 import { type ToolArtifactStorage } from "./tool-artifacts.js";
 import { retireSessionSubscriptions as retireSubscriptions } from "./subscriptions/client.js";
 import { type CommitSubscriptionInput, type DeliverSubscriptionEventInput, type DeliverSubscriptionEventResult, type PrepareSubscriptionInput } from "./subscriptions/types.js";
-import { type AgentManifest, type PreparedModelStep, type MessageInput, type SandboxPatch, type SandboxRecord, type ToolOutputMode, type ToolManifest, type ToolOfferingReference, type ToolResultViews, type ToolSessionRef, type TurnRef } from "./types.js";
+import { type AgentManifest, type PreparedModelStep, type MessageInput, type SandboxPatch, type SandboxRecord, type ToolOutputMode, type ToolManifest, type ToolOfferingReference, type ToolResultViews, type ToolSessionRef, type TurnRef, type TurnIdentity } from "./types.js";
 import type { Answer } from "./vendor/eve/shared/input.js";
 export interface RunToolInput {
+    conditionalEndsTurn?: true;
     connectionName?: string;
     connectionOperation?: {
         version: string;
@@ -39,6 +40,8 @@ export interface RunToolInput {
     approval?: ApprovalClearance;
     clientTool?: true;
     programTool?: true;
+    projectStartLabel?: true;
+    startLabel?: string;
     programAgent?: {
         target: string;
         input: unknown;
@@ -50,6 +53,8 @@ export interface RunToolInput {
     inlineAuthMode?: "v1" | "v2";
     inlineAuthPhase?: InlineAuthPhase;
     workflowTool?: WorkflowToolState;
+    stepSnapshotId?: string;
+    channel?: TurnIdentity["channel"] | null;
 }
 export interface RecallMemoryInput {
     agent: string;
@@ -84,6 +89,8 @@ export interface RunSandboxToolInput extends RunToolInput {
     sandboxSession: string;
 }
 export interface SandboxToolResult {
+    endsTurn?: boolean;
+    label?: string;
     inlineAuthResult?: "v2";
     output?: unknown;
     views?: ToolResultViews;
@@ -98,6 +105,7 @@ export interface SandboxToolResult {
     workflowSuspend?: WorkflowToolSuspendResult;
 }
 export interface RunConnectionToolInput extends RunToolInput {
+    deferredSchedule?: true;
     inspect?: true;
     turnId: string;
     auth: SessionAuthContext | null;
@@ -169,7 +177,7 @@ export declare function createActivities(registry: AgentRegistry, options?: Acti
     deliverToChannel({ agent, ...args }: DeliverToChannelInput): Promise<SegmentResult>;
     runConnectionTool(args: RunConnectionToolInput): Promise<ConnectionToolResult>;
     startSignIn(args: StartSignInInput): Promise<StartedSignIn>;
-    loadAgent(name: string, turn?: TurnRef, snapshot?: string, historyBytes?: number, options?: true | ChildBinding): Promise<AgentManifest>;
+    loadAgent(name: string, turn?: TurnRef | "reply", snapshot?: string, historyBytes?: number, options?: true | ChildBinding): Promise<AgentManifest>;
     resolveModelStep(name: string, _revision: string, snapshot: string, previous: string, needsReply?: boolean): Promise<PreparedModelStep>;
     stopModelStep(name: string, _revision: string, snapshot: string): Promise<boolean>;
     recallMemory({ agent: name, turn, sequence, input }: RecallMemoryInput): Promise<ModelMessage[]>;
@@ -180,6 +188,7 @@ export declare function createActivities(registry: AgentRegistry, options?: Acti
     leaseToolArtifacts(idleMs: number, operation: "extend" | "close"): Promise<void>;
     closeDelegatedArtifactLease(workflowId: string, firstRunId: string, expiresAt: number): Promise<void>;
     releaseConversationMedia(handles: string[]): Promise<void>;
+    resolveToolStartLabel(args: RunToolInput): Promise<string | undefined>;
     runTool(args: RunToolInput): Promise<unknown>;
     runClaudeCodeTurn(args: ClaudeTurnInput): Promise<ClaudeTurnResult>;
     runSandboxTool({ sandbox, sandboxSession, ...args }: RunSandboxToolInput): Promise<SandboxToolResult>;

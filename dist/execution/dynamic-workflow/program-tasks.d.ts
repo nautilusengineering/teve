@@ -7,6 +7,7 @@ import type { ProgramOptions } from "../code-mode/tool.js";
 interface ProgramTask {
     id: string;
     name: string;
+    label?: string;
     owner: string;
     initiator: string;
     background: boolean;
@@ -27,6 +28,8 @@ export declare class ProgramTasks {
     stopForeground(): void;
     stopAll(reason: string): void;
     private stop;
-    run(name: string, callId: string, identity: TurnIdentity, options: ProgramOptions, drive: (programId: string, progress: (update: JSONValue) => void) => Promise<JSONValue>, startTask?: (taskId: string) => void): Promise<JSONValue>;
+    run(name: string, callId: string, identity: TurnIdentity, options: ProgramOptions & {
+        label?: string;
+    }, drive: (programId: string, progress: (update: JSONValue) => void) => Promise<JSONValue>, startTask?: (taskId: string) => void): Promise<JSONValue>;
 }
 export {};

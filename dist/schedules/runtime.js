@@ -3,8 +3,8 @@
 // Copyright 2026 Vercel, Inc., Apache-2.0; see src/vendor/eve/LICENSE.
 import { createHash, randomUUID } from "node:crypto";
 import { WithStartWorkflowOperation } from "@temporalio/client";
-import { channelFrom } from "../channels/host.js";
-import { channelDefinition, } from "../channels/shims/channel.js";
+import { channelFrom, receivingChannel } from "../channels/host.js";
+import {} from "../channels/shims/channel.js";
 import { callerAuth } from "../connections/runtime.js";
 import { sessionWorkflowId } from "../client.js";
 import { AuthKey, ChannelInstrumentationKey, ContextContainer, ContinuationTokenKey, contextStorage, InitiatorAuthKey, OccurrenceIdKey, ScheduleIdKey, ScheduleInstanceKey, SessionIdKey, setSteeredBy, } from "../sandbox/shims/context.js";
@@ -281,18 +281,6 @@ function storedEnvelope(payload, expected) {
     catch (error) {
         throw new PermanentScheduleError(error instanceof Error ? error.message : String(error));
     }
-}
-function receivingChannel(agent, reference) {
-    const definition = channelDefinition(reference);
-    const found = definition === undefined ? undefined : [...agent.channels].find(([, candidate]) => candidate === definition);
-    if (found === undefined) {
-        throw new Error("to(): the channel passed as the first argument is not one of this agent's channels. Import the default export of channels/<name>.ts and pass that value.");
-    }
-    const [name, channel] = found;
-    if (channel.receive === undefined) {
-        throw new Error(`to(): channel "${name}" does not implement receive(), so a schedule cannot start a session on it.`);
-    }
-    return [name, channel];
 }
 // The two functions below are copied from channel/schedule.ts in vercel/eve@08034cde67d2, with teve's error class.
 function messageDigest(message) {

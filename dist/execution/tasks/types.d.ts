@@ -110,6 +110,7 @@ export type TaskEvent = {
     callId: string;
     taskId?: string;
     output: JSONValue;
+    label?: string;
 } | {
     type: "call.started";
     taskId: string;

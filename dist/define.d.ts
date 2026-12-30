@@ -3,7 +3,7 @@ import type { ParentSession } from "./execution/tasks/types.js";
 import type { TokenResult, ToolAuthOptions, ToolAuthProvider } from "./tools/auth.js";
 import type { Duration } from "@temporalio/common";
 import type { FlexibleSchema, JSONValue, ModelMessage } from "ai";
-import type { SessionAuthContext } from "./channels/shims/channel.js";
+import type { ChannelTo, SessionAuthContext } from "./channels/shims/channel.js";
 import type { ModelProvider } from "./model-activity.js";
 import type { ToolArtifactStorage } from "./tool-artifacts.js";
 import type { CompactionStrategy } from "./compaction.js";
@@ -234,6 +234,9 @@ export interface ToolContext {
     getSandbox(): Promise<RuntimeSandboxSession>;
     getToken(provider: ToolAuthProvider, options?: ToolAuthOptions): Promise<TokenResult>;
     requireAuth(provider: ToolAuthProvider, options?: ToolAuthOptions): never;
+    messages(): Promise<readonly ModelMessage[]>;
+    readonly channel: DynamicChannel;
+    readonly to: ChannelTo;
 }
 export interface ToolQuestionOption {
     readonly id: string;
@@ -275,7 +278,14 @@ export interface WorkflowToolDefinition<INPUT = any, OUTPUT = unknown> extends O
     execute(input: INPUT, ctx: WorkflowToolContext): OUTPUT | Promise<OUTPUT>;
 }
 export type ToolResultOf<OUTPUT> = Awaited<OUTPUT> extends AsyncGenerator<infer YIELD, infer RETURN> ? ([RETURN] extends [void] ? YIELD : RETURN) : Awaited<OUTPUT>;
+export interface ToolLabelDefinition<INPUT = unknown, OUTPUT = unknown, PARTIAL = OUTPUT> {
+    start(input: Readonly<INPUT>): string;
+    delta?(input: Readonly<INPUT>, partial: Readonly<PARTIAL>): string;
+    complete?(input: Readonly<INPUT>, output: Readonly<OUTPUT>): string;
+}
+type ToolProgressOf<OUTPUT> = Awaited<OUTPUT> extends AsyncGenerator<infer YIELD> ? YIELD : ToolResultOf<OUTPUT>;
 export interface ToolDefinition<INPUT = any, OUTPUT = unknown> {
+    label?: false | ToolLabelDefinition<INPUT, ToolResultOf<OUTPUT>, ToolProgressOf<OUTPUT>>;
     approval?: Approval<INPUT>;
     /** Set false to keep the tool in the root session. */
     availableInSubagents?: boolean;
@@ -296,7 +306,9 @@ export interface ToolDefinition<INPUT = any, OUTPUT = unknown> {
      * non-interactive tools.
      */
     readOnly?: boolean;
-    endsTurn?: boolean;
+    endsTurn?: boolean | {
+        decide(output: ToolResultOf<OUTPUT>): boolean | Promise<boolean>;
+    }["decide"];
     /** Longest one attempt may run. Default 5 minutes. */
     timeout?: Duration;
     /**
@@ -308,6 +320,7 @@ export interface ToolDefinition<INPUT = any, OUTPUT = unknown> {
 /** A tool fulfilled by an identified client after any applicable approval. */
 export interface ClientToolDefinition<INPUT = any> extends Pick<ToolDefinition<INPUT>, "approval" | "description" | "inputSchema"> {
     execute?: never;
+    label?: never;
     deferred?: never;
     endsTurn?: never;
     outputSchema: FlexibleSchema<unknown> | Record<string, unknown>;

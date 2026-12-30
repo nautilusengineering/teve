@@ -10,6 +10,7 @@ import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, Worker } from "@temporalio/worker";
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { createChannelHandler } from "../src/channels/host.js";
+import { sessionOperations } from "../src/channels/session.js";
 import { serveChannels } from "../src/channels/server.js";
 import {
   answerQuestion,
@@ -29,6 +30,7 @@ import {
   CLAUDE_TRANSCRIPT_LIMIT_BYTES,
   CLAUDE_TRANSCRIPT_SIGNAL,
   type ClaudeSessionPage,
+  DEFAULT_TASK_QUEUE,
   EVENTS_QUERY,
   type EventsPage,
   MAX_TOOL_RESULT_CHARS,
@@ -47,7 +49,7 @@ import { claudeImageHandles } from "../src/tool-media-ref.js";
 import { AgentRegistry, createTeveWorker, localToolArtifactStore } from "../src/worker.js";
 import type { ClaudeCredentialRequest, ClaudeLimitReport } from "../src/worker.js";
 import { createScriptedClaudeSdk, HANG, LIMIT_REACHED, LIMITED_TOKEN, REFUSED } from "./claude-sdk.js";
-import { copyFixture } from "./helpers.js";
+import { copyFixture, waitForSessionEvent } from "./helpers.js";
 import { createMockProvider } from "./mock-model.js";
 
 const scripted = createScriptedClaudeSdk();
@@ -397,6 +399,22 @@ test("a clear drops Claude Code's transcript, and the next turn starts a new con
     { role: "user", content: "clear three" },
     { role: "assistant", content: "You said: clear three" },
   ]);
+});
+
+test("Session.reply reaches the next Claude Code prompt once without starting the SDK", async () => {
+  const ref = { agent: "coder", session: "literal" };
+  await turn(ref.session, "hello support");
+  const before = scripted.queries.length;
+  const sessions = sessionOperations({ client, agent: ref.agent, channel: "eve", taskQueue: DEFAULT_TASK_QUEUE });
+  const text = "Support confirmed your refund.";
+  await sessions.attachSession(ref.session).reply(text);
+  await waitForSessionEvent(client, sessionWorkflowId(ref), (event) => event.type === "turn.end" && event.text === text);
+  expect(scripted.queries).toHaveLength(before);
+  expect((await getMessages(client, ref)).at(-1)).toEqual({ role: "assistant", content: text });
+  await turn(ref.session, "thanks");
+  expect(scripted.queries.at(-1)?.first).toContain(`Earlier in the conversation, the assistant said:\n${text}`);
+  await turn(ref.session, "next");
+  expect(scripted.queries.at(-1)?.first).toBe("next");
 });
 
 test("the model reads an image or a PDF of a message from its web address, and any other file is a note", async () => {

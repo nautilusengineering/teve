@@ -47,6 +47,7 @@ export interface SegmentInput {
    * first of them. Absent after a question, where the read starts at the exact place.
    */
   begins?: string[];
+  reply?: { initiator: SessionAuthContext | null };
 }
 
 export type SegmentResult = Pick<ChannelRecord, "state" | "tables" | "offset">;
@@ -60,9 +61,11 @@ export const textOf = (message: MessageContent | undefined): string =>
     ? message
     : (message ?? []).flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
 
-const sessionOf = (input: { sessionId: string; turnId: string }, auth: SessionAuthContext | null): ChannelSession => ({
+const sessionOf = (
+  input: Pick<SegmentInput, "sessionId" | "turnId" | "reply">, auth: SessionAuthContext | null,
+): ChannelSession => ({
   id: input.sessionId,
-  auth: { current: auth, initiator: auth },
+  auth: { current: auth, initiator: input.reply === undefined ? auth : input.reply.initiator },
   turn: { id: input.turnId, sequence: 0 },
 });
 
@@ -384,6 +387,10 @@ export function translator(input: SegmentInput, tables: Tables, options?: Transl
     // with no stream-start or event between them.
     const ended = part?.type === "error" ? [] : endStep();
     const next = part === undefined ? eventLines(item.data as TeveEvent) : modelLines(part);
+    if (next.ends && input.reply !== undefined) {
+      const outcome = (item.data as TeveEvent).type === "turn.error" ? "failed" : "handled";
+      next.lines.push(commit({ type: "delivery.settled", data: { deliveryId: turnId, turnId, outcome } }));
+    }
     return ended.length === 0 ? next : { lines: [...ended, ...next.lines], ends: next.ends };
   };
 
@@ -419,15 +426,27 @@ export function translator(input: SegmentInput, tables: Tables, options?: Transl
 
   const eventLines = (event: TeveEvent): { lines: StoredLine<EveEvent, EveEvent>[]; ends: boolean } => {
     if (!begun) {
-      if (event.type !== "message.user" || event.id === undefined || !input.begins?.includes(event.id)) {
+      if ((event.type !== "message.user" && event.type !== "message.reply") ||
+          event.id === undefined || !input.begins?.includes(event.id)) {
         return { lines: [], ends: false };
       }
       begun = true;
       const started: EveEvent = {
         type: "turn.started",
         scope,
-        data: { turnId, cause: { deliveryId: event.id }, follows: null },
+        data: { turnId, cause: { deliveryId: event.id }, follows: null, ...(event.type === "message.user" && event.metadata !== undefined && { metadata: event.metadata }) },
       };
+      if (event.type === "message.reply") {
+        const deliveryId = event.id;
+        return {
+          lines: [commit(
+            { type: "delivery.admitted", data: { deliveryId, source: { channel: input.channel.name }, reply: true } },
+            started,
+            { type: "delivery.consumed", scope, data: { deliveryId, turnId, parts: [] } },
+          )],
+          ends: false,
+        };
+      }
       return { lines: [commit(started)], ends: false };
     }
 
@@ -452,8 +471,9 @@ export function translator(input: SegmentInput, tables: Tables, options?: Transl
         return { lines: [commit(...(paused ? retire() : []), { type, scope, data } as EveEvent)], ends: paused };
       }
       case "call.progress": {
-        const { callId, output } = event;
-        return { lines: [{ progress: { type: "call.progress", scope, data: { callId, output: output as JsonValue } } }], ends: false };
+        const { callId, output, label } = event;
+        const data = { callId, output: output as JsonValue, ...(label !== undefined && { label }) };
+        return { lines: [{ progress: { type: "call.progress", scope, data } }], ends: false };
       }
       case "tool.call":
         if (event.channelProjected) return { lines: [], ends: false };
@@ -466,7 +486,7 @@ export function translator(input: SegmentInput, tables: Tables, options?: Transl
                 data: {
                   callId: event.callId,
                   owner: { turnId },
-                  capability: { kind: "tool", name: event.tool },
+                  capability: { kind: "tool", name: event.tool, ...(event.hidden && { hidden: true }) },
                   input: event.input as never,
                 },
               },
@@ -536,7 +556,10 @@ export function translator(input: SegmentInput, tables: Tables, options?: Transl
             commit(...settleQuestion(event.callId, event.output), {
               type: "call.settled",
               scope,
-              data: { callId: event.callId, outcome: "completed", output: event.output as never },
+              data: {
+                callId: event.callId, outcome: "completed", output: event.output as never,
+                ...(event.label !== undefined && { label: event.label }),
+              },
             }),
           ],
           ends: false,

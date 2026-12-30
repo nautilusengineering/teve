@@ -17,6 +17,7 @@ import { INLINE_SIGN_IN_REQUIRED } from "./tool-auth-ref.js";
 import { ApplicationFailure, Context, log } from "@temporalio/activity";
 import { WithStartWorkflowOperation, WorkflowNotFoundError, WorkflowUpdateFailedError } from "@temporalio/client";
 import { deliverSegment, projectDynamicChannel, receiveDelivery, } from "./channels/deliver.js";
+import { channelTo } from "./channels/host.js";
 import { UNKNOWN_WINDOW_THRESHOLD } from "./compaction.js";
 import { runClaudeTurn } from "./claude-code/turn.js";
 import { callConnection, connectionConfigFingerprint, PUBLIC_URL_ENV, startConnectionSignIn, } from "./connections/runtime.js";
@@ -26,19 +27,21 @@ import { DYNAMIC_RESULT_BYTES, DYNAMIC_SNAPSHOT_LIMIT, DYNAMIC_SNAPSHOT_PAGED, s
 import { assertJsonBudget, digest, DynamicDefinitionError, dynamicMemos, MissingOfferingMemoError, offeringVersion, plainJson, readStepPreparation, } from "./dynamic-step.js";
 import { PROGRAM_LIMITS } from "./execution/code-mode/limits.js";
 import { callableInProgram } from "./execution/code-mode/catalog.js";
-import { checkEndsTurn, endsTurnDescription, toSchema } from "./loader.js";
+import { activityLabelOf, checkEndsTurn, endsTurnDescription, endsTurnMode, toSchema } from "./loader.js";
 import { runHookLinesSegment, runTurnHooksSegment, } from "./hooks/runtime.js";
 import { HOOK_ACTION_SIGNAL, } from "./hooks/types.js";
 import { memoryOperationId, qualifyMemoryTools, readRecall, recalledMessage, resolveMemoryScope, } from "./memory.js";
-import { ContextContainer, contextStorage, SandboxKey } from "./sandbox/shims/context.js";
+import { ContextContainer, contextScopeValue, contextStorage, SandboxKey, withContextScopeValue } from "./sandbox/shims/context.js";
 import { dispatchFixedSchedule, dispatchOccurrence, occurrenceHost, PermanentScheduleError, reportOccurrenceFailure, setScheduleCaller, } from "./schedules/runtime.js";
 import { msToNumber } from "@temporalio/common/lib/time.js";
 import { artifactScope, releaseToolArtifactMedia, toolArtifactTarget, updateToolArtifactLease } from "./tool-artifacts.js";
 import { archiveToolClientResult, projectStoredToolResult } from "./tools/media-result.js";
 import { withToolMedia } from "./tools/read-file-media.js";
+import { toolLabels } from "./tools/labels.js";
 import { callProgress, toolOutputOf } from "./tools/progress.js";
 import { readSessionStream } from "./session-stream.js";
 import { registerChannelSubscription, retireSessionSubscriptions as retireSubscriptions, stopChannelSubscription, } from "./subscriptions/client.js";
+import { sameSubscriptionCaller } from "./subscriptions/identity.js";
 import { deliveryIdempotencyKey } from "./subscriptions/keys.js";
 import { parseSubscriptionStop, prepareChannelSubscription } from "./subscriptions/tools.js";
 import { DELIVER_EVENT_UPDATE, SESSION_QUEUE_MAX_BYTES, SUBSCRIPTION_CAPACITY_ERROR, SUBSCRIPTION_DEADLINE_EXPIRED, SUBSCRIPTION_INVALID_REQUEST, SUBSCRIPTION_LINEAGE_MISMATCH_ERROR, SUBSCRIPTION_QUEUE_FULL_ERROR, SUBSCRIPTION_REVOKED_ERROR, SUBSCRIPTION_REGISTRATION_REJECTED, SubscriptionCapacityError, } from "./subscriptions/types.js";
@@ -46,6 +49,7 @@ import { DYNAMIC_FRAME_QUERY, EVENTS_TOPIC, isDelegatedWorkflowId, MESSAGE_UPDAT
 import { REPLY_TOOL_NAME } from "./vendor/eve/protocol/reply-tool.js";
 import { withModelCall } from "./vendor/eve/connections/runtime/identity-hold.js";
 const HEARTBEAT_INTERVAL_MS = 4_000;
+const workflowToolStep = Symbol("workflow-tool-step");
 async function runWorkflowToolExecution(definition, value, baseCtx, recorded, cancellationSignal) {
     let cursor = 0;
     const appended = [];
@@ -79,7 +83,6 @@ async function runWorkflowToolExecution(definition, value, baseCtx, recorded, ca
         return never();
     };
     const workflowCtx = {
-        ...baseCtx,
         async step(name, fn) {
             if (suspended !== undefined)
                 return never();
@@ -90,7 +93,7 @@ async function runWorkflowToolExecution(definition, value, baseCtx, recorded, ca
             const previous = replay("step", name);
             if (previous !== undefined)
                 return structuredClone(previous.output);
-            const stepOutput = await fn();
+            const stepOutput = await withContextScopeValue(workflowToolStep, baseCtx.to, fn);
             if (suspended !== undefined)
                 return never();
             const normalized = normalizeJournalJson(stepOutput, `ctx.step("${name}") output`);
@@ -121,7 +124,8 @@ async function runWorkflowToolExecution(definition, value, baseCtx, recorded, ca
             return await triggerSuspend({ kind: "sleep", ms });
         },
     };
-    const finished = Promise.resolve().then(() => definition.execute(value, workflowCtx));
+    const ctx = Object.defineProperties(workflowCtx, Object.getOwnPropertyDescriptors(baseCtx));
+    const finished = Promise.resolve().then(() => definition.execute(value, ctx));
     const raced = await Promise.race([
         finished.then((output) => ({ kind: "done", output })),
         suspendReady.promise.then((workflowSuspend) => ({ kind: "suspend", workflowSuspend })),
@@ -631,16 +635,17 @@ export function createActivities(registry, options = {}) {
         const tools = scoped ?? await memoryTools(agent, name, turn);
         const added = await Promise.all([...tools].map(async ([toolName, tool]) => {
             const { $schema: _dialect, ...inputSchema } = (await tool.schema.jsonSchema);
-            const endsTurn = tool.definition.endsTurn === true && agent.specialist === undefined;
+            const endsTurn = endsTurnMode(tool.definition, agent.specialist === undefined);
             return {
                 name: toolName,
-                description: endsTurnDescription(tool.definition.description, endsTurn),
+                description: endsTurnDescription(tool.definition.description, endsTurn === true),
                 inputSchema,
                 timeout: tool.definition.timeout ?? "5 minutes",
                 retries: tool.definition.retries ?? 0,
                 ...(tool.definition.approval !== undefined && { approval: true }),
                 ...(tool.definition.execute !== undefined && tool.definition.readOnly === true && { readOnly: true }),
-                ...(endsTurn && { endsTurn: true }),
+                ...(endsTurn && { endsTurn }),
+                ...activityLabelOf(tool.definition),
                 ...(tool.definition.toModelOutput && { outputMode: "views-v1" }),
             };
         }));
@@ -662,6 +667,54 @@ export function createActivities(registry, options = {}) {
                 initiator: session?.initiator ?? null,
                 ...(session?.steeredBy && { steeredBy: session.steeredBy }),
                 ...(session?.steeredByUnidentified && { steeredByUnidentified: true }),
+            },
+        };
+    }
+    function toolChannelTo(args, agent, caller, safeOutput) {
+        const context = Context.current();
+        const delegated = isInternalAgent(args.agent) || isDelegatedWorkflowId(context.info.workflowExecution?.workflowId) ||
+            args.session?.parent !== undefined || args.turn?.parent !== undefined;
+        const current = structuredClone(caller);
+        const sendTo = channelTo({ registry, client: context.client, taskQueue: context.info.taskQueue }, agent);
+        const to = (channel, target) => {
+            if (delegated)
+                throw new Error("ctx.to() isn't available in a delegated session. Send from a tool on the root agent.");
+            const checkStep = () => {
+                if (args.workflowTool && contextScopeValue(workflowToolStep) !== to) {
+                    throw new Error("Call ctx.to() inside ctx.step() in a workflow tool.");
+                }
+            };
+            checkStep();
+            return {
+                async send(message, options) {
+                    checkStep();
+                    context.cancellationSignal.throwIfAborted();
+                    const { auth } = options;
+                    if (auth !== null && (!auth || !sameSubscriptionCaller(current, auth))) {
+                        throw new Error("ctx.to() requires the current caller's auth or null.");
+                    }
+                    if (!safeOutput({ message, target, options }))
+                        throw new Error("A channel handoff cannot contain a credential.");
+                    return await context.client.withAbortSignal(context.cancellationSignal, () => contextStorage.run(new ContextContainer(), () => sendTo(channel, target).send(message, { ...options, auth: auth === null ? null : structuredClone(current) })));
+                },
+            };
+        };
+        return to;
+    }
+    function toolStepContext(args, agent) {
+        let messages;
+        const snapshot = args.stepSnapshotId;
+        return {
+            async messages() {
+                if (snapshot === undefined)
+                    return [];
+                messages ??= readDynamicPages(snapshot, "messages").then((items) => items.filter(({ role }) => role !== "system"));
+                return structuredClone(await messages);
+            },
+            get channel() {
+                if (args.channel === null)
+                    throw new Error("The tool's channel state exceeds the 32 KiB input limit.");
+                return projectDynamicChannel(args.channel === undefined ? undefined : agent.channels.get(args.channel.name), args.channel, args.turn?.schedule !== undefined);
             },
         };
     }
@@ -755,6 +808,22 @@ export function createActivities(registry, options = {}) {
             throw error;
         throw ApplicationFailure.nonRetryable("The tool approval policy could not be evaluated.", "ApprovalPolicyError");
     }
+    async function evaluateEndsTurn(predicate, output, args) {
+        if (typeof predicate !== "function")
+            return false;
+        try {
+            return (await predicate(output)) === true;
+        }
+        catch {
+            log.warn("endsTurn threw. Continuing the turn.", { tool: args.tool, callId: args.callId });
+            return false;
+        }
+    }
+    async function resolveTool(args, agent) {
+        return args.deferredSource ? agent.deferred.get(args.tool) :
+            agent.tools.get(args.tool) ??
+                (args.turn === undefined || args.offering !== undefined ? undefined : (await memoryTools(agent, args.agent, args.turn)).get(args.tool));
+    }
     async function execute(args, sandboxed) {
         let agent;
         try {
@@ -773,9 +842,7 @@ export function createActivities(registry, options = {}) {
         if (args.inlineAuthPhase !== undefined && args.inlineAuthPhase.request.revision !== revision) {
             return { error: "The tool definition changed during sign-in. Request the tool again to start a new authorization." };
         }
-        const tool = args.deferredSource ? agent.deferred.get(args.tool) :
-            agent.tools.get(args.tool) ??
-                (args.turn === undefined || args.offering !== undefined ? undefined : (await memoryTools(agent, args.agent, args.turn)).get(args.tool));
+        const tool = await resolveTool(args, agent);
         if (!tool)
             throw ApplicationFailure.nonRetryable(`Agent "${args.agent}" has no tool "${args.tool}".`);
         const executeTool = tool.definition.execute;
@@ -848,7 +915,10 @@ export function createActivities(registry, options = {}) {
         try {
             return await withHeartbeat(async () => {
                 const result = await contextStorage.run(container, () => withModelCall(async () => {
+                    const step = toolStepContext(args, agent);
                     const baseCtx = {
+                        messages: step.messages,
+                        get channel() { return step.channel; },
                         agent: args.agent,
                         sessionId,
                         session: toolSession(sessionId, session, session.turnId),
@@ -859,30 +929,32 @@ export function createActivities(registry, options = {}) {
                         getSandbox,
                         getToken: authorization.getToken,
                         requireAuth: authorization.requireAuth,
+                        to: toolChannelTo(args, agent, session.auth, authorization.safeOutput),
                     };
                     const definition = tool.definition;
+                    const label = toolLabels(definition, value, authorization.safeOutput, args.startLabel);
+                    const progress = args.programTool
+                        ? undefined
+                        : callProgress(args.callId, context.cancellationSignal, (message) => log.warn(message, { tool: args.tool }));
                     let rawOutput;
-                    if (isAuthoredWorkflowTool(definition)) {
-                        const outcome = await runWorkflowToolExecution(definition, value, baseCtx, args.workflowTool.entries, context.cancellationSignal);
-                        if (outcome.kind === "suspend")
-                            return { workflowSuspend: outcome.workflowSuspend };
-                        rawOutput = outcome.output;
-                    }
-                    else {
-                        const progress = args.programTool
-                            ? undefined
-                            : callProgress(args.callId, context.cancellationSignal, (message) => log.warn(message, { tool: args.tool }));
-                        try {
+                    try {
+                        if (isAuthoredWorkflowTool(definition)) {
+                            const outcome = await runWorkflowToolExecution(definition, value, baseCtx, args.workflowTool.entries, context.cancellationSignal);
+                            if (outcome.kind === "suspend")
+                                return { workflowSuspend: outcome.workflowSuspend };
+                            rawOutput = outcome.output;
+                        }
+                        else {
                             rawOutput = await toolOutputOf(executeTool.call(definition, value, baseCtx), (update) => {
                                 if (!authorization.safeOutput(update)) {
                                     throw new Error("The tool put a credential in a progress update. Yield a status without it instead.");
                                 }
-                                progress?.publish(update);
+                                progress?.publish(update, label("delta", update));
                             });
                         }
-                        finally {
-                            await progress?.close();
-                        }
+                    }
+                    finally {
+                        await progress?.close();
                     }
                     const auth = await authorization.interrupted();
                     if (auth.error !== undefined || auth.inlineAuth?.request || auth.inlineAuth?.started)
@@ -894,15 +966,20 @@ export function createActivities(registry, options = {}) {
                     if (args.programTool && !authorization.safeOutput(output)) {
                         return { ...auth, error: "The tool returned a credential in its result. Return data fetched with the credential instead." };
                     }
+                    const decision = args.conditionalEndsTurn
+                        ? { endsTurn: await evaluateEndsTurn(definition.endsTurn, rawOutput, args) }
+                        : undefined;
+                    const completed = context.cancellationSignal.aborted ? undefined : label("complete", output);
+                    const presentation = completed === undefined ? {} : { label: completed };
                     if (args.outputMode !== "views-v1")
-                        return { ...auth, output: output ?? null };
+                        return { ...auth, ...decision, ...presentation, output: output ?? null };
                     const target = await artifactTarget(msToNumber(agent.manifest.sessionTimeout));
                     const views = await withToolMedia(target !== undefined, () => projectStoredToolResult(tool.definition, output, {
                         callId: args.callId,
                         toolName: args.tool,
                         getSandbox: async () => (sandboxed ? await getSandbox() : undefined),
                     }, { target, signal: context.cancellationSignal, allowProjection: authorization.safeOutput }));
-                    return { ...auth, views };
+                    return { ...auth, ...decision, ...presentation, views };
                 }));
                 return { ...result, sandbox: await patch() };
             }, { enabled: Boolean(context.info.heartbeatTimeoutMs) });
@@ -1073,6 +1150,10 @@ export function createActivities(registry, options = {}) {
                 if (args.programTool || args.connectionName)
                     requireOffering(args);
                 const agent = args.offering === undefined ? await agentFor(args.agent, args.turn) : await checkedOffering(args);
+                if (args.deferredSchedule && !agent.manifest.tools.some((tool) => tool.name === CALL_TOOL_NAME &&
+                    tool.deferredScheduleTargets?.some((entry) => entry.name === catalogCallName(args.input) && !entry.ambiguous))) {
+                    throw ApplicationFailure.nonRetryable("The deferred schedule tool is no longer available. Search the catalog and request it again.", "ToolOfferingChanged");
+                }
                 if ((agent.approval || agent.rootApproval) && args.tool === CALL_TOOL_NAME &&
                     !agent.connections.some(({ connectionName }) => connectionName === catalogCallName(args.input))) {
                     throw ApplicationFailure.nonRetryable("Approval is unavailable for a deferred connection or tool call.", "ApprovalUnavailable");
@@ -1139,7 +1220,10 @@ export function createActivities(registry, options = {}) {
                                 claude: agent.manifest.harness === "claude-code",
                             });
                             try {
+                                const step = toolStepContext(args, agent);
                                 const output = await toolOutputOf(tool.definition.execute(checked ? checked.value : input, {
+                                    messages: step.messages,
+                                    get channel() { return step.channel; },
                                     agent: args.agent,
                                     sessionId,
                                     session: toolSession(sessionId, args.session, args.turnId, args.auth),
@@ -1149,6 +1233,7 @@ export function createActivities(registry, options = {}) {
                                     getSandbox: () => Promise.reject(new Error("A deferred tool has no sandbox.")),
                                     getToken: authorization.getToken,
                                     requireAuth: authorization.requireAuth,
+                                    to: toolChannelTo(args, agent, args.auth, authorization.safeOutput),
                                 }));
                                 const auth = await authorization.interrupted();
                                 if (auth.error !== undefined)
@@ -1236,6 +1321,8 @@ export function createActivities(registry, options = {}) {
             const withTaskBudget = (agent) => agent.tasks === undefined || historyBytes === undefined ? agent :
                 { ...agent, tasks: { ...agent.tasks, historyBytes } };
             const fixed = registry.get(name);
+            if (turn === "reply")
+                return fixed.manifest;
             const catalogFor = (loaded) => clientTools ? {
                 deferred: [...loaded.deferred.keys()],
                 connectionPrefixes: loaded.connections.map(({ connectionName }) => `${connectionName}__`),
@@ -1439,7 +1526,8 @@ export function createActivities(registry, options = {}) {
                     const result = await evaluateApproval(policies, tool?.definition.approval, approvalContext(args, input), {
                         memory, memoryKey, pending, recheck, agentDenyOnly: capability?.workflow === "program",
                     });
-                    return { ...result, input, fingerprint: checked };
+                    const startLabel = args.projectStartLabel && !recheck && tool ? toolLabels(tool.definition, input)("start") : undefined;
+                    return { ...result, input, fingerprint: checked, ...(startLabel !== undefined && { startLabel }) };
                 }
                 catch (error) {
                     if (error instanceof ApplicationFailure)
@@ -1509,9 +1597,20 @@ export function createActivities(registry, options = {}) {
             if (target)
                 await releaseToolArtifactMedia(target, handles);
         },
+        async resolveToolStartLabel(args) {
+            const agent = args.offering === undefined ? await agentFor(args.agent, args.turn) : await checkedOffering(args);
+            const tool = await resolveTool(args, agent);
+            if (tool === undefined)
+                return;
+            const checked = tool.schema.validate ? await tool.schema.validate(args.input) : undefined;
+            if (checked && !checked.success)
+                return;
+            const value = checked ? checked.value : args.deferredSource ? await validatedApprovalInput(tool, args.input) : args.input;
+            return toolLabels(tool.definition, value)("start");
+        },
         async runTool(args) {
             const result = await execute(args);
-            if (args.workflowTool !== undefined)
+            if (args.workflowTool !== undefined || args.conditionalEndsTurn)
                 return result;
             if (args.inlineAuthMode === "v2")
                 return { ...result, inlineAuthResult: "v2" };

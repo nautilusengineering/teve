@@ -35,7 +35,7 @@ import { readProgramSigningKeys } from "./execution/code-mode/signing-keys.js";
 import { programOptions } from "./execution/code-mode/tool.js";
 import { isTaskRead, taskTools } from "./execution/tasks/tools.js";
 import { TASK_CANCEL, TASK_WAIT } from "./execution/tasks/types.js";
-import { assertNotConnectionOwned, assertStaticConnectionOwnership } from "./vendor/eve/shared/connection-ownership.js";
+import { assertNotConnectionOwned, assertStaticConnectionOwnership, connectionToolName, } from "./vendor/eve/shared/connection-ownership.js";
 import { defineSandbox } from "./vendor/eve/definitions/authoring/sandbox.js";
 import { DefaultSandbox } from "./vendor/eve/sandbox/providers/default.js";
 import { isSandboxEnvironment } from "./vendor/eve/context/sandbox-environment.js";
@@ -127,13 +127,29 @@ export function toSchema(input) {
     }
     return jsonSchema(input);
 }
+export function activityLabelOf(definition) {
+    try {
+        const label = definition.label;
+        if (label === false)
+            return { activityLabel: "hidden" };
+        if (label)
+            return { activityLabel: "dynamic" };
+    }
+    catch { }
+    return {};
+}
 export function checkEndsTurn(definition, label, harness) {
-    if (definition.endsTurn !== undefined && typeof definition.endsTurn !== "boolean") {
-        throw new Error(`${label}: "endsTurn" must be a boolean. teve does not take eve's function form.`);
+    if (definition.endsTurn !== undefined && typeof definition.endsTurn !== "boolean" && typeof definition.endsTurn !== "function") {
+        throw new Error(`${label}: "endsTurn" must be a boolean or a function.`);
     }
     if (definition.endsTurn && (harness === "claude-code" || definition.execute === undefined || workflowToolKind(definition))) {
         throw new Error(`${label}: "endsTurn" requires a tool that executes on the native harness.`);
     }
+}
+export function endsTurnMode(definition, applies) {
+    if (!applies || !definition.endsTurn)
+        return undefined;
+    return typeof definition.endsTurn === "function" ? "conditional" : true;
 }
 export const endsTurnDescription = (description, endsTurn) => endsTurn ? `${description}\n\n${ENDS_TURN_NOTE}` : description;
 function skillTool(skills, inSandbox) {
@@ -938,15 +954,22 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
             return { name, definition, schema, inputSchema, source };
         }));
         const deferred = new Map(scheduleDeferred);
+        const deferredScheduleTargets = [...scheduleDeferred.keys()].map((name) => ({
+            name,
+            ...(resolvedConnectionNames.some((connection) => name === connection || name.startsWith(connectionToolName(connection, "")))
+                && { ambiguous: true }),
+        }));
         const deferredTargets = [];
         for (const { name, definition, schema, inputSchema, source } of compiledDeferred) {
             deferred.set(name, { definition, schema, inputSchema, source });
+            const endsTurn = endsTurnMode(definition, child === undefined);
             if (harness !== "claude-code")
                 deferredTargets.push({
                     name, source, timeout: definition.timeout ?? "5 minutes", retries: definition.retries ?? 0,
                     ...(isAuthoredWorkflowTool(definition) && { authoredWorkflow: true }),
-                    ...(definition.endsTurn && child === undefined && { endsTurn: true }),
+                    ...(endsTurn && { endsTurn }),
                     ...(definition.approval !== undefined && { approval: true }),
+                    ...activityLabelOf(definition),
                     ...(definition.toModelOutput && { outputMode: "views-v1" }),
                     ...(definition.readOnly === true && { readOnly: true }),
                 });
@@ -1072,6 +1095,9 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
                         ...(tool.name === CALL_TOOL_NAME && protectedConnections.length > 0 && {
                             protectedConnections, approval: true,
                         }),
+                        ...(tool.name === CALL_TOOL_NAME && harness !== "claude-code" && deferredScheduleTargets.length > 0 && {
+                            deferredScheduleTargets,
+                        }),
                         ...(tool.name === CALL_TOOL_NAME && deferredTargets.length > 0 && {
                             deferredTargets,
                             ...(deferredTargets.some((target) => target.approval) && { approval: true }),
@@ -1107,10 +1133,10 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
                         }
                         const { $schema: _dialect, ...inputSchema } = schema;
                         const program = programOptions(tool.definition);
-                        const endsTurn = tool.definition.endsTurn === true && child === undefined;
+                        const endsTurn = endsTurnMode(tool.definition, child === undefined);
                         return {
                             name,
-                            description: endsTurnDescription(tool.definition.description, endsTurn),
+                            description: endsTurnDescription(tool.definition.description, endsTurn === true),
                             inputSchema,
                             timeout: tool.definition.timeout ?? "5 minutes",
                             retries: tool.definition.retries ?? 0,
@@ -1121,7 +1147,8 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
                             ...(program !== undefined && { program }),
                             ...(isTaskRead(tool.definition) && { taskRead: true }),
                             ...(tool.definition.readOnly === true && { readOnly: true }),
-                            ...(endsTurn && { endsTurn: true }),
+                            ...(endsTurn && { endsTurn }),
+                            ...activityLabelOf(tool.definition),
                             ...(tool.definition.toModelOutput && { outputMode: "views-v1" }),
                         };
                     }))),

@@ -39,6 +39,7 @@ export const FIXED_SCHEDULE_WORKFLOW = "fixedSchedule";
 /** Older clients send a message with this signal. `sendMessage` uses `MESSAGE_UPDATE`. */
 export const MESSAGE_SIGNAL = "message";
 export const MESSAGE_UPDATE = "sendMessage";
+export const REPLY_UPDATE = "postReply";
 export const ANSWER_UPDATE = "answerQuestion";
 export const RESPOND_UPDATE = "respond";
 export const PENDING_INTERACTIONS_QUERY = "pendingInteractions";
@@ -46,6 +47,7 @@ export const CLAIM_TOOL_UPDATE = "claimTool";
 export const SUBMIT_TOOL_RESULT_UPDATE = "submitToolResult";
 export const CANCEL_UPDATE = "cancelTurn";
 export const CLEAR_UPDATE = "clearSession";
+export const EMIT_DATA_UPDATE = "emitData";
 export const WITHDRAW_UPDATE = "withdrawMessage";
 export const SIGN_IN_UPDATE = "completeSignIn";
 export const MESSAGES_QUERY = "messages";
@@ -106,6 +108,8 @@ export interface MessageInput {
    * `history` does not join a turn that runs. It starts the next one.
    */
   history?: readonly SessionHistoryMessage[];
+  metadata?: import("./vendor/eve/shared/json.js").JsonObject;
+  matchSteeringCaller?: true;
   /** Requests a separate turn with a schema-validated result in data. */
   outputSchema?: Record<string, unknown>;
   /**
@@ -146,6 +150,8 @@ export const taskWorkflowId = (parentRunId: string, childId: string) => `${TASK_
 export const isDelegatedWorkflowId = (workflowId: string | undefined) => workflowId?.startsWith(TASK_WORKFLOW_PREFIX) === true;
 
 export const replyMessageId = (id: string) => `${id}:reply`;
+
+export type ReplyInput = Pick<MessageInput, "id" | "text" | "auth">;
 
 export type { SessionHistoryMessage, SessionSchedule };
 
@@ -189,6 +195,12 @@ export interface CancelInput {
    * turn is active.
    */
   turnId?: string | null;
+}
+
+export interface EmitDataInput {
+  data: DataEmittedData;
+  firstExecutionRunId: string;
+  auth?: SessionAuthContext | null;
 }
 
 export interface ClearInput {
@@ -438,10 +450,12 @@ export type ToolOutputMode = "views-v1";
 
 /** What the workflow knows about a tool. The `execute` function stays in the worker. */
 export type DeferredTarget = Pick<ToolManifest,
-  "name" | "timeout" | "retries" | "approval" | "authoredWorkflow" | "outputMode" | "readOnly" | "endsTurn"> & { source: string };
+  "name" | "timeout" | "retries" | "approval" | "authoredWorkflow" | "outputMode" | "readOnly" | "endsTurn" | "activityLabel"> & { source: string };
 
 export interface ToolManifest {
+  activityLabel?: "dynamic" | "hidden";
   deferredTargets?: DeferredTarget[];
+  deferredScheduleTargets?: { name: string; ambiguous?: true }[];
   protectedConnections?: string[];
   subscription?: true;
   clientOutputSchema?: Record<string, unknown>;
@@ -461,7 +475,7 @@ export interface ToolManifest {
   taskRead?: true;
   /** Hints that the tool is read-only and safe for Claude Code to run concurrently with other read-only calls. */
   readOnly?: true;
-  endsTurn?: true;
+  endsTurn?: true | "conditional";
   connection?: boolean;
 }
 
@@ -600,17 +614,19 @@ export type InteractionEvent =
 
 export type SessionEvent =
   | InteractionEvent
+  | { type: "message.reply"; id: string }
   | {
       type: "message.user";
       text: string;
       id?: string;
       answers?: string;
+      metadata?: MessageInput["metadata"];
     }
   | ({ type: "question.asked" } & AskedQuestion)
   | ({ type: "signin.asked" } & AskedSignIn)
   | { type: "signin.settled"; attemptId: string; name: string; outcome: SignInEnding; reason?: string }
-  | { type: "tool.call"; callId: string; tool: string; input: unknown; delegated?: true }
-  | { type: "tool.result"; callId: string; tool: string; output: unknown }
+  | { type: "tool.call"; callId: string; tool: string; input: unknown; delegated?: true; hidden?: true }
+  | { type: "tool.result"; callId: string; tool: string; output: unknown; label?: string }
   | { type: "tool.error"; callId: string; tool: string; message: string }
   | { type: "turn.end"; text: string; data?: unknown }
   | { type: "turn.error"; message: string }
@@ -699,6 +715,7 @@ export interface CarriedState {
   settled?: [id: string, outcome: TurnOutcome][];
   withdrawals?: [id: string, receipt: { owner: string; expiresAt: number }][];
   turnEnds?: number[];
+  emittedData?: { count: number; bytes: number };
   history?: [offset: number, event: PublishedEvent][];
   compaction?: CompactionState;
   preparedCompaction?: CarriedPreparedCompaction;
@@ -716,6 +733,7 @@ export interface CarriedState {
    * continued has none, and it then runs on teve's own loop.
    */
   harness?: Harness | null;
+  claudeRepliesFrom?: number;
   claude?: { id: string; batches: ClaudeTranscriptBatch[]; summary?: string; contextTokens?: number };
   keepWarm?: KeepWarmState;
   hasToolArtifacts?: true;
