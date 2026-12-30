@@ -16,6 +16,7 @@ import { utf8Length } from "./shared.js";
 
 const ACTIVITY_STATE = Symbol.for("teve.activity-state");
 const WORKFLOW_STEP = Symbol.for("teve.workflow-tool-step");
+const STREAMING_COMMIT_INTERVAL_MS = 5_000;
 
 interface StagedSlot {
   readonly updates: ((current: unknown) => unknown)[];
@@ -39,6 +40,7 @@ function replayUpdaters(updates: StagedSlot["updates"], current: JSONValue): unk
 
 export class ActivityState {
   private readonly slots = new Map<string, StagedSlot>();
+  private committedAt = 0;
 
   constructor(private base: StateSnapshot, prior?: StateChange) {
     for (const [name, value] of Object.entries(prior?.write ?? {})) {
@@ -101,6 +103,12 @@ export class ActivityState {
   checkpoint(): { stateSnapshot: StateSnapshot; stateChange?: StateChange } | undefined {
     if (this.change("mutation") !== undefined) return undefined;
     return { stateSnapshot: this.base, stateChange: this.initializations() };
+  }
+
+  commitDue(streaming: boolean): boolean {
+    if (streaming && Date.now() - this.committedAt < STREAMING_COMMIT_INTERVAL_MS) return false;
+    this.committedAt = Date.now();
+    return true;
   }
 
   private initializations(): StateChange | undefined {

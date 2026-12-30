@@ -1252,10 +1252,11 @@ export function createActivities(registry, options = {}) {
                 };
             let latest = reached;
             return await withActivityState(reached?.stateSnapshot ?? sessionState, stateOperation, (state) => withHeartbeat(() => Promise.race([
-                deliverSegment(definition, input, readSessionStream(context.client, args.sessionId, [EVENTS_TOPIC, MODEL_TOPIC], input.channel.offset, context.cancellationSignal), async (checkpoint) => {
+                deliverSegment(definition, input, readSessionStream(context.client, args.sessionId, [EVENTS_TOPIC, MODEL_TOPIC], input.channel.offset, context.cancellationSignal), async (checkpoint, streaming) => {
                     let saved;
                     if (stateOperation !== undefined && state !== undefined) {
-                        await state.finish(stateOperation, checkpoint.offset);
+                        if (state.commitDue(streaming))
+                            await state.finish(stateOperation, checkpoint.offset);
                         saved = state.checkpoint();
                         if (saved === undefined)
                             return;
@@ -1839,10 +1840,11 @@ export function createActivities(registry, options = {}) {
                                 .signal(HOOK_ACTION_SIGNAL, action)
                                 .catch(() => undefined);
                         },
-                        checkpoint: async (checkpoint) => {
+                        checkpoint: async (checkpoint, streaming) => {
                             let saved;
                             if (args.stateOperation !== undefined && state !== undefined) {
-                                await state.finish(args.stateOperation, checkpoint.cursor.offset);
+                                if (state.commitDue(streaming))
+                                    await state.finish(args.stateOperation, checkpoint.cursor.offset);
                                 saved = state.checkpoint();
                                 if (saved === undefined)
                                     return;

@@ -1,4 +1,5 @@
-import { rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -32,6 +33,24 @@ beforeAll(async () => {
   Runtime.install({ logger: new DefaultLogger("ERROR") });
   vi.stubEnv("TEVE_CODE_MODE_SIGNING_KEY", "test-state-code-mode-signing-key-0123456789");
   root = copyFixture("session-context");
+  const streaming = path.join(root, "agents/streaming");
+  mkdirSync(path.join(streaming, "hooks"), { recursive: true });
+  mkdirSync(path.join(streaming, "tools"), { recursive: true });
+  writeFileSync(path.join(streaming, "agent.ts"), 'export default { model: "mock" };');
+  writeFileSync(path.join(streaming, "instructions.md"), "Help the user.");
+  writeFileSync(path.join(streaming, "state.ts"), `
+    import { defineState } from "@nautilusengineering/teve/context";
+    export const deltas = defineState("test.deltas", () => 0);
+  `);
+  writeFileSync(path.join(streaming, "hooks/count.ts"), `
+    import { defineHook } from "@nautilusengineering/teve/hooks";
+    import { deltas } from "../state.js";
+    export default defineHook({ events: { "content.delta"() { deltas.update((value) => value + 1); } } });
+  `);
+  writeFileSync(path.join(streaming, "tools/count.ts"), `
+    import { deltas } from "../state.js";
+    export default { description: "Read the count.", inputSchema: { type: "object" }, execute: () => deltas.get() };
+  `);
   registry = new AgentRegistry(root);
   expect(await registry.load()).toEqual([]);
   const cli = temporalCliPath();
@@ -465,6 +484,24 @@ test("reading a new slot emits no session state Update", async () => {
   expect(history.events?.some((event) =>
     event.workflowExecutionUpdateAcceptedEventAttributes?.acceptedRequest?.input?.name === STATE_COMMIT_UPDATE,
   )).toBe(false);
+});
+
+test("a hook that writes state on every delta batches its commits and loses none", async () => {
+  const ref = { agent: "streaming", session: "delta-state" };
+  const workflowId = sessionWorkflowId(ref);
+  const initial = await client.workflow.start(SESSION_WORKFLOW, {
+    workflowId, taskQueue: DEFAULT_TASK_QUEUE, args: [{ agent: ref.agent }],
+  });
+  const streamed = await send(ref.agent, ref.session, { text: "say " + "word ".repeat(200) + "end" });
+  const deltas = streamed.filter((output) => output.type === "text.delta").length;
+  expect(deltas).toBeGreaterThan(200);
+  const outputs = await send(ref.agent, ref.session, { text: "call count {}" });
+  expect(outputs).toContainEqual(expect.objectContaining({ type: "tool.result", tool: "count", output: deltas }));
+  const history = await client.workflow.getHandle(workflowId, initial.firstExecutionRunId).fetchHistory();
+  const commits = history.events?.filter((event) =>
+    event.workflowExecutionUpdateAcceptedEventAttributes?.acceptedRequest?.input?.name === STATE_COMMIT_UPDATE).length;
+  expect(commits).toBeGreaterThan(0);
+  expect(commits).toBeLessThan(10);
 });
 
 test("Code Mode nested calls can commit concurrent updates while the program waits", async () => {
