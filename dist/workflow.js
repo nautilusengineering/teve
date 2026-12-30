@@ -2827,6 +2827,7 @@ export async function agentSession(input) {
                 wf.log.warn("Native compaction failed, falling back to text compaction", { error: rootMessage(error) });
             }
         }
+        const fidelity = wf.patched("preserve-active-turn-compaction");
         const summarize = async ({ system, prompt }) => {
             const summaryReasoning = agent.compaction?.reasoning ??
                 (agent.compaction?.model === undefined ? agent.reasoning : undefined);
@@ -2840,11 +2841,13 @@ export async function agentSession(input) {
                 ...(summaryReasoning !== undefined && { reasoning: summaryReasoning }),
                 ...(agent.compaction?.maxOutputTokens !== undefined && { maxOutputTokens: agent.compaction.maxOutputTokens }),
             });
+            if (fidelity)
+                return { text: summary.text, finishReason: summary.finishReason };
             if (summary.text.trim() === "")
                 throw new Error("The model returned an empty summary of the conversation.");
             return summary.text;
         };
-        const compactOptions = options?.idle ? { idle: true } : undefined;
+        const compactOptions = { idle: options?.idle, legacy: !fidelity, turnStart: during.input[0] };
         const recordAt = nativeCompactionRecordIndex(agent.modelProfile, conversation);
         let result;
         if (recordAt !== -1 && recordAt + 1 < conversation.length) {
