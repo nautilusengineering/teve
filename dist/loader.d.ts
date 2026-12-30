@@ -1,7 +1,8 @@
+import { type DefinedModel } from "./model-credentials.js";
 import { type ProjectInstructions } from "./extensions.js";
 import type { ChildBinding } from "./execution/tasks/types.js";
 import { type ModelMessage, type Schema } from "ai";
-import { type AgentConfig, type DynamicContext, type TeveConfig, type ToolDefinition, type ClientToolDefinition, type WorkflowToolDefinition } from "./define.js";
+import { type AgentConfig, type RemoteAgentDefinition, type QueueAgentDefinition, type Dynamic, type DynamicContext, type TeveConfig, type ToolDefinition, type ClientToolDefinition, type WorkflowToolDefinition } from "./define.js";
 import { type KeepWarmSettings } from "./keep-warm.js";
 import { type AgentPromptCacheDefinition } from "./prompt-cache.js";
 import { type ChannelDefinition } from "./channels/shims/channel.js";
@@ -36,6 +37,7 @@ export interface LoadedAgent {
     approvalPolicyDigest?: string;
     manifest: AgentManifest;
     authRevision?: string;
+    credentialedModel?: DefinedModel;
     channels: Map<string, ChannelDefinition<any, any>>;
     connections: ResolvedConnectionDefinition[];
     dynamicConnectionSources?: readonly string[];
@@ -65,6 +67,9 @@ export interface LoadedAgent {
     stopWhen?: AgentConfig["stopWhen"];
     resolve?: (turn: DynamicTurn, model?: ChildBinding["model"]) => Promise<LoadedAgent>;
     children?: Map<string, LoadedAgent>;
+    dynamicSpecialist?: Dynamic<unknown>;
+    remoteAgents?: ReadonlyMap<string, QueueAgentDefinition>;
+    httpAgents?: ReadonlyMap<string, RemoteAgentDefinition>;
     specialist?: Pick<TaskTarget, "description" | "exposed">;
 }
 export interface DynamicTurn {
@@ -72,6 +77,7 @@ export interface DynamicTurn {
     memo(file: string): DynamicContext["memo"];
     log(message: string): void;
     optedIn?: boolean;
+    specialistModel?: string;
     restore?: {
         source: string;
         model: string;

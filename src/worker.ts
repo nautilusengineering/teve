@@ -13,7 +13,7 @@ import {
   Worker,
   type WorkerOptions,
 } from "@temporalio/worker";
-import { gateway, wrapProvider } from "ai";
+import { gateway, wrapLanguageModel, wrapProvider } from "ai";
 import { type ActivityOptions, createActivities } from "./activities.js";
 import { closeIdleMcpClients } from "./connections/runtime.js";
 import { fileMiddleware } from "./files.js";
@@ -37,6 +37,7 @@ export { serveChannels } from "./channels/server.js";
 export { connectionIndex } from "./connections/catalog.js";
 export { createConnectionCallbackRoutes } from "./connections/callback-route.js";
 export { AgentRegistry, loadConfig } from "./loader.js";
+export { defineModel, type DefinedModel, type ModelDefinition } from "./model-credentials.js";
 export { workflowBundlerOptions } from "./model-activity.js";
 export { checkClaudeCredential } from "./claude-code/check.js";
 export type {
@@ -209,6 +210,14 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
         reason,
       })
     );
+  const middleware = [
+    fileMiddleware(registry),
+    toolMediaMiddleware(toolArtifacts),
+    providerToolMiddleware(),
+    refusalMiddleware(),
+    thinkingBindingMiddleware(),
+    requestBodyMiddleware(),
+  ];
   const worker = await Worker.create({
     connection: options.connection,
     namespace: options.namespace ?? "default",
@@ -228,6 +237,7 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
     activities: {
       ...createActivities(registry, {
         ...(toolArtifacts !== undefined && { toolArtifacts }),
+        wrapCredentialedModel: (model) => wrapLanguageModel({ model, middleware }),
         modelProfile: (modelId, promptCache) => {
           let model: ReturnType<NonNullable<typeof provider>["languageModel"]>;
           try {
@@ -256,17 +266,7 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
       }),
       ...createModelActivities(
         // Hydrate files before choosing provider tools. Request-body middleware must be closest to the provider.
-        wrapProvider({
-          provider: models,
-          languageModelMiddleware: [
-            fileMiddleware(registry),
-            toolMediaMiddleware(toolArtifacts),
-            providerToolMiddleware(),
-            refusalMiddleware(),
-            thinkingBindingMiddleware(),
-            requestBodyMiddleware(),
-          ],
-        })
+        wrapProvider({ provider: models, languageModelMiddleware: middleware }),
       ),
     },
   });

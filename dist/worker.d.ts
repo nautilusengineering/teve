@@ -10,6 +10,7 @@ export { serveChannels } from "./channels/server.js";
 export { connectionIndex } from "./connections/catalog.js";
 export { createConnectionCallbackRoutes } from "./connections/callback-route.js";
 export { AgentRegistry, loadConfig } from "./loader.js";
+export { defineModel, type DefinedModel, type ModelDefinition } from "./model-credentials.js";
 export { workflowBundlerOptions } from "./model-activity.js";
 export { checkClaudeCredential } from "./claude-code/check.js";
 export type { ClaudeApiCredential, ClaudeCredential, ClaudeCredentialCheck, ClaudeCredentialRequest, ClaudeCredentials, ClaudeLimitReport, ClaudeLimitWindow, ClaudePlanCredential, } from "./claude-code/credentials.js";

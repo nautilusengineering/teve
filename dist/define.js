@@ -1,3 +1,4 @@
+import { EVE_SESSION_ROUTE_PATH } from "./vendor/eve/protocol/routes.js";
 export const MODEL_REASONING_LEVELS = ["provider-default", "none", "minimal", "low", "medium", "high", "xhigh"];
 const DYNAMIC = Symbol.for("teve.dynamic");
 /**
@@ -9,6 +10,12 @@ export function defineDynamic(resolve) {
 }
 export const isDynamic = (value) => typeof value === "object" && value !== null && Reflect.get(value, DYNAMIC) === true;
 const AUTHORED_WORKFLOW_TOOL = Symbol.for("teve.authored-workflow-tool");
+export function defineRemoteAgent(input) {
+    return { ...input, kind: "remote", path: input.path ?? EVE_SESSION_ROUTE_PATH };
+}
+export function defineQueueAgent(config) {
+    return { ...config, kind: "remote" };
+}
 export const defineAgent = (config) => config;
 // eve's mark for a disabled tool. An agent's files import teve from the built package while tests
 // run teve from source, and both copies must read the same mark.

@@ -53,7 +53,7 @@ A file in `tools/`, `skills/`, or `instructions/`, and `instructions.ts`, can de
 | `sessionTimeout` | `"30 days"` | How long a session waits for its next message before it ends. |
 | `eventHistoryBytes` | `0` | How many bytes of the events of earlier turns a session keeps when it continues as a new workflow run. See [The events of earlier turns](#the-events-of-earlier-turns). |
 | `compaction` | On | When the session replaces older messages with a summary. `false` turns it off. See [Compaction](#compaction). |
-| `modelOptions` | None | `providerOptions` goes to the model's provider with every model call. See [Provider options](#provider-options). `promptCache` sets the cache breakpoints of the model calls. See [Prompt caching](#prompt-caching). `promptCacheKeepWarm` keeps the cache of a session that waits from expiring. See [Keep the cache of an idle session warm](#keep-the-cache-of-an-idle-session-warm). |
+| `modelOptions` | None | See [provider options](#provider-options), [prompt caching](#prompt-caching), and [cache keep-warm](#keep-the-cache-of-an-idle-session-warm). |
 | `structuredOutput` | `"reply-tool"` | How the agent answers a message that has an `outputSchema`. `"provider"` asks the model's provider for its own structured output. See [A structured answer from the provider](#a-structured-answer-from-the-provider). |
 | `harness` | teve's own loop | The loop that runs the agent's turns. `"claude-code"` runs them in Claude Code. See [Claude Code harness](#claude-code-harness). |
 
@@ -1544,7 +1544,7 @@ export default defineDynamic(async (ctx) => {
 
 | Where | The function returns |
 | --- | --- |
-| `model` in `defineAgent` | A model ID or a `DynamicModelSelection` object (`{ model, modelOptions?, reasoning?, maxOutputTokens?, modelContextWindowTokens? }`). |
+| `model` in `defineAgent` | A model ID, a [credentialed model](runtime-features.md#model-credentials), or a `DynamicModelSelection`. |
 | `instructions.ts`, `instructions/<name>.ts` | `defineInstructions({ content, role?, cache? })`, or `null` for no text. |
 | `skills/<name>.ts` | `defineSkill(...)` for a skill named `<name>`, an object of skills by name, or `null`. |
 | `tools/<name>.ts` | `defineTool(...)` or `defineWorkflowTool(...)` for a tool named `<name>`, an object of tools by name, or `null`. |
@@ -1660,8 +1660,8 @@ Continue-as-new caps the memo bank and its revision at 1.5 MiB, dropping the old
 
 - eve evaluates before every ordinary model call. teve requires step cadence to evaluate again after steering or a tool result.
 - teve requires explicit cadence for durable memos and applies smaller storage limits. Memo lifetime is separate from provider prompt cache lifetime.
-- teve adds a step number, `prepareStep`, `stopWhen`, and the selection's `maxOutputTokens`. It resolves the selected model ID with the project's provider and supports automatic compaction only.
-- eve has dynamic connections and dynamic subagents. teve has neither.
+- teve adds a step number, `prepareStep`, `stopWhen`, and the selection's `maxOutputTokens`. It resolves the selected model ID with the project's provider.
+- teve supports dynamic local specialists. [HTTP remote subagents](remote-agents.md) use a direct definition.
 - eve's `ctx` also has `view`, `conversation`, `getSandbox()`, a channel continuation token, and `isChannel`. teve's `ctx.session.name` is its own.
 - eve's `defineInstructions` takes `role: "user"`. teve refuses it.
 - eve installs the `files` of a dynamic skill in the sandbox. teve refuses `files`.
@@ -2658,7 +2658,8 @@ An authored tool can share the name of a hidden specialist.
 Managed subagents require the native harness. Each child has its own sandbox.
 Root copies omit channels, schedules, memory providers, prompt cache keep-warm,
 and tools with `availableInSubagents: false`. Specialists use their own configuration.
-Deferred visibility, nested subagents, and remote definitions are unsupported.
+For independent deployments, see [HTTP remote subagents](remote-agents.md).
+Deferred visibility and nested subagents are unavailable.
 
 ## Subagents and tasks
 

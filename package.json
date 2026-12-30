@@ -19,6 +19,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./agents/auth": {
+      "types": "./dist/agents/auth.d.ts",
+      "default": "./dist/agents/auth.js"
+    },
     "./client": {
       "types": "./dist/client.d.ts",
       "default": "./dist/client.js"
@@ -30,6 +34,10 @@
     "./worker": {
       "types": "./dist/worker.d.ts",
       "default": "./dist/worker.js"
+    },
+    "./models": {
+      "types": "./dist/models/index.d.ts",
+      "default": "./dist/models/index.js"
     },
     "./models/chatgpt": {
       "types": "./dist/models/chatgpt.d.ts",

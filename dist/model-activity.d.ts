@@ -1,3 +1,4 @@
+import { Context } from "@temporalio/activity";
 import type { WorkerOptions } from "@temporalio/worker";
 import type { wrapProvider } from "ai";
 import { type ModelAdjustment, type ModelRetryState } from "./model-retry.js";
@@ -29,8 +30,19 @@ export interface ModelActivities {
         allowEmptyStop?: boolean;
     }): Promise<ModelActivityResult>;
 }
+export declare const MODEL_HEARTBEAT_INTERVAL_MS = 2000;
+export declare function modelHeartbeatDetails(context?: Context): unknown;
+interface CredentialStreamGuard {
+    safeOutput(value: unknown): boolean;
+    pendingSecretSuffix(text: string): number;
+    restart?: true;
+}
+export declare class CredentialModelExpired extends Error {
+    readonly state: ModelRetryState;
+    constructor(state: ModelRetryState);
+}
 /** The activities that run a workflow's model calls on `provider`. */
-export declare function createModelActivities(provider: ModelProvider): ModelActivities;
+export declare function createModelActivities(provider: Pick<ModelProvider, "languageModel">, credential?: CredentialStreamGuard): ModelActivities;
 /**
  * Bundler options for every worker that loads `workflow.ts`. They put the Web API polyfills first in the
  * bundle, because `ai` reads `TransformStream` when it is evaluated and the workflow sandbox has none.

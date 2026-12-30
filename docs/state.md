@@ -7,7 +7,7 @@ import { defineState } from "@nautilusengineering/teve/context";
 
 export const budget = defineState("my-agent.budget", () => ({ used: 0, limit: 25 }));
 
-export function recordUsage() {
+export function recordUse() {
   budget.update((current) => ({ ...current, used: current.used + 1 }));
   return budget.get();
 }

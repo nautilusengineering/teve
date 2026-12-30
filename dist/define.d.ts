@@ -1,3 +1,4 @@
+import type { DefinedModel } from "./model-credentials.js";
 import type { Approval, ApprovalPolicy } from "./approval/definition.js";
 import type { ParentSession } from "./execution/tasks/types.js";
 import type { TokenResult, ToolAuthOptions, ToolAuthProvider } from "./tools/auth.js";
@@ -9,6 +10,7 @@ import type { ToolArtifactStorage } from "./tool-artifacts.js";
 import type { CompactionStrategy } from "./compaction.js";
 import type { AgentModelOptionsDefinition } from "./prompt-cache.js";
 import type { Harness, StructuredOutput } from "./types.js";
+import type { HeadersValue } from "./vendor/eve/client/types.js";
 import type { MessagePart } from "./vendor/eve/shared/message-content.js";
 import type { RuntimeSandboxSession } from "./vendor/eve/shared/sandbox-session.js";
 import type { ToolModelOutput, ToolModelOutputContext } from "./vendor/eve/tools/model-output.js";
@@ -25,7 +27,7 @@ export interface AgentConfig {
      * Resolved by the configured provider, or AI Gateway by default. A dynamic model is selected at the
      * configured cadence.
      */
-    model: string | Dynamic<string | DynamicModelSelection, ModelContext>;
+    model: string | DefinedModel | Dynamic<string | DefinedModel | DynamicModelSelection, ModelContext>;
     /** Enables durable dynamic definitions at turn opening or before each model step. */
     dynamicDefinitions?: "turn" | "step";
     prepareStep?: (ctx: StepPreparationContext) => StepPreparation | void | Promise<StepPreparation | void>;
@@ -62,7 +64,7 @@ export interface AgentConfig {
 export declare const MODEL_REASONING_LEVELS: readonly ["provider-default", "none", "minimal", "low", "medium", "high", "xhigh"];
 export type ModelReasoning = (typeof MODEL_REASONING_LEVELS)[number];
 export interface DynamicModelSelection {
-    model: string;
+    model: string | DefinedModel;
     reasoning?: ModelReasoning;
     modelContextWindowTokens?: number;
     modelOptions?: Pick<AgentModelOptionsDefinition, "providerOptions" | "promptCache" | "experimentalCacheAwareWaits">;
@@ -340,6 +342,39 @@ export interface TeveConfig {
     temporal?: string;
     toolArtifacts?: ToolArtifactStorage;
 }
+export type RemoteAgentUrl = string | (() => string | Promise<string>);
+export type OutboundAuthFn = () => Promise<{
+    readonly headers: Readonly<Record<string, string>>;
+}>;
+export interface RemoteAgentDefinition {
+    readonly auth?: OutboundAuthFn;
+    readonly description: string;
+    readonly forwardPrincipal?: boolean;
+    readonly headers?: HeadersValue;
+    readonly kind: "remote";
+    readonly path: string;
+    readonly tool?: boolean | "deferred";
+    readonly url: RemoteAgentUrl;
+}
+export type RemoteAgentDefinitionInput = Omit<RemoteAgentDefinition, "kind" | "path"> & {
+    readonly path?: string;
+};
+export declare function defineRemoteAgent(input: RemoteAgentDefinitionInput): RemoteAgentDefinition;
+export interface QueueAgentDefinition {
+    description: string;
+    agent: string;
+    taskQueue: string;
+    authorize(auth: SessionAuthContext): boolean;
+    tool?: false;
+}
+export declare function defineQueueAgent(config: QueueAgentDefinition): {
+    description: string;
+    agent: string;
+    taskQueue: string;
+    authorize(auth: SessionAuthContext): boolean;
+    tool?: false;
+    kind: "remote";
+};
 export declare const defineAgent: (config: AgentConfig) => AgentConfig;
 declare const DISABLED_TOOL: unique symbol;
 /** What `disableTool` returns. */

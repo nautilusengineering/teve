@@ -1,6 +1,6 @@
 export declare const internalAgentName: (parent: string, target: string) => string;
 export declare const isInternalAgent: (name: string) => boolean;
-export declare function specialistDirectories(parent: string): {
+export declare function specialistEntries(parent: string): {
     target: string;
     dir: string;
 }[];

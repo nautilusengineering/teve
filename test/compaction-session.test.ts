@@ -4,8 +4,9 @@ import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import type { ModelMessage } from "ai";
 import { afterAll, beforeAll, expect, test } from "vitest";
-import { cancelTurn, getMessages, type SessionOutput, sendMessage } from "../src/client.js";
+import { cancelTurn, compactSession, getMessages, type SessionOutput, sendMessage, sessionWorkflowId } from "../src/client.js";
 import { CHECKPOINT_MARKER } from "../src/compaction.js";
+import { COMPACT_UPDATE } from "../src/types.js";
 import { temporalCliPath } from "../src/connect.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
 import { copyFixture } from "./helpers.js";
@@ -282,4 +283,53 @@ test("dense identifiers trigger compaction earlier than prose of the same size",
   expect(types(prose)).not.toContain("context.started");
   expect(types(dense)).toContain("context.started");
   expect(dense.at(-1)?.type).toBe("turn.end");
+});
+
+test("direct compaction waits for the checkpoint and makes no turn model call", async () => {
+  const ref = { agent: "compactor", session: "manual" };
+  await turn(ref.session, "a short message");
+  const streams = mock.model.doStreamCalls.length;
+  const summaries = mock.model.doGenerateCalls.length;
+  await compactSession(client, ref);
+  expect(mock.model.doGenerateCalls).toHaveLength(summaries + 1);
+  expect(mock.model.doStreamCalls).toHaveLength(streams);
+  expect((await conversation(ref.session))[0]).toEqual({ role: "user", content: CHECKPOINT_MARKER });
+  expect(summaryRequest()).toContain("a short message");
+  expect(types(await turn(ref.session, "next"))).toEqual(["message.user", "turn.end"]);
+});
+
+test("manual compaction respects disabled compaction and does not create missing sessions", async () => {
+  const ref = { agent: "plain", session: "manual-disabled" };
+  await expect(compactSession(client, ref)).rejects.toThrow();
+  await turn(ref.session, "keep this", ref.agent);
+  const before = await getMessages(client, ref);
+  const count = mock.model.doGenerateCalls.length;
+  await compactSession(client, ref);
+  expect(await getMessages(client, ref)).toEqual(before);
+  expect(mock.model.doGenerateCalls).toHaveLength(count);
+});
+
+test("the direct client observes a failed compaction without losing history", async () => {
+  const ref = { agent: "compactor", session: "manual-failed" };
+  await turn(ref.session, NO_SUMMARY);
+  const before = await getMessages(client, ref);
+  await expect(compactSession(client, ref)).rejects.toMatchObject({ cause: { type: "CompactionFailed" } });
+  expect(await getMessages(client, ref)).toEqual(before);
+});
+
+test("manual compaction binds the owner's subject and tenant even between turns", async () => {
+  const ref = { agent: "compactor", session: "manual-owner" };
+  const auth = { authenticator: "test", principalType: "user", principalId: "owner", subject: "first", attributes: { tenant: "a" } };
+  for await (const _ of sendMessage(client, { ...ref, auth, text: "private" })) {
+  }
+  const count = mock.model.doGenerateCalls.length;
+  for (const caller of [null, { ...auth, subject: "other" }, { ...auth, attributes: { tenant: "b" } }]) {
+    await expect(compactSession(client, { ...ref, auth: caller })).rejects.toMatchObject({ cause: { type: "InteractionForbidden" } });
+  }
+  const { events } = await client.workflow.getHandle(sessionWorkflowId(ref)).fetchHistory();
+  expect(events?.some((event) =>
+    event.workflowExecutionUpdateAcceptedEventAttributes?.acceptedRequest?.input?.name === COMPACT_UPDATE)).toBe(false);
+  expect(mock.model.doGenerateCalls).toHaveLength(count);
+  await compactSession(client, { ...ref, auth });
+  expect(mock.model.doGenerateCalls).toHaveLength(count + 1);
 });

@@ -2,6 +2,36 @@
 
 teve implements three runtime capabilities from `eve@1.16.0` on top of Temporal workflows and activities.
 
+## Model credentials
+
+Use `defineModel` from `@nautilusengineering/teve/models` to build a provider model with an app credential or the signed-in caller's credential. Put the definition in `agent.ts` or return it from a dynamic model selection.
+
+```ts
+import { createGateway } from "ai";
+import { defineAgent } from "@nautilusengineering/teve";
+import { defineModel } from "@nautilusengineering/teve/models";
+import { accountAuth } from "./lib/account-auth";
+
+export default defineAgent({
+  model: defineModel({
+    id: "anthropic/claude-sonnet-5",
+    auth: accountAuth,
+    authKey: "gateway-account",
+    create: ({ token }) => createGateway({ apiKey: token })("anthropic/claude-sonnet-5"),
+  }),
+});
+```
+
+`auth` uses the same contract as a connection. A `getToken` strategy defaults to an app credential. Set `principalType: "user"` to resolve the credential of the verified turn caller. Interactive strategies use `defineInteractiveAuthorization` or a Vercel Connect connector. If the connector supplies the key, omit `authKey`. The key identifies the sign-in, whose name starts with `eve__model__`.
+
+teve calls `getToken` before every model call. The provider's authorization strategy owns any cache and must scope cached credentials to the caller's issuer, user and tenant. A provider 401 evicts the credential through `auth.evict` when supplied and retries with a fresh one. If that call also returns 401, an interactive strategy asks for sign-in once in the turn.
+
+Set `TEVE_PUBLIC_URL` to the address of the connection callback route. When the model needs sign-in, the existing callback completes it and the blocked model step resumes in the same turn. Clients can capture `sessionStreamOffset` when the turn pauses and use `streamTurn` after the callback. Decline, expiry and rejection of the newly authorized credential fail the turn. A message from another caller withdraws a pending sign-in and prevents a joined model call from using the original caller's user credential. Scheduled turns and background summaries cannot ask for sign-in.
+
+Workers load authored model definitions with the agent. Use the same agent files and dependencies across the task queue. A sign-in can survive worker replacement, and the session continues as new at its next idle boundary. The default summary model uses the same credential strategy. An explicit `compaction.model` takes a model ID. The Claude Code harness uses its own credential configuration.
+
+The code that reads and uses the token runs in a worker activity. Response parts stream as the provider sends them, with a short holdback when a delta ends in a known credential prefix. Provider transport metadata and error bodies stay inside the activity. Transient failures use the regular retry budget. Each retry reads the current credential and resets the streamed response. The workflow records the single 401 renewal and keeps a completed callback from being exchanged again.
+
 ## MCP schema caching and connection pooling
 
 MCP connections reuse warm transports and cached tool catalogs across turns and steps on the same worker:

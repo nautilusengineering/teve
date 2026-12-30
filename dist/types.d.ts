@@ -45,6 +45,7 @@ export declare const SUBMIT_TOOL_RESULT_UPDATE = "submitToolResult";
 export declare const CANCEL_UPDATE = "cancelTurn";
 export declare const CLEAR_UPDATE = "clearSession";
 export declare const EMIT_DATA_UPDATE = "emitData";
+export declare const COMPACT_UPDATE = "compactSession";
 export declare const WITHDRAW_UPDATE = "withdrawMessage";
 export declare const SIGN_IN_UPDATE = "completeSignIn";
 export declare const MESSAGES_QUERY = "messages";
@@ -66,6 +67,7 @@ export declare const DEFAULT_TASK_QUEUE = "teve";
 export type WorkflowToolKind = "sleep" | "no_reply" | "ask_question" | "agent" | "task-wait" | "task-cancel" | "program";
 /** A message with the ID that its sender chose. The session answers each ID once. */
 export interface MessageInput {
+    initiatorAuth?: SessionAuthContext;
     clientTools?: readonly import("./client-tool-schema.js").ClientToolDeclaration[];
     /** Set by the trusted HTTP adapter when the channel enables declarations. */
     clientToolsAllowedByChannel?: true;
@@ -182,6 +184,10 @@ export interface EmitDataInput {
     firstExecutionRunId: string;
     auth?: SessionAuthContext | null;
 }
+export interface CompactInput {
+    auth?: SessionAuthContext | null;
+    admissionOnly?: true;
+}
 export interface ClearInput {
     auth?: SessionAuthContext | null;
     admissionOnly?: true;
@@ -220,6 +226,7 @@ export interface AskedQuestion {
  * the person back to `callbackUrl`.
  */
 export interface AskedSignIn {
+    turnId?: string;
     callId: string;
     tool: string;
     attemptId: string;
@@ -399,8 +406,9 @@ export interface DynamicDefinitionsManifest {
     channel?: DynamicChannel;
     memos?: DynamicMemoBank;
 }
-export type DynamicStepSettings = Pick<AgentManifest, "model" | "instructions" | "systemBlocks" | "userInstructions" | "sandbox" | "reasoning" | "maxOutputTokens" | "inlineToolAuth" | "compaction" | "modelProfile" | "experimentalCacheAwareWaits" | "providerOptions" | "summaryProviderOptions" | "approvalTimeoutMs">;
+export type DynamicStepSettings = Pick<AgentManifest, "model" | "modelCredential" | "instructions" | "systemBlocks" | "userInstructions" | "sandbox" | "reasoning" | "maxOutputTokens" | "inlineToolAuth" | "compaction" | "modelProfile" | "experimentalCacheAwareWaits" | "providerOptions" | "summaryProviderOptions" | "approvalTimeoutMs">;
 export interface DynamicStepDelta {
+    taskTargets?: TaskCatalog["targets"];
     revision?: string;
     settings?: Partial<DynamicStepSettings>;
     clearSettings?: (keyof DynamicStepSettings)[];
@@ -479,6 +487,10 @@ export interface ToolManifest {
 export interface AgentManifest {
     sessionStateProtocol?: "update-v1";
     stateChange?: StateChange;
+    modelCredential?: {
+        name: string;
+        revision: string;
+    };
     allowClientTools?: true;
     clientToolCatalog?: {
         deferred: string[];
@@ -732,7 +744,12 @@ export interface KeepWarmState {
     since: number;
     ended?: KeepWarmEnd;
 }
-export type PublishedEvent = (SessionEvent | CancelIgnoredEvent | MessageWithdrawnEvent) & {
+export interface CompactDeliveryEvent {
+    type: "compact.delivery";
+    id: string;
+    outcome?: "applied" | "failed";
+}
+export type PublishedEvent = (SessionEvent | CancelIgnoredEvent | MessageWithdrawnEvent | CompactDeliveryEvent) & {
     at?: number;
     channelProjected?: true;
 };

@@ -89,7 +89,7 @@ export function retryDetails(state: ModelRetryState) {
 }
 
 export function readRetryDetails(details: readonly unknown[] | null | undefined): ModelRetryState | undefined {
-  const value = details?.[0];
+  const value = details?.find((entry) => isObject(entry) && entry.kind === MODEL_RECOVERY_STATE);
   return isObject(value) && value.kind === MODEL_RECOVERY_STATE && isObject(value.state)
     ? value.state as unknown as ModelRetryState
     : undefined;
@@ -122,7 +122,7 @@ export function transientModelError(error: unknown): ModelRetryReason | undefine
     if (cause.isRetryable === true || retryableStatus(cause.statusCode ?? cause.status) ||
         (typeof cause.code === "string" && /^(?:ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|UND_ERR_)/.test(cause.code)) ||
         (typeof cause.message === "string" &&
-          /^(?:fetch failed|socket hang up|terminated|overloaded|the connection reset\.|temporarily unavailable)$/i.test(cause.message.trim()))) {
+          /^(?:fetch failed|socket hang up|terminated|overloaded|connection reset|the connection reset\.|temporarily unavailable)$/i.test(cause.message.trim()))) {
       return { kind: "transient" };
     }
   }

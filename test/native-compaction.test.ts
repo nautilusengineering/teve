@@ -8,7 +8,7 @@ import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import type { ModelMessage } from "ai";
 import { convertArrayToReadableStream, MockLanguageModelV4, MockProviderV4 } from "ai/test";
 import { afterAll, afterEach, beforeAll, expect, test, vi } from "vitest";
-import { getMessages, type SessionOutput, sendMessage, sessionWorkflowId } from "../src/client.js";
+import { compactSession, getMessages, type SessionOutput, sendMessage, sessionWorkflowId } from "../src/client.js";
 import { CHECKPOINT_MARKER } from "../src/compaction.js";
 import { temporalCliPath } from "../src/connect.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
@@ -675,4 +675,28 @@ test("structured correction survives overflow compaction with the completed tool
   expect(prompt.flatMap((message) => message.role === "tool" ? message.content : [])).toContainEqual(expect.objectContaining({
     type: "tool-result", toolCallId: "completed-read", output: expect.objectContaining({ value: "y".repeat(300) }),
   }));
+});
+
+test("manual compaction resolves the current dynamic model and stores its native record without a continuation", async () => {
+  const settings = globalThis as Record<symbol, string>;
+  const key = Symbol.for("teve.test.native-compaction-switch-target");
+  const original = settings[key];
+  const ref = { agent: "switcher", session: "manual-switch" };
+  try {
+    settings[key] = "claude-sonnet-4-6";
+    await runTurn(ref.agent, ref.session, "first");
+    settings[key] = "openai/gpt-5.4";
+    const calls = openaiGatewayModel.doGenerateCalls.length;
+    await compactSession(client, ref);
+    expect(openaiGatewayModel.doGenerateCalls).toHaveLength(calls + 1);
+    expect(openaiGatewayModel.doGenerateCalls.at(-1)?.providerOptions).toMatchObject({
+      openai: { compactionTrigger: true }, gateway: { only: ["openai"] },
+    });
+    expect(await getMessages(client, ref)).toMatchObject([
+      { role: "assistant", content: [{ type: "custom", kind: "openai.compaction" }] },
+    ]);
+  } finally {
+    if (original === undefined) delete settings[key];
+    else settings[key] = original;
+  }
 });

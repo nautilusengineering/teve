@@ -1,5 +1,7 @@
 import { ActivityState, withActivityState, withoutWorkflowStepState, WorkflowStepStateError } from "./activity-state.js";
 import { STATE_TOOL_FAILURE, stateReadResult } from "./session-state.js";
+import { callCredentialedModel } from "./credentialed-model-activity.js";
+import { MODEL_HEARTBEAT_INTERVAL_MS, modelHeartbeatDetails } from "./model-activity.js";
 import { readProjectInstructions } from "./extensions.js";
 import { clientToolValue } from "./client-tool-schema.js";
 import { APPROVAL_INPUT_BYTES, approvalMemoryKey, checkApprovalDefinition, evaluateApproval, parsePositiveDuration } from "./approval/evaluation.js";
@@ -12,6 +14,7 @@ import { fromJSONSchema } from "zod";
 import { approvalExempt, isManagedTaskTool, isTaskRead } from "./execution/tasks/tools.js";
 import { delegatedActivities } from "./subagents/session.js";
 import { agentModelValidationSchema } from "./execution/tasks/schema.js";
+import { remoteActivities } from "./subagents/http.js";
 import { isInternalAgent } from "./subagents/discovery.js";
 import { validChildBinding } from "./execution/tasks/path.js";
 import { CHILD_BINDING_QUERY, TASK_IDLE_MS } from "./execution/tasks/types.js";
@@ -191,7 +194,7 @@ export function createActivities(registry, options = {}) {
         const context = Context.current();
         const timer = options.enabled === false
             ? undefined
-            : setInterval(() => (options.details ? context.heartbeat(options.details()) : context.heartbeat()), HEARTBEAT_INTERVAL_MS);
+            : setInterval(() => (options.details ? context.heartbeat(options.details()) : context.heartbeat()), options.interval ?? HEARTBEAT_INTERVAL_MS);
         try {
             return await run(context);
         }
@@ -236,7 +239,7 @@ export function createActivities(registry, options = {}) {
         const sized = loaded.harness === "claude-code" && options.claudeTranscriptLimitBytes !== undefined
             ? { ...loaded, claudeTranscriptLimitBytes: options.claudeTranscriptLimitBytes }
             : loaded;
-        const modelProfile = loaded.harness === undefined ? cacheProfile(loaded.model, agent.promptCache) : undefined;
+        const modelProfile = loaded.harness === undefined && loaded.modelCredential === undefined ? cacheProfile(loaded.model, agent.promptCache) : undefined;
         const profiled = modelProfile === undefined ? sized : { ...sized, modelProfile };
         const keepsWarm = agent.keepWarm !== undefined && modelProfile?.anthropicCache !== undefined && options.keepsWarm?.(loaded.model) === true;
         const manifest = keepsWarm ? { ...profiled, cacheKeepWarm: agent.keepWarm } : profiled;
@@ -378,6 +381,9 @@ export function createActivities(registry, options = {}) {
                 memos: agent.dynamicConnectionSources.map((file) => [file, memos?.forSource(file)]),
             }
             : undefined;
+        const delegation = agent.manifest.tasks?.dynamic && (tool.workflow === "agent" || tool.workflow === "program")
+            ? agent.manifest.tasks.targets.filter((target) => tool.workflow === "program" || target.name === tool.name)
+            : undefined;
         const deferredMeta = deferredEntries !== undefined && deferredEntries.length > 0
             ? dynamicConnectionMeta !== undefined
                 ? { deferred: deferredEntries, dynamicConnections: dynamicConnectionMeta }
@@ -392,7 +398,7 @@ export function createActivities(registry, options = {}) {
             toolName: tool.name,
             ...(sourceDigest !== undefined && { sourceDigest }),
             ...executable,
-            version: offeringVersion(declaration, source, memos?.forSource(source), sourceDigest, skills, bundleDigest === undefined && policyDigest === undefined ? undefined : executable, deferredMeta),
+            version: offeringVersion(declaration, source, memos?.forSource(source), sourceDigest, skills, bundleDigest === undefined && policyDigest === undefined ? undefined : executable, delegation ?? deferredMeta),
         };
     }
     // The key includes the workflow run because a turn ID can repeat after a reset.
@@ -653,7 +659,7 @@ export function createActivities(registry, options = {}) {
         const tools = scoped ?? await memoryTools(agent, name, turn);
         const added = await Promise.all([...tools].map(async ([toolName, tool]) => {
             const { $schema: _dialect, ...inputSchema } = (await tool.schema.jsonSchema);
-            const endsTurn = endsTurnMode(tool.definition, agent.specialist === undefined);
+            const endsTurn = endsTurnMode(tool.definition, agent.specialist === undefined && agent.dynamicSpecialist === undefined);
             return {
                 name: toolName,
                 description: endsTurnDescription(tool.definition.description, endsTurn === true),
@@ -1127,6 +1133,38 @@ export function createActivities(registry, options = {}) {
         });
     }
     return {
+        async invokeCredentialedModel(input) {
+            return await withHeartbeat(async (context) => {
+                let configured;
+                try {
+                    const fixed = registry.get(input.agent);
+                    const dynamic = fixed.dynamic;
+                    if (dynamic === undefined) {
+                        configured = await agentFor(input.agent, input.turn, undefined, fixed);
+                    }
+                    else {
+                        const key = offeringKey(input.snapshot, dynamic.revision);
+                        if (!offerings.has(key)) {
+                            const stage = input.snapshot.endsWith(":opening") ? "opening" : "step";
+                            await resolveDynamic(input.agent, fixed, input.snapshot, stage);
+                        }
+                        configured = offerings.get(key)?.agent;
+                    }
+                }
+                catch {
+                    context.cancellationSignal.throwIfAborted();
+                }
+                const credential = configured?.manifest.modelCredential;
+                if (configured?.credentialedModel === undefined || credential?.revision !== input.credential.revision ||
+                    credential.name !== input.credential.name || configured.manifest.model !== input.modelId) {
+                    return { failure: { code: "MODEL_CREDENTIAL_FAILED", message: "The model definition changed during this turn." } };
+                }
+                if (options.wrapCredentialedModel === undefined) {
+                    return { failure: { code: "MODEL_CREDENTIAL_FAILED", message: "This worker cannot run credentialed models." } };
+                }
+                return await callCredentialedModel(input, configured.credentialedModel, options.wrapCredentialedModel, process.env[PUBLIC_URL_ENV] || registry.publicUrl);
+            }, { interval: MODEL_HEARTBEAT_INTERVAL_MS, details: () => modelHeartbeatDetails() });
+        },
         async runWorkflowProgramStep(input) {
             const { runWorkflowProgramStep } = await import("./execution/code-mode/sandbox.js");
             return runWorkflowProgramStep(input, Context.current().cancellationSignal);
@@ -1771,6 +1809,7 @@ export function createActivities(registry, options = {}) {
             });
         },
         ...delegatedActivities(registry, checkedOffering),
+        ...remoteActivities(registry, checkedOffering),
         async endSandbox(args) {
             await sandboxOf(args.agent, args.session)?.end(args.sandboxSession, args.session, args.reason);
         },

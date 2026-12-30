@@ -25,14 +25,14 @@ export function activityModels({ streamingTopic, allowEmptyStop, recovery, ...op
         }
     };
     return {
-        languageModel: (modelId, compact, onResult, onStreaming) => ({
+        languageModel: (modelId, compact, onResult, onStreaming, credentialed) => ({
             specificationVersion: "v4",
             provider: "temporal",
             modelId,
             supportedUrls: {},
             async doGenerate(options) {
                 const adjustment = recovery?.get(modelId);
-                const result = await recovered(modelId, () => activities.invokeModel({ modelId, options, ...(adjustment !== undefined && { adjustment }) }));
+                const result = await recovered(modelId, () => (credentialed ? credentialed(options, undefined, undefined, adjustment) : activities.invokeModel({ modelId, options, ...(adjustment !== undefined && { adjustment }) })));
                 // The result is the provider's own. Without this check, a provider that returns nothing fails the
                 // workflow task, and Temporal retries the task without end.
                 if (result == null)
@@ -53,11 +53,13 @@ export function activityModels({ streamingTopic, allowEmptyStop, recovery, ...op
                     const adjustment = recovery?.get(modelId);
                     onStreaming?.(true);
                     try {
-                        return await recovered(modelId, () => activities.invokeModelStreaming({
-                            modelId, options, streamingTopic, allowEmptyStop,
-                            ...(adjustment !== undefined && { adjustment }),
-                            ...(retryState !== undefined && { retryState: { ...retryState, adjustment: adjustment ?? retryState.adjustment } }),
-                        }));
+                        return await recovered(modelId, () => credentialed
+                            ? credentialed(options, streamingTopic, retryState, adjustment)
+                            : activities.invokeModelStreaming({
+                                modelId, options, streamingTopic, allowEmptyStop,
+                                ...(adjustment !== undefined && { adjustment }),
+                                ...(retryState !== undefined && { retryState: { ...retryState, adjustment: adjustment ?? retryState.adjustment } }),
+                            }));
                     }
                     finally {
                         onStreaming?.(false);

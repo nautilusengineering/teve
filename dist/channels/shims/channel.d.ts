@@ -13,6 +13,7 @@ import type { Answer, StrictAnswers } from "../../vendor/eve/shared/input.js";
 import type { JsonObject, JsonValue } from "../../vendor/eve/shared/json.js";
 import type { SessionHistoryMessage } from "../../vendor/eve/shared/session-history.js";
 import type { MessageContent } from "../../vendor/eve/shared/message-content.js";
+import type { ForwardedSessionPrincipal } from "../forwarded-principal.js";
 export type { ChannelDelivery, Delivery };
 export type TurnPolicy = "steer" | "queue";
 export type TurnMode = TurnPolicy;
@@ -179,6 +180,9 @@ export interface Session {
         readonly id?: string;
         readonly auth?: SessionAuthContext | null;
     }): Promise<void>;
+    compact(options?: {
+        readonly auth?: SessionAuthContext | null;
+    }): Promise<SessionReceipt>;
     end(): Promise<void>;
     active(): Promise<boolean>;
     getTurnState(): Promise<ActiveTurnSnapshot>;
@@ -186,6 +190,7 @@ export interface Session {
 export type AttachSessionFn = (sessionId: string) => Session;
 export type ChannelResolveSession = (address: string) => Promise<Session | undefined>;
 export interface RunInput {
+    readonly initiatorAuth?: SessionAuthContext;
     readonly interactionTransport?: "http";
     readonly admissionOnly?: false;
     readonly auth?: SessionAuthContext | null;
@@ -202,6 +207,7 @@ export interface RunInput {
         readonly clientTools?: MessageInput["clientTools"];
         readonly clientToolsAllowedByChannel?: true;
         readonly message?: MessageContent;
+        readonly outputSchema?: JsonObject;
         readonly context?: readonly string[];
         readonly ephemeralContext?: readonly string[];
         readonly turnPolicy?: TurnPolicy;
@@ -213,6 +219,11 @@ export interface RunHandle {
 export type Runtime = Readonly<Record<string, (...args: never[]) => Promise<unknown>>>;
 export type RouteSessionCreator = (input: RunInput & {
     readonly deliveryId?: string;
+    readonly durableOperation?: true;
+    readonly forwarding?: {
+        readonly transport: SessionAuthContext;
+        readonly principal: ForwardedSessionPrincipal;
+    };
 }) => Promise<RunHandle & {
     readonly deliveryId?: string;
 }>;

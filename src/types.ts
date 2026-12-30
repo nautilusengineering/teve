@@ -49,6 +49,7 @@ export const SUBMIT_TOOL_RESULT_UPDATE = "submitToolResult";
 export const CANCEL_UPDATE = "cancelTurn";
 export const CLEAR_UPDATE = "clearSession";
 export const EMIT_DATA_UPDATE = "emitData";
+export const COMPACT_UPDATE = "compactSession";
 export const WITHDRAW_UPDATE = "withdrawMessage";
 export const SIGN_IN_UPDATE = "completeSignIn";
 export const MESSAGES_QUERY = "messages";
@@ -73,6 +74,7 @@ export type WorkflowToolKind = "sleep" | "no_reply" | "ask_question" | "agent" |
 
 /** A message with the ID that its sender chose. The session answers each ID once. */
 export interface MessageInput {
+  initiatorAuth?: SessionAuthContext;
   clientTools?: readonly import("./client-tool-schema.js").ClientToolDeclaration[];
   /** Set by the trusted HTTP adapter when the channel enables declarations. */
   clientToolsAllowedByChannel?: true;
@@ -204,6 +206,11 @@ export interface EmitDataInput {
   auth?: SessionAuthContext | null;
 }
 
+export interface CompactInput {
+  auth?: SessionAuthContext | null;
+  admissionOnly?: true;
+}
+
 export interface ClearInput {
   auth?: SessionAuthContext | null;
   admissionOnly?: true;
@@ -249,6 +256,7 @@ export interface AskedQuestion {
  * the person back to `callbackUrl`.
  */
 export interface AskedSignIn {
+  turnId?: string;
   callId: string;
   tool: string;
   attemptId: string;
@@ -415,10 +423,11 @@ export interface DynamicDefinitionsManifest {
 }
 
 export type DynamicStepSettings = Pick<AgentManifest,
-  "model" | "instructions" | "systemBlocks" | "userInstructions" | "sandbox" | "reasoning" | "maxOutputTokens" | "inlineToolAuth" |
+  "model" | "modelCredential" | "instructions" | "systemBlocks" | "userInstructions" | "sandbox" | "reasoning" | "maxOutputTokens" | "inlineToolAuth" |
   "compaction" | "modelProfile" | "experimentalCacheAwareWaits" | "providerOptions" | "summaryProviderOptions" | "approvalTimeoutMs">;
 
 export interface DynamicStepDelta {
+  taskTargets?: TaskCatalog["targets"];
   revision?: string;
   settings?: Partial<DynamicStepSettings>;
   clearSettings?: (keyof DynamicStepSettings)[];
@@ -492,6 +501,7 @@ export interface ToolManifest {
 export interface AgentManifest {
   sessionStateProtocol?: "update-v1";
   stateChange?: StateChange;
+  modelCredential?: { name: string; revision: string };
   allowClientTools?: true;
   clientToolCatalog?: { deferred: string[]; connectionPrefixes: string[]; policyRevision?: string };
   approval?: true;
@@ -697,7 +707,13 @@ export interface KeepWarmState {
   ended?: KeepWarmEnd;
 }
 
-export type PublishedEvent = (SessionEvent | CancelIgnoredEvent | MessageWithdrawnEvent) & { at?: number; channelProjected?: true };
+export interface CompactDeliveryEvent {
+  type: "compact.delivery";
+  id: string;
+  outcome?: "applied" | "failed";
+}
+
+export type PublishedEvent = (SessionEvent | CancelIgnoredEvent | MessageWithdrawnEvent | CompactDeliveryEvent) & { at?: number; channelProjected?: true };
 
 export interface SessionInput {
   agent: string;

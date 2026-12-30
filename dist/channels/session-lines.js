@@ -33,7 +33,28 @@ export function sessionLineTranslator(sessionId, turns = 0, options) {
             return undefined;
         const event = item.data;
         const facts = [];
-        if (event.type === "cancel.ignored") {
+        if (event.type === "compact.delivery") {
+            const deliveryId = event.id;
+            if (event.outcome === undefined) {
+                facts.push({ type: "delivery.admitted", data: { deliveryId, source: { control: "compact" } } });
+            }
+            else {
+                facts.push({ type: "delivery.settled", data: {
+                        deliveryId, outcome: event.outcome, ...(event.outcome === "failed" && { reason: "compaction-failed" }),
+                    } });
+            }
+        }
+        else if ((event.type === "context.started" || event.type === "context.settled") &&
+            event.kind === "compaction" && tables.deliveries[event.changeId] !== undefined) {
+            const { changeId, kind } = event;
+            if (event.type === "context.started") {
+                facts.push({ type: "context.started", data: { changeId, kind, cause: { deliveryId: changeId } } });
+            }
+            else {
+                facts.push({ type: "context.settled", data: { changeId, kind, outcome: event.outcome } });
+            }
+        }
+        else if (event.type === "cancel.ignored") {
             facts.push({ type: "delivery.admitted", data: { deliveryId: event.id, source: SOURCE } }, { type: "delivery.settled", data: { deliveryId: event.id, outcome: "ignored" } });
         }
         else if (event.type === "message.withdrawn") {

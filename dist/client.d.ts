@@ -8,7 +8,7 @@ import { type PendingInteraction, type RespondInput, type RespondReceipt, type C
 import { type ClientToolDeclaration } from "./client-tool-schema.js";
 import { createToolClaim } from "./shared.js";
 import type { Answer } from "./vendor/eve/protocol/session-events/families/response.js";
-import { type AnswerInput, type EmitDataInput, type CancelInput, type CancelResult, type WithdrawInput, type WithdrawResult, type FileRef, type MessageInput, type PublishedEvent, type SessionEvent, type SessionSandboxState, type TurnPolicy } from "./types.js";
+import { type AnswerInput, type EmitDataInput, type CompactInput, type CancelInput, type CancelResult, type WithdrawInput, type WithdrawResult, type FileRef, type MessageInput, type PublishedEvent, type SessionEvent, type SessionSandboxState, type TurnPolicy } from "./types.js";
 export type { AnswerInput, AskedQuestion, AskedSignIn, CacheEvent, CancelInput, CancelResult, WithdrawInput, WithdrawResult, FileRef, MessageInput, ReplyTo, SessionEvent, SessionSandboxState, TurnOutcome, TurnPolicy, } from "./types.js";
 export type { ActiveTurnSnapshot, ActiveTurnTaskSummary, ActiveTurnWaitKind } from "./active-turn.js";
 export type { PendingInteraction, RespondInput, RespondReceipt, Answer, ClientToolReceipt, ClientToolResult };
@@ -148,6 +148,7 @@ export declare function withdrawMessage(client: Client, options: SessionRef & Wi
  */
 export declare function clearSession(client: Client, ref: SessionRef & Pick<CancelInput, "auth">): Promise<void>;
 export declare function getTurnState(client: Client, ref: SessionRef): Promise<ActiveTurnSnapshot>;
+export declare function compactSession(client: Client, ref: SessionRef & Pick<CompactInput, "auth">): Promise<void>;
 /** The session's conversation so far, as AI SDK messages. */
 export declare const getMessages: (client: Client, ref: SessionRef) => Promise<ModelMessage[]>;
 /** Reads the recorded sandbox state without opening it. */

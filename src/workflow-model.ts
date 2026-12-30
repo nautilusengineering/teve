@@ -18,6 +18,8 @@ export interface ActivityModelOptions extends wf.ActivityOptions {
   };
 }
 
+type RunModel = (options: ModelCall, topic?: string, retryState?: ModelRetryState, adjustment?: ModelAdjustment) => Promise<ModelActivityResult>;
+
 type CompactStep = () => Promise<{
   instructions: string | SystemModelMessage | SystemModelMessage[];
   messages: ModelMessage[];
@@ -26,7 +28,7 @@ type CompactStep = () => Promise<{
 
 /** Models whose calls run in the `invokeModel` and `invokeModelStreaming` activities, with these options. */
 export function activityModels({ streamingTopic, allowEmptyStop, recovery, ...options }: ActivityModelOptions): {
-  languageModel(modelId: string, compact?: CompactStep, onResult?: (result: ModelActivityResult) => void, onStreaming?: (active: boolean) => void): Model;
+  languageModel(modelId: string, compact?: CompactStep, onResult?: (result: ModelActivityResult) => void, onStreaming?: (active: boolean) => void, credentialed?: RunModel): Model;
 } {
   const activities = wf.proxyActivities<ModelActivities>(options);
   const recovered = async (modelId: string, invoke: () => Promise<ModelActivityResult>) => {
@@ -43,7 +45,7 @@ export function activityModels({ streamingTopic, allowEmptyStop, recovery, ...op
     }
   };
   return {
-    languageModel: (modelId, compact, onResult, onStreaming) => ({
+    languageModel: (modelId, compact, onResult, onStreaming, credentialed) => ({
       specificationVersion: "v4",
       provider: "temporal",
       modelId,
@@ -51,7 +53,7 @@ export function activityModels({ streamingTopic, allowEmptyStop, recovery, ...op
 
       async doGenerate(options) {
         const adjustment = recovery?.get(modelId);
-        const result = await recovered(modelId, () => activities.invokeModel({ modelId, options, ...(adjustment !== undefined && { adjustment }) }));
+        const result = await recovered(modelId, () => (credentialed ? credentialed(options, undefined, undefined, adjustment) : activities.invokeModel({ modelId, options, ...(adjustment !== undefined && { adjustment }) })));
         // The result is the provider's own. Without this check, a provider that returns nothing fails the
         // workflow task, and Temporal retries the task without end.
         if (result == null) throw ApplicationFailure.nonRetryable("Received undefined response from model activity.");
@@ -71,7 +73,9 @@ export function activityModels({ streamingTopic, allowEmptyStop, recovery, ...op
           const adjustment = recovery?.get(modelId);
           onStreaming?.(true);
           try {
-            return await recovered(modelId, () => activities.invokeModelStreaming({
+            return await recovered(modelId, () => credentialed
+              ? credentialed(options, streamingTopic, retryState, adjustment)
+              : activities.invokeModelStreaming({
               modelId, options, streamingTopic, allowEmptyStop,
               ...(adjustment !== undefined && { adjustment }),
               ...(retryState !== undefined && { retryState: { ...retryState, adjustment: adjustment ?? retryState.adjustment } }),
