@@ -146,22 +146,6 @@ export declare function withdrawMessage(client: Client, options: SessionRef & Wi
 export declare function clearSession(client: Client, ref: SessionRef & Pick<CancelInput, "auth">): Promise<void>;
 /** The session's conversation so far, as AI SDK messages. */
 export declare const getMessages: (client: Client, ref: SessionRef) => Promise<ModelMessage[]>;
-type ForkMessage = {
-    readonly role: "user" | "assistant";
-    readonly text: string;
-};
-export interface ForkSessionOptions extends Pick<SendMessageOptions, "text" | "auth" | "taskQueue"> {
-    from: SessionRef;
-    session?: string;
-    select?: (message: ForkMessage, index: number) => boolean;
-}
-export declare function forkSession(client: Client, options: ForkSessionOptions): Promise<{
-    ref: {
-        agent: string;
-        session: string;
-    };
-    deliveryId: string;
-}>;
 /** Reads the recorded sandbox state without opening it. */
 export declare const getSandboxState: (client: Client, ref: SessionRef) => Promise<SessionSandboxState | null>;
 /** Ends the current session and cleans up its sandbox. Reusing the session ID starts a new conversation. */

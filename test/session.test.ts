@@ -8,13 +8,10 @@ import { afterAll, beforeAll, expect, test } from "vitest";
 import {
   answerQuestion,
   cancelTurn,
-  endSession,
-  forkSession,
   getMessages,
   type SessionOutput,
   sendMessage,
   sessionWorkflowId,
-  streamTurn,
 } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
 import { ANSWER_UPDATE, MESSAGE_SIGNAL, MESSAGE_UPDATE } from "../src/types.js";
@@ -91,55 +88,6 @@ test("a message runs the tool the model asks for and streams the answer", async 
 
   const messages = await getMessages(client, { agent: "weather", session: "tools" });
   expect(messages.map((message) => message.role)).toEqual(["user", "assistant", "tool", "assistant"]);
-});
-
-test("a fork seeds only selected text, runs just its opening turn and continues independently", async () => {
-  const from = { agent: "weather", session: "fork-source" };
-  const original = await turn(from.session, "weather in Paris");
-  expect(original.some((event) => event.type === "tool.result")).toBe(true);
-  await turn(from.session, "think");
-  await turn(from.session, "source only");
-  const before = await getMessages(client, from);
-  const modelCalls = mock.model.doStreamCalls.length;
-  const { ref, deliveryId } = await forkSession(client, { from, text: "continue here", select: (_, index) => index < 4 });
-  expect(ref.agent).toBe(from.agent);
-  expect(ref.session).not.toBe(from.session);
-  const outputs: SessionOutput[] = [];
-  for await (const output of streamTurn(client, ref, 0)) outputs.push(output);
-  expect(events(outputs)).toEqual([
-    { type: "message.user", id: deliveryId, text: "continue here" },
-    { type: "turn.end", text: "You said: continue here" },
-  ]);
-  expect(mock.model.doStreamCalls).toHaveLength(modelCalls + 1);
-  expect(lastPrompt().map((message) => message.role)).toEqual(["system", "user", "assistant", "user", "assistant", "user"]);
-  const forked = await getMessages(client, ref);
-  expect(forked.slice(0, -1)).toEqual([
-    { role: "user", content: "weather in Paris" },
-    { role: "assistant", content: streamedText(original) },
-    { role: "user", content: "think" },
-    { role: "assistant", content: "Done thinking." },
-    { role: "user", content: "continue here" },
-  ]);
-  await turn(from.session, "later in source");
-  expect(await getMessages(client, ref)).toEqual(forked);
-  await turn(ref.session, "later in fork");
-  const source = await getMessages(client, from);
-  expect(source.slice(0, -2)).toEqual(before);
-  expect(source.at(-2)).toEqual({ role: "user", content: "later in source" });
-});
-
-test("a fork never appends history to an existing session or reopens a closed one", async () => {
-  const from = { agent: "echo", session: "fork-from" };
-  const target = { agent: "echo", session: "fork-existing" };
-  await turn(from.session, "private", from.agent);
-  await turn(target.session, "unrelated", target.agent);
-  const before = await getMessages(client, target);
-  const options = { from, session: target.session, text: "continue" };
-  await expect(forkSession(client, { ...options, session: from.session })).rejects.toThrow("new session ID");
-  await expect(forkSession(client, options)).rejects.toThrow();
-  expect(await getMessages(client, target)).toEqual(before);
-  await endSession(client, target);
-  await expect(forkSession(client, options)).rejects.toThrow();
 });
 
 test("a session keeps its conversation when the worker restarts", async () => {
