@@ -163,6 +163,7 @@ import { withModelCall } from "./vendor/eve/connections/runtime/identity-hold.js
 import type { Answer } from "./vendor/eve/shared/input.js";
 
 export interface RunToolInput {
+  stateReadRunId?: string;
   sessionState?: StateSnapshot;
   stateOperation?: number;
   connectionName?: string;
@@ -1507,15 +1508,13 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
                 context.client, args.sessionId, [EVENTS_TOPIC, MODEL_TOPIC], input.channel.offset, context.cancellationSignal,
               ),
               async (checkpoint) => {
+                let saved;
                 if (stateOperation !== undefined && state !== undefined) {
                   await state.finish(stateOperation, checkpoint.offset);
-                  const saved = state.checkpoint();
+                  saved = state.checkpoint();
                   if (saved === undefined) return;
-                  latest = { ...checkpoint, ...saved };
-                } else {
-                  const stateChange = await state?.finish();
-                  latest = { ...checkpoint, ...(stateChange !== undefined && { stateChange }) };
                 }
+                latest = { ...checkpoint, ...saved };
                 context.heartbeat(latest);
               }
             ),
@@ -1931,7 +1930,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
 
     async runTool(args: RunToolInput): Promise<unknown> {
       const result = await execute(args);
-      if (args.workflowTool !== undefined || (args.sessionState !== undefined && args.stateOperation === undefined)) return result;
+      if (args.workflowTool !== undefined) return result;
       if (args.inlineAuthMode === "v2") return { ...result, inlineAuthResult: "v2" };
       if (args.inlineAuthMode === "v1") return result;
       if (args.inlineAuthPhase !== undefined) return result;
@@ -1942,7 +1941,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
         );
       }
       const output = result.views ?? result.output;
-      const runId = Context.current().info.workflowExecution?.runId;
+      const runId = args.stateReadRunId ?? Context.current().info.workflowExecution?.runId;
       if (runId !== undefined && args.stateOperation !== undefined &&
           (result.stateChange !== undefined || stateReadResult(output, runId, args.stateOperation))) {
         return {
@@ -2099,15 +2098,13 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
                     .catch(() => undefined);
                 },
                 checkpoint: async (checkpoint) => {
+                  let saved;
                   if (args.stateOperation !== undefined && state !== undefined) {
                     await state.finish(args.stateOperation, checkpoint.cursor.offset);
-                    const saved = state.checkpoint();
+                    saved = state.checkpoint();
                     if (saved === undefined) return;
-                    latest = { ...checkpoint, ...saved };
-                  } else {
-                    const stateChange = await state?.finish();
-                    latest = { ...checkpoint, ...(stateChange !== undefined && { stateChange }) };
                   }
+                  latest = { ...checkpoint, ...saved };
                   context.heartbeat(latest);
                 },
               }),

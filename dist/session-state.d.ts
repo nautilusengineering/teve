@@ -13,7 +13,6 @@ export interface StateReadResult {
 }
 export declare function stateReadResult(result: unknown, runId: string, operation: number): result is StateReadResult;
 export interface StateCommit {
-    readonly runId: string;
     readonly operation: number;
     readonly part: number;
     readonly change: StateChange;
@@ -30,7 +29,6 @@ export type StateCommitResult = {
 export declare const STATE_COMMIT_UPDATE = "teve.state.commit.v1";
 export declare const STATE_MAX_REBASES = 24;
 export declare const STATE_MAX_ACTIVE_OPERATIONS = 256;
-export declare const STATE_MAX_COMMIT_PARTS = 128;
 export declare const STATE_TOOL_FAILURE = "TeveToolFailureWithState";
 export declare const SESSION_STATE_MAX_SLOTS = 64;
 export declare const SESSION_STATE_MAX_BYTES: number;

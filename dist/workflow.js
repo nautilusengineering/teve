@@ -1,4 +1,4 @@
-import { STATE_COMMIT_UPDATE, STATE_MAX_ACTIVE_OPERATIONS, STATE_MAX_COMMIT_PARTS, STATE_TOOL_FAILURE, SessionState, stateReadResult, } from "./session-state.js";
+import { STATE_COMMIT_UPDATE, STATE_MAX_ACTIVE_OPERATIONS, STATE_TOOL_FAILURE, SessionState, stateReadResult, } from "./session-state.js";
 import { approvalMemoryKey } from "./approval/evaluation.js";
 import { assertWorkflowToolBudget, workflowToolJournalBytes } from "./workflow-tool.js";
 import { FINAL_REPLY_TASK_SYSTEM_BLOCK, renderTaskWaitResult, TASK_SYSTEM_BLOCK } from "./execution/tasks/render.js";
@@ -398,7 +398,9 @@ function toolRuns(agent, events, sandbox, session, turn) {
         const { runConnectionTool } = wf.proxyActivities({ ...options, heartbeatTimeout: "15 seconds" });
         const recordState = async (args, run) => {
             const running = agent.sessionStateProtocol !== "update-v1" ? run(args) :
-                session.runStateActivity((stateOperation) => run({ ...args, stateOperation }));
+                session.runStateActivity((stateOperation) => run({
+                    ...args, stateOperation, stateReadRunId: wf.workflowInfo().originalExecutionRunId,
+                }));
             const result = await running.catch((error) => {
                 const failure = error instanceof wf.ActivityFailure ? error.cause : undefined;
                 if (failure instanceof wf.ApplicationFailure && failure.type === STATE_TOOL_FAILURE &&
@@ -472,10 +474,12 @@ function toolRuns(agent, events, sandbox, session, turn) {
             }
         };
         const readToolResult = (result, args) => {
-            if (agent.sessionStateProtocol === true)
-                return result;
-            if (args.stateOperation !== undefined && stateReadResult(result, wf.workflowInfo().runId, args.stateOperation)) {
-                return { output: result.output, stateChange: result.stateChange };
+            if (args.stateOperation !== undefined) {
+                const { originalExecutionRunId, runId } = wf.workflowInfo();
+                if (stateReadResult(result, originalExecutionRunId, args.stateOperation) ||
+                    stateReadResult(result, runId, args.stateOperation)) {
+                    return { output: result.output, stateChange: result.stateChange };
+                }
             }
             if ((args.inlineAuthPhase !== undefined || args.inlineAuthMode !== undefined) &&
                 isInlineToolResult(result, args.inlineAuthMode !== "v2"))
@@ -1363,7 +1367,7 @@ export async function agentSession(input) {
         if (stateOperations.size >= STATE_MAX_ACTIVE_OPERATIONS)
             throw new Error("Too many active session state operations.");
         const id = ++stateOperationSequence;
-        stateOperations.set(id, { scope: wf.CancellationScope.current(), through: -1, commits: 0 });
+        stateOperations.set(id, { scope: wf.CancellationScope.current(), through: -1 });
         try {
             return await run(id);
         }
@@ -1372,7 +1376,7 @@ export async function agentSession(input) {
         }
     };
     wf.setHandler(wf.defineUpdate(STATE_COMMIT_UPDATE), (request) => {
-        const operation = request.runId === info.runId ? stateOperations.get(request.operation) : undefined;
+        const operation = stateOperations.get(request.operation);
         if (operation === undefined || operation.scope.consideredCancelled)
             return { status: "closed" };
         const { part, change } = request;
@@ -1383,14 +1387,10 @@ export async function agentSession(input) {
         if (part <= operation.through) {
             return { status: "committed", slots: checkpoint ? snapshotState() : sessionState.select(Object.keys(change.write)) };
         }
-        if (operation.commits >= STATE_MAX_COMMIT_PARTS) {
-            return { status: "rejected", message: "This activity reached its session state commit limit." };
-        }
         try {
             const result = sessionState.tryCommit(change);
             if (result.status === "committed") {
                 operation.through = part;
-                operation.commits++;
                 if (checkpoint)
                     return { status: "committed", slots: snapshotState() };
             }

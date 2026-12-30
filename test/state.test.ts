@@ -1,7 +1,8 @@
-import { expect, test } from "vitest";
+import { Context } from "@temporalio/activity";
+import { expect, test, vi } from "vitest";
 import { ActivityState } from "../src/activity-state.js";
 import { defineState } from "../src/context.js";
-import { SessionState, SESSION_STATE_MAX_SLOTS } from "../src/session-state.js";
+import { SessionState, SESSION_STATE_MAX_SLOTS, type StateCommit, type StateCommitResult } from "../src/session-state.js";
 
 test("module-scope handles initialize lazily in an active context and reserve framework prefixes", async () => {
   let initializations = 0;
@@ -52,4 +53,37 @@ test("a stale read of an unwritten slot does not prevent another slot committing
   state.set("shared", 9);
   expect(state.tryCommit((await activity.finish())!)).toMatchObject({ status: "committed" });
   expect(state.get("result")).toBe(2);
+});
+
+test("a later updater staged during commit survives rebasing on another writer", async () => {
+  const counter = defineState("count", () => 0);
+  const owner = new SessionState();
+  owner.set("count", 0);
+  const activity = new ActivityState(owner.snapshot());
+  const waiting = Promise.withResolvers<StateCommitResult>();
+  const committed = Promise.withResolvers<void>();
+  const executeUpdate = vi.fn(async (_name: string, { args: [request] }: { args: [StateCommit] }) => {
+    const result = owner.tryCommit(request.change);
+    if (request.part !== 1) return result;
+    committed.resolve();
+    return await waiting.promise;
+  });
+  const context = vi.spyOn(Context, "current").mockReturnValue({
+    info: { workflowExecution: { workflowId: "session", runId: "run" }, attempt: 1 },
+    cancellationSignal: new AbortController().signal,
+    client: { workflow: { getHandle: () => ({ executeUpdate }) } },
+  } as unknown as Context);
+  try {
+    activity.run(() => counter.update((value) => value + 1));
+    const first = activity.finish(1, 1);
+    await committed.promise;
+    activity.run(() => counter.update((value) => value + 10));
+    waiting.resolve({ status: "committed", slots: owner.snapshot() });
+    await first;
+    owner.set("count", 100);
+    await activity.finish(1, 2);
+    expect(owner.get("count")).toBe(110);
+  } finally {
+    context.mockRestore();
+  }
 });

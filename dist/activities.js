@@ -1163,17 +1163,14 @@ export function createActivities(registry, options = {}) {
             let latest = reached;
             return await withActivityState(reached?.stateSnapshot ?? sessionState, stateOperation, (state) => withHeartbeat(() => Promise.race([
                 deliverSegment(definition, input, readSessionStream(context.client, args.sessionId, [EVENTS_TOPIC, MODEL_TOPIC], input.channel.offset, context.cancellationSignal), async (checkpoint) => {
+                    let saved;
                     if (stateOperation !== undefined && state !== undefined) {
                         await state.finish(stateOperation, checkpoint.offset);
-                        const saved = state.checkpoint();
+                        saved = state.checkpoint();
                         if (saved === undefined)
                             return;
-                        latest = { ...checkpoint, ...saved };
                     }
-                    else {
-                        const stateChange = await state?.finish();
-                        latest = { ...checkpoint, ...(stateChange !== undefined && { stateChange }) };
-                    }
+                    latest = { ...checkpoint, ...saved };
                     context.heartbeat(latest);
                 }),
                 context.cancelled,
@@ -1576,7 +1573,7 @@ export function createActivities(registry, options = {}) {
         },
         async runTool(args) {
             const result = await execute(args);
-            if (args.workflowTool !== undefined || (args.sessionState !== undefined && args.stateOperation === undefined))
+            if (args.workflowTool !== undefined)
                 return result;
             if (args.inlineAuthMode === "v2")
                 return { ...result, inlineAuthResult: "v2" };
@@ -1590,7 +1587,7 @@ export function createActivities(registry, options = {}) {
                 throw ApplicationFailure.nonRetryable("The tool needs authorization.", INLINE_SIGN_IN_REQUIRED, result.inlineAuth.request);
             }
             const output = result.views ?? result.output;
-            const runId = Context.current().info.workflowExecution?.runId;
+            const runId = args.stateReadRunId ?? Context.current().info.workflowExecution?.runId;
             if (runId !== undefined && args.stateOperation !== undefined &&
                 (result.stateChange !== undefined || stateReadResult(output, runId, args.stateOperation))) {
                 return {
@@ -1731,17 +1728,14 @@ export function createActivities(registry, options = {}) {
                                 .catch(() => undefined);
                         },
                         checkpoint: async (checkpoint) => {
+                            let saved;
                             if (args.stateOperation !== undefined && state !== undefined) {
                                 await state.finish(args.stateOperation, checkpoint.cursor.offset);
-                                const saved = state.checkpoint();
+                                saved = state.checkpoint();
                                 if (saved === undefined)
                                     return;
-                                latest = { ...checkpoint, ...saved };
                             }
-                            else {
-                                const stateChange = await state?.finish();
-                                latest = { ...checkpoint, ...(stateChange !== undefined && { stateChange }) };
-                            }
+                            latest = { ...checkpoint, ...saved };
                             context.heartbeat(latest);
                         },
                     }),

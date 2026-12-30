@@ -6,7 +6,6 @@ export function stateReadResult(result, runId, operation) {
 export const STATE_COMMIT_UPDATE = "teve.state.commit.v1";
 export const STATE_MAX_REBASES = 24;
 export const STATE_MAX_ACTIVE_OPERATIONS = 256;
-export const STATE_MAX_COMMIT_PARTS = 128;
 export const STATE_TOOL_FAILURE = "TeveToolFailureWithState";
 export const SESSION_STATE_MAX_SLOTS = 64;
 export const SESSION_STATE_MAX_BYTES = 64 * 1024;

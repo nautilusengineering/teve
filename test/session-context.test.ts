@@ -476,3 +476,41 @@ test("Code Mode nested calls can commit concurrent updates while the program wai
   }));
   expect(countsIn(await send(ref.agent, ref.session, { text: 'call counter {"operation":"read"}', auth: alice }))).toEqual([2]);
 });
+
+test("a workflow reset preserves two committed writes and a lazy initialization", async () => {
+  const ref = { agent: "state", session: "reset-state" };
+  const workflowId = sessionWorkflowId(ref);
+  const initial = await client.workflow.start(SESSION_WORKFLOW, {
+    workflowId, taskQueue: DEFAULT_TASK_QUEUE, args: [{ agent: ref.agent }],
+  });
+  const originalRunId = initial.firstExecutionRunId;
+  const before = await send(ref.agent, ref.session, {
+    text: 'parallel [["counter",{"operation":"add"}],["counter",{"operation":"add"}],["counter",{"operation":"read-run"}]]',
+  });
+  expect(countsIn(before)).toContain(originalRunId);
+  const history = await client.workflow.getHandle(workflowId, originalRunId).fetchHistory();
+  const resetPoint = history.events?.findLast((event) => event.workflowTaskCompletedEventAttributes);
+  expect(resetPoint?.eventId).toBeDefined();
+  const reset = await client.workflowService.resetWorkflowExecution({
+    namespace: client.options.namespace,
+    workflowExecution: { workflowId, runId: originalRunId },
+    workflowTaskFinishEventId: resetPoint!.eventId!,
+    reason: "preserve committed authored state",
+    requestId: randomUUID(),
+  });
+  expect(reset.runId).not.toBe(originalRunId);
+  expect(countsIn(await send(ref.agent, ref.session, { text: 'call counter {"operation":"read"}' }))).toEqual([2]);
+  expect(countsIn(await send(ref.agent, ref.session, { text: 'call counter {"operation":"read-run"}' }))).toEqual([originalRunId]);
+});
+
+test("settled hooks commit state for all 140 calls in a turn", async () => {
+  const ref = { agent: "state", session: "long-hook-turn" };
+  const outputs = await send(ref.agent, ref.session, {
+    text: "parallel " + JSON.stringify(Array.from({ length: 140 }, () => ["counter", { operation: "read" }])),
+  });
+  expect(countsIn(outputs)).toHaveLength(140);
+  const after = await send(ref.agent, ref.session, { text: "call state_view {}" });
+  expect(after).toContainEqual(expect.objectContaining({
+    type: "tool.result", tool: "state_view", output: expect.objectContaining({ settled: 140 }),
+  }));
+});

@@ -22,9 +22,7 @@ export class ActivityState {
     constructor(base, prior) {
         this.base = base;
         for (const [name, value] of Object.entries(prior?.write ?? {})) {
-            const slot = this.ensure(name, () => structuredClone(value));
-            if (prior?.initialize !== true)
-                slot.value = structuredClone(value);
+            this.ensure(name, () => structuredClone(value));
         }
     }
     run(fn) {
@@ -107,7 +105,7 @@ export class ActivityState {
         for (let retry = 0; retry <= STATE_MAX_REBASES; retry++) {
             context.cancellationSignal.throwIfAborted();
             const reply = await handle.executeUpdate(STATE_COMMIT_UPDATE, {
-                args: [{ runId: execution.runId, operation, part, change }],
+                args: [{ operation, part, change }],
                 updateId: `teve.state:${operation}:${part}:${context.info.attempt}:${retry}`,
             });
             if (reply.status === "closed")
@@ -124,12 +122,12 @@ export class ActivityState {
                         continue;
                     }
                     const [version, committed] = reply.slots[name];
-                    const later = slot.updates.splice(count);
+                    slot.updates.splice(0, count);
                     const editedDirectly = !same(slot.expected, local);
                     if (editedDirectly && !same(committed, value)) {
                         throw ApplicationFailure.nonRetryable("Concurrent state edits must use defineState().update(fn).");
                     }
-                    const next = editedDirectly ? slot.value : this.run(() => replayUpdaters(later, committed));
+                    const next = editedDirectly ? slot.value : this.run(() => replayUpdaters(slot.updates, committed));
                     slot.version = version;
                     slot.expected = editedDirectly ? committed : plainJson(next, `State "${name}"`);
                     slot.value = next;
