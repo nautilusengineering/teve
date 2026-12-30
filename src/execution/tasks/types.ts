@@ -100,7 +100,7 @@ export type TaskEvent =
   | { type: "call.started"; taskId: string; callId: string }
   | { type: "child.opened"; sessionId: string; name: string; stream: string; owner: { callId: string } }
   | ({ type: "call.settled"; taskId: string; callId: string } & (
-      | { outcome: "completed"; output: unknown } | { outcome: "completed"; outputOf: { callId: string } }
+      | { outcome: "completed"; output: unknown; label?: string } | { outcome: "completed"; outputOf: { callId: string } }
       | { outcome: "failed"; error: string }
       | { outcome: "interrupted" }
     ))

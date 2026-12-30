@@ -130,6 +130,7 @@ export type TaskEvent = {
 } & ({
     outcome: "completed";
     output: unknown;
+    label?: string;
 } | {
     outcome: "completed";
     outputOf: {

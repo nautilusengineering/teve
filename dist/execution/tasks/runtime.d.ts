@@ -43,7 +43,7 @@ export declare class TaskRuntime {
     expired(binding: ChildBinding): void;
     private list;
     listedWorking(identity?: TurnIdentity): ListedTask[];
-    note(identity: TurnIdentity): {
+    note(identity: TurnIdentity, awaitingApproval?: ReadonlySet<string>): {
         role: "user";
         content: string;
     } | undefined;

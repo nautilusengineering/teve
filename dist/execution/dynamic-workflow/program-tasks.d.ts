@@ -13,7 +13,9 @@ interface ProgramTask {
     background: boolean;
     scope: wf.CancellationScope;
     reason?: string;
-    settled?: Promise<JSONValue>;
+    settled?: Promise<unknown>;
+    detach?: () => void;
+    interruptOnSteer: boolean;
 }
 export declare class ProgramTasks {
     private readonly publish;
@@ -22,14 +24,21 @@ export declare class ProgramTasks {
     constructor(publish: (event: TaskEvent) => void, result: (task: ProgramTask, status: "completed" | "failed", output: unknown, cancelled?: true) => void);
     finish(): Promise<void>;
     get size(): number;
+    approvalState(id: string): "background" | "detachable" | undefined;
     listed(identity?: TurnIdentity): ListedTask[];
     private owned;
     cancel(id: string, identity: TurnIdentity): boolean;
-    stopForeground(): void;
+    steer(canBackground: boolean): void;
     stopAll(reason: string): void;
     private stop;
-    run(name: string, callId: string, identity: TurnIdentity, options: ProgramOptions & {
+    run<T>(name: string, callId: string, identity: TurnIdentity, options: (ProgramOptions | {
+        mode: "tool";
+    }) & {
         label?: string;
-    }, drive: (programId: string, progress: (update: JSONValue) => void) => Promise<JSONValue>, startTask?: (taskId: string) => void): Promise<JSONValue>;
+    }, drive: (programId: string, progress: (update: JSONValue) => void, taskId: string) => Promise<T>, startTask?: (taskId: string) => void, project?: (output: T) => {
+        client: unknown;
+        model: unknown;
+        label?: string;
+    }): Promise<T | string | null>;
 }
 export {};

@@ -22,6 +22,7 @@ export function taskFact(event: PublishedEvent, scope?: { turnId: string; taskId
         data: {
           callId, outcome,
           ...(outcome === "completed" && ("outputOf" in event ? { outputOf: event.outputOf } : { output: event.output as never })),
+          ...(outcome === "completed" && "label" in event && event.label !== undefined && { label: event.label }),
           ...(outcome === "failed" && { error: { code: "TASK_CALL_FAILED", message: event.error } }),
         },
       };

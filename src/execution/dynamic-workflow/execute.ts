@@ -11,7 +11,7 @@ import { driveProgram } from "./workflow.js";
 
 export interface ProgramTools {
   catalog: import("../code-mode/types.js").ProgramToolCatalog;
-  call(target: string, input: JSONValue, callId: string): Promise<JSONValue>;
+  call(target: string, input: JSONValue, callId: string, taskId: string): Promise<JSONValue>;
 }
 
 interface ProgramTurn {
@@ -23,7 +23,7 @@ interface ProgramTurn {
   publish(event: SessionEvent): void;
   cancelled(): boolean;
   programTools?: ProgramTools;
-  pinOffering?: (offering: NonNullable<RunToolInput["offering"]>) => () => void;
+  pinToolWork?: (request: RunToolInput) => () => void;
   childTurnAuth?: () => ChildTurnAuth | undefined;
   liveDelegation?: () => import("../tasks/types.js").ChildAdmission["live"];
   startTask?: (taskId: string) => void;
@@ -32,12 +32,12 @@ interface ProgramTurn {
 
 export function executeProgramTool(
   options: ProgramOptions, js: string, request: RunToolInput,
-  { runtime, identity, targets, schedule, ask, publish, cancelled, startTask, callAgent, liveDelegation, childTurnAuth, programTools, pinOffering }: ProgramTurn,
+  { runtime, identity, targets, schedule, ask, publish, cancelled, startTask, callAgent, liveDelegation, childTurnAuth, programTools, pinToolWork }: ProgramTurn,
 ): Promise<JSONValue> {
   const startedAtMs = Date.now();
   runtime.checkProgramCapacity();
-  return runtime.programs.run(request.tool, request.callId, identity, { ...options, label: request.startLabel }, (programId, progress) => {
-    const release = request.offering === undefined ? undefined : pinOffering?.(request.offering);
+  return runtime.programs.run(request.tool, request.callId, identity, { ...options, label: request.startLabel }, (programId, progress, taskId) => {
+    const release = pinToolWork?.(request);
     const result = driveProgram({
       programId, step: 0, js, startedAtMs, maxSubagents: options.maxSubagents,
       agents: Object.fromEntries(targets.map(({ name, description }) => [name, { description }])),
@@ -54,7 +54,7 @@ export function executeProgramTool(
 
         if (host.kind === "tool") {
           if (!options.tools || programTools === undefined) throw new Error("Tools are unavailable in this program.");
-          return await programTools.call(host.target, host.input, `${request.callId}:${host.index}`);
+          return await programTools.call(host.target, host.input, `${request.callId}:${host.index}`, taskId);
         }
         if (host.kind === "agent" && callAgent !== undefined) return await callAgent(callId, host);
         const call = { callId, tool: host.kind === "agent" ? host.target : request.tool };

@@ -1373,6 +1373,7 @@ async function loadAgent(
                 ...(tool.source === subscriptionToolSource(name) && { subscription: true as const }),
                 ...(workflow ? { workflow } : {}),
                 ...(isAuthoredWorkflowTool(tool.definition) && { authoredWorkflow: true as const }),
+                ...(name === "bash" && tool.builtin && { builtinBash: true as const }),
                 ...(tool.definition.approval !== undefined && { approval: true as const }),
                 ...(program !== undefined && { program }),
                 ...(isTaskRead(tool.definition) && { taskRead: true as const }),

@@ -2793,9 +2793,10 @@ delegation.
 The program receives the full child reply if its JSON-encoded value fits
 within 16 KiB. A larger reply fails the host call.
 
-Steering stops a foreground program. A background program keeps running
-through steering and can be stopped with `eve__task_cancel` and its task ID.
-A cancelled or failed turn stops its programs and closes their children.
+Steering can background a program and return a task receipt. Local approvals
+stay open. Questions, sign-ins, and delegated prompts can block this.
+Use the task ID with `eve__task_cancel`. Cancelling or failing the turn stops
+its programs and children.
 
 | Limit | Maximum |
 | --- | --- |

@@ -1148,6 +1148,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
                             ...(tool.source === subscriptionToolSource(name) && { subscription: true }),
                             ...(workflow ? { workflow } : {}),
                             ...(isAuthoredWorkflowTool(tool.definition) && { authoredWorkflow: true }),
+                            ...(name === "bash" && tool.builtin && { builtinBash: true }),
                             ...(tool.definition.approval !== undefined && { approval: true }),
                             ...(program !== undefined && { program }),
                             ...(isTaskRead(tool.definition) && { taskRead: true }),

@@ -188,10 +188,10 @@ export class TaskRuntime {
     return [...this.list(this.table.working(), identity), ...this.programs.listed(identity)];
   }
 
-  note(identity: TurnIdentity): { role: "user"; content: string } | undefined {
+  note(identity: TurnIdentity, awaitingApproval?: ReadonlySet<string>): { role: "user"; content: string } | undefined {
     const working = this.listedWorking(identity);
     const idle = this.list(this.table.idle().filter(({ binding }) => !this.hasQueuedResult(binding.taskId)), identity);
-    if (working.length + idle.length > 0) return { role: "user", content: renderTasksNote({ idle, working }) };
+    if (working.length + idle.length > 0) return { role: "user", content: renderTasksNote({ idle, working, awaitingApproval }) };
   }
 
   waitResult(identity: TurnIdentity, status: TaskWaitResult["status"]): TaskWaitResult {

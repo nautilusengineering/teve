@@ -61,6 +61,7 @@ interface ApprovalRecord {
   requester: SessionAuthContext;
   evaluation: EvaluatedApproval;
   generation: number;
+  programTaskId?: string;
   resolution?: InteractionResolution;
 }
 
@@ -164,6 +165,11 @@ export class Interactions {
         ? { ...row.pending, claimed: row.claim !== undefined } : row.pending);
   }
 
+  approvalProgram(interactionId: string): string | undefined {
+    const row = this.rows.get(interactionId);
+    return row?.kind === "approval" ? row.programTaskId : undefined;
+  }
+
   memoryFor(key: string): { memory: ApprovalMemory; pending: string[] } {
     const remembered = this.remembered.get(key);
     return {
@@ -183,7 +189,7 @@ export class Interactions {
 
   open(args: {
     id: string; turnId: string; call: RunToolInput; requester: SessionAuthContext;
-    evaluation: EvaluatedApproval; generation: number; expiresAt?: number;
+    evaluation: EvaluatedApproval; generation: number; expiresAt?: number; programTaskId?: string;
   }): ApprovalRecord {
     if (this.rows.size >= 16) throw refusal("Too many tool approvals are pending.", "ApprovalUnavailable");
     const { call, evaluation, requester } = args;
@@ -199,7 +205,9 @@ export class Interactions {
       subject: { callId: call.callId },
       ...(!evaluation.customResponse || evaluation.callerOnly ? { audience: { principalIds: [requester.principalId] } } : {}),
     };
-    const row: ApprovalRecord = { kind: "approval", pending, call, requester, evaluation, generation: args.generation };
+    const row: ApprovalRecord = {
+      kind: "approval", pending, call, requester, evaluation, generation: args.generation, programTaskId: args.programTaskId,
+    };
     this.publishOpen(row);
     return row;
   }
@@ -344,8 +352,9 @@ export class Interactions {
     }
   }
 
-  closeAll(outcome: "interrupted" | "withdrawn", closeRelay?: (route: RelayRecord["route"]) => void): void {
+  closeAll(outcome: "interrupted" | "withdrawn", closeRelay?: (route: RelayRecord["route"]) => void, keep?: (id: string) => boolean): void {
     for (const row of this.rows.values()) {
+      if (keep?.(row.pending.interactionId)) continue;
       this.settle(row, outcome);
       if (row.kind === "relay") closeRelay?.(row.route);
     }
