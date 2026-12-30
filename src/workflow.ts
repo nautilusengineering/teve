@@ -106,6 +106,7 @@ import {
 } from "./interactions.js";
 import { KEEP_WARM_MAX_OUTPUT_TOKENS, keepWarmOptions, withoutLastAnswer } from "./keep-warm.js";
 import {
+  cacheAwareWaitHint,
   canRunNativeCompaction,
   compactionHeadLength,
   hasNativeCompactionRecord,
@@ -114,6 +115,7 @@ import {
   nativeCompactionProfileOf,
   nativeCompactionRecordIndex,
   prepareModelCompactionRequest,
+  PROMPT_CACHE_ANNOUNCEMENT_KEY,
   promptCaching,
 } from "./prompt-cache.js";
 import { invalidInput, type JsonSchema, schemaProblem } from "./json-schema.js";
@@ -1211,6 +1213,12 @@ export async function agentSession(input: SessionInput): Promise<void> {
   };
   const userMessageTexts = (list: readonly ModelMessage[]) =>
     new Set(list.flatMap((message) => (message.role === "user" && typeof message.content === "string" ? [message.content] : [])));
+  const turnInstructions = (agent: AgentManifest) => {
+    const own = agent.userInstructions ?? [];
+    const key = PROMPT_CACHE_ANNOUNCEMENT_KEY;
+    const content = cacheAwareWaitHint(agent, announcedInstructions.get(key));
+    return content === undefined ? own : [...own, { key, content }];
+  };
   const pendingUserInstructions = (list: AgentManifest["userInstructions"], existing?: ReadonlySet<string>) =>
     (list ?? [])
       .filter(({ key, content }) =>
@@ -4622,7 +4630,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
             return;
           }
           const openingAnnouncements = [
-            ...pendingUserInstructions(agent.userInstructions),
+            ...pendingUserInstructions(descriptor?.perStep ? agent.userInstructions : turnInstructions(agent)),
             ...pendingUserInstructions(projectInstructions ? [projectInstructions] : undefined, userMessageTexts(messages)),
           ];
           const announced = openingAnnouncements.map(({ message }) => message);
@@ -4864,7 +4872,14 @@ export async function agentSession(input: SessionInput): Promise<void> {
                       })),
                   };
                   protect(effective);
-                  const stepAnnouncements = pendingUserInstructions(effective.userInstructions);
+                  const stepAnnouncements = pendingUserInstructions(turnInstructions(effective));
+                  if (stepNumber === 0 && stepAnnouncements.at(-1)?.key === PROMPT_CACHE_ANNOUNCEMENT_KEY) {
+                    const hint = stepAnnouncements.pop()!;
+                    next = [...next.slice(0, heard), hint.message, ...next.slice(heard)];
+                    messages.splice(heard, 0, hint.message);
+                    recallAt++;
+                    commitUserInstructions([hint]);
+                  }
                   if (stepAnnouncements.length > 0) {
                     const stepMessages = stepAnnouncements.map(({ message }) => message);
                     const existing = injected.get(stepNumber) ?? [];
@@ -5030,7 +5045,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   },
                 );
                 const headLength = compactionHeadLength(base);
-                const activeUserInstructions = effective.userInstructions ?? [];
+                const activeUserInstructions = turnInstructions(effective);
                 const reannounced = pendingUserInstructions(activeUserInstructions, userMessageTexts(base));
                 const rebasedBase =
                   reannounced.length === 0
@@ -5354,7 +5369,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 { idle: true, thresholdShare: bgSettings.afterTurnThreshold },
               );
               const headLength = compactionHeadLength(base);
-              const activeUserInstructions = bg.agent.userInstructions ?? [];
+              const activeUserInstructions = turnInstructions(bg.agent);
               const reannounced = pendingUserInstructions(activeUserInstructions, userMessageTexts(base));
               const nextMessages =
                 reannounced.length === 0

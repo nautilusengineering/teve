@@ -8,6 +8,7 @@ import { type ModelProfile, type NativeCompactionProfile } from "./vendor/eve/ex
 export interface AgentModelOptionsDefinition {
     readonly providerOptions?: ModelProviderOptions;
     readonly promptCache?: AgentPromptCacheDefinition;
+    readonly experimentalCacheAwareWaits?: boolean;
     /** Reuses a direct Anthropic session's existing cache while it is idle. Disabled by default. */
     readonly promptCacheKeepWarm?: boolean | PromptCacheKeepWarmDefinition;
 }
@@ -58,6 +59,12 @@ export declare function prepareModelCompactionRequest(profile: ModelCacheProfile
     readonly warning: string | undefined;
 };
 export declare function modelCacheProfile(model: LanguageModel, promptCache: AgentPromptCacheDefinition | undefined): ModelCacheProfile | undefined;
+export declare const PROMPT_CACHE_ANNOUNCEMENT_KEY = "teve.promptCache";
+export declare function cacheAwareWaitHint(agent: {
+    experimentalCacheAwareWaits?: boolean;
+    modelProfile?: ModelCacheProfile;
+    providerOptions?: ModelProviderOptions;
+}, previous?: string): string | undefined;
 export declare function promptCaching(profile: ModelCacheProfile | undefined): {
     tools: (tools: ToolSet) => ToolSet;
     system: (instructions: string | readonly string[], extraSystemNote?: string) => string | SystemModelMessage[];

@@ -66,7 +66,7 @@ export function dynamicPage(values: readonly unknown[], cursor: DynamicPageCurso
 
 const settings = [
   "model", "instructions", "systemBlocks", "userInstructions", "sandbox", "reasoning", "maxOutputTokens", "inlineToolAuth",
-  "compaction", "modelProfile", "providerOptions", "summaryProviderOptions", "approvalTimeoutMs",
+  "compaction", "modelProfile", "experimentalCacheAwareWaits", "providerOptions", "summaryProviderOptions", "approvalTimeoutMs",
 ] as const satisfies readonly (keyof DynamicStepSettings)[];
 
 const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
