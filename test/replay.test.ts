@@ -52,6 +52,8 @@ test.each([
   ["session-before-clear.json.gz", "teve:waiter:before-clear"],
   ["claude-session-before-steer.json.gz", "teve:coder:before-steer"],
   ["claude-session-over-steer.json.gz", "teve:coder:before-steer"],
+  ["claude-session-with-images.json.gz", "teve:coder:images"],
+  ["claude-session-images-cleared-by-old-worker.json.gz", "teve:coder:images-mixed"],
   ["claude-session-before-token-limit-1.json.gz", "teve:coder:before-token-limit"],
   ["claude-session-before-token-limit-2.json.gz", "teve:coder:before-token-limit"],
   ["claude-session-before-token-limit-3.json.gz", "teve:coder:before-token-limit"],

@@ -11,7 +11,6 @@ export interface ArtifactTarget {
 export declare function archiveToolClientResult(output: unknown, target: ArtifactTarget): Promise<ToolArtifact | undefined>;
 export declare function projectStoredToolResult(definition: Pick<ToolDefinition, "toModelOutput">, output: unknown, context: Omit<ToolModelOutputContext, "defaultModelOutput">, options: {
     target?: ArtifactTarget;
-    claude: boolean;
     signal: AbortSignal;
     allowProjection?: (value: unknown) => boolean;
 }): Promise<ToolResultViews>;

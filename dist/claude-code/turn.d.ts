@@ -1,3 +1,4 @@
+import type { ArtifactTarget } from "../tools/media-result.js";
 import { type AgentManifest, type ClaudePromptPart, type TurnRef } from "../types.js";
 import { type ClaudeCredentials } from "./credentials.js";
 export interface ClaudeTurnInput {
@@ -35,6 +36,7 @@ export interface ClaudeTurnDeps {
     sdk?: () => Promise<ClaudeSdk>;
     env?: Record<string, string | undefined>;
     credentials?: ClaudeCredentials;
+    artifacts?: ArtifactTarget;
 }
 declare const CLAUDE_EFFORTS: readonly ["low", "medium", "high", "xhigh", "max"];
 export declare function claudeEffort(providerOptions: AgentManifest["providerOptions"]): (typeof CLAUDE_EFFORTS)[number] | undefined;

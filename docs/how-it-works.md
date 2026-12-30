@@ -672,7 +672,7 @@ The AI SDK needs Web APIs that the workflow sandbox lacks: `Headers`, `structure
 - **A sign-in on Vercel needs routes elsewhere.** A Daemon accepts no inbound traffic, so no provider can reach the callback route of a worker that `teve deploy` deployed.
 - **Each connection call opens the server again.** A call connects to the MCP server, lists its tools, and closes. A server with many tools pays for the list on every call.
 - **No test runs the Docker provider or the Vercel provider.** The tests run real sessions on just-bash and on a test provider that records its calls. One manual run on 2026-11-18 used `DefaultSandbox` with Docker: the container started, stopped after the idle time, resumed with its files, and was gone after `endSession`. The Vercel code is eve's and passes the type check, and nothing here has started a Vercel Sandbox with it.
-- **Sandbox media reads use the worker's artifact store.** `read_file` returns an image or PDF to a supported model on the native harness when the worker has an artifact store, and file metadata without one. [Tool media reference](reference.md#return-an-image-or-pdf-from-a-tool)
+- **Sandbox media reads use the worker's artifact store.** `read_file` returns an image or PDF to a supported model when the worker has an artifact store, and file metadata without one. [Tool media reference](reference.md#return-an-image-or-pdf-from-a-tool)
 - **The AI Gateway path is tested only up to the gateway's key check.** The example and the tests set a provider. Without one, teve resolves each model ID with the AI SDK's `gateway` provider, and no run here had a gateway key.
 
 ## How teve loads subagents

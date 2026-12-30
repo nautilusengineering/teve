@@ -880,12 +880,11 @@ export function createActivities(registry, options = {}) {
                     if (args.outputMode !== "views-v1")
                         return { ...auth, output: output ?? null };
                     const target = await artifactTarget(msToNumber(agent.manifest.sessionTimeout));
-                    const claude = agent.manifest.harness === "claude-code";
-                    const views = await withToolMedia(target !== undefined || claude, () => projectStoredToolResult(tool.definition, output, {
+                    const views = await withToolMedia(target !== undefined, () => projectStoredToolResult(tool.definition, output, {
                         callId: args.callId,
                         toolName: args.tool,
                         getSandbox: async () => (sandboxed ? await getSandbox() : undefined),
-                    }, { target, claude, signal: context.cancellationSignal, allowProjection: authorization.safeOutput }));
+                    }, { target, signal: context.cancellationSignal, allowProjection: authorization.safeOutput }));
                     return { ...auth, views };
                 }));
                 return { ...result, sandbox: await patch() };
@@ -1512,10 +1511,15 @@ export function createActivities(registry, options = {}) {
         },
         async runClaudeCodeTurn(args) {
             const manifest = args.recordedManifest ?? await turnManifest(await agentFor(args.agent, args.turn), args.agent, args.turn);
+            const artifacts = await artifactTarget(msToNumber(manifest.sessionTimeout));
+            if (options.toolArtifacts !== undefined && artifacts === undefined) {
+                throw ApplicationFailure.retryable("teve could not resolve the session's tool artifact store. The turn starts again.");
+            }
             return await runClaudeTurn(args, {
                 manifest,
                 ...(options.claudeSdk !== undefined && { sdk: options.claudeSdk }),
                 ...(options.claudeCredentials !== undefined && { credentials: options.claudeCredentials }),
+                ...(artifacts !== undefined && { artifacts }),
             });
         },
         async runSandboxTool({ sandbox, sandboxSession, ...args }) {

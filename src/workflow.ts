@@ -15,7 +15,7 @@ import {
   INLINE_SIGN_IN_CALLBACK_NAME_REQUIRED, INLINE_SIGN_IN_NONCE_PREFIX, INLINE_SIGN_IN_REQUIRED, SIGN_IN_CALLBACK_BYTES,
   type InlineAuthPhase, type InlineSignInRequest,
 } from "./tool-auth-ref.js";
-import { retainToolMedia, toolMediaHandles } from "./tool-media-ref.js";
+import { artifactLabel, claudeImageHandles, retainToolMedia, toolMediaHandles } from "./tool-media-ref.js";
 import { defineSearchAttributeKey, HandlerUnfinishedPolicy } from "@temporalio/common";
 import { msToNumber } from "@temporalio/common/lib/time.js";
 import * as wf from "@temporalio/workflow";
@@ -1242,6 +1242,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
           input.carried.claude.summary,
           measuresClaude ? input.carried.claude.contextTokens : undefined
         );
+  const releaseClaudeImages = (kept: ClaudeKept | undefined) => {
+    const handles = claudeImageHandles(kept?.batches);
+    if (handles.length > 0 && hasToolArtifacts && wf.patched("release-claude-code-images")) releaseMedia(handles);
+  };
   type ClaudeCall = { tool: string; input: unknown; running: Promise<ClaudeToolOutcome>; outcome?: ClaudeToolOutcome };
   type ClaudeSteered = { uuid: string; message: MessageInput; text: string };
   let claudeTurn:
@@ -3777,11 +3781,17 @@ export async function agentSession(input: SessionInput): Promise<void> {
       );
       if (manifest?.outputMode === "views-v1" && isToolResultViews(output)) {
         const shown = output.modelOutput;
+        if (shown.type === "content") {
+          return {
+            text: claudeToolText(undefined, shown.value.map((part) => part.type === "text"
+              ? part.text
+              : `${artifactLabel(part)} did not reach you. To see it, call the tool again.`).join("\n")),
+            content: shown.value,
+          };
+        }
         return {
-          text: claudeToolText(undefined, shown.type === "content"
-            ? "The tool finished. The Claude Code harness cannot receive tool media."
-            : shown.type === "json" ? JSON.stringify(shown.value) : shown.value),
-          ...((shown.type === "error-text" || shown.type === "content") && { error: true }),
+          text: claudeToolText(undefined, shown.type === "json" ? JSON.stringify(shown.value) : shown.value),
+          ...(shown.type === "error-text" && { error: true }),
         };
       }
       return {
@@ -3862,6 +3872,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       });
       if (text.trim() === "") throw new Error("The model returned an empty summary of the conversation.");
       const fresh = (claude = claudeKept(wf.uuid4(), [], text));
+      releaseClaudeImages(kept);
       messages.splice(0, messages.length - recent, { role: "user", content: CHECKPOINT_MARKER }, { role: "assistant", content: text });
       pruneAnnouncementsAfterCompaction(messages);
       events.publish({ type: "context.settled", changeId, kind: "compaction", outcome: "completed", stage: "summary-only" });
@@ -3960,6 +3971,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     events.publish({ type: "context.started", changeId: id, kind: "clear" });
     tasks?.clear("parent conversation cleared");
     if (tracksMediaReferences()) releaseMedia([...toolMediaHandles(messages)]);
+    releaseClaudeImages(claude);
     messages.splice(0);
     announcedInstructions.clear();
     compaction = {};
@@ -4338,6 +4350,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
             // Native turns can resume from the session's messages after Claude Code exits. Claude Code requires its
             // own transcript to resume.
             harness = null;
+            releaseClaudeImages(claude);
             claude = undefined;
           }
           if (harness === "claude-code") {
