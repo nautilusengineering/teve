@@ -1,18 +1,56 @@
-import { rmSync } from "node:fs";
+import { cpSync, rmSync, writeFileSync } from "node:fs";
 import type { Client } from "@temporalio/client";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { customProvider } from "ai";
+import { convertArrayToReadableStream, MockLanguageModelV4 } from "ai/test";
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { getMessages, type SessionOutput, sendMessage, sessionWorkflowId } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
+import type { ModelPart } from "../src/model-activity.js";
 import { promptCaching } from "../src/prompt-cache.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
 import { copyFixture } from "./helpers.js";
 import { createMockProvider } from "./mock-model.js";
 
 const mock = createMockProvider({ "anthropic/claude": { provider: "gateway" } });
+
+const recovery = new MockLanguageModelV4({
+  modelId: "recovery",
+  doStream: async ({ prompt }) => {
+    const last = JSON.stringify(prompt.at(-1));
+    const correcting = last.includes("Call eve__reply");
+    const input = JSON.stringify(prompt.find(({ role }) => role === "user"));
+    const weather = last.includes("weather in Paris") || (correcting && input.includes("repeat tool"));
+    const invalid = input.includes("invalid first") && !prompt.some(({ role }) => role === "tool");
+    const toolName = weather ? "get_weather" : correcting ? "eve__reply" : undefined;
+    const parts: ModelPart[] = toolName === undefined
+      ? [
+          { type: "text-start", id: "answer" },
+          { type: "text-delta", id: "answer", delta: "There are two." },
+          { type: "text-end", id: "answer" },
+        ]
+      : [{
+          type: "tool-call", toolName, toolCallId: `call-${prompt.length}`,
+          input: JSON.stringify(weather ? { city: "Paris" } : { count: invalid ? "two" : 2 }),
+        }];
+    return {
+      stream: convertArrayToReadableStream<ModelPart>([
+        { type: "stream-start", warnings: [] },
+        ...parts,
+        {
+          type: "finish",
+          finishReason: { unified: last.includes("truncated") ? "length" : toolName ? "tool-calls" : "stop", raw: undefined },
+          usage: {
+            inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
+            outputTokens: { total: 5, text: 5, reasoning: 0 },
+          },
+        },
+      ]),
+    };
+  },
+});
 
 const anthropicBodies: { output_config?: { effort?: string; format?: { type: string; schema: unknown } }; tools?: { name: string }[] }[] = [];
 let anthropicAnswer = "";
@@ -36,7 +74,7 @@ const anthropic = createAnthropic({
   },
 });
 const provider = customProvider({
-  languageModels: { "claude-sonnet-5-5": anthropic("claude-sonnet-5-5") },
+  languageModels: { "claude-sonnet-5-5": anthropic("claude-sonnet-5-5"), recovery },
   fallbackProvider: mock.provider,
 });
 let root: string;
@@ -48,6 +86,8 @@ let running: Promise<void>;
 beforeAll(async () => {
   Runtime.install({ logger: new DefaultLogger("ERROR") });
   root = copyFixture("structured-output");
+  cpSync(`${root}/agents/native`, `${root}/agents/recovery`, { recursive: true });
+  writeFileSync(`${root}/agents/recovery/agent.ts`, 'export default { model: "recovery", maxSteps: 3 };');
   const registry = new AgentRegistry(root);
   expect(await registry.load()).toEqual([]);
   const cli = temporalCliPath();
@@ -153,10 +193,56 @@ test("an agent with the default setting still answers with the reply tool", asyn
   expect(call.responseFormat).toBeUndefined();
   expect(call.providerOptions).toEqual({ anthropic: { effort: "low" } });
 
-  expect(events(await turn("reply", "answer", 'say {"count":2}', SCHEMA)).at(-1)).toEqual({
-    type: "turn.error",
-    message: "The agent could not produce a result matching the requested schema.",
-  });
+  expect(await markers("reply", "answer")).not.toContain("retry-missing-structured-reply");
+});
+
+const missingReply = { type: "turn.error", message: "The agent could not produce a result matching the requested schema." };
+
+test("a missing reply gets two corrections per turn, even after a prior successful reply", async () => {
+  await turn("reply", "missing", 'call eve__reply {"count":2}', SCHEMA);
+  for (const text of ['say {"count":2}', "say two"]) {
+    const before = mock.model.doStreamCalls.length;
+    expect(events(await turn("reply", "missing", text, SCHEMA)).at(-1)).toEqual(missingReply);
+    expect(mock.model.doStreamCalls.length - before).toBe(3);
+  }
+  expect(await markers("reply", "missing")).toContain("retry-missing-structured-reply");
+});
+
+test("a correction sees the completed work and can deliver only the structured reply", async () => {
+  const before = recovery.doStreamCalls.length;
+  const outputs = events(await turn("recovery", "corrected", "weather in Paris", SCHEMA));
+  expect(outputs.map(({ type }) => type)).toEqual(["message.user", "tool.call", "tool.result", "turn.end"]);
+  expect(outputs.at(-1)).toEqual({ type: "turn.end", text: "", data: { count: 2 } });
+  const calls = recovery.doStreamCalls.slice(before);
+  expect(calls.map(toolNames)).toEqual([["get_weather", "eve__reply"], ["get_weather", "eve__reply"], ["eve__reply"]]);
+  const prompt = calls.at(-1)!.prompt;
+  expect(JSON.stringify(prompt)).toContain("temperatureC");
+  expect(JSON.stringify(prompt)).toContain("There are two.");
+  expect(JSON.stringify(prompt.at(-1))).toContain("Do not repeat completed work");
+  expect(JSON.stringify(await getMessages(client, { agent: "recovery", session: "corrected" }))).not.toContain("Do not repeat completed work");
+});
+
+test("a correction cannot repeat a tool or exceed the remaining model step budget", async () => {
+  const before = recovery.doStreamCalls.length;
+  const outputs = events(await turn("recovery", "blocked", "weather in Paris, repeat tool", SCHEMA));
+  expect(outputs.filter(({ type }) => type === "tool.call")).toHaveLength(1);
+  expect(outputs.at(-1)).toEqual(missingReply);
+  expect(recovery.doStreamCalls.length - before).toBe(3);
+});
+
+test("an invalid correction spends one attempt and only a validated reply settles the turn", async () => {
+  const before = recovery.doStreamCalls.length;
+  const outputs = events(await turn("recovery", "invalid", "invalid first correction", SCHEMA));
+  expect(outputs.at(-1)).toEqual({ type: "turn.end", text: "", data: { count: 2 } });
+  const calls = recovery.doStreamCalls.slice(before);
+  expect(calls).toHaveLength(3);
+  for (const call of calls.slice(1)) expect(JSON.stringify(call.prompt.at(-1))).toContain("Call eve__reply");
+});
+
+test("a length finish does not trigger a missing reply correction", async () => {
+  const before = recovery.doStreamCalls.length;
+  expect(events(await turn("recovery", "length", "truncated", SCHEMA)).at(-1)).toEqual(missingReply);
+  expect(recovery.doStreamCalls.length - before).toBe(1);
 });
 
 test("the request to Anthropic has the schema with its keys in the caller's order", async () => {

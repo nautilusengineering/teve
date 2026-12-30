@@ -14,6 +14,7 @@ beforeAll(() => {
 // T5 continuations and legacy T8 media/auth c6c8c64, T6 task settlement f5d6783, and the T8 review
 // baseline 3a31ebd.
 test.each([
+  ["structured-recovery.json.gz", "teve:recovery:corrected"],
   ["review-before-approval-fixes.json.gz", "teve:waiter:t4-before-client-tools"],
   ["session-with-approvals.json.gz", "teve:waiter:parallel-approval"],
   ["session-before-approvals-pending.json.gz", "teve:waiter:before-approvals"],
