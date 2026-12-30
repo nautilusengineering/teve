@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { taskOwner } from "./execution/tasks/table.js";
 import type { ChildOpened } from "./execution/tasks/types.js";
+import { isInternalAgent } from "./subagents/discovery.js";
 import { boundTask, readTaskSnapshot, type TaskReadCursor } from "./subagents/read.js";
 import {
   type Client,
@@ -351,7 +352,9 @@ function messageInput(options: SendMessageOptions<boolean>): MessageInput {
   };
 }
 
-function startMessage(client: Client, workflowId: string, options: SendMessageOptions<boolean>, message: MessageInput) {
+function startMessage(
+  client: Client, workflowId: string, options: SendMessageOptions<boolean>, message: MessageInput, mode: "new" | "resume" = "resume",
+) {
   return client.workflow.startUpdateWithStart<Workflow, TurnOutcome, [MessageInput]>(MESSAGE_UPDATE, {
     args: [message],
     updateId: message.id,
@@ -360,7 +363,8 @@ function startMessage(client: Client, workflowId: string, options: SendMessageOp
       workflowId,
       taskQueue: options.taskQueue ?? DEFAULT_TASK_QUEUE,
       args: [{ agent: options.agent } satisfies SessionInput],
-      workflowIdConflictPolicy: "USE_EXISTING",
+      workflowIdConflictPolicy: mode === "new" ? "FAIL" : "USE_EXISTING",
+      ...(mode === "new" && { workflowIdReusePolicy: "REJECT_DUPLICATE" as const }),
     }),
   });
 }
@@ -409,8 +413,12 @@ export async function* sendMessage(client: Client, options: SendMessageOptions<b
 
 /** Durably admits a message and releases its Update slot before the turn completes. */
 export async function submitMessage(client: Client, options: SendMessageOptions): Promise<{ deliveryId: string }> {
+  return admitMessage(client, options, "resume");
+}
+
+async function admitMessage(client: Client, options: SendMessageOptions, mode: "new" | "resume") {
   const message = { ...messageInput(options), admissionOnly: true as const };
-  const update = await startMessage(client, sessionWorkflowId(options), options, message);
+  const update = await startMessage(client, sessionWorkflowId(options), options, message, mode);
   await update.result().catch((error: unknown) => { throw refusal(error); });
   return { deliveryId: message.id };
 }
@@ -549,6 +557,32 @@ export async function clearSession(client: Client, ref: SessionRef & Pick<Cancel
 /** The session's conversation so far, as AI SDK messages. */
 export const getMessages = (client: Client, ref: SessionRef) =>
   client.workflow.getHandle(sessionWorkflowId(ref)).query<ModelMessage[]>(MESSAGES_QUERY);
+
+type ForkMessage = { readonly role: "user" | "assistant"; readonly text: string };
+
+export interface ForkSessionOptions extends Pick<SendMessageOptions, "text" | "auth" | "taskQueue"> {
+  from: SessionRef;
+  session?: string;
+  select?: (message: ForkMessage, index: number) => boolean;
+}
+
+export async function forkSession(client: Client, options: ForkSessionOptions) {
+  const { from, session = randomUUID(), select, text, auth, taskQueue } = options;
+  if (isInternalAgent(from.agent)) throw new Error("Only a root agent session can fork.");
+  if (!session.trim() || session === from.session) throw new Error("A fork needs a new session ID.");
+  const ref = { agent: from.agent, session };
+  const messages = await getMessages(client, from);
+  const entries = messages.flatMap<ForkMessage>(({ role, content }) => {
+    if (role !== "user" && role !== "assistant") return [];
+    const value = typeof content === "string"
+      ? content
+      : content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("");
+    return value === "" ? [] : [{ role, text: value }];
+  });
+  const history = select ? entries.filter(select) : entries;
+  const { deliveryId } = await admitMessage(client, { ...ref, text, auth, taskQueue, history }, "new");
+  return { ref, deliveryId };
+}
 
 /** Reads the recorded sandbox state without opening it. */
 export const getSandboxState = (client: Client, ref: SessionRef) =>

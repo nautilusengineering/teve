@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { taskOwner } from "./execution/tasks/table.js";
+import { isInternalAgent } from "./subagents/discovery.js";
 import { boundTask, readTaskSnapshot } from "./subagents/read.js";
 import { WithStartWorkflowOperation, WorkflowNotFoundError, WorkflowUpdateFailedError, } from "@temporalio/client";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
@@ -172,7 +173,7 @@ function messageInput(options) {
         ...(options.replyTo !== undefined && { replyTo: options.replyTo }),
     };
 }
-function startMessage(client, workflowId, options, message) {
+function startMessage(client, workflowId, options, message, mode = "resume") {
     return client.workflow.startUpdateWithStart(MESSAGE_UPDATE, {
         args: [message],
         updateId: message.id,
@@ -181,7 +182,8 @@ function startMessage(client, workflowId, options, message) {
             workflowId,
             taskQueue: options.taskQueue ?? DEFAULT_TASK_QUEUE,
             args: [{ agent: options.agent }],
-            workflowIdConflictPolicy: "USE_EXISTING",
+            workflowIdConflictPolicy: mode === "new" ? "FAIL" : "USE_EXISTING",
+            ...(mode === "new" && { workflowIdReusePolicy: "REJECT_DUPLICATE" }),
         }),
     });
 }
@@ -220,8 +222,11 @@ export async function* sendMessage(client, options) {
 }
 /** Durably admits a message and releases its Update slot before the turn completes. */
 export async function submitMessage(client, options) {
+    return admitMessage(client, options, "resume");
+}
+async function admitMessage(client, options, mode) {
     const message = { ...messageInput(options), admissionOnly: true };
-    const update = await startMessage(client, sessionWorkflowId(options), options, message);
+    const update = await startMessage(client, sessionWorkflowId(options), options, message, mode);
     await update.result().catch((error) => { throw refusal(error); });
     return { deliveryId: message.id };
 }
@@ -334,6 +339,26 @@ export async function clearSession(client, ref) {
 }
 /** The session's conversation so far, as AI SDK messages. */
 export const getMessages = (client, ref) => client.workflow.getHandle(sessionWorkflowId(ref)).query(MESSAGES_QUERY);
+export async function forkSession(client, options) {
+    const { from, session = randomUUID(), select, text, auth, taskQueue } = options;
+    if (isInternalAgent(from.agent))
+        throw new Error("Only a root agent session can fork.");
+    if (!session.trim() || session === from.session)
+        throw new Error("A fork needs a new session ID.");
+    const ref = { agent: from.agent, session };
+    const messages = await getMessages(client, from);
+    const entries = messages.flatMap(({ role, content }) => {
+        if (role !== "user" && role !== "assistant")
+            return [];
+        const value = typeof content === "string"
+            ? content
+            : content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("");
+        return value === "" ? [] : [{ role, text: value }];
+    });
+    const history = select ? entries.filter(select) : entries;
+    const { deliveryId } = await admitMessage(client, { ...ref, text, auth, taskQueue, history }, "new");
+    return { ref, deliveryId };
+}
 /** Reads the recorded sandbox state without opening it. */
 export const getSandboxState = (client, ref) => client.workflow.getHandle(sessionWorkflowId(ref)).query(SANDBOX_STATE_QUERY);
 const END_SESSION_GRACE_MS = 30_000;
