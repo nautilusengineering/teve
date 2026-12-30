@@ -114,6 +114,17 @@ test("a forwarded answer is scoped to the task requester and becomes stale when 
   expect(() => interactions.validate(response, 0)).toThrow("no longer waits");
 });
 
+test("only the requester in the same tenant can approve more session usage", () => {
+  const interactions = new Interactions(() => {});
+  const requester = { ...caller, attributes: { tenant: "one" } };
+  interactions.openBudget("budget", "turn", requester);
+  const response = { deliveryId: "answer", auth: requester, answers: [{ interactionId: "budget", optionId: "approve" }] };
+  expect(interactions.validate(response, 0).rows).toHaveLength(1);
+  for (const outsider of [{ ...requester, attributes: { tenant: "two" } }, { ...requester, subject: "other" }]) {
+    expect(() => interactions.validate({ ...response, auth: outsider }, 0)).toThrow("Only the requester");
+  }
+});
+
 test("approval carry drops oversized oldest entries without losing newer decisions or receipts", () => {
   const newer = { deliveryId: "new", responseIds: ["new:response"] };
   const older = { deliveryId: "old", responseIds: [] };

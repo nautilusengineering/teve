@@ -61,7 +61,6 @@ export function activityModels({ streamingTopic, allowEmptyStop, recovery, ...op
                         result.response.timestamp = timestamp;
                 }
                 record(result);
-                record(result);
                 return result;
             },
             async doStream(options) {

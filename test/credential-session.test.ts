@@ -6,13 +6,13 @@ import { defaultPayloadConverter } from "@temporalio/common";
 import { MockLanguageModelV4 } from "ai/test";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
-import { expect, test } from "vitest";
-import { sendMessage, sessionStreamOffset, sessionWorkflowId, streamTurn, submitMessage, type SessionOutput } from "../src/client.js";
+import { expect, test, vi } from "vitest";
+import { pendingInteractions, sendMessage, sessionStreamOffset, sessionWorkflowId, streamTurn, submitMessage, type SessionOutput } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
 import { defineDynamic } from "../src/define.js";
 import { ConnectionAuthorizationRequiredError } from "../src/connections/index.js";
 import { AgentRegistry, createTeveWorker, createConnectionCallbackRoutes, defineModel } from "../src/worker.js";
-import { copyFixture } from "./helpers.js";
+import { copyFixture, waitForSessionEvent } from "./helpers.js";
 import { createMockProvider } from "./mock-model.js";
 
 const credentialLogs: string[] = [];
@@ -383,6 +383,83 @@ test.each([
     await env.teardown();
     Reflect.deleteProperty(globalThis, key);
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a delegated subagent's model sign-in reaches the parent's requester", async () => {
+  vi.stubEnv("TEVE_CODE_MODE_SIGNING_KEY", "test-model-sign-in-signing-key-0001");
+  const root = copyFixture();
+  const cli = temporalCliPath();
+  const env = await TestWorkflowEnvironment.createLocal(
+    cli ? { server: { executable: { type: "existing-path", path: cli } } } : undefined,
+  );
+  const mock = createMockProvider();
+  let stored: string | undefined;
+  const key = Symbol.for("teve.test.child-sign-in");
+  Reflect.set(globalThis, key, defineModel({
+    id: "protected", authKey: "account",
+    auth: {
+      principalType: "user",
+      async getToken() {
+        if (stored === undefined) throw new ConnectionAuthorizationRequiredError("account");
+        return { token: stored };
+      },
+      async startAuthorization() {
+        return { challenge: { url: "https://model.example.test/consent" } };
+      },
+      async completeAuthorization() {
+        stored = "private-model-fixture-credential";
+        return { token: stored };
+      },
+    },
+    create: () => mock.vip,
+  }));
+  const parent = path.join(root, "agents/echo");
+  const child = path.join(parent, "subagents/reviewer");
+  mkdirSync(path.join(parent, "tools"), { recursive: true });
+  mkdirSync(child, { recursive: true });
+  writeFileSync(path.join(parent, "agent.ts"), 'export default { model: "mock", compaction: false };');
+  writeFileSync(path.join(parent, "tools/foreground.ts"),
+    'import { workflow } from "@nautilusengineering/teve/tools/workflow"; export default workflow();');
+  writeFileSync(path.join(child, "agent.ts"), `
+    export default { description: "Review work", model: globalThis[Symbol.for("teve.test.child-sign-in")], compaction: false };
+  `);
+  writeFileSync(path.join(child, "instructions.md"), "Review the work.");
+  const registry = new AgentRegistry(root);
+  registry.publicUrl = "https://project.test";
+  expect(await registry.load()).toEqual([]);
+  const worker = await createTeveWorker({ root, registry, connection: env.nativeConnection, provider: mock.provider });
+  const running = worker.run();
+  try {
+    const ref = { agent: "echo", session: "child-model-sign-in" };
+    const auth = user("user");
+    const js = 'return await ctx.agent("reviewer", { message: "say reviewed" });';
+    await submitMessage(env.client, { ...ref, auth, approvals: true, text: "call foreground " + JSON.stringify({ js }) });
+    await expect.poll(() => pendingInteractions(env.client, ref, auth), { timeout: 20_000 }).toHaveLength(1);
+    const [prompt] = await pendingInteractions(env.client, ref, auth);
+    expect(prompt).toMatchObject({
+      request: { kind: "sign-in", link: { url: "https://model.example.test/consent" } },
+      origin: { sessionId: expect.any(String) },
+    });
+    const { runId } = await env.client.workflow.getHandle(sessionWorkflowId(ref)).describe();
+    const childId = `teve:task:${runId}:${prompt!.origin!.sessionId}`;
+    let callbackUrl = "";
+    await waitForSessionEvent(env.client, childId, (event) => {
+      if (event.type !== "signin.asked") return false;
+      callbackUrl = event.callbackUrl;
+      return true;
+    });
+    const callback = createConnectionCallbackRoutes({ client: env.client });
+    expect((await callback(new Request(callbackUrl + "?code=good")))?.status).toBe(200);
+    await waitForSessionEvent(env.client, sessionWorkflowId(ref), (event) => event.type === "turn.end" && event.text.includes("reviewed"));
+    expect(mock.vip.doStreamCalls).toHaveLength(1);
+  } finally {
+    worker.shutdown();
+    await running;
+    await env.teardown();
+    Reflect.deleteProperty(globalThis, key);
+    rmSync(root, { recursive: true, force: true });
+    vi.unstubAllEnvs();
   }
 });
 

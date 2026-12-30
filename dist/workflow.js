@@ -2312,8 +2312,8 @@ export async function agentSession(input) {
             const pending = notice.pending;
             const isBudget = pending?.request?.kind === "budget" && isBudgetInteraction(notice.id);
             if (pending?.interactionId !== notice.id || pending.subject == null ||
-                pending.request.kind === "client-tool" || (!isBudget && (!("callId" in pending.subject) ||
-                !["approval", "question", "sign-in"].includes(pending.request?.kind))) ||
+                pending.request.kind === "client-tool" || (!isBudget && pending.request?.kind !== "sign-in" && (!("callId" in pending.subject) ||
+                !["approval", "question"].includes(pending.request?.kind))) ||
                 utf8Length(JSON.stringify(pending)) > 16 * 1024 ||
                 (pending.expiresAt !== undefined && pending.expiresAt <= Date.now()))
                 return;

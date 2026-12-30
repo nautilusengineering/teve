@@ -77,7 +77,6 @@ export function activityModels({ streamingTopic, allowEmptyStop, recovery, ...op
           if (!Number.isNaN(timestamp.getTime())) result.response.timestamp = timestamp;
         }
         record(result);
-        record(result);
         return result;
       },
 

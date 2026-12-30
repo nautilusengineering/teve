@@ -442,7 +442,7 @@ export class Interactions {
           ((optionId !== "approve" && optionId !== "deny") || text !== undefined)) {
         throw refusal("Choose Approve or Stop for the usage limit.", "InteractionInvalid");
       }
-      if (row.kind === "budget" && !samePrincipal(input.auth, row.requester)) {
+      if (row.kind === "budget" && (!samePrincipal(input.auth, row.requester) || taskOwner(input.auth) !== taskOwner(row.requester))) {
         throw refusal("Only the requester can approve more session usage.", "InteractionForbidden");
       }
       if (row.kind === "approval" && (!row.evaluation.customResponse || row.evaluation.callerOnly) && !samePrincipal(input.auth, row.requester)) {
