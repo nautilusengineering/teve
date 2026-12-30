@@ -26,6 +26,7 @@ export declare function inlineToolAuthorization(input: InlineAuthInput): {
         error?: string | undefined;
     }>;
     redactError(error: unknown): unknown;
+    pendingSecretSuffix(text: string): number;
     safeOutput(output: unknown): boolean;
 };
 export {};

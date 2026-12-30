@@ -1,4 +1,5 @@
 import { callCredentialedModel } from "./credentialed-model-activity.js";
+import { MODEL_HEARTBEAT_INTERVAL_MS } from "./model-activity.js";
 import { readProjectInstructions } from "./extensions.js";
 import { clientToolValue } from "./client-tool-schema.js";
 import { APPROVAL_INPUT_BYTES, approvalMemoryKey, checkApprovalDefinition, evaluateApproval, parsePositiveDuration } from "./approval/evaluation.js";
@@ -181,7 +182,7 @@ export function createActivities(registry, options = {}) {
         const context = Context.current();
         const timer = options.enabled === false
             ? undefined
-            : setInterval(() => (options.details ? context.heartbeat(options.details()) : context.heartbeat()), HEARTBEAT_INTERVAL_MS);
+            : setInterval(() => (options.details ? context.heartbeat(options.details()) : context.heartbeat()), options.interval ?? HEARTBEAT_INTERVAL_MS);
         try {
             return await run(context);
         }
@@ -966,7 +967,7 @@ export function createActivities(registry, options = {}) {
                     return { failure: { code: "MODEL_CREDENTIAL_FAILED", message: "This worker cannot run credentialed models." } };
                 }
                 return await callCredentialedModel(input, configured.credentialedModel, options.wrapCredentialedModel, process.env[PUBLIC_URL_ENV] || registry.publicUrl);
-            });
+            }, { interval: MODEL_HEARTBEAT_INTERVAL_MS });
         },
         async runWorkflowProgramStep(input) {
             const { runWorkflowProgramStep } = await import("./execution/code-mode/sandbox.js");

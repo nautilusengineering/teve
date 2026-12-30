@@ -184,16 +184,16 @@ function applySandboxPatch(record, patch) {
     else if (patch.running !== undefined)
         record.running = patch.running;
 }
-const { invokeCredentialedModel } = wf.proxyActivities({
+const MODEL_ATTEMPTS = 3;
+const credentialedActivityOptions = {
     startToCloseTimeout: "10 minutes",
     heartbeatTimeout: "30 seconds",
-    retry: { maximumAttempts: 1 },
     cancellationType: wf.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
-});
+};
 const provider = activityModels({
     streamingTopic: MODEL_TOPIC,
     startToCloseTimeout: "10 minutes",
-    retry: { maximumAttempts: 3 },
+    retry: { maximumAttempts: MODEL_ATTEMPTS },
     cancellationType: wf.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
 });
 /**
@@ -1710,18 +1710,42 @@ export async function agentSession(input) {
         return provider.languageModel(manifest.model, caller, async (options, streamingTopic) => {
             const denied = (message) => wf.ApplicationFailure.nonRetryable(message, "MODEL_AUTHORIZATION_FAILED");
             const callId = `${turn.id}:${streamingTopic === undefined ? "summary" : "model"}:${step}`;
-            const run = (phase, modelCall = true) => invokeCredentialedModel({
-                agent: input.agent, caller, credential, turn, snapshot, callId, modelId: manifest.model,
-                ...((steered || running?.foreignModelSteering) && { steered: true }),
-                ...(interactive && schedule === undefined && { interactive: true }),
-                ...(phase !== undefined && { phase }),
-                ...(modelCall && { modelCall: { options, streamingTopic } }),
-            });
+            const retriesEnabled = wf.patched("credentialed-model-retries");
+            let remaining = MODEL_ATTEMPTS;
+            let renewed;
+            let afterSignIn;
+            let restart;
+            const backoff = () => 1000 * 2 ** (MODEL_ATTEMPTS - remaining);
+            const run = async (phase) => {
+                const { invokeCredentialedModel } = wf.proxyActivities({
+                    ...credentialedActivityOptions,
+                    retry: retriesEnabled && phase === undefined
+                        ? { maximumAttempts: remaining, initialInterval: backoff() }
+                        : { maximumAttempts: 1 },
+                });
+                const attempt = await invokeCredentialedModel({
+                    agent: input.agent, caller, credential, turn, snapshot, callId, modelId: manifest.model,
+                    ...((steered || running?.foreignModelSteering) && { steered: true }),
+                    ...(interactive && schedule === undefined && !afterSignIn && { interactive: true }),
+                    ...(phase !== undefined && { phase }),
+                    ...(phase?.type !== "start" && { modelCall: { options, streamingTopic } }),
+                    ...(retriesEnabled && { retry: { renewed, afterSignIn, restart } }),
+                });
+                remaining -= attempt.retries ?? 0;
+                if (attempt.retries)
+                    restart = true;
+                return attempt;
+            };
             const check = ({ failure }) => {
                 if (failure !== undefined)
                     throw wf.ApplicationFailure.nonRetryable(failure.message, failure.code);
             };
             let attempt = await run();
+            if (attempt.renew) {
+                renewed = true;
+                restart = true;
+                attempt = await run();
+            }
             check(attempt);
             const request = attempt.inlineAuth?.request;
             if (request !== undefined) {
@@ -1736,7 +1760,7 @@ export async function agentSession(input) {
                 const sign = await signIn({ callId: turn.id, tool: manifest.model, turnId: turn.id }, request.name, { turnId: turn.id, auth: caller }, {
                     key,
                     async start({ attemptId, nonce }) {
-                        const started = await run({ type: "start", request, attemptId, nonce }, false);
+                        const started = await run({ type: "start", request, attemptId, nonce });
                         check(started);
                         if (started.inlineAuth?.started === undefined)
                             throw denied("The model could not start sign-in.");
@@ -1751,13 +1775,28 @@ export async function agentSession(input) {
                     attempt = await run({ type: "resume", request, completed: sign.completed });
                 }
                 catch (error) {
-                    endSignIn(sign.open, wf.isCancellation(error) ? "withdrawn" : "failed");
-                    if (wf.isCancellation(error))
+                    const cause = error instanceof wf.ActivityFailure ? error.cause : undefined;
+                    const failure = cause instanceof wf.ApplicationFailure && cause.type === "MODEL_CALL_FAILED" ? cause : undefined;
+                    const details = failure?.details?.[0];
+                    if (!retriesEnabled || details?.signInAccepted !== true) {
+                        endSignIn(sign.open, wf.isCancellation(error) ? "withdrawn" : "failed");
+                        if (wf.isCancellation(error))
+                            throw error;
+                        throw denied("The model sign-in could not be confirmed.");
+                    }
+                    endSignIn(sign.open, "accepted");
+                    if (remaining <= 1 || failure?.nonRetryable)
                         throw error;
-                    throw denied("The model sign-in could not be confirmed.");
+                    await wf.sleep(Math.max(1, details.retryAfterMs ?? backoff()));
+                    remaining--;
+                    afterSignIn = true;
+                    restart = true;
+                    attempt = await run();
                 }
-                const outcome = attempt.inlineAuth?.signedIn;
-                endSignIn(sign.open, outcome?.ok ? "accepted" : outcome?.reason === SIGN_IN_DECLINED ? "declined" : "failed", outcome?.reason);
+                if (sign.open.ending === undefined) {
+                    const outcome = attempt.inlineAuth?.signedIn;
+                    endSignIn(sign.open, outcome?.ok ? "accepted" : outcome?.reason === SIGN_IN_DECLINED ? "declined" : "failed", outcome?.reason);
+                }
                 check(attempt);
             }
             if (attempt.result === undefined)

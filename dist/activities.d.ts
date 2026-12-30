@@ -1,5 +1,5 @@
 import { type CredentialedModelCall, type CredentialedModelAttempt } from "./credentialed-model-activity.js";
-import type { Model } from "./model-activity.js";
+import { type Model } from "./model-activity.js";
 import type { CredentialModel } from "./model-credentials.js";
 import type { ApprovalResponse, ApprovalResponseDecision, ConnectionToolAnnotations } from "./approval/definition.js";
 import { type ApprovalClearance, type ApprovalMemory, type EvaluatedApproval } from "./approval/evaluation.js";

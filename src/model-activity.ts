@@ -27,7 +27,7 @@ export interface ModelActivities {
   invokeModelStreaming(args: { modelId: string; caller?: SessionAuthContext; options: ModelCall; streamingTopic: string }): Promise<ModelResult>;
 }
 
-const HEARTBEAT_INTERVAL_MS = 2_000;
+export const MODEL_HEARTBEAT_INTERVAL_MS = 2_000;
 
 const encoder = new TextEncoder();
 
@@ -55,19 +55,58 @@ export async function streamModel(
   model: () => Model,
   options: ModelCall,
   streamingTopic: string,
-  safeOutput?: (value: unknown) => boolean,
+  credential?: {
+    safeOutput(value: unknown): boolean;
+    pendingSecretSuffix(text: string): number;
+    restart?: true;
+  },
 ): Promise<ModelResult> {
   const context = Context.current();
-  const heartbeat = safeOutput === undefined ? setInterval(() => context.heartbeat(), HEARTBEAT_INTERVAL_MS) : undefined;
+  const heartbeat = credential === undefined ? setInterval(() => context.heartbeat(), MODEL_HEARTBEAT_INTERVAL_MS) : undefined;
   try {
     await using stream = WorkflowStreamClient.fromWithinActivity({ batchInterval: "100 milliseconds" });
     const events = stream.topic(streamingTopic);
     // A retry streams the step again from its start. Readers drop what the earlier attempts streamed.
-    if (context.info.attempt > 1) events.publish(encoder.encode(JSON.stringify({ type: MODEL_RESTART })));
-    const buffered: Uint8Array[] = [];
-    let bufferedBytes = 0;
+    if (context.info.attempt > 1 || credential?.restart) events.publish(encoder.encode(JSON.stringify({ type: MODEL_RESTART })));
+    const publish = (part: ModelPart) => events.publish(encoder.encode(JSON.stringify(part)));
     const check = (value: unknown) => {
-      if (safeOutput !== undefined && !safeOutput(value)) throw new Error("Unsafe credentialed model output.");
+      if (credential !== undefined && !credential.safeOutput(value)) {
+        throw ApplicationFailure.nonRetryable("Unsafe credentialed model output.", "UnsafeModelOutput");
+      }
+    };
+    type Delta = Extract<ModelPart, { type: "text-delta" | "reasoning-delta" | "tool-input-delta" }>;
+    const withheld = new Map<string, Delta>();
+    const visible = (part: ModelPart) => {
+      if (credential === undefined) return publish(part);
+      check(part);
+      switch (part.type) {
+        case "text-delta":
+        case "reasoning-delta":
+        case "tool-input-delta": {
+          const key = `${part.type}:${part.id}`;
+          const previous = withheld.get(key);
+          const joined = (previous?.delta ?? "") + part.delta;
+          check(joined);
+          const length = credential.pendingSecretSuffix(joined);
+          const delta = length === 0 ? joined : joined.slice(0, -length);
+          if (length === 0) withheld.delete(key);
+          else withheld.set(key, { type: part.type, id: part.id, delta: joined.slice(-length) });
+          if (delta !== "" || part.delta === "") publish({ ...part, delta });
+          return;
+        }
+        case "text-end":
+        case "reasoning-end":
+        case "tool-input-end": {
+          const key = `${part.type.slice(0, -3)}delta:${part.id}`;
+          const pending = withheld.get(key);
+          if (pending !== undefined) {
+            publish(pending);
+            withheld.delete(key);
+          }
+          break;
+        }
+      }
+      publish(part);
     };
     const streamed = await model().doStream({ ...options, abortSignal: context.cancellationSignal });
 
@@ -86,7 +125,6 @@ export async function streamModel(
     const noteText = (part: { id: string; providerMetadata?: ProviderMetadata }) =>
       textMetadata.set(part.id, mergeMetadata(textMetadata.get(part.id), part.providerMetadata));
     const reasoning = new Map<string, string>();
-    const toolInput = new Map<string, string>();
     // A provider can put a reasoning block's metadata on any of its parts. Anthropic sends the thinking
     // signature on a delta and redacted data on the start, and nothing on the end. The next call needs both
     // to replay the block.
@@ -96,16 +134,9 @@ export async function streamModel(
 
     for await (const part of streamed.stream) {
       context.heartbeat();
-      if (safeOutput !== undefined && part.type === "error") throw part.error;
-      if (safeOutput !== undefined && part.type === "raw") continue;
-      check(part);
-      const encoded = encoder.encode(JSON.stringify(part));
-      if (safeOutput === undefined) events.publish(encoded);
-      else {
-        bufferedBytes += encoded.byteLength;
-        if (bufferedBytes > 4 * 1024 * 1024) throw new Error("The credentialed model stream is too large.");
-        buffered.push(encoded);
-      }
+      if (credential !== undefined && part.type === "error") throw part.error;
+      if (credential !== undefined && part.type === "raw") continue;
+      visible(part);
 
       switch (part.type) {
         case "stream-start":
@@ -160,9 +191,6 @@ export async function streamModel(
         case "error":
           failure = { error: part.error };
           break;
-        case "tool-input-delta":
-          if (safeOutput !== undefined) toolInput.set(part.id, (toolInput.get(part.id) ?? "") + part.delta);
-          break;
         case "tool-call":
         case "tool-result":
         case "file":
@@ -182,10 +210,10 @@ export async function streamModel(
       );
     }
 
-    if (safeOutput !== undefined) {
+    if (credential !== undefined) {
       const result = { content, finishReason, usage, warnings, response };
-      check([result, [...toolInput.values()], [...text.values()], [...reasoning.values()]]);
-      for (const part of buffered) events.publish(part);
+      check(result);
+      for (const part of withheld.values()) publish(part);
       return result;
     }
     return {

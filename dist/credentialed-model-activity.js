@@ -1,16 +1,59 @@
 import { Context } from "@temporalio/activity";
+import { ApplicationFailure } from "@temporalio/common";
+import { msToNumber } from "@temporalio/common/lib/time.js";
+import { isObject } from "./vendor/eve/shared/guards.js";
+import { readHttpStatus, walkErrorChain } from "./vendor/eve/shared/error-status.js";
 import { streamModel } from "./model-activity.js";
 import { inlineToolAuthorization, ModelAuthorizationUnavailable, PauseForAuthorization } from "./tools/inline-auth.js";
 import { supportsInteractiveAuthorization } from "./vendor/eve/shared/connection-types.js";
 import { SIGN_IN_DECLINED } from "./connections/shims/eve.js";
 import { isConnectionAuthorizationFailedError } from "./vendor/eve/connections/errors.js";
-function rejectsCredential(error) {
-    for (let depth = 0; depth < 8 && typeof error === "object" && error !== null; depth++) {
-        if (Reflect.get(error, "statusCode") === 401 || Reflect.get(error, "status") === 401)
-            return true;
-        error = Reflect.get(error, "cause");
+function providerFailure(error, safeOutput, signInAccepted) {
+    const details = signInAccepted ? { signInAccepted } : {};
+    let nonRetryable = false;
+    try {
+        const status = readHttpStatus(error);
+        if (status !== undefined && Number.isInteger(status) && status >= 100 && status <= 599) {
+            details.statusCode = status;
+        }
+        for (const cause of walkErrorChain(error)) {
+            if (!isObject(cause))
+                continue;
+            const name = cause.name === "Error" && cause instanceof Error ? cause.constructor.name : cause.name;
+            if (typeof name === "string" && /^[A-Za-z][A-Za-z0-9_.$]{0,79}$/u.test(name) && safeOutput(name)) {
+                if (details.errorClass === undefined || details.errorClass === "Error" || details.errorClass === "ApplicationFailure") {
+                    details.errorClass = name;
+                }
+            }
+            if (cause instanceof ApplicationFailure) {
+                nonRetryable ||= cause.nonRetryable === true;
+                if (cause.nextRetryDelay !== undefined && cause.nextRetryDelay !== null) {
+                    const delay = msToNumber(cause.nextRetryDelay);
+                    if (Number.isSafeInteger(delay) && delay >= 0)
+                        details.retryAfterMs ??= delay;
+                }
+            }
+            const headers = cause.responseHeaders ?? (isObject(cause.response) ? cause.response.headers : undefined);
+            const retryAfter = headers instanceof Headers ? headers.get("retry-after")
+                : isObject(headers) ? Object.entries(headers).find(([key]) => key.toLowerCase() === "retry-after")?.[1]
+                    : undefined;
+            if (typeof retryAfter === "string" && retryAfter.trim() !== "") {
+                const numeric = Number(retryAfter);
+                const delay = Number.isFinite(numeric) ? Math.ceil(numeric * 1000) : Math.max(0, Date.parse(retryAfter) - Date.now());
+                if (Number.isSafeInteger(delay) && delay >= 0)
+                    details.retryAfterMs ??= delay;
+            }
+        }
     }
-    return false;
+    catch {
+    }
+    return ApplicationFailure.create({
+        type: "MODEL_CALL_FAILED",
+        message: "The credentialed model call failed.",
+        nonRetryable,
+        details: [details],
+        ...(details.retryAfterMs !== undefined && { nextRetryDelay: Math.max(1, details.retryAfterMs) }),
+    });
 }
 function validCaller(caller) {
     const nonblank = (value) => typeof value === "string" && value.trim() !== "";
@@ -61,20 +104,29 @@ export async function callCredentialedModel(input, definition, wrap, publicUrl) 
         const options = { ...input.modelCall.options, abortSignal: cancellationSignal };
         const topic = input.modelCall.streamingTopic;
         if (topic !== undefined)
-            return await streamModel(() => model, options, topic, authorization.safeOutput);
+            return await streamModel(() => model, options, topic, {
+                safeOutput: authorization.safeOutput,
+                pendingSecretSuffix: authorization.pendingSecretSuffix,
+                restart: input.retry?.restart,
+            });
         const { content, structuredOutputText, finishReason, usage, warnings, providerMetadata, response } = await model.doGenerate(options);
         const result = {
             content, structuredOutputText, finishReason, usage, warnings, providerMetadata,
             ...(response && { response: { id: response.id, timestamp: response.timestamp, modelId: response.modelId } }),
         };
-        if (!authorization.safeOutput(result))
-            throw new Error();
+        if (!authorization.safeOutput(result)) {
+            throw ApplicationFailure.nonRetryable("Unsafe credentialed model output.", "UnsafeModelOutput");
+        }
         return result;
     };
+    const retries = context.info.attempt > 1 ? context.info.attempt - 1 : undefined;
     try {
         if (input.phase?.type === "start") {
             await authorization.getToken(auth);
             throw new Error();
+        }
+        if (input.retry?.renewed && !input.retry.afterSignIn && input.phase === undefined && context.info.attempt === 1) {
+            await authorization.forget(auth);
         }
         let result;
         try {
@@ -82,19 +134,29 @@ export async function callCredentialedModel(input, definition, wrap, publicUrl) 
         }
         catch (error) {
             cancellationSignal.throwIfAborted();
-            if (state.code !== "MODEL_CALL_FAILED" || !rejectsCredential(error))
+            if (state.code !== "MODEL_CALL_FAILED" || readHttpStatus(error) !== 401)
                 throw error;
-            await authorization.forget(auth);
-            if (input.phase?.type === "resume") {
+            if (input.phase?.type === "resume" || input.retry?.afterSignIn) {
+                await authorization.forget(auth);
                 state.code = "MODEL_AUTHORIZATION_FAILED";
                 throw error;
             }
+            if (input.retry?.renewed) {
+                state.code = "MODEL_AUTHORIZATION_FAILED";
+                if (input.interactive && supportsInteractiveAuthorization(auth))
+                    authorization.requireAuth(auth);
+                await authorization.forget(auth);
+                throw error;
+            }
+            if (input.retry !== undefined)
+                return { renew: true, retries };
+            await authorization.forget(auth);
             try {
                 result = await call();
             }
             catch (retryError) {
                 cancellationSignal.throwIfAborted();
-                if (state.code !== "MODEL_CALL_FAILED" || !rejectsCredential(retryError))
+                if (state.code !== "MODEL_CALL_FAILED" || readHttpStatus(retryError) !== 401)
                     throw retryError;
                 state.code = "MODEL_AUTHORIZATION_FAILED";
                 if (input.interactive && supportsInteractiveAuthorization(auth))
@@ -103,16 +165,19 @@ export async function callCredentialedModel(input, definition, wrap, publicUrl) 
                 throw retryError;
             }
         }
-        return { result, ...(await authorization.interrupted()) };
+        return { result, retries, ...(await authorization.interrupted()) };
     }
     catch (error) {
         cancellationSignal.throwIfAborted();
         const { inlineAuth, error: terminal } = await authorization.interrupted();
         if (error instanceof PauseForAuthorization && terminal === undefined)
-            return { inlineAuth };
+            return { inlineAuth, retries };
         if (isConnectionAuthorizationFailedError(error) || error instanceof ModelAuthorizationUnavailable ||
             inlineAuth?.signedIn?.reason === SIGN_IN_DECLINED) {
             state.code = "MODEL_AUTHORIZATION_FAILED";
+        }
+        if (state.code === "MODEL_CALL_FAILED" && input.retry !== undefined) {
+            throw providerFailure(error, authorization.safeOutput, inlineAuth?.signedIn?.ok ? true : undefined);
         }
         const message = {
             MODEL_CREDENTIAL_FAILED: `teve couldn't get the ${label} credential.`,

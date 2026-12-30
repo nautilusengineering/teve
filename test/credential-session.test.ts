@@ -1,6 +1,8 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { inspect } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
+import { defaultPayloadConverter } from "@temporalio/common";
 import { MockLanguageModelV4 } from "ai/test";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
@@ -79,14 +81,15 @@ test("a protected model uses each caller's credential inside the worker only", a
 });
 
 test.each([
+  { outcome: "accepted", rejected: false, rejectedCallback: false, transientCallback: true },
   { outcome: "accepted", rejected: false, rejectedCallback: false },
   { outcome: "accepted", rejected: true, rejectedCallback: false },
   { outcome: "accepted", rejected: true, rejectedCallback: true },
   { outcome: "declined", rejected: false, rejectedCallback: false },
   { outcome: "expired", rejected: false, rejectedCallback: false },
 ] as const)(
-  "an authored model settles $outcome sign-in between model steps (rejected: $rejected, rejected callback: $rejectedCallback)",
-  async ({ outcome, rejected, rejectedCallback }) => {
+  "an authored model settles $outcome sign-in between model steps (rejected: $rejected, rejected callback: $rejectedCallback, transient callback: $transientCallback)",
+  async ({ outcome, rejected, rejectedCallback, ...fixture }) => {
     const root = copyFixture();
     const cli = temporalCliPath()!;
     const env = await TestWorkflowEnvironment.createLocal({
@@ -103,6 +106,7 @@ test.each([
     let exchanges = 0;
     let evictions = 0;
     let providerRejections = 0;
+    let callbackFailures = 0;
     const definition = defineModel({
       id: "protected", authKey: "account",
       auth: {
@@ -130,6 +134,12 @@ test.each([
         },
       },
       create({ token }) {
+        if ("transientCallback" in fixture && token === secret && callbackFailures === 0) {
+          return new MockLanguageModelV4({ async doStream() {
+            callbackFailures++;
+            throw Object.assign(new Error(token), { statusCode: 500, responseHeaders: { "retry-after": "0.01" } });
+          } });
+        }
         if (token.endsWith("-rejected") || (token === secret && rejectedCallback)) {
           return new MockLanguageModelV4({ async doStream() {
             providerRejections++;
@@ -178,7 +188,7 @@ test.each([
       expect(calls).toBe(1);
       const offset = await sessionStreamOffset(env.client, ref);
       const before = (await handle.describe()).runId;
-      if (outcome === "accepted" && !rejected) {
+      if (outcome === "accepted" && !rejected && !("transientCallback" in fixture)) {
         worker.shutdown();
         await running;
         worker = undefined;
@@ -203,6 +213,7 @@ test.each([
       expect(mock.model.doStreamCalls).toHaveLength(answered ? 2 : 1);
       expect(providerRejections).toBe(rejectedCallback ? 3 : rejected ? 2 : 0);
       expect(evictions).toBe(providerRejections);
+      expect(callbackFailures).toBe("transientCallback" in fixture ? 1 : 0);
       expect(JSON.stringify(events)).not.toContain(secret);
       await expect.poll(async () => (await handle.describe()).runId).not.toBe(before);
       const history = await env.client.workflow.getHandle(sessionWorkflowId(ref), before).fetchHistory();
@@ -280,6 +291,187 @@ test("a different verified steering user cannot send a joined prompt on the orig
     expect(mock.model.doStreamCalls.map(({ prompt }) => JSON.stringify(prompt)).filter(prompt => prompt.includes("joined"))).toHaveLength(0);
   } finally {
     release.resolve();
+    worker.shutdown();
+    await running;
+    await env.teardown();
+    Reflect.deleteProperty(globalThis, key);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  { name: "429 then 500 then success", statuses: [429, 500], evictions: 0, succeeded: true },
+  { name: "a dropped connection then success", statuses: ["dropped"], evictions: 0, succeeded: true },
+  { name: "401 during a retry then success", statuses: [429, 401, 500], evictions: 1, succeeded: true },
+  { name: "a second 401 after renewal", statuses: [429, 401, 500, 401], evictions: 2, succeeded: false },
+  { name: "provider retries exhausted", statuses: [429, 500, 503], evictions: 0, succeeded: false },
+  { name: "the first token takes longer than the heartbeat timeout", statuses: [], evictions: 0, succeeded: true, slow: true },
+])("a credentialed turn handles $name", async ({ statuses, evictions, succeeded, slow }) => {
+  const root = copyFixture();
+  const cli = temporalCliPath()!;
+  const env = await TestWorkflowEnvironment.createLocal({
+    server: { executable: { type: "existing-path", path: cli } },
+  });
+  const mock = createMockProvider();
+  const secret = "private-model-fixture-credential-retry";
+  const key = Symbol.for("teve.test.credential-retry");
+  const seen: string[] = [];
+  const responseStatuses = statuses.slice();
+  let evicted = 0;
+  Reflect.set(globalThis, key, defineModel({
+    id: "protected", authKey: "retry",
+    auth: {
+      async getToken() { return { token: secret + "-" + seen.length }; },
+      evict() { evicted++; },
+    },
+    create({ token }) {
+      return new MockLanguageModelV4({
+        async doStream(options) {
+          seen.push(token);
+          if (slow) await delay(31_000);
+          const statusCode = responseStatuses.shift();
+          if (statusCode === "dropped") throw new TypeError(token, { cause: new Error("connection reset") });
+          if (statusCode !== undefined) throw Object.assign(new Error(token), {
+            name: "AI_APICallError",
+            statusCode,
+            responseBody: `body with ${token}`,
+            responseHeaders: { "retry-after": "0.01", authorization: token },
+          });
+          return await mock.model.doStream(options);
+        },
+      });
+    },
+  }));
+  writeFileSync(path.join(root, "agents/echo/agent.ts"), `
+    export default { model: globalThis[Symbol.for("teve.test.credential-retry")], compaction: false };
+  `);
+  const worker = await createTeveWorker({ root, connection: env.nativeConnection, provider: mock.provider });
+  const running = worker.run();
+  try {
+    const ref = { agent: "echo", session: "credential-retry" };
+    const events: SessionOutput[] = [];
+    for await (const event of sendMessage(env.client, { ...ref, text: "say finished" })) events.push(event);
+    if (succeeded) expect(events.at(-1)).toEqual({ type: "turn.end", text: "finished" });
+    else expect(events.at(-1)).toMatchObject({ type: "turn.error", code: evictions ? "MODEL_AUTHORIZATION_FAILED" : "MODEL_CALL_FAILED" });
+    const expectedCalls = statuses.length + Number(succeeded);
+    expect(events.filter(event => event.type === "text.reset")).toHaveLength(expectedCalls - 1);
+    expect(seen).toEqual(Array.from({ length: expectedCalls }, (_, index) => `${secret}-${index}`));
+    expect(evicted).toBe(evictions);
+    expect(JSON.stringify(events)).not.toContain(secret);
+    const history = await env.client.workflow.getHandle(sessionWorkflowId(ref)).fetchHistory();
+    expect(inspect(history, { depth: null })).not.toContain(secret);
+    if (!succeeded && evictions === 0) {
+      const failures = history.events!.flatMap(event => event.activityTaskFailedEventAttributes?.failure ?? []);
+      expect(failures).toHaveLength(1);
+      const details = failures[0]?.applicationFailureInfo?.details?.payloads?.[0];
+      expect(defaultPayloadConverter.fromPayload(details!)).toEqual({
+        statusCode: 503,
+        errorClass: "AI_APICallError",
+        retryAfterMs: 10,
+      });
+    }
+    expect(credentialLogs).toEqual([]);
+  } finally {
+    worker.shutdown();
+    await running;
+    await env.teardown();
+    Reflect.deleteProperty(globalThis, key);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("foreground compaction signs in and summarizes with the verified caller's model credential", async () => {
+  const root = copyFixture();
+  const cli = temporalCliPath()!;
+  const env = await TestWorkflowEnvironment.createLocal({
+    server: { executable: { type: "existing-path", path: cli } },
+  });
+  const mock = createMockProvider();
+  const key = Symbol.for("teve.test.credential-compaction");
+  const summaries: string[] = [];
+  let missing = false;
+  let granted = false;
+  let exchanges = 0;
+  Reflect.set(globalThis, key, defineModel({
+    id: "protected", authKey: "summary",
+    auth: {
+      principalType: "user",
+      async getToken({ principal }) {
+        if (principal.type !== "user") throw new Error("Expected a user.");
+        if (principal.id === "bob" && missing && !granted) throw new ConnectionAuthorizationRequiredError("summary");
+        return { token: `summary-fixture-${principal.id}${principal.id === "bob" && granted ? "-granted" : ""}` };
+      },
+      evict({ principal }) {
+        expect(principal).toMatchObject({ type: "user", id: "bob" });
+        missing = true;
+      },
+      async startAuthorization({ principal }) {
+        expect(principal).toMatchObject({ type: "user", id: "bob" });
+        return { challenge: { url: "https://model.example.test/summary" } };
+      },
+      async completeAuthorization({ principal, callback }) {
+        expect(principal).toMatchObject({ type: "user", id: "bob" });
+        expect(callback.params.code).toBe("summary");
+        exchanges++;
+        granted = true;
+        return { token: "summary-fixture-bob-granted" };
+      },
+    },
+    create({ token }) {
+      return new MockLanguageModelV4({
+        doStream: options => mock.model.doStream(options),
+        async doGenerate(options) {
+          summaries.push(token);
+          if (token === "summary-fixture-bob") throw Object.assign(new Error("Rejected"), { statusCode: 401 });
+          return await mock.model.doGenerate(options);
+        },
+      });
+    },
+  }));
+  writeFileSync(path.join(root, "agents/echo/agent.ts"), `
+    export default {
+      model: globalThis[Symbol.for("teve.test.credential-compaction")],
+      compaction: { contextWindow: 8000, threshold: 0.45, strategy: "text" },
+    };
+  `);
+  const registry = new AgentRegistry(root);
+  registry.publicUrl = "https://project.test";
+  expect(await registry.load()).toEqual([]);
+  const worker = await createTeveWorker({ root, registry, connection: env.nativeConnection, provider: mock.provider });
+  const running = worker.run();
+  try {
+    const ref = { agent: "echo", session: "credential-compaction" };
+    const callback = createConnectionCallbackRoutes({ client: env.client });
+    const turn = async (principalId: string, index: number) => {
+      const events: SessionOutput[] = [];
+      for await (const event of sendMessage(env.client, {
+        ...ref, auth: user(principalId), text: `${index} ${"word ".repeat(240)}`,
+      })) events.push(event);
+      return events;
+    };
+    expect((await turn("alice", 0)).at(-1)?.type).toBe("turn.end");
+    let paused: Extract<SessionOutput, { type: "signin.asked" }> | undefined;
+    for (let index = 1; index < 12; index++) {
+      const events = await turn("bob", index);
+      paused = events.find(event => event.type === "signin.asked");
+      if (paused !== undefined) {
+        expect(events.some(event => event.type === "context.started" && event.kind === "compaction")).toBe(true);
+        expect(events.at(-1)).toMatchObject({ type: "turn.paused", turnId: paused.turnId });
+        break;
+      }
+      expect(events.at(-1)?.type).toBe("turn.end");
+    }
+    expect(paused).toMatchObject({ name: "eve__model__summary", principalId: "bob" });
+    const offset = await sessionStreamOffset(env.client, ref);
+    expect((await callback(new Request(paused!.callbackUrl + "?code=summary")))?.status).toBe(200);
+    const continued: SessionOutput[] = [];
+    for await (const event of streamTurn(env.client, ref, offset)) continued.push(event);
+    expect(continued.find(event => event.type === "context.settled")).toMatchObject({ kind: "compaction", outcome: "completed" });
+    expect(continued.at(-1)?.type).toBe("turn.end");
+    expect(summaries).toEqual(["summary-fixture-bob", "summary-fixture-bob-granted"]);
+    expect(exchanges).toBe(1);
+    expect(JSON.stringify(continued)).not.toContain("summary-fixture-");
+  } finally {
     worker.shutdown();
     await running;
     await env.teardown();

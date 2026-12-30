@@ -1,5 +1,5 @@
 import { callCredentialedModel, type CredentialedModelCall, type CredentialedModelAttempt } from "./credentialed-model-activity.js";
-import type { Model } from "./model-activity.js";
+import { MODEL_HEARTBEAT_INTERVAL_MS, type Model } from "./model-activity.js";
 import type { CredentialModel } from "./model-credentials.js";
 import { readProjectInstructions } from "./extensions.js";
 import { clientToolValue } from "./client-tool-schema.js";
@@ -422,12 +422,12 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
 
   async function withHeartbeat<T>(
     run: (context: Context) => Promise<T>,
-    options: { details?: () => unknown; enabled?: boolean } = {},
+    options: { details?: () => unknown; enabled?: boolean; interval?: number } = {},
   ): Promise<T> {
     const context = Context.current();
     const timer = options.enabled === false
       ? undefined
-      : setInterval(() => (options.details ? context.heartbeat(options.details()) : context.heartbeat()), HEARTBEAT_INTERVAL_MS);
+      : setInterval(() => (options.details ? context.heartbeat(options.details()) : context.heartbeat()), options.interval ?? HEARTBEAT_INTERVAL_MS);
     try {
       return await run(context);
     } finally {
@@ -1296,7 +1296,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
         return await callCredentialedModel(
           input, configured.credentialedModel, options.wrapCredentialedModel, process.env[PUBLIC_URL_ENV] || registry.publicUrl,
         );
-      });
+      }, { interval: MODEL_HEARTBEAT_INTERVAL_MS });
     },
     async runWorkflowProgramStep(input: ProgramStepInput) {
       const { runWorkflowProgramStep } = await import("./execution/code-mode/sandbox.js");

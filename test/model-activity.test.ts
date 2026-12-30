@@ -251,7 +251,7 @@ test("credentialed streams omit raw payloads and reject secret-bearing events in
     { type: "text-delta", id: "a", delta: token.slice(5) },
     { type: "text-end", id: "a" }, finish);
   expect(await run(user, "model")).toMatchObject({ failure: { code: "MODEL_CALL_FAILED" } });
-  expect(published).toHaveLength(4);
+  expect(published.flatMap(({ part }) => typeof part === "object" && part !== null && "delta" in part ? [part.delta] : [])).toEqual(["hello"]);
   expect(JSON.stringify(published)).not.toContain(token);
   expect(heartbeats.mock.calls.every(args => args.length < 2 && args[0] === undefined)).toBe(true);
 });
@@ -317,4 +317,38 @@ test("the model definition keys sign-in by authKey or connector and validates th
   expect(branded.auth.principalType).toBe("app");
   expect(modelSignInName(branded)).toBe("eve__model__vendor_project");
   expect(modelSignInName(defineModel(input))).toBe("eve__model__account");
+});
+
+test("a credentialed model publishes text before the provider finishes", async () => {
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const { run, published } = credentialed(defineModel({
+    ...key,
+    auth: { getToken: async () => ({ token: "streaming-model-token" }) },
+    create: () => new MockLanguageModelV4({
+      async doStream() {
+        return { stream: new ReadableStream<ModelPart>({
+          async start(controller) {
+            controller.enqueue({ type: "text-start", id: "text" });
+            controller.enqueue({ type: "text-delta", id: "text", delta: "Visible now" });
+            started.resolve();
+            await release.promise;
+            controller.enqueue({ type: "text-end", id: "text" });
+            controller.enqueue(finish);
+            controller.close();
+          },
+        }) };
+      },
+    }),
+  }));
+  const pending = run(user, "model");
+  try {
+    await started.promise;
+    await expect.poll(() => published.map(({ part }) => part)).toContainEqual({
+      type: "text-delta", id: "text", delta: "Visible now",
+    });
+  } finally {
+    release.resolve();
+    await pending;
+  }
 });

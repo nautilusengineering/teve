@@ -295,6 +295,22 @@ export function inlineToolAuthorization(input) {
             }
             return new Error(safeMessage);
         },
+        pendingSecretSuffix(text) {
+            let length = 0;
+            for (const secret of secrets) {
+                if (secret.length > 4096)
+                    continue;
+                let at = Math.max(0, text.length - secret.length + 1);
+                while ((at = text.indexOf(secret[0], at)) !== -1 && text.length - at > length) {
+                    if (secret.startsWith(text.slice(at))) {
+                        length = text.length - at;
+                        break;
+                    }
+                    at++;
+                }
+            }
+            return length;
+        },
         safeOutput(output) {
             if (secrets.size === 0 || output === undefined)
                 return true;

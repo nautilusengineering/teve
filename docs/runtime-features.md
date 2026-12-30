@@ -30,7 +30,7 @@ Set `TEVE_PUBLIC_URL` to the address of the connection callback route. When the 
 
 Workers load authored model definitions with the agent. Use the same agent files and dependencies across the task queue. A sign-in can survive worker replacement, and the session continues as new at its next idle boundary. The default summary model uses the same credential strategy. An explicit `compaction.model` takes a model ID. The Claude Code harness uses its own credential configuration.
 
-The code that reads and uses the token runs in a worker activity. Credentialed model responses are checked before stream parts are published, including when a provider splits a token across several deltas. Provider transport metadata and raw credentialed provider errors stay inside the activity.
+The code that reads and uses the token runs in a worker activity. Response parts stream as the provider sends them, with a short holdback when a delta ends in a known credential prefix. Provider transport metadata and error bodies stay inside the activity. Transient failures use the regular retry budget. Each retry reads the current credential and resets the streamed response. The workflow records the single 401 renewal and keeps a completed callback from being exchanged again.
 
 ## MCP schema caching and connection pooling
 

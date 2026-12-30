@@ -18,6 +18,11 @@ export interface CredentialedModelCall {
         streamingTopic?: string;
     };
     phase?: InlineAuthPhase;
+    retry?: {
+        renewed?: true;
+        afterSignIn?: true;
+        restart?: true;
+    };
 }
 export interface CredentialedModelAttempt {
     result?: ModelResult;
@@ -26,5 +31,13 @@ export interface CredentialedModelAttempt {
         code: ModelFailureCode;
         message: string;
     };
+    retries?: number;
+    renew?: true;
+}
+export interface CredentialedModelFailureDetails {
+    statusCode?: number;
+    errorClass?: string;
+    retryAfterMs?: number;
+    signInAccepted?: true;
 }
 export declare function callCredentialedModel(input: CredentialedModelCall, definition: DefinedModel, wrap: (model: CredentialModel) => Model, publicUrl: string | undefined): Promise<CredentialedModelAttempt>;

@@ -25,9 +25,14 @@ export interface ModelActivities {
         streamingTopic: string;
     }): Promise<ModelResult>;
 }
+export declare const MODEL_HEARTBEAT_INTERVAL_MS = 2000;
 /** The activities that run a workflow's model calls on `provider`. */
 export declare function createModelActivities(provider: ModelProvider): ModelActivities;
-export declare function streamModel(model: () => Model, options: ModelCall, streamingTopic: string, safeOutput?: (value: unknown) => boolean): Promise<ModelResult>;
+export declare function streamModel(model: () => Model, options: ModelCall, streamingTopic: string, credential?: {
+    safeOutput(value: unknown): boolean;
+    pendingSecretSuffix(text: string): number;
+    restart?: true;
+}): Promise<ModelResult>;
 /**
  * Bundler options for every worker that loads `workflow.ts`. They put the Web API polyfills first in the
  * bundle, because `ai` reads `TransformStream` when it is evaluated and the workflow sandbox has none.
