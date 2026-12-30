@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { type Client, WithStartWorkflowOperation, WorkflowNotFoundError } from "@temporalio/client";
 import { ApplicationFailure, type Workflow } from "@temporalio/common";
-import { endSession, respond, sessionWorkflowId } from "../client.js";
+import { endSession, getTurnState, respond, sessionWorkflowId } from "../client.js";
 import { identified, usesRespondUpdate } from "../interactions.js";
 import { channelFileUrl } from "../file-ref.js";
 import {
@@ -210,6 +210,7 @@ export function sessionOperations(host: SessionHost): SessionOperations {
           return { sessionId, deliveryId };
         }),
       end: () => endSession(client, { agent: host.agent, session: sessionId }),
+      getTurnState: () => getTurnState(client, { agent: host.agent, session: sessionId }),
       async active() {
         try {
           return (await handle.describe()).status.name === "RUNNING";

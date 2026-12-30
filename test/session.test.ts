@@ -9,14 +9,18 @@ import {
   answerQuestion,
   cancelTurn,
   getMessages,
+  sessionStreamOffset,
   type SessionOutput,
   sendMessage,
+  submitMessage,
   sessionWorkflowId,
 } from "../src/client.js";
+import { channelFrom } from "../src/channels/host.js";
+import { sessionOperations } from "../src/channels/session.js";
 import { temporalCliPath } from "../src/connect.js";
-import { ANSWER_UPDATE, MESSAGE_SIGNAL, MESSAGE_UPDATE } from "../src/types.js";
+import { ANSWER_UPDATE, DEFAULT_TASK_QUEUE, MESSAGE_SIGNAL, MESSAGE_UPDATE } from "../src/types.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
-import { copyFixture } from "./helpers.js";
+import { copyFixture, waitForSessionEvent } from "./helpers.js";
 import { createMockProvider, MODEL_WARNING } from "./mock-model.js";
 
 const mock = createMockProvider();
@@ -431,6 +435,39 @@ const answer = async (session: string, callId: string, text: string) => {
   for await (const output of answerQuestion(client, { agent: "waiter", session, callId, answer: text })) outputs.push(output);
   return events(outputs);
 };
+
+test("active turn reads never create a session and reveal only the caller, consumed steerers and waits", async () => {
+  const host = { agent: "waiter", channel: "chat", client, registry, taskQueue: DEFAULT_TASK_QUEUE };
+  const ref = { agent: host.agent, session: "chat:turn-state" };
+  const workflowId = sessionWorkflowId(ref);
+  const session = sessionOperations(host).attachSession(ref.session);
+  const ctx = channelFrom(host, host.agent, host.channel)("turn-state");
+  expect(await ctx.activeTurn()).toBeUndefined();
+  expect(await session.getTurnState()).toEqual({ status: "idle" });
+  expect(await session.active()).toBe(false);
+
+  const auth = {
+    principalType: "user", principalId: "alice", issuer: "team", authenticator: "private",
+    subject: "secret", attributes: { token: "hidden" },
+  };
+  const caller = { type: "user", id: "alice", issuer: "team" };
+  await submitMessage(client, { ...ref, text: 'call sleep {"seconds":300}', auth });
+  await waitForSessionEvent(client, workflowId, (event) => event.type === "tool.call" && event.tool === "sleep");
+  expect(await session.getTurnState()).toEqual({ status: "running", caller, turnId: "turn_0" });
+
+  await session.send(askColor, { auth: { ...auth, principalId: "bob" } });
+  await waitForSessionEvent(client, workflowId, (event) => event.type === "question.asked");
+  const offset = await sessionStreamOffset(client, ref);
+  const paused = {
+    status: "paused", turnId: "turn_0", caller, waitingOn: ["question"],
+    steeredBy: [{ type: "user", id: "bob", issuer: "team" }],
+  };
+  expect(await session.getTurnState()).toEqual(paused);
+  expect(await ctx.activeTurn()).toEqual(paused);
+  expect(await sessionStreamOffset(client, ref)).toBe(offset);
+  await turn(ref.session, "2", ref.agent);
+  expect(await ctx.activeTurn()).toEqual({ status: "idle" });
+});
 
 test("ask_question stops the turn at a question, and the answer continues the turn", async () => {
   const { outputs, callId } = await ask("color");

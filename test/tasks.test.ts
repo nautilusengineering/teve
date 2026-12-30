@@ -7,7 +7,7 @@ import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, Worker } from "@temporalio/worker";
 import { MockLanguageModelV4, MockProviderV4, convertArrayToReadableStream } from "ai/test";
 import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
-import { cancelTurn, clearSession, endSession, getMessages, pendingInteractions, readTask, respond, sendMessage, sessionStreamOffset, streamTurn, sessionWorkflowId, type SessionOutput } from "../src/client.js";
+import { cancelTurn, clearSession, endSession, getMessages, getTurnState, pendingInteractions, readTask, respond, sendMessage, sessionStreamOffset, streamTurn, sessionWorkflowId, type SessionOutput } from "../src/client.js";
 import { createConnectionCallbackRoutes } from "../src/connections/callback-route.js";
 import { APPROVAL_TIMEOUT_MS, Interactions, type RelayRecord } from "../src/interactions.js";
 import { temporalCliPath } from "../src/connect.js";
@@ -534,6 +534,10 @@ describe("managed tasks on a native session", () => {
     const original = (await parent(session).describe()).runId;
     const reviewerOpened = observed.find((event) => event.type === "child.opened" && event.name === "reviewer") as ChildOpened;
     const live = (await bindingFor(session, reviewerOpened))!.binding;
+    await expect.poll(() => getTurnState(env.client, { agent: "main", session }), { timeout: 10_000 }).toEqual({
+      status: "paused", turnId: "turn_0", caller: { id: "alice", type: "user" },
+      waitingOn: ["tasks"], workingTasks: [{ id: live.taskId, tool: "reviewer" }],
+    });
     const childHandle = env.client.workflow.getHandle(live.workflowId);
     const originalChild = env.client.workflow.getHandle(live.workflowId, (await childHandle.describe()).runId);
     childReleases.get("hold-first")!();
@@ -1033,7 +1037,14 @@ describe("managed tasks on a native session", () => {
     const child = env.client.workflow.getHandle(binding.workflowId);
     const offset = await sessionStreamOffset(env.client, ref);
     await taskCancelReady.promise;
-    releaseTaskCancel!();
+    try {
+      expect(await getTurnState(env.client, ref)).toEqual({
+        status: "running", turnId: "turn_0", caller: { id: "alice", type: "user" },
+        waitingOn: ["question", "tasks"], workingTasks: [{ id: binding.taskId, tool: "reviewer" }],
+      });
+    } finally {
+      releaseTaskCancel!();
+    }
     const events = [];
     for await (const event of streamTurn(env.client, ref, offset)) events.push(event);
     expect(events).toContainEqual(expect.objectContaining({

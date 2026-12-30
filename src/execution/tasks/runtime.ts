@@ -184,7 +184,7 @@ export class TaskRuntime {
       .map(({ binding, target }) => ({ id: binding.taskId, tool: target.name }));
   }
 
-  private listedWorking(identity?: TurnIdentity): ListedTask[] {
+  listedWorking(identity?: TurnIdentity): ListedTask[] {
     return [...this.list(this.table.working(), identity), ...this.programs.listed(identity)];
   }
 

@@ -10,7 +10,7 @@ import { type Client, WithStartWorkflowOperation, WorkflowContinuedAsNewError } 
 import { MockActivityEnvironment, TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import {
-  cancelTurn, claimTool, clearSession, createToolClaim, pendingInteractions, respond, sendMessage, sessionStreamOffset,
+  cancelTurn, claimTool, clearSession, createToolClaim, getTurnState, pendingInteractions, respond, sendMessage, sessionStreamOffset,
   submitToolResult,
   sessionWorkflowId, streamTurn, submitMessage, type SessionOutput, type SessionRef,
 } from "../src/client.js";
@@ -498,6 +498,12 @@ describe("durable approvals", () => {
     const runId = (await handle.describe()).runId;
     const other = { ...auth, principalId: "other" };
     expect(await submitMessage(client, { ...ref, auth: other, approvals: true, text: "say another turn" })).toMatchObject({ deliveryId: expect.any(String) });
+    const task = (await managedEvents(session)).find((event) => event.type === "task.started");
+    expect(task).toBeDefined();
+    expect(await getTurnState(client, ref)).toEqual({
+      status: "paused", turnId: "turn_0", caller: { type: "user", id: "requester", issuer: "expected" },
+      waitingOn: ["approval", "tasks"], workingTasks: [{ id: task!.taskId, tool: "work" }],
+    });
     expect((await handle.describe()).runId).toBe(runId);
     expect(await managedEvents(session)).not.toContainEqual(expect.objectContaining({ type: "message.user", text: "say another turn" }));
     const offset = await sessionStreamOffset(client, ref);

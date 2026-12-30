@@ -1,3 +1,4 @@
+export type { ActiveTurnSnapshot, ActiveTurnTaskSummary, ActiveTurnWaitKind } from "../active-turn.js";
 export { defineChannel, GET, HEAD, OPTIONS, POST } from "./shims/channel.js";
 export type {
   Channel,

@@ -1,3 +1,4 @@
+import { TURN_STATE_QUERY } from "./active-turn.js";
 import { createHash, randomUUID } from "node:crypto";
 import { taskOwner } from "./execution/tasks/table.js";
 import { boundTask, readTaskSnapshot } from "./subagents/read.js";
@@ -331,6 +332,10 @@ export async function clearSession(client, ref) {
         await handle.executeUpdate(CLEAR_UPDATE);
     else
         await handle.executeUpdate(CLEAR_UPDATE, { args: [{ auth: ref.auth }] });
+}
+export async function getTurnState(client, ref) {
+    const handle = client.workflow.getHandle(sessionWorkflowId(ref));
+    return (await handle.query(TURN_STATE_QUERY).catch(ignoreNotFound)) ?? { status: "idle" };
 }
 /** The session's conversation so far, as AI SDK messages. */
 export const getMessages = (client, ref) => client.workflow.getHandle(sessionWorkflowId(ref)).query(MESSAGES_QUERY);

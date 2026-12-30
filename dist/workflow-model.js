@@ -6,7 +6,7 @@ import * as wf from "@temporalio/workflow";
 export function activityModels({ streamingTopic, ...options }) {
     const activities = wf.proxyActivities(options);
     return {
-        languageModel: (modelId) => ({
+        languageModel: (modelId, onStreaming) => ({
             specificationVersion: "v4",
             provider: "temporal",
             modelId,
@@ -29,7 +29,14 @@ export function activityModels({ streamingTopic, ...options }) {
                 if (streamingTopic === undefined) {
                     throw ApplicationFailure.nonRetryable("This model cannot stream. Pass `streamingTopic` to `activityModels`.");
                 }
-                const result = await activities.invokeModelStreaming({ modelId, options, streamingTopic });
+                let result;
+                onStreaming?.(true);
+                try {
+                    result = await activities.invokeModelStreaming({ modelId, options, streamingTopic });
+                }
+                finally {
+                    onStreaming?.(false);
+                }
                 // The activity published the parts as they arrived. This stream gives the AI SDK the finished content.
                 const stream = new ReadableStream({
                     start(controller) {
