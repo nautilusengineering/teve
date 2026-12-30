@@ -8,7 +8,7 @@ import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { getMessages, type SessionOutput, sendMessage, sessionWorkflowId } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
-import { modelCacheProfile, promptCaching } from "../src/prompt-cache.js";
+import { cacheAwareWaitHint, modelCacheProfile, promptCaching } from "../src/prompt-cache.js";
 import { MODEL_TOPIC } from "../src/types.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
 import { copyFixture } from "./helpers.js";
@@ -28,6 +28,24 @@ let running: Promise<void>;
 beforeAll(async () => {
   Runtime.install({ logger: new DefaultLogger("ERROR") });
   root = copyFixture("prompt-cache");
+  for (const cadence of ["turn", "step"]) {
+    const dir = path.join(root, "agents", `waits-${cadence}`);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, "instructions.md"), "Stable instructions.");
+    writeFileSync(path.join(dir, "agent.ts"), `import { defineAgent, defineDynamic } from "@nautilusengineering/teve";
+export default defineAgent({
+  dynamicDefinitions: "${cadence}",
+  modelOptions: { experimentalCacheAwareWaits: true },
+  model: defineDynamic(({ turn }) => {
+    const input = turn.input?.[0];
+    const text = input?.type === "text" ? input.text : "";
+    if (text === "disable") return { model: "claude", modelOptions: { experimentalCacheAwareWaits: false } };
+    if (text === "hourly") return { model: "claude", modelOptions: { promptCache: { anthropic: { ttl: "1h" } } } };
+    if (text === "other") return "openai/gpt";
+    return "anthropic/claude";
+  }),
+});`);
+  }
   const registry = new AgentRegistry(root);
   expect(await registry.load()).toEqual([]);
   const cli = temporalCliPath();
@@ -67,6 +85,55 @@ const breakpoints = (call: Call) => ({
   messages: call.prompt.flatMap((message, index) =>
     message.providerOptions === undefined ? [] : [[index, message.role, message.providerOptions]]
   ),
+});
+
+test("cache wait hints require opt-in and an effective Anthropic cache", () => {
+  const gateway = { gateway: true, provider: "anthropic" };
+  const direct = { gateway: false, provider: "anthropic", anthropicCache: { ttl: "5m" as const } };
+  const enabled = { experimentalCacheAwareWaits: true };
+  expect(cacheAwareWaitHint({ modelProfile: direct })).toBeUndefined();
+  expect(cacheAwareWaitHint(enabled)).toBeUndefined();
+  expect(cacheAwareWaitHint({ ...enabled, modelProfile: { ...gateway, provider: "openai" } })).toBeUndefined();
+  for (const caching of [false, "none", "other"]) {
+    expect(cacheAwareWaitHint({ ...enabled, modelProfile: gateway, providerOptions: { gateway: { caching } } })).toBeUndefined();
+  }
+  const five = cacheAwareWaitHint({ ...enabled, modelProfile: direct });
+  expect(five).toContain("<=240s");
+  expect(five).toContain("never shorten requested delays");
+  expect(cacheAwareWaitHint({ ...enabled, modelProfile: gateway })).toBe(five);
+  const hour = cacheAwareWaitHint({ ...enabled, modelProfile: { ...gateway, anthropicCache: { ttl: "1h" } } });
+  expect(hour).toContain("<=3000s");
+  const cleared = cacheAwareWaitHint({}, hour);
+  expect(cleared).toContain("no longer uses the 1h wait budget");
+  expect(cacheAwareWaitHint({}, cleared)).toBeUndefined();
+});
+
+test.each(["turn", "step"])("wait hints follow %s model selections without replacing the requested delay", async (cadence) => {
+  const agent = `waits-${cadence}`;
+  const session = "changing-cache";
+  const request = "Wait 901 seconds before checking.";
+  for (const text of [request, "again", "other", "other", "hourly", "disable"]) {
+    expect((await turn(agent, session, text)).at(-1)).toEqual({ type: "turn.end", text: `You said: ${text}` });
+  }
+  const call = callsOf("claude").at(-1)!;
+  expect(call.prompt[0]).toMatchObject({ role: "system", content: "Stable instructions.", providerOptions: FIVE_MINUTES });
+  const users = call.prompt.flatMap((message) => message.role === "user"
+    ? message.content.flatMap((part) => part.type === "text" ? [part.text] : [])
+    : []);
+  expect(users).toEqual([
+    expect.stringContaining("<=240s"),
+    request,
+    "again",
+    expect.stringContaining("no longer uses the 5m wait budget"),
+    "other",
+    "other",
+    expect.stringContaining("<=3000s"),
+    "hourly",
+    expect.stringContaining("no longer uses the 1h wait budget"),
+    "disable",
+  ]);
+  const history = await getMessages(client, { agent, session });
+  expect(history.filter(({ role }) => role === "user").map(({ content }) => content)).toEqual(users);
 });
 
 test("a call to an Anthropic model has a breakpoint on the last tool, on the instructions, and on the conversation", async () => {

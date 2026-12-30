@@ -366,11 +366,16 @@ function readModelOptions(logicalPath, config) {
         return {};
     const message = `${logicalPath}:`;
     const record = expectObjectRecord(config.modelOptions, `${message} "modelOptions" must be an object.`);
-    expectOnlyKnownKeys(record, ["promptCache", "promptCacheKeepWarm", "providerOptions"], `${message} In "modelOptions":`);
+    expectOnlyKnownKeys(record, ["promptCache", "promptCacheKeepWarm", "providerOptions", "experimentalCacheAwareWaits"], `${message} In "modelOptions":`);
+    const { experimentalCacheAwareWaits } = record;
+    if (experimentalCacheAwareWaits !== undefined && typeof experimentalCacheAwareWaits !== "boolean") {
+        throw new Error(`${message} "modelOptions.experimentalCacheAwareWaits" must be a boolean.`);
+    }
     const promptCache = record.promptCache === undefined ? undefined : normalizeAgentPromptCache(record.promptCache, message);
     const keepWarm = readKeepWarm(record.promptCacheKeepWarm, promptCache?.anthropic?.ttl ?? "5m", message);
     return {
         ...(promptCache !== undefined && { promptCache }),
+        ...(experimentalCacheAwareWaits !== undefined && { experimentalCacheAwareWaits }),
         ...(record.providerOptions !== undefined && { providerOptions: expectProviderOptions(record.providerOptions, message) }),
         ...(keepWarm !== undefined && { keepWarm }),
     };
@@ -571,7 +576,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
         return { description, exposed: config.tool !== false };
     })() : undefined;
     const compaction = readCompaction(`${relative}/${agentFile}`, config);
-    const { promptCache, providerOptions, keepWarm: configuredKeepWarm } = readModelOptions(`${relative}/${agentFile}`, config);
+    const { promptCache, providerOptions, experimentalCacheAwareWaits, keepWarm: configuredKeepWarm } = readModelOptions(`${relative}/${agentFile}`, config);
     const keepWarm = child === "copy" ? undefined : configuredKeepWarm;
     const structuredOutput = readStructuredOutput(`${relative}/${agentFile}`, config);
     const { approval, defaultTools, harness, dynamicDefinitions, prepareStep, stopWhen } = config;
@@ -1130,6 +1135,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
                 ...(compaction !== undefined ? { compaction } : {}),
                 ...(harness !== undefined ? { harness } : {}),
                 ...(providerOptions !== undefined && { providerOptions }),
+                ...((parts.experimentalCacheAwareWaits ?? experimentalCacheAwareWaits) && { experimentalCacheAwareWaits: true }),
                 ...(dynamicDefinitions !== undefined && compaction?.model !== undefined && providerOptions !== undefined && {
                     summaryProviderOptions: providerOptions,
                 }),
@@ -1300,7 +1306,10 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
                 validate(() => {
                     throw new Error(`${agentPath}: a tool has the name of the built-in ${SKILL_TOOL} tool.`);
                 });
-            const built = await assemble({ model: selection.model, instructions, skills, connections, tools, restoreSandbox: restore?.sandbox, check: validate });
+            const built = await assemble({
+                model: selection.model, experimentalCacheAwareWaits: selection.modelOptions?.experimentalCacheAwareWaits,
+                instructions, skills, connections, tools, restoreSandbox: restore?.sandbox, check: validate,
+            });
             const { modelOptions, reasoning, maxOutputTokens, modelContextWindowTokens } = selection;
             const selectedCache = modelOptions?.promptCache;
             const effectiveCache = selectedCache === undefined ? promptCache : {
@@ -1379,7 +1388,7 @@ function readSelection(value, file, harness) {
     if (record.modelOptions === undefined)
         return record;
     const options = expectObjectRecord(record.modelOptions, `${label}: "modelOptions" must be an object.`);
-    expectOnlyKnownKeys(options, ["promptCache", "providerOptions"], label);
+    expectOnlyKnownKeys(options, ["promptCache", "providerOptions", "experimentalCacheAwareWaits"], label);
     return {
         ...record,
         modelOptions: readModelOptions(file, { model: record.model, modelOptions: options }),

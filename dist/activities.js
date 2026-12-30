@@ -1302,6 +1302,7 @@ export function createActivities(registry, options = {}) {
                                 modelContextWindowTokens: next.compaction?.contextWindow,
                                 modelOptions: {
                                     providerOptions: next.providerOptions,
+                                    ...(next.experimentalCacheAwareWaits && { experimentalCacheAwareWaits: true }),
                                     ...(next.modelProfile?.anthropicCache !== undefined && {
                                         promptCache: { anthropic: { ttl: next.modelProfile.anthropicCache.ttl } },
                                     }),

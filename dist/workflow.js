@@ -24,7 +24,7 @@ import { hasClearHooks, hasOpeningHooks, hasSessionEndHooks, HOOK_ACTION_SIGNAL,
 import { applyStepDelta, carriedDynamicMemos, dynamicPage, DYNAMIC_CARRY_BYTES, DYNAMIC_FRAME_BYTES, DYNAMIC_RUN_BYTES, DYNAMIC_SNAPSHOT_LIMIT, DYNAMIC_SNAPSHOT_PAGED, DYNAMIC_TURN_BYTES, } from "./dynamic-state.js";
 import { APPROVAL_ID_PREFIX, APPROVAL_OPTIONS, APPROVAL_TIMEOUT_MS, RELAY_ID_PREFIX, identified, Interactions, samePrincipal, CLIENT_TOOL_TIMEOUT_MS, } from "./interactions.js";
 import { KEEP_WARM_MAX_OUTPUT_TOKENS, keepWarmOptions, withoutLastAnswer } from "./keep-warm.js";
-import { canRunNativeCompaction, compactionHeadLength, hasNativeCompactionRecord, hasNativeCompactionTrigger, nativeCompactionProfileOf, nativeCompactionRecordIndex, prepareModelCompactionRequest, promptCaching, } from "./prompt-cache.js";
+import { cacheAwareWaitHint, canRunNativeCompaction, compactionHeadLength, hasNativeCompactionRecord, hasNativeCompactionTrigger, nativeCompactionProfileOf, nativeCompactionRecordIndex, prepareModelCompactionRequest, PROMPT_CACHE_ANNOUNCEMENT_KEY, promptCaching, } from "./prompt-cache.js";
 import { invalidInput, schemaProblem } from "./json-schema.js";
 import { ANSWER_UPDATE, CACHE_TOPIC, CANCEL_UPDATE, CLEAR_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, WITHDRAW_UPDATE, CLAUDE_CALL_QUERY, CLAUDE_SESSION_QUERY, CLAUDE_TOOL_UPDATE, CLAUDE_TRANSCRIPT_LIMIT_BYTES, CLAUDE_TRANSCRIPT_SIGNAL, DYNAMIC_FRAME_QUERY, EVENTS_QUERY, EVENTS_TOPIC, MAX_TOOL_RESULT_CHARS, MESSAGE_SIGNAL, MESSAGE_UPDATE, MESSAGES_QUERY, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, OPEN_QUESTION_QUERY, MODEL_TOPIC, READ_FROM_QUERY, REPLY_TEXT_PLACEHOLDER, replyMessageId, SANDBOX_STATE_QUERY, SIGN_IN_UPDATE, STREAM_ITEMS_QUERY, turnIdOf, workflowIdOfSession, } from "./types.js";
 import { catalogCallName, CALL_TOOL_NAME } from "./connections/catalog-tools.js";
@@ -838,6 +838,12 @@ export async function agentSession(input) {
         return entries.length === 0 ? {} : { announcedInstructions: Object.fromEntries(entries) };
     };
     const userMessageTexts = (list) => new Set(list.flatMap((message) => (message.role === "user" && typeof message.content === "string" ? [message.content] : [])));
+    const turnInstructions = (agent) => {
+        const own = agent.userInstructions ?? [];
+        const key = PROMPT_CACHE_ANNOUNCEMENT_KEY;
+        const content = cacheAwareWaitHint(agent, announcedInstructions.get(key));
+        return content === undefined ? own : [...own, { key, content }];
+    };
     const pendingUserInstructions = (list, existing) => (list ?? [])
         .filter(({ key, content }) => existing !== undefined ? !existing.has(content) : announcedInstructions.get(key) !== content)
         .map(({ key, content }) => ({ key, content, message: { role: "user", content } }));
@@ -4050,7 +4056,7 @@ export async function agentSession(input) {
                         }
                     }
                     const openingAnnouncements = [
-                        ...pendingUserInstructions(agent.userInstructions),
+                        ...pendingUserInstructions(descriptor?.perStep ? agent.userInstructions : turnInstructions(agent)),
                         ...pendingUserInstructions(projectInstructions ? [projectInstructions] : undefined, userMessageTexts(messages)),
                     ];
                     const announced = openingAnnouncements.map(({ message }) => message);
@@ -4275,7 +4281,14 @@ export async function agentSession(input) {
                                         })),
                                     };
                                     protect(effective);
-                                    const stepAnnouncements = pendingUserInstructions(effective.userInstructions);
+                                    const stepAnnouncements = pendingUserInstructions(turnInstructions(effective));
+                                    if (stepNumber === 0 && stepAnnouncements.at(-1)?.key === PROMPT_CACHE_ANNOUNCEMENT_KEY) {
+                                        const hint = stepAnnouncements.pop();
+                                        next = [...next.slice(0, heard), hint.message, ...next.slice(heard)];
+                                        messages.splice(heard, 0, hint.message);
+                                        recallAt++;
+                                        commitUserInstructions([hint]);
+                                    }
                                     if (stepAnnouncements.length > 0) {
                                         const stepMessages = stepAnnouncements.map(({ message }) => message);
                                         const existing = injected.get(stepNumber) ?? [];
@@ -4427,7 +4440,7 @@ export async function agentSession(input) {
                                     caching,
                                 });
                                 const headLength = compactionHeadLength(base);
-                                const activeUserInstructions = effective.userInstructions ?? [];
+                                const activeUserInstructions = turnInstructions(effective);
                                 const reannounced = pendingUserInstructions(activeUserInstructions, userMessageTexts(base));
                                 const rebasedBase = reannounced.length === 0
                                     ? base
@@ -4757,7 +4770,7 @@ export async function agentSession(input) {
                                 step: bg.step,
                             }, bg.turnCall, { idle: true, thresholdShare: bgSettings.afterTurnThreshold });
                             const headLength = compactionHeadLength(base);
-                            const activeUserInstructions = bg.agent.userInstructions ?? [];
+                            const activeUserInstructions = turnInstructions(bg.agent);
                             const reannounced = pendingUserInstructions(activeUserInstructions, userMessageTexts(base));
                             const nextMessages = reannounced.length === 0
                                 ? base

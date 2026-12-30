@@ -386,7 +386,7 @@ export interface DynamicDefinitionsManifest {
     channel?: DynamicChannel;
     memos?: DynamicMemoBank;
 }
-export type DynamicStepSettings = Pick<AgentManifest, "model" | "instructions" | "systemBlocks" | "userInstructions" | "sandbox" | "reasoning" | "maxOutputTokens" | "inlineToolAuth" | "compaction" | "modelProfile" | "providerOptions" | "summaryProviderOptions" | "approvalTimeoutMs">;
+export type DynamicStepSettings = Pick<AgentManifest, "model" | "instructions" | "systemBlocks" | "userInstructions" | "sandbox" | "reasoning" | "maxOutputTokens" | "inlineToolAuth" | "compaction" | "modelProfile" | "experimentalCacheAwareWaits" | "providerOptions" | "summaryProviderOptions" | "approvalTimeoutMs">;
 export interface DynamicStepDelta {
     revision?: string;
     settings?: Partial<DynamicStepSettings>;
@@ -496,6 +496,7 @@ export interface AgentManifest {
     hooks?: HookManifest;
     /** Older loadAgent results omit this field. Replay must keep the original cache behavior. */
     modelProfile?: ModelCacheProfile;
+    experimentalCacheAwareWaits?: boolean;
     /**
      * What `agent.ts` says in `modelOptions.providerOptions`. Every model call
      * of the agent gets them. A session that an earlier version of teve loaded

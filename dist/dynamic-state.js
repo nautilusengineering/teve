@@ -51,7 +51,7 @@ export function dynamicPage(values, cursor = { index: 0, offset: 0 }) {
 }
 const settings = [
     "model", "instructions", "systemBlocks", "userInstructions", "sandbox", "reasoning", "maxOutputTokens", "inlineToolAuth",
-    "compaction", "modelProfile", "providerOptions", "summaryProviderOptions", "approvalTimeoutMs",
+    "compaction", "modelProfile", "experimentalCacheAwareWaits", "providerOptions", "summaryProviderOptions", "approvalTimeoutMs",
 ];
 const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 export function stepDelta(previous, next) {

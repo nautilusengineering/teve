@@ -68,7 +68,7 @@ export interface DynamicModelSelection {
   model: string;
   reasoning?: ModelReasoning;
   modelContextWindowTokens?: number;
-  modelOptions?: Pick<AgentModelOptionsDefinition, "providerOptions" | "promptCache">;
+  modelOptions?: Pick<AgentModelOptionsDefinition, "providerOptions" | "promptCache" | "experimentalCacheAwareWaits">;
   maxOutputTokens?: number;
 }
 
