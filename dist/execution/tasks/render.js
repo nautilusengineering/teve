@@ -148,6 +148,9 @@ export function truncateTaskResult(text) {
     const preview = (cutoff) => text.slice(0, cutoff) + `\n[truncated: ${text.length - cutoff} UTF-16 code units omitted. Use read_task to read the rest.]`;
     return preview(fitStringPrefix(text, TASK_RESULTS_MAX_BYTES, (cutoff) => fits(preview(cutoff))));
 }
+export function renderModelOutput(output) {
+    return output.type !== "content" ? output.value : output.value.map((part) => part.type === "text" ? part.text : `[file: ${part.filename ?? part.mediaType}]`).join("\n");
+}
 export function renderTaskResult(id, tool, status, output) {
     const body = truncateTaskResult(typeof output === "string" ? output : JSON.stringify(output ?? null))
         .replaceAll("</task_result", "<\\/task_result");

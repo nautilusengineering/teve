@@ -1,7 +1,7 @@
 import { TURN_STATE_QUERY, TurnParticipants, type ActiveTurnSnapshot, type ActiveTurnWaitKind } from "./active-turn.js";
 import { approvalMemoryKey } from "./approval/evaluation.js";
 import { assertWorkflowToolBudget, workflowToolJournalBytes, type WorkflowToolJournalEntry } from "./workflow-tool.js";
-import { FINAL_REPLY_TASK_SYSTEM_BLOCK, renderTaskWaitResult, TASK_APPROVAL_GUIDANCE, TASK_SYSTEM_BLOCK } from "./execution/tasks/render.js";
+import { FINAL_REPLY_TASK_SYSTEM_BLOCK, renderModelOutput, renderTaskWaitResult, TASK_APPROVAL_GUIDANCE, TASK_SYSTEM_BLOCK } from "./execution/tasks/render.js";
 import { callableInProgram } from "./execution/code-mode/catalog.js";
 import { executeProgramTool, type ProgramTools } from "./execution/dynamic-workflow/execute.js";
 import { TaskRuntime, reportChildOutcome } from "./execution/tasks/runtime.js";
@@ -1031,7 +1031,7 @@ function toolRuns(
               () => authored().finally(() => release?.()), startTask, ({ views: raw, output, label }) => {
                 if (manifest.outputMode !== "views-v1" || raw === undefined) return { client: raw ?? output, model: raw ?? output, label };
                 const views = budget(raw);
-                return { client: clientView(raw, views), model: views.modelOutput.value, label };
+                return { client: clientView(raw, views), model: renderModelOutput(views.modelOutput), label };
               });
           };
           let output: unknown;
