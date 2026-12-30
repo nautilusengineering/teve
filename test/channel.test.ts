@@ -36,6 +36,10 @@ beforeAll(async () => {
   Runtime.install({ logger: new DefaultLogger("ERROR") });
   root = copyFixture();
   const waiter = root + "/agents/waiter";
+  writeFileSync(waiter + "/agent.ts", `
+    import { defineAgent } from "@nautilusengineering/teve";
+    export default defineAgent({ model: "mock", compaction: false });
+  `);
   writeFileSync(waiter + "/channels/silent.ts", `
     import { defineChannel } from "@nautilusengineering/teve/channels";
     export default defineChannel({ routes: [] });
@@ -71,7 +75,11 @@ beforeAll(async () => {
       inputSchema: { type: "object" },
       async execute({ mode }, ctx) {
         if (mode === "identity") return ctx.session.auth;
-        if (mode === "messages") return { messages: ctx.messages, channel: ctx.channel };
+        if (mode === "messages") return { messages: await ctx.messages(), channel: ctx.channel };
+        if (mode === "measure") {
+          const [context, opening] = await ctx.messages();
+          return { length: context.content.length, opening: opening.content };
+        }
         const channel = mode === "foreign" ? defineChannel({ routes: [] }) : mode === "silent" ? silent : chat;
         const target = { threadId: "test:" + mode, adapterName: "test",
           ...(mode === "large-target" && { transient: "x".repeat(270000) }),
@@ -106,6 +114,24 @@ beforeAll(async () => {
         });
         await ctx.sleep("10 milliseconds");
         return { id, attempts };
+      },
+    });
+  `);
+  writeFileSync(waiter + "/tools/read_step.ts", `
+    import { defineWorkflowTool } from "@nautilusengineering/teve";
+    let attempts = 0;
+    export default defineWorkflowTool({
+      description: "Read the model step before and after sleeping.",
+      inputSchema: { type: "object" },
+      retries: 1,
+      async execute(_input, ctx) {
+        const before = await ctx.step("read", async () => {
+          const messages = await ctx.messages();
+          if (++attempts === 1) throw new Error("Lost the read result.");
+          return messages;
+        });
+        const delay = await ctx.sleep("5 minutes");
+        return { before, after: await ctx.messages(), attempts, delay };
       },
     });
   `);
@@ -321,6 +347,58 @@ test("ctx.messages contains the invoking model step, including context and prece
       { role: "user", content: 'call forward {"mode":"messages"}' },
     ],
   } });
+});
+
+test("tools that ignore a large model step have small recorded activity inputs", async () => {
+  const ref = { agent: "waiter", session: "large-unused-step" };
+  const events = [];
+  for await (const event of sendMessage(client, {
+    ...ref, auth: caller, context: ["x".repeat(320_000)],
+    text: 'parallel [["forward",{"mode":"identity"}],["forward",{"mode":"identity"}]]',
+  })) events.push(event);
+  expect(events.filter((event) => event.type === "tool.result")).toHaveLength(2);
+  const history = await client.workflow.getHandle(sessionWorkflowId(ref)).fetchHistory();
+  const toolInputs = (history.events ?? []).flatMap(({ activityTaskScheduledEventAttributes: activity }) => {
+    if (activity?.activityType?.name !== "runTool") return [];
+    return [(activity.input?.payloads ?? []).reduce((bytes, payload) => bytes + (payload.data?.byteLength ?? 0), 0)];
+  });
+  expect(toolInputs).toHaveLength(2);
+  expect(Math.max(...toolInputs)).toBeLessThan(8 * 1024);
+});
+
+test("ctx.messages reads a model step larger than 1 MiB through pages", async () => {
+  const text = 'call forward {"mode":"measure"}';
+  const events = [];
+  for await (const event of sendMessage(client, {
+    agent: "waiter", session: "paged-tool-step", auth: caller, context: ["x".repeat(1_120_000)], text,
+  })) events.push(event);
+  expect(events.find((event) => event.type === "tool.result")).toMatchObject({
+    output: { length: 1_120_000, opening: text },
+  });
+});
+
+test("a retried workflow tool reads the same step after sleep and steering", async () => {
+  const session = "retained-tool-step";
+  const opening = "call read_step {}";
+  const turn = handoff(session, opening);
+  const handle = client.workflow.getHandle(sessionWorkflowId({ agent: "waiter", session }));
+  await expect.poll(async () => {
+    try {
+      return (await handle.fetchHistory()).events?.some((event) =>
+        Number(event.timerStartedEventAttributes?.startToFireTimeout?.seconds) === 300,
+      );
+    } catch (error) {
+      if (error instanceof Error && error.name === "WorkflowNotFoundError") return false;
+      throw error;
+    }
+  }, { timeout: 15_000 }).toBe(true);
+  const later = handoff(session, "Steer the turn after the model step.");
+  const events = await turn;
+  await later;
+  const messages = [{ role: "user", content: opening }];
+  expect(events.find((event) => event.type === "tool.result")).toMatchObject({
+    output: { before: messages, after: messages, attempts: 2, delay: { interrupted: true } },
+  });
 });
 
 test("only the Temporal message payload counts against the handoff budget", async () => {

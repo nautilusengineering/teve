@@ -27,8 +27,13 @@ derive new addresses from it when a retry needs the same thread. Each attempt
 can run the channel's `receive()` code. Temporal deduplicates accepted updates
 at the same workflow ID. The serialized update payload has a 1 MiB limit.
 
-Native tools can read `ctx.messages`, the model step's input in order including
-context and prior tool results. System messages and the reply requesting the
-tool are excluded. The activity gets this snapshot with its tool input. Access
-throws if the snapshot would exceed 1 MiB. Claude Code runs its own model loop
-and currently provides an empty message snapshot.
+Native tools can call `await ctx.messages()` to read the input of the model
+step that invoked them, including context and prior tool results. System
+messages and the reply requesting the tool are excluded. Temporal requires
+an asynchronous read so that tool activities can carry a step ID and read
+paged messages on demand. The same step stays available across retries and
+workflow tool sleeps. Claude Code runs its own model loop and currently
+returns an empty array.
+
+`ctx.channel` projects the calling channel's metadata. Access throws if the
+channel state exceeds the tool activity's 32 KiB input limit.

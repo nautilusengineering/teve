@@ -183,8 +183,8 @@ export interface RunToolInput {
   inlineAuthMode?: "v1" | "v2";
   inlineAuthPhase?: InlineAuthPhase;
   workflowTool?: WorkflowToolState;
-  stepMessages?: ModelMessage[] | null;
-  channel?: TurnIdentity["channel"];
+  stepSnapshotId?: string;
+  channel?: TurnIdentity["channel"] | null;
 }
 
 export interface RecallMemoryInput {
@@ -1033,12 +1033,18 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
   }
 
   function toolStepContext(args: RunToolInput, agent: LoadedAgent): Pick<ToolContext, "messages" | "channel"> {
+    let messages: Promise<ModelMessage[]> | undefined;
+    const snapshot = args.stepSnapshotId;
     return {
-      get messages() {
-        if (args.stepMessages === null) throw new Error("The tool's model step exceeds the 1024 KiB message snapshot limit.");
-        return args.stepMessages ?? [];
+      async messages() {
+        if (snapshot === undefined) return [];
+        messages ??= readDynamicPages<ModelMessage>(snapshot, "messages").then((items) =>
+          items.filter(({ role }) => role !== "system"),
+        );
+        return structuredClone(await messages);
       },
       get channel() {
+        if (args.channel === null) throw new Error("The tool's channel state exceeds the 32 KiB input limit.");
         return projectDynamicChannel(
           args.channel === undefined ? undefined : agent.channels.get(args.channel.name),
           args.channel,
@@ -1237,7 +1243,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
         const result = await contextStorage.run(container, () => withModelCall(async () => {
           const step = toolStepContext(args, agent);
           const baseCtx: ToolContext = {
-            get messages() { return step.messages; },
+            messages: step.messages,
             get channel() { return step.channel; },
             agent: args.agent,
             sessionId,
@@ -1556,7 +1562,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
                 try {
                   const step = toolStepContext(args, agent);
                   const output = await toolOutputOf(tool.definition.execute(checked ? checked.value : input, {
-                    get messages() { return step.messages; },
+                    messages: step.messages,
                     get channel() { return step.channel; },
                     agent: args.agent,
                     sessionId,

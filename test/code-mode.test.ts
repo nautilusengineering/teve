@@ -506,6 +506,17 @@ describe("code mode in a Temporal session", () => {
       };
     `);
     writeFileSync(path.join(main, "tools", "no_reply.ts"), 'export { default } from "@nautilusengineering/teve/tools/no_reply";');
+    writeFileSync(path.join(main, "tools", "who_called.ts"), `
+      export default {
+        description: "Say who sent the message of this turn.",
+        inputSchema: { type: "object", properties: { readStep: { type: "boolean" } } },
+        async execute({ readStep }, ctx) {
+          if (!readStep) return { sender: ctx.session.auth.current?.principalId ?? null };
+          const messages = await ctx.messages();
+          return { contextLength: messages[0].content.length, opening: messages[1].content };
+        },
+      };
+    `);
     writeFileSync(path.join(main, "tools", "write_counter.ts"), `
       export default {
         description: "Write to the current sandbox.",
@@ -938,6 +949,17 @@ describe("code mode in a Temporal session", () => {
     }
     expect(Reflect.get(globalThis, key)).toBe(before + 1);
   }, 20_000);
+
+  test("a nested Code Mode tool can read its invoking model step", async () => {
+    const session = ref("program-tool-step");
+    const opening = 'call toolbox {"js":"return await tools.who_called({readStep: true});"}';
+    const output = await collect(sendMessage(env.client, {
+      ...session, text: opening, auth: caller, approvals: true, context: ["z".repeat(32_000)],
+    }));
+    expect(output).toContainEqual(expect.objectContaining({
+      type: "tool.result", tool: "toolbox", output: { contextLength: 32_000, opening },
+    }));
+  });
 
   test("only allowed tools appear in the program and sandbox activities serialize", async () => {
     const output = await run("program-catalog", `
