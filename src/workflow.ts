@@ -4146,7 +4146,11 @@ export async function agentSession(input: SessionInput): Promise<void> {
       const hookDeliveries: HookDelivery[] = [];
       for (const message of batch) {
         const text = subscriptionEvent === undefined ? await accept(message) : message.text;
-        if (initiator === undefined) initiator = admission?.turnAuth === undefined ? currentTurnAuth() : admission.turnAuth.initiator;
+        if (initiator === undefined) {
+          initiator = admission?.turnAuth === undefined
+            ? (message.initiatorAuth ?? currentTurnAuth())
+            : admission.turnAuth.initiator;
+        }
         if (batch.length > 1) batchCallers.push(messageCaller(message));
         messages.push(...(message.history ?? []).map((entry) => ({
           role: entry.role,

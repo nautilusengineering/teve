@@ -1661,7 +1661,7 @@ Continue-as-new caps the memo bank and its revision at 1.5 MiB, dropping the old
 - eve evaluates before every ordinary model call. teve requires step cadence to evaluate again after steering or a tool result.
 - teve requires explicit cadence for durable memos and applies smaller storage limits. Memo lifetime is separate from provider prompt cache lifetime.
 - teve adds a step number, `prepareStep`, `stopWhen`, and the selection's `maxOutputTokens`. It resolves the selected model ID with the project's provider and supports automatic compaction only.
-- eve has dynamic connections and dynamic subagents. teve has neither.
+- eve has dynamic connections and remote subagents selected by `defineDynamic`. teve supports dynamic local specialists, while [HTTP remote subagents](remote-agents.md) use a direct definition.
 - eve's `ctx` also has `view`, `conversation`, `getSandbox()`, a channel continuation token, and `isChannel`. teve's `ctx.session.name` is its own.
 - eve's `defineInstructions` takes `role: "user"`. teve refuses it.
 - eve installs the `files` of a dynamic skill in the sandbox. teve refuses `files`.
@@ -2658,7 +2658,8 @@ An authored tool can share the name of a hidden specialist.
 Managed subagents require the native harness. Each child has its own sandbox.
 Root copies omit channels, schedules, memory providers, prompt cache keep-warm,
 and tools with `availableInSubagents: false`. Specialists use their own configuration.
-Deferred visibility, nested subagents, and remote definitions are unsupported.
+For independent deployments, see [HTTP remote subagents](remote-agents.md).
+Deferred visibility and nested subagents are unavailable.
 
 ## Subagents and tasks
 

@@ -149,6 +149,12 @@ export declare function createActivities(registry: AgentRegistry, options?: Acti
     admitChild(agent: string, admission: import("./execution/tasks/types.js").ChildAdmission, request: RunToolInput): Promise<void>;
     readParentSteering(call: import("./execution/tasks/types.js").ChildCall, after: number): Promise<import("./execution/tasks/types.js").ChildSteering>;
     closeChild(binding: ChildBinding): Promise<void>;
+    admitRemoteChild(agent: string, admission: import("./execution/tasks/types.js").ChildAdmission, request: RunToolInput, session?: import("./execution/tasks/types.js").RemoteSession): Promise<import("./execution/tasks/types.js").RemoteDelivery>;
+    waitRemoteChild(parent: string, agent: string, binding: ChildBinding, delivery: import("./execution/tasks/types.js").RemoteDelivery, next: number): Promise<{
+        outcome: import("./execution/tasks/types.js").TaskOutcome;
+        next: number;
+    }>;
+    closeRemoteChild(parent: string, agent: string, binding: ChildBinding, remote: import("./execution/tasks/types.js").RemoteSession, cancel: boolean): Promise<void>;
     runWorkflowProgramStep(input: ProgramStepInput): Promise<import("./execution/code-mode/types.js").ProgramStepResult>;
     receiveFromChannel({ agent, ...args }: ReceiveFromChannelInput): Promise<{
         state: unknown;

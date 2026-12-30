@@ -1,11 +1,11 @@
 import type { SessionAuthContext } from "../channels/shims/channel.js";
-import { isDynamic, type Dynamic, type DynamicContext, type RemoteAgentDefinition } from "../define.js";
+import { isDynamic, type Dynamic, type DynamicContext, type QueueAgentDefinition, type RemoteAgentDefinition } from "../define.js";
 import { digest } from "../dynamic-step.js";
 import type { TaskTarget } from "../execution/tasks/types.js";
 import { expectObjectRecord, expectOnlyKnownKeys } from "../shared.js";
 
-export function readRemoteAgent(value: unknown, file: string): RemoteAgentDefinition {
-  const message = `${file} must export defineRemoteAgent with a worker queue, internal agent and authorization policy.`;
+export function readQueueAgent(value: unknown, file: string): QueueAgentDefinition {
+  const message = `${file} must export defineQueueAgent with a worker queue, internal agent and authorization policy.`;
   const record = expectObjectRecord(value, message);
   expectOnlyKnownKeys(record, ["kind", "agent", "taskQueue", "description", "authorize", "tool"], message);
   if (record.kind !== "remote" || typeof record.agent !== "string" ||
@@ -13,10 +13,10 @@ export function readRemoteAgent(value: unknown, file: string): RemoteAgentDefini
       typeof record.taskQueue !== "string" || !/^[\w.-]{1,255}$/.test(record.taskQueue) ||
       typeof record.authorize !== "function") throw new Error(message);
   visibility(record, file);
-  return record as unknown as RemoteAgentDefinition;
+  return record as unknown as QueueAgentDefinition;
 }
 
-export function allowsRemote(route: RemoteAgentDefinition, auth: SessionAuthContext | null) {
+export function allowsRemote(route: QueueAgentDefinition, auth: SessionAuthContext | null) {
   if (!auth || auth.principalType === "anonymous" || !auth.principalId || !auth.authenticator) return false;
   try {
     return route.authorize(structuredClone(auth)) === true;
@@ -25,7 +25,7 @@ export function allowsRemote(route: RemoteAgentDefinition, auth: SessionAuthCont
   }
 }
 
-export function routeId(route: RemoteAgentDefinition) {
+export function routeId(route: QueueAgentDefinition) {
   return digest(JSON.stringify([route.taskQueue, route.agent]));
 }
 
@@ -41,18 +41,18 @@ export interface ConditionalAgent {
   name: string;
   agent: string;
   file: string;
-  definition: Dynamic<unknown> | RemoteAgentDefinition;
+  definition: Dynamic<unknown> | QueueAgentDefinition;
   remote?: true;
 }
 
 export async function resolveSpecialist(
-  source: ConditionalAgent, context: DynamicContext, routes: Map<string, RemoteAgentDefinition>,
+  source: ConditionalAgent, context: DynamicContext, routes: Map<string, QueueAgentDefinition>,
 ): Promise<TaskTarget | undefined> {
   const { name, agent, file, definition } = source;
   const value = isDynamic(definition) ? await (definition as Dynamic<unknown>).resolve(context) : definition;
   if (value === null) return;
   if (source.remote) {
-    const route = readRemoteAgent(value, file);
+    const route = readQueueAgent(value, file);
     if (!allowsRemote(route, context.session.auth.current)) return;
     routes.set(agent, route);
     return { name, agent, description: route.description.trim(), exposed: route.tool !== false, route: routeId(route) };
@@ -62,4 +62,20 @@ export async function resolveSpecialist(
   expectOnlyKnownKeys(record, ["description", "model", "tool"], message);
   if (typeof record.model !== "string" || !record.model.trim() || record.model.length > 256) throw new Error(message);
   return { name, agent, ...visibility(record, file), specialistModel: record.model };
+}
+
+export function readHttpAgent(value: unknown, file: string): RemoteAgentDefinition {
+  const message = `${file} must export defineRemoteAgent with an HTTP(S) URL and a description.`;
+  const record = expectObjectRecord(value, message);
+  expectOnlyKnownKeys(record, ["kind", "url", "description", "path", "auth", "headers", "forwardPrincipal", "tool"], message);
+  if (record.kind !== "remote" || typeof record.description !== "string" || !record.description.trim() ||
+      (typeof record.url !== "string" && typeof record.url !== "function") ||
+      typeof record.path !== "string" || !/^\/(?![\/\\])/.test(record.path) ||
+      (record.auth !== undefined && typeof record.auth !== "function") ||
+      (record.headers !== undefined && typeof record.headers !== "function" &&
+        (record.headers === null || typeof record.headers !== "object" || Array.isArray(record.headers))) ||
+      (record.forwardPrincipal !== undefined && typeof record.forwardPrincipal !== "boolean") ||
+      (record.tool !== undefined && typeof record.tool !== "boolean" && record.tool !== "deferred")) throw new Error(message);
+  if (record.tool === "deferred") throw new Error(`${file}: deferred HTTP subagents are unavailable. Use true or false for tool.`);
+  return record as unknown as RemoteAgentDefinition;
 }

@@ -1,14 +1,15 @@
 import type { SessionAuthContext } from "../channels/shims/channel.js";
-import { type Dynamic, type DynamicContext, type RemoteAgentDefinition } from "../define.js";
+import { type Dynamic, type DynamicContext, type QueueAgentDefinition, type RemoteAgentDefinition } from "../define.js";
 import type { TaskTarget } from "../execution/tasks/types.js";
-export declare function readRemoteAgent(value: unknown, file: string): RemoteAgentDefinition;
-export declare function allowsRemote(route: RemoteAgentDefinition, auth: SessionAuthContext | null): boolean;
-export declare function routeId(route: RemoteAgentDefinition): string;
+export declare function readQueueAgent(value: unknown, file: string): QueueAgentDefinition;
+export declare function allowsRemote(route: QueueAgentDefinition, auth: SessionAuthContext | null): boolean;
+export declare function routeId(route: QueueAgentDefinition): string;
 export interface ConditionalAgent {
     name: string;
     agent: string;
     file: string;
-    definition: Dynamic<unknown> | RemoteAgentDefinition;
+    definition: Dynamic<unknown> | QueueAgentDefinition;
     remote?: true;
 }
-export declare function resolveSpecialist(source: ConditionalAgent, context: DynamicContext, routes: Map<string, RemoteAgentDefinition>): Promise<TaskTarget | undefined>;
+export declare function resolveSpecialist(source: ConditionalAgent, context: DynamicContext, routes: Map<string, QueueAgentDefinition>): Promise<TaskTarget | undefined>;
+export declare function readHttpAgent(value: unknown, file: string): RemoteAgentDefinition;

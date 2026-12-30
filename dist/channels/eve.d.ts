@@ -2,6 +2,8 @@ import { type Client } from "@temporalio/client";
 import { type AuthFn } from "../vendor/eve/public/channels/auth.js";
 import { type JsonObject } from "../vendor/eve/shared/json.js";
 import type { MessageContent } from "../vendor/eve/shared/message-content.js";
+import { type TrustedForwarders } from "./forwarded-principal.js";
+export type { TrustedForwarders } from "./forwarded-principal.js";
 import { type Channel, type SessionAuthContext, type TurnPolicy } from "./shims/channel.js";
 export type ClientContextValue = string | readonly string[] | JsonObject;
 export interface EveMessageContext {
@@ -26,6 +28,7 @@ export interface EveChannelConfig {
     /** A request can override the default turn policy. */
     readonly turnPolicy?: TurnPolicy;
     readonly allowClientTools?: boolean;
+    readonly trustedForwarders?: TrustedForwarders;
 }
 /** The channel that `eveChannel` returns. */
 export type EveChannel = Channel;

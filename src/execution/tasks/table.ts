@@ -2,7 +2,7 @@ import type { SessionAuthContext } from "../../channels/shims/channel.js";
 import { utf8Length } from "../../shared.js";
 import { principalIdentity } from "../../vendor/eve/shared/principal-identity.js";
 import { renderTooManyTasksError } from "./render.js";
-import type { ChildBinding, ChildSettlement, TaskTarget } from "./types.js";
+import type { ChildBinding, ChildSettlement, RemoteSession, TaskTarget } from "./types.js";
 
 export const MAX_WORKING_TASKS = 32;
 export const MAX_OUTSTANDING_CALLS = 4;
@@ -47,6 +47,8 @@ export interface AgentTask {
   touched: number;
   opened: boolean;
   oneShot?: true;
+  remoteHttp?: true;
+  remote?: RemoteSession & { next: number };
   calls: TaskCall[];
 }
 

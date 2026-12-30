@@ -21,6 +21,7 @@ export declare class TaskRuntime {
     hasStarted: boolean;
     private readonly pending;
     private readonly cleanup;
+    private readonly remoteWaits;
     private readonly timers;
     private readonly pauses;
     private readonly oneShot;
@@ -68,6 +69,7 @@ export declare class TaskRuntime {
         files?: readonly FileRef[];
         outputSchema?: Record<string, unknown>;
     }, identity: TurnIdentity, request: RunToolInput, schedule?: SessionSchedule, oneShot?: AgentTask, startTask?: (taskId: string) => void, live?: ChildAdmission["live"], turnAuth?: () => ChildTurnAuth | undefined): Promise<string>;
+    private followRemote;
     private create;
     private open;
     private activeCall;

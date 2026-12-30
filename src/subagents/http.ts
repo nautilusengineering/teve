@@ -1,0 +1,277 @@
+import { Context } from "@temporalio/activity";
+import { ApplicationFailure } from "@temporalio/common";
+import type { JSONValue } from "ai";
+import { z } from "zod";
+import type { RunToolInput } from "../activities.js";
+import { readBoundedRequestBytes } from "../channels/server.js";
+import type { RemoteAgentDefinition } from "../define.js";
+import { digest } from "../dynamic-step.js";
+import { TASK_RESULTS_MAX_BYTES, truncateTaskResult } from "../execution/tasks/render.js";
+import { taskOwner } from "../execution/tasks/table.js";
+import type { ChildAdmission, ChildBinding, RemoteDelivery, RemoteSession, TaskOutcome } from "../execution/tasks/types.js";
+import { utf8Length } from "../shared.js";
+import type { AgentRegistry, LoadedAgent } from "../loader.js";
+import { ClientError } from "../vendor/eve/client/client-error.js";
+import { followStreamLines } from "../vendor/eve/client/open-stream.js";
+import { Client } from "../vendor/eve/client/client.js";
+import {
+  createEveSessionCancelRoutePath, createEveSessionEndRoutePath, createEveSessionRoutePath, createEveSessionStreamRoutePath,
+} from "../vendor/eve/protocol/routes.js";
+import type { FactOf } from "../vendor/eve/protocol/session-events/facts.js";
+import { contentSchemas } from "../vendor/eve/protocol/session-events/families/content.js";
+import { deliverySchemas } from "../vendor/eve/protocol/session-events/families/delivery.js";
+import { sessionSchemas } from "../vendor/eve/protocol/session-events/families/session.js";
+import { turnSchemas } from "../vendor/eve/protocol/session-events/families/turn.js";
+import { EVE_SESSION_ID_HEADER } from "../vendor/eve/protocol/session-http.js";
+import { validChildBinding } from "../execution/tasks/path.js";
+
+type RemoteFact = FactOf<"content.completed" | "delivery.consumed" | "delivery.settled" | "session.ended" | "turn.paused" | "turn.settled">;
+
+const remoteFact = z.union([
+  contentSchemas["content.completed"], deliverySchemas["delivery.consumed"], deliverySchemas["delivery.settled"],
+  sessionSchemas["session.ended"], turnSchemas["turn.paused"], turnSchemas["turn.settled"],
+]);
+
+type Checkpoint = {
+  sessionId: string;
+  deliveryId: string;
+  next: number;
+  turnId?: string;
+  parts: [id: string, kind: "text" | "result", value: JSONValue][];
+};
+
+function assertParent(binding: ChildBinding) {
+  if (binding.parent.sessionId !== Context.current().info.workflowExecution?.workflowId ||
+      !validChildBinding(binding, binding.workflowId)) {
+    throw ApplicationFailure.nonRetryable("Invalid HTTP subagent binding.");
+  }
+}
+
+async function headersFor(definition: RemoteAgentDefinition) {
+  try {
+    const configured = typeof definition.headers === "function" ? await definition.headers() : definition.headers;
+    const authorized = definition.auth === undefined ? undefined : (await definition.auth()).headers;
+    const headers = new Headers();
+    for (const source of [configured, authorized]) {
+      for (const [name, value] of Object.entries(source ?? {})) {
+        if (typeof value !== "string") throw new TypeError();
+        headers.set(name, value);
+      }
+    }
+    return headers;
+  } catch {
+    throw ApplicationFailure.nonRetryable("Remote agent request credentials could not be resolved.");
+  }
+}
+
+async function destinationFor(definition: RemoteAgentDefinition, expected?: RemoteSession) {
+  let url: URL;
+  try {
+    url = new URL((typeof definition.url === "function" ? await definition.url() : definition.url).trim());
+    if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.hash || url.search) {
+      throw new TypeError();
+    }
+  } catch {
+    throw ApplicationFailure.nonRetryable("The authored remote agent URL must be an HTTP(S) base URL without credentials, query, or fragment.");
+  }
+  const baseUrl = url.toString();
+  const destination = digest(JSON.stringify([baseUrl, definition.path]));
+  if (expected !== undefined && expected.destination !== destination) {
+    throw ApplicationFailure.nonRetryable("The remote agent destination changed after the session opened.");
+  }
+  return { baseUrl, destination };
+}
+
+function identityOnly(auth: NonNullable<ChildAdmission["auth"]>) {
+  const { authenticator, principalId, principalType, issuer, subject, attributes } = auth;
+  return { authenticator, principalId, principalType, issuer, subject, attributes };
+}
+
+const receiptId = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0 && value.length <= 256 && !/[\u0000-\u0020\u007f]/.test(value);
+
+export function remoteActivities(registry: AgentRegistry, checkedOffering: (request: RunToolInput) => Promise<LoadedAgent>) {
+  const definitionOf = (parent: string, agent: string) => {
+    const definition = registry.get(parent).httpAgents?.get(agent);
+    if (definition === undefined) throw ApplicationFailure.nonRetryable("This HTTP subagent is no longer available.");
+    return definition;
+  };
+  const checkedDefinition = async (agent: string, admission: ChildAdmission, request: RunToolInput) => {
+    assertParent(admission.binding);
+    const parent = request.offering === undefined ? registry.get(request.agent) : await checkedOffering(request);
+    const program = parent.manifest.tools.some(({ name, workflow }) => name === request.tool && workflow === "program");
+    const target = parent.manifest.tasks?.targets.find((candidate) => candidate.agent === agent && candidate.remoteHttp &&
+      (program || (candidate.exposed && candidate.name === request.tool)));
+    if (!target || (parent.manifest.tasks?.dynamic && (!request.offering ||
+        taskOwner(request.turn?.auth ?? null) !== taskOwner(admission.auth)))) {
+      throw ApplicationFailure.nonRetryable("This HTTP subagent is no longer available.");
+    }
+    return definitionOf(request.agent, agent);
+  };
+
+  return {
+    async admitRemoteChild(agent: string, admission: ChildAdmission, request: RunToolInput, session?: RemoteSession): Promise<RemoteDelivery> {
+      const definition = await checkedDefinition(agent, admission, request);
+      const { baseUrl, destination } = await destinationFor(definition, session);
+      const client = new Client({ baseUrl });
+      const auth = admission.auth;
+      const initiator = session === undefined ? admission.turnAuth?.initiator : undefined;
+      const message = session !== undefined ? admission.message : [
+        `You are the subagent "${agent.split("/").at(-1)}".`,
+        `Description: ${definition.description.trim()}`,
+        "",
+        "The caller delegated the following task to you. Complete it and return the result directly. The caller may send follow-up messages after you answer.",
+        "",
+        "Caller message:",
+        admission.message,
+      ].join("\n");
+      const body = {
+        message: admission.files?.length ? [
+          { type: "text", text: message },
+          ...admission.files.map(({ url, mediaType, filename }) => ({ type: "file", data: url, mediaType, filename })),
+        ] : message,
+        ...(session === undefined && { capabilities: { requestInput: false } }),
+        ...(definition.forwardPrincipal && auth && auth.principalType !== "anonymous" && {
+          forwardedPrincipal: {
+            current: identityOnly(auth),
+            ...(initiator && initiator.principalType !== "anonymous" && { initiator: identityOnly(initiator) }),
+          },
+        }),
+        ...(session !== undefined && { idempotencyKey: `teve_${admission.binding.taskId}_${admission.sequence}` }),
+        ...(admission.outputSchema !== undefined && { outputSchema: admission.outputSchema }),
+      };
+      const action = session === undefined ? "create-session" : "continue-session";
+      const headers = await headersFor(definition);
+      headers.set("content-type", "application/json");
+      let response: Response;
+      try {
+        response = await client.fetch(session === undefined ? definition.path : createEveSessionRoutePath(session.sessionId), {
+          method: "POST", headers, body: JSON.stringify(body), signal: Context.current().cancellationSignal,
+        });
+      } catch {
+        throw ApplicationFailure.nonRetryable(`Remote agent "${request.tool}" ${action} request failed. The outcome is unknown.`);
+      }
+      if (!response.ok) {
+        void response.body?.cancel().catch(() => undefined);
+        const detail = response.status >= 500 ? " The outcome is unknown." : "";
+        throw ApplicationFailure.nonRetryable(`Remote agent "${request.tool}" ${action} request failed with HTTP ${response.status}.${detail}`);
+      }
+      let receipt: { ok?: unknown; sessionId?: unknown; deliveryId?: unknown } | undefined;
+      try {
+        const bytes = await readBoundedRequestBytes(response, 4096);
+        receipt = bytes === undefined ? undefined : JSON.parse(bytes.toString("utf8"));
+      } catch {
+        throw ApplicationFailure.nonRetryable(`Remote agent "${request.tool}" returned an unreadable delivery receipt. The outcome is unknown.`);
+      }
+      if (receipt?.ok !== true || !receiptId(receipt.sessionId) || !receiptId(receipt.deliveryId) || receipt.sessionId === "." || receipt.sessionId === ".." ||
+          (session !== undefined && receipt.sessionId !== session.sessionId)) {
+        throw ApplicationFailure.nonRetryable(`Remote agent "${request.tool}" returned an invalid delivery receipt. The outcome is unknown.`);
+      }
+      return { sessionId: receipt.sessionId, deliveryId: receipt.deliveryId, destination };
+    },
+
+    async waitRemoteChild(parent: string, agent: string, binding: ChildBinding, delivery: RemoteDelivery, next: number):
+    Promise<{ outcome: TaskOutcome; next: number }> {
+      assertParent(binding);
+      const activity = Context.current();
+      const definition = definitionOf(parent, agent);
+      const { baseUrl } = await destinationFor(definition, delivery);
+      const resumed = activity.info.heartbeatDetails as Checkpoint | undefined;
+      const checkpoint: Checkpoint = resumed?.sessionId === delivery.sessionId && resumed.deliveryId === delivery.deliveryId ? resumed : {
+        sessionId: delivery.sessionId, deliveryId: delivery.deliveryId, next, parts: [],
+      };
+      const heartbeat = () => activity.heartbeat(checkpoint);
+      const timer = setInterval(heartbeat, 1_000);
+      heartbeat();
+      try {
+        for await (const { line, position } of followStreamLines({
+          baseUrl, path: createEveSessionStreamRoutePath(delivery.sessionId), startIndex: checkpoint.next,
+          resolveHeaders: () => headersFor(definition), signal: activity.cancellationSignal, redirect: "error",
+          reconnect: false, onPosition: (index) => { checkpoint.next = Math.max(index, checkpoint.next); },
+          onOpen: (headers) => {
+            const received = headers.get(EVE_SESSION_ID_HEADER);
+            if (received !== null && received !== delivery.sessionId) {
+              throw ApplicationFailure.nonRetryable("The remote agent returned a different session stream.");
+            }
+          },
+        })) {
+          if (line === undefined) throw new Error("Incomplete remote session stream record.");
+          if (!("facts" in line)) continue;
+          checkpoint.next = position + 1;
+          for (const raw of line.facts) {
+            const parsed = remoteFact.safeParse(raw);
+            if (!parsed.success) continue;
+            const fact = parsed.data as RemoteFact;
+            if (fact.type === "session.ended") {
+              return { outcome: { type: "error", message: "The remote session ended before returning a result." }, next: checkpoint.next };
+            }
+            if (fact.type === "delivery.consumed" && fact.data.deliveryId === delivery.deliveryId) {
+              checkpoint.turnId = fact.data.turnId;
+            }
+            if (fact.type === "delivery.settled" && fact.data.deliveryId === delivery.deliveryId && fact.data.outcome === "ignored") {
+              return { outcome: { type: "error", message: "The remote session did not consume the request." }, next: checkpoint.next };
+            }
+            if (checkpoint.turnId === undefined) continue;
+            if (fact.type === "content.completed" && fact.scope?.turnId === checkpoint.turnId && fact.data.phase === "reply" &&
+                (fact.data.kind === "text" || fact.data.kind === "result") && fact.data.value !== undefined) {
+              const value = fact.data.kind === "text" && typeof fact.data.value === "string"
+                ? truncateTaskResult(fact.data.value) : fact.data.value;
+              checkpoint.parts.push([fact.data.partId, fact.data.kind === "text" ? "text" : "result", value]);
+              if (utf8Length(JSON.stringify(checkpoint.parts)) > TASK_RESULTS_MAX_BYTES) {
+                return { outcome: { type: "error", message: "The remote reply exceeded the delegated result limit." }, next: checkpoint.next };
+              }
+            }
+            if (fact.type === "turn.paused" && fact.data.turnId === checkpoint.turnId) {
+              return { outcome: { type: "error", message: "The remote turn needs an interaction. Remote interactions are unavailable." }, next: checkpoint.next };
+            }
+            if (fact.type === "turn.settled" && fact.data.turnId === checkpoint.turnId) {
+              const parts = (fact.data.reply ?? []).flatMap((id) => {
+                const part = checkpoint.parts.find(([part]) => part === id);
+                return part === undefined ? [] : [part];
+              });
+              const result = parts.find(([, kind]) => kind === "result");
+              const outcome: TaskOutcome = fact.data.outcome === "cancelled" ? { type: "cancelled" } :
+                fact.data.outcome !== "completed" ? { type: "error", message: "The remote agent's turn failed." } :
+                result ? { type: "reply", text: "", data: result[2] } :
+                { type: "reply", text: parts.flatMap(([, kind, value]) => kind === "text" && typeof value === "string" ? [value] : []).join("\n") };
+              return { outcome, next: checkpoint.next };
+            }
+          }
+          heartbeat();
+        }
+        activity.cancellationSignal.throwIfAborted();
+      } catch (error) {
+        activity.cancellationSignal.throwIfAborted();
+        if (error instanceof ApplicationFailure) throw error;
+        if (error instanceof ClientError && error.status < 500 && error.status !== 429) {
+          throw ApplicationFailure.nonRetryable(`Remote agent stream request failed with HTTP ${error.status}.`);
+        }
+      } finally {
+        clearInterval(timer);
+      }
+      throw ApplicationFailure.retryable("The remote agent stream disconnected before returning a result.");
+    },
+
+    async closeRemoteChild(parent: string, agent: string, binding: ChildBinding, remote: RemoteSession, cancel: boolean): Promise<void> {
+      assertParent(binding);
+      const definition = definitionOf(parent, agent);
+      const { baseUrl } = await destinationFor(definition, remote);
+      const client = new Client({ baseUrl });
+      const post = async (path: string) => {
+        try {
+          const response = await client.fetch(path, {
+            method: "POST", headers: await headersFor(definition), signal: AbortSignal.timeout(4_000),
+          });
+          void response.body?.cancel().catch(() => undefined);
+          return response.ok || response.status === 404 || response.status === 409;
+        } catch {
+          return false;
+        }
+      };
+      if (cancel) await post(createEveSessionCancelRoutePath(remote.sessionId));
+      if (!await post(createEveSessionEndRoutePath(remote.sessionId))) {
+        throw ApplicationFailure.retryable("The remote agent session could not be ended.");
+      }
+    },
+  };
+}

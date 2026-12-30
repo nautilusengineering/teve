@@ -30,7 +30,7 @@ import { WEB_SEARCH_FALLBACK_PROVIDERS, WEB_SEARCH_PROVIDERS } from "./vendor/ev
 import webFetch from "./tools/web_fetch.js";
 import { sessionNameOfWorkflowId, STRUCTURED_OUTPUTS } from "./types.js";
 import rootAgentTool from "./tools/agent.js";
-import { readRemoteAgent, resolveSpecialist } from "./subagents/definition.js";
+import { readHttpAgent, readQueueAgent, resolveSpecialist } from "./subagents/definition.js";
 import { internalAgentName, isInternalAgent, requireNativeTasks, specialistEntries } from "./subagents/discovery.js";
 import { readProgramSigningKeys } from "./execution/code-mode/signing-keys.js";
 import { programOptions } from "./execution/code-mode/tool.js";
@@ -848,6 +848,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
     const children = new Map();
     const targets = [];
     const conditional = [];
+    const httpAgents = new Map();
     if (rootCopyDescription !== undefined) {
         const agent = internalAgentName(location.name, "agent");
         children.set(agent, await loadAgent(root, { ...location, name: agent }, log, "copy"));
@@ -860,7 +861,20 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
         const nested = { name: internalAgentName(location.name, target), dir: file };
         if (remoteFiles.includes(specialistEntry)) {
             const { exported, logicalPath } = specialistEntry;
-            const definition = isDynamic(exported) ? exported : readRemoteAgent(exported, logicalPath);
+            if (!isDynamic(exported) && exported && typeof exported === "object" && "url" in exported) {
+                const definition = readHttpAgent(exported, logicalPath);
+                if (disabled.has(target))
+                    continue;
+                requireNativeTasks(harness);
+                if (definition.tool !== false && toolFiles.some(({ slug }) => slug === target)) {
+                    throw new Error(`${logicalPath}: a tool file already has this name.`);
+                }
+                httpAgents.set(nested.name, definition);
+                targets.push({ name: target, agent: nested.name, description: definition.description.trim(),
+                    exposed: definition.tool !== false, remoteHttp: true });
+                continue;
+            }
+            const definition = isDynamic(exported) ? exported : readQueueAgent(exported, logicalPath);
             if (disabled.has(target))
                 continue;
             conditional.push({ name: target, agent: nested.name, file: logicalPath, remote: true, definition });
@@ -1074,6 +1088,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
             ...(specialist !== undefined && { specialist }),
             ...(dynamicSpecialist && { dynamicSpecialist }),
             ...(parts.remoteAgents?.size && { remoteAgents: parts.remoteAgents }),
+            ...(httpAgents.size > 0 && { httpAgents }),
             manifest: {
                 name: location.name,
                 ...(child === undefined && config.allowClientTools && { allowClientTools: true }),

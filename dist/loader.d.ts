@@ -1,7 +1,7 @@
 import { type ProjectInstructions } from "./extensions.js";
 import type { ChildBinding } from "./execution/tasks/types.js";
 import { type ModelMessage, type Schema } from "ai";
-import { type AgentConfig, type RemoteAgentDefinition, type Dynamic, type DynamicContext, type TeveConfig, type ToolDefinition, type ClientToolDefinition, type WorkflowToolDefinition } from "./define.js";
+import { type AgentConfig, type RemoteAgentDefinition, type QueueAgentDefinition, type Dynamic, type DynamicContext, type TeveConfig, type ToolDefinition, type ClientToolDefinition, type WorkflowToolDefinition } from "./define.js";
 import { type KeepWarmSettings } from "./keep-warm.js";
 import { type AgentPromptCacheDefinition } from "./prompt-cache.js";
 import { type ChannelDefinition } from "./channels/shims/channel.js";
@@ -66,7 +66,8 @@ export interface LoadedAgent {
     resolve?: (turn: DynamicTurn) => Promise<LoadedAgent>;
     children?: Map<string, LoadedAgent>;
     dynamicSpecialist?: Dynamic<unknown>;
-    remoteAgents?: ReadonlyMap<string, RemoteAgentDefinition>;
+    remoteAgents?: ReadonlyMap<string, QueueAgentDefinition>;
+    httpAgents?: ReadonlyMap<string, RemoteAgentDefinition>;
     specialist?: Pick<TaskTarget, "description" | "exposed">;
 }
 export interface DynamicTurn {

@@ -25,7 +25,7 @@ export function delegatedActivities(registry: AgentRegistry, checkedOffering: (r
         request.tool === name && workflow === "program" && program?.version === 1);
       const target = parent.manifest.tasks?.targets.find((candidate) => candidate.agent === agent &&
         (program !== undefined || (candidate.exposed && candidate.name === request.tool)));
-      if (!target || target.route !== binding.route || target.specialistModel !== binding.specialistModel ||
+      if (!target || target.remoteHttp || target.route !== binding.route || target.specialistModel !== binding.specialistModel ||
           (parent.manifest.tasks?.dynamic && (!request.offering ||
             taskOwner(request.turn?.auth ?? null) !== taskOwner(admission.auth)))) {
         throw ApplicationFailure.nonRetryable("This subagent is no longer available.");

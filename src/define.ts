@@ -9,6 +9,8 @@ import type { ToolArtifactStorage } from "./tool-artifacts.js";
 import type { CompactionStrategy } from "./compaction.js";
 import type { AgentModelOptionsDefinition } from "./prompt-cache.js";
 import type { Harness, StructuredOutput } from "./types.js";
+import { EVE_SESSION_ROUTE_PATH } from "./vendor/eve/protocol/routes.js";
+import type { HeadersValue } from "./vendor/eve/client/types.js";
 import type { MessagePart } from "./vendor/eve/shared/message-content.js";
 import type { RuntimeSandboxSession } from "./vendor/eve/shared/sandbox-session.js";
 import type { ToolModelOutput, ToolModelOutputContext } from "./vendor/eve/tools/model-output.js";
@@ -325,7 +327,27 @@ export interface TeveConfig {
   toolArtifacts?: ToolArtifactStorage;
 }
 
+export type RemoteAgentUrl = string | (() => string | Promise<string>);
+export type OutboundAuthFn = () => Promise<{ readonly headers: Readonly<Record<string, string>> }>;
+
 export interface RemoteAgentDefinition {
+  readonly auth?: OutboundAuthFn;
+  readonly description: string;
+  readonly forwardPrincipal?: boolean;
+  readonly headers?: HeadersValue;
+  readonly kind: "remote";
+  readonly path: string;
+  readonly tool?: boolean | "deferred";
+  readonly url: RemoteAgentUrl;
+}
+
+export type RemoteAgentDefinitionInput = Omit<RemoteAgentDefinition, "kind" | "path"> & { readonly path?: string };
+
+export function defineRemoteAgent(input: RemoteAgentDefinitionInput): RemoteAgentDefinition {
+  return { ...input, kind: "remote", path: input.path ?? EVE_SESSION_ROUTE_PATH };
+}
+
+export interface QueueAgentDefinition {
   description: string;
   agent: string;
   taskQueue: string;
@@ -333,7 +355,7 @@ export interface RemoteAgentDefinition {
   tool?: false;
 }
 
-export function defineRemoteAgent(config: RemoteAgentDefinition) {
+export function defineQueueAgent(config: QueueAgentDefinition) {
   return { ...config, kind: "remote" as const };
 }
 

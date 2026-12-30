@@ -684,8 +684,8 @@ exclude tools that set `availableInSubagents: false`.
 
 ## How a delegated session reports to its parent
 
-The parent records each admission before an activity signals the child
-on the same worker queue. The first call starts an independent
+For a local specialist, the parent records each admission before an activity signals
+the child on the same worker queue. The first call starts an independent
 `agentSession`. Later calls signal that session and carry a sequence
 number that lets the child ignore duplicate admissions across runs. Each call
 starts its own deadline at admission. An expiring child tells the parent to

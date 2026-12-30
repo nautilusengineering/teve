@@ -10,6 +10,7 @@ import { defaultToolModelOutput } from "./vendor/eve/tools/model-output.js";
 import { fromJSONSchema } from "zod";
 import { approvalExempt, isManagedTaskTool, isTaskRead } from "./execution/tasks/tools.js";
 import { delegatedActivities } from "./subagents/session.js";
+import { remoteActivities } from "./subagents/http.js";
 import { isInternalAgent } from "./subagents/discovery.js";
 import { validChildBinding } from "./execution/tasks/path.js";
 import { CHILD_BINDING_QUERY, TASK_IDLE_MS, type ChildBinding } from "./execution/tasks/types.js";
@@ -1951,6 +1952,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
     },
 
     ...delegatedActivities(registry, checkedOffering),
+    ...remoteActivities(registry, checkedOffering),
 
     async endSandbox(args: EndSandboxInput): Promise<void> {
       await sandboxOf(args.agent, args.session)?.end(args.sandboxSession, args.session, args.reason);

@@ -73,6 +73,7 @@ export function sessionOperations(host) {
                 const input = {
                     id: options.deliveryId ?? options.idempotencyKey ?? `delivery_${randomUUID()}`,
                     ...messageParts(message, host),
+                    ...(options.outputSchema !== undefined && { outputSchema: options.outputSchema }),
                     // The caller that the route's policy accepted is the sender. A user-scoped connection gets a token for them.
                     ...(options.auth != null && { auth: options.auth }),
                     ...(options.clientTools !== undefined && { clientTools: options.clientTools }),
@@ -195,6 +196,8 @@ export function sessionOperations(host) {
             const first = {
                 id: input.deliveryId ?? `delivery_${randomUUID()}`,
                 ...messageParts(message, host),
+                ...(input.initiatorAuth !== undefined && { initiatorAuth: input.initiatorAuth }),
+                ...(input.input?.outputSchema !== undefined && { outputSchema: input.input.outputSchema }),
                 ...(input.auth != null && { auth: input.auth }),
                 ...(input.input?.clientTools !== undefined && { clientTools: input.input.clientTools }),
                 ...(input.input?.clientToolsAllowedByChannel && { clientToolsAllowedByChannel: true }),

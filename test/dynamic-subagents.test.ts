@@ -13,8 +13,8 @@ import { applyStepDelta } from "../src/dynamic-state.js";
 import { sameChild } from "../src/execution/tasks/table.js";
 import { CHILD_ADMIT, type ChildBinding } from "../src/execution/tasks/types.js";
 import { AgentRegistry } from "../src/loader.js";
-import { defineRemoteAgent } from "../src/define.js";
-import { allowsRemote, readRemoteAgent } from "../src/subagents/definition.js";
+import { defineQueueAgent } from "../src/define.js";
+import { allowsRemote, readQueueAgent } from "../src/subagents/definition.js";
 import { SESSION_WORKFLOW, taskWorkflowId, type AgentManifest, type DynamicFrame, type PreparedModelStep } from "../src/types.js";
 
 const root = mkdtempSync(path.join(import.meta.dirname, ".tmp-"));
@@ -139,14 +139,14 @@ test("a cold worker restores the authorized route and resumes only the matching 
   expect(signal).toHaveBeenCalledTimes(1);
 });
 
-test("remote declarations reject URL transports, credentials, anonymous callers and failed policy checks", () => {
-  const route = defineRemoteAgent({
+test("queue declarations reject HTTP options, anonymous callers and failed policy checks", () => {
+  const route = defineQueueAgent({
     description: "Review", agent: "peer/subagents/review", taskQueue: "private", authorize: () => true,
   });
-  expect(readRemoteAgent(route, "peer.ts")).toEqual(route);
-  expect(() => readRemoteAgent({ ...route, url: "https://invalid.invalid" }, "peer.ts")).toThrow(/Unknown key/);
-  expect(() => readRemoteAgent({ ...route, headers: {} }, "peer.ts")).toThrow(/Unknown key/);
-  expect(() => readRemoteAgent({ ...route, agent: "root" }, "peer.ts")).toThrow(/internal agent/);
+  expect(readQueueAgent(route, "peer.ts")).toEqual(route);
+  expect(() => readQueueAgent({ ...route, url: "https://invalid.invalid" }, "peer.ts")).toThrow(/Unknown key/);
+  expect(() => readQueueAgent({ ...route, headers: {} }, "peer.ts")).toThrow(/Unknown key/);
+  expect(() => readQueueAgent({ ...route, agent: "root" }, "peer.ts")).toThrow(/internal agent/);
   expect(allowsRemote(route, null)).toBe(false);
   expect(allowsRemote(route, { ...auth, principalType: "anonymous" })).toBe(false);
   expect(allowsRemote({ ...route, authorize() { throw new Error("policy failed"); } }, auth)).toBe(false);

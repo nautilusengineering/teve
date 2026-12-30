@@ -9,7 +9,7 @@ export type RequestHandler = (request: Request, info?: { ip?: string | null }) =
  * Reads a request body up to `maxBytes`, checking `content-length` first and cancelling
  * the stream immediately if chunked bytes exceed `maxBytes`. Returns `undefined` when oversized.
  */
-export async function readBoundedRequestBytes(request: Request, maxBytes: number): Promise<Buffer | undefined> {
+export async function readBoundedRequestBytes(request: Pick<Request, "body" | "headers">, maxBytes: number): Promise<Buffer | undefined> {
   const declared = request.headers.get("content-length");
   if (declared !== null) {
     const parsed = Number(declared);

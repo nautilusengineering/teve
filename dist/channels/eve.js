@@ -5,7 +5,7 @@ import { clientJson, clientToolDeclarations, CLIENT_TOOL_BYTES } from "../client
 import { identified, usesRespondUpdate } from "../interactions.js";
 import { readSessionStream } from "../session-stream.js";
 import { taskOwner } from "../execution/tasks/table.js";
-import { CLIENT_TOOL_CLAIM_HEX, clientToolResultKind, validateEphemeralContext } from "../shared.js";
+import { CLIENT_TOOL_CLAIM_HEX, clientToolResultKind, utf8Length, validateEphemeralContext } from "../shared.js";
 import { boundTask } from "../subagents/read.js";
 import { DEFAULT_TASK_QUEUE, EVENTS_QUERY, READ_FROM_QUERY } from "../types.js";
 import { EVE_OBSERVATION_KEY_HEADER, localObservationKey, } from "../vendor/eve/protocol/descendant-observation.js";
@@ -16,6 +16,7 @@ import { HttpError, routeAuth } from "../vendor/eve/public/channels/auth.js";
 import { parseJsonObject } from "../vendor/eve/shared/json.js";
 import { readBoundedRequestBytes } from "./server.js";
 import { matchPath, scoped } from "./routing.js";
+import { forwardedPrincipal } from "./forwarded-principal.js";
 import { currentSessionHost, isOwnSession, sessionOperations, withSessionHost } from "./session.js";
 import { sessionLineTranslator } from "./session-lines.js";
 import { attachRouteSessionCreator, defineChannel, readRouteSessionCreator, SessionNotActiveError, } from "./shims/channel.js";
@@ -329,11 +330,25 @@ function sessionRoutes(input) {
         }
         const requested = isTurnPolicy(body.turnPolicy) ? body.turnPolicy : undefined;
         let turnPolicy = requested ?? input.turnPolicy;
-        let auth = caller;
+        const forwarded = await forwardedPrincipal(body.forwardedPrincipal, caller, input.trustedForwarders);
+        if (forwarded instanceof Response)
+            return forwarded;
+        let outputSchema;
+        if (body.outputSchema !== undefined) {
+            try {
+                outputSchema = parseJsonObject(body.outputSchema);
+                if (body.message === undefined || utf8Length(JSON.stringify(outputSchema)) > 16 * 1024)
+                    throw new TypeError();
+            }
+            catch {
+                return invalid("outputSchema requires a message and must be a JSON object up to 16 KiB.");
+            }
+        }
+        let auth = forwarded.current;
         if (body.message !== undefined && input.onMessage) {
             try {
                 const result = await input.onMessage({
-                    eve: { caller, request, sessionId, clientContext, turnPolicy: requested },
+                    eve: { caller: forwarded.current, request, sessionId, clientContext, turnPolicy: requested },
                 }, body.message);
                 auth = result.auth === null ? null : sessionAuthFromResult(result.auth);
                 if (result.clientContext !== undefined) {
@@ -352,7 +367,7 @@ function sessionRoutes(input) {
         const clientTools = declarations(body, auth);
         if (clientTools instanceof Response)
             return clientTools;
-        return { auth, clientTools, ephemeralContext, turnPolicy };
+        return { auth, initiatorAuth: forwarded.initiator, clientTools, ephemeralContext, turnPolicy, outputSchema };
     };
     const create = async (request, args, auth) => {
         const body = await readBody(request);
@@ -364,17 +379,19 @@ function sessionRoutes(input) {
         const prepared = await prepare(request, body, auth);
         if (prepared instanceof Response)
             return prepared;
-        const { clientTools, ephemeralContext, turnPolicy } = prepared;
+        const { clientTools, ephemeralContext, turnPolicy, outputSchema } = prepared;
         const createSession = readRouteSessionCreator(args);
         if (createSession === undefined)
             throw new Error("This route works only inside teve's channel handler.");
         const created = await createSession({
             auth: prepared.auth,
+            ...(prepared.initiatorAuth !== undefined && { initiatorAuth: prepared.initiatorAuth }),
             ...(body.message !== undefined && {
                 ...deliveryTransport(body),
                 input: {
                     message: body.message,
                     ...clientTools,
+                    ...(outputSchema !== undefined && { outputSchema }),
                     ...(ephemeralContext !== undefined && { ephemeralContext }),
                     ...(turnPolicy !== undefined && { turnPolicy }),
                 },
@@ -389,11 +406,12 @@ function sessionRoutes(input) {
         const prepared = await prepare(request, body, auth, sessionId);
         if (prepared instanceof Response)
             return prepared;
-        const { clientTools, ephemeralContext, turnPolicy } = prepared;
+        const { clientTools, ephemeralContext, turnPolicy, outputSchema } = prepared;
         const session = args.attachSession(sessionId);
         if (body.message !== undefined) {
             const sent = await session.send(body.message, {
                 ...clientTools,
+                ...(outputSchema !== undefined && { outputSchema }),
                 auth: prepared.auth,
                 ...deliveryTransport(body),
                 ...(ephemeralContext !== undefined && { ephemeralContext }),

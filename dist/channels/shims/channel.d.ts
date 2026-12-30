@@ -165,6 +165,7 @@ export interface Session {
 export type AttachSessionFn = (sessionId: string) => Session;
 export type ChannelResolveSession = (address: string) => Promise<Session | undefined>;
 export interface RunInput {
+    readonly initiatorAuth?: SessionAuthContext;
     readonly interactionTransport?: "http";
     readonly admissionOnly?: false;
     readonly auth?: SessionAuthContext | null;
@@ -181,6 +182,7 @@ export interface RunInput {
         readonly clientTools?: MessageInput["clientTools"];
         readonly clientToolsAllowedByChannel?: true;
         readonly message?: MessageContent;
+        readonly outputSchema?: JsonObject;
         readonly context?: readonly string[];
         readonly ephemeralContext?: readonly string[];
         readonly turnPolicy?: TurnPolicy;

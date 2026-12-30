@@ -1,6 +1,10 @@
 export type {
   AgentConfig,
   RemoteAgentDefinition,
+  RemoteAgentDefinitionInput,
+  RemoteAgentUrl,
+  OutboundAuthFn,
+  QueueAgentDefinition,
   CompactionConfig,
   CompactionStrategy,
   DisabledTool,
@@ -32,6 +36,7 @@ export type {
 export {
   defineAgent,
   defineRemoteAgent,
+  defineQueueAgent,
   defineConfig,
   defineDynamic,
   defineInstructions,

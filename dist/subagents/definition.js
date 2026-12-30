@@ -1,8 +1,8 @@
 import { isDynamic } from "../define.js";
 import { digest } from "../dynamic-step.js";
 import { expectObjectRecord, expectOnlyKnownKeys } from "../shared.js";
-export function readRemoteAgent(value, file) {
-    const message = `${file} must export defineRemoteAgent with a worker queue, internal agent and authorization policy.`;
+export function readQueueAgent(value, file) {
+    const message = `${file} must export defineQueueAgent with a worker queue, internal agent and authorization policy.`;
     const record = expectObjectRecord(value, message);
     expectOnlyKnownKeys(record, ["kind", "agent", "taskQueue", "description", "authorize", "tool"], message);
     if (record.kind !== "remote" || typeof record.agent !== "string" ||
@@ -39,7 +39,7 @@ export async function resolveSpecialist(source, context, routes) {
     if (value === null)
         return;
     if (source.remote) {
-        const route = readRemoteAgent(value, file);
+        const route = readQueueAgent(value, file);
         if (!allowsRemote(route, context.session.auth.current))
             return;
         routes.set(agent, route);
@@ -51,4 +51,21 @@ export async function resolveSpecialist(source, context, routes) {
     if (typeof record.model !== "string" || !record.model.trim() || record.model.length > 256)
         throw new Error(message);
     return { name, agent, ...visibility(record, file), specialistModel: record.model };
+}
+export function readHttpAgent(value, file) {
+    const message = `${file} must export defineRemoteAgent with an HTTP(S) URL and a description.`;
+    const record = expectObjectRecord(value, message);
+    expectOnlyKnownKeys(record, ["kind", "url", "description", "path", "auth", "headers", "forwardPrincipal", "tool"], message);
+    if (record.kind !== "remote" || typeof record.description !== "string" || !record.description.trim() ||
+        (typeof record.url !== "string" && typeof record.url !== "function") ||
+        typeof record.path !== "string" || !/^\/(?![\/\\])/.test(record.path) ||
+        (record.auth !== undefined && typeof record.auth !== "function") ||
+        (record.headers !== undefined && typeof record.headers !== "function" &&
+            (record.headers === null || typeof record.headers !== "object" || Array.isArray(record.headers))) ||
+        (record.forwardPrincipal !== undefined && typeof record.forwardPrincipal !== "boolean") ||
+        (record.tool !== undefined && typeof record.tool !== "boolean" && record.tool !== "deferred"))
+        throw new Error(message);
+    if (record.tool === "deferred")
+        throw new Error(`${file}: deferred HTTP subagents are unavailable. Use true or false for tool.`);
+    return record;
 }

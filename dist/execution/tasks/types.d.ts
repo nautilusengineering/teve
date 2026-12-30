@@ -5,6 +5,7 @@ import type { Answer } from "../../vendor/eve/protocol/session-events/families/r
 import type { InteractionOutcome } from "../../vendor/eve/protocol/session-events/families/interaction.js";
 import type { SessionAuthContext } from "../../channels/shims/channel.js";
 export interface TaskTarget {
+    remoteHttp?: true;
     specialistModel?: string;
     route?: string;
     name: string;
@@ -56,6 +57,13 @@ export interface ChildAdmission {
         interactions: boolean;
         sessionDeadlines?: true;
     };
+}
+export interface RemoteSession {
+    sessionId: string;
+    destination: string;
+}
+export interface RemoteDelivery extends RemoteSession {
+    deliveryId: string;
 }
 export type TaskOutcome = Extract<TurnOutcome, {
     type: "reply" | "error" | "cancelled";
