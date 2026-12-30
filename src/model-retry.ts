@@ -73,6 +73,17 @@ export function readModelRetryState(checkpoint: unknown, attempt: number): { sta
   return { state: checkpoint.state as unknown as ModelRetryState, reset: checkpoint.reset !== false };
 }
 
+export function afterLostModelAttempt(
+  lastHeartbeat: unknown, initial?: ModelRetryState,
+): { state: ModelRetryState; reset: boolean } | undefined {
+  const last = isObject(lastHeartbeat) ? lastHeartbeat : {};
+  if (last.providerTool === true) return;
+  const entered = isObject(last.state) ? last.state as unknown as ModelRetryState
+    : initial ?? { calls: 0, emptyRetries: 0, transientRetries: 0 };
+  const state = nextModelRetry({ ...entered, calls: entered.calls + 1 }, { kind: "transient" });
+  return state && { state, reset: true };
+}
+
 export function retryDetails(state: ModelRetryState) {
   return { kind: MODEL_RECOVERY_STATE, state };
 }

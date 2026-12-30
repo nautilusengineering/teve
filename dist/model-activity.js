@@ -56,7 +56,7 @@ import { Context } from "@temporalio/activity";
 import { ApplicationFailure } from "@temporalio/common";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import { isContextOverflow, MODEL_CONTEXT_OVERFLOW } from "./context-overflow.js";
-import { MAX_MODEL_STREAM_ATTEMPTS, modelRetryDelay, nextModelRetry, readModelRetryState, retryDetails, transientModelError, } from "./model-retry.js";
+import { afterLostModelAttempt, MAX_MODEL_STREAM_ATTEMPTS, modelRetryDelay, nextModelRetry, readModelRetryState, retryDetails, transientModelError, } from "./model-retry.js";
 import { providerAttempt, providerRejection, withoutImages } from "./tools/provider-tools.js";
 import { isObject } from "./vendor/eve/shared/guards.js";
 import { MODEL_RESTART } from "./types.js";
@@ -149,7 +149,9 @@ class EmptyModelResponse extends Error {
 async function runModelAttempt(args, streaming, invoke) {
     const context = Context.current();
     const { attempt, heartbeatDetails } = context.info;
-    const resumed = attempt > 1 ? readModelRetryState(heartbeatDetails, attempt) : undefined;
+    const resumed = attempt > 1
+        ? readModelRetryState(heartbeatDetails, attempt) ?? afterLostModelAttempt(heartbeatDetails, args.retryState)
+        : undefined;
     const checkpoint = resumed?.state ?? args.retryState;
     if ((attempt > 1 && resumed === undefined) || (checkpoint?.calls ?? 0) >= MAX_MODEL_STREAM_ATTEMPTS) {
         throw ApplicationFailure.nonRetryable("The previous model attempt could not be safely retried.", "UnconfirmedModelAttempt");
@@ -161,7 +163,9 @@ async function runModelAttempt(args, streaming, invoke) {
     };
     const progress = { providerTool: false, output: false, reset: resumed?.reset ?? false };
     const scoped = { state, initial: args.adjustment };
-    const heartbeat = setInterval(() => context.heartbeat(heartbeatDetails), HEARTBEAT_INTERVAL_MS);
+    const heartbeat = setInterval(() => context.heartbeat({
+        attempt, state: checkpoint, ...(progress.providerTool && { providerTool: true }),
+    }), HEARTBEAT_INTERVAL_MS);
     const cap = state.adjustment?.maxOutputTokens;
     const options = retryEmptyResponse(cap === undefined ? args.options : {
         ...args.options,

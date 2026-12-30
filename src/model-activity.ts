@@ -7,7 +7,7 @@ import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import type { wrapProvider } from "ai";
 import { isContextOverflow, MODEL_CONTEXT_OVERFLOW } from "./context-overflow.js";
 import {
-  MAX_MODEL_STREAM_ATTEMPTS, modelRetryDelay, nextModelRetry, readModelRetryState, retryDetails, transientModelError,
+  afterLostModelAttempt, MAX_MODEL_STREAM_ATTEMPTS, modelRetryDelay, nextModelRetry, readModelRetryState, retryDetails, transientModelError,
   type EmptyResponseNudge, type ModelAdjustment, type ModelRetryReason, type ModelRetryState,
 } from "./model-retry.js";
 import { providerAttempt, providerRejection, withoutImages } from "./tools/provider-tools.js";
@@ -139,7 +139,9 @@ async function runModelAttempt(
 ): Promise<ModelActivityResult> {
   const context = Context.current();
   const { attempt, heartbeatDetails } = context.info;
-  const resumed = attempt > 1 ? readModelRetryState(heartbeatDetails, attempt) : undefined;
+  const resumed = attempt > 1
+    ? readModelRetryState(heartbeatDetails, attempt) ?? afterLostModelAttempt(heartbeatDetails, args.retryState)
+    : undefined;
   const checkpoint = resumed?.state ?? args.retryState;
   if ((attempt > 1 && resumed === undefined) || (checkpoint?.calls ?? 0) >= MAX_MODEL_STREAM_ATTEMPTS) {
     throw ApplicationFailure.nonRetryable("The previous model attempt could not be safely retried.", "UnconfirmedModelAttempt");
@@ -151,7 +153,9 @@ async function runModelAttempt(
   };
   const progress = { providerTool: false, output: false, reset: resumed?.reset ?? false };
   const scoped: NonNullable<ReturnType<typeof providerAttempt.getStore>> = { state, initial: args.adjustment };
-  const heartbeat = setInterval(() => context.heartbeat(heartbeatDetails), HEARTBEAT_INTERVAL_MS);
+  const heartbeat = setInterval(() => context.heartbeat({
+    attempt, state: checkpoint, ...(progress.providerTool && { providerTool: true }),
+  }), HEARTBEAT_INTERVAL_MS);
   const cap = state.adjustment?.maxOutputTokens;
   const options = retryEmptyResponse(cap === undefined ? args.options : {
     ...args.options,
