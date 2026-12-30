@@ -1,3 +1,5 @@
+import { inWorkflowContext, patched } from "@temporalio/workflow";
+import { isObject } from "./vendor/eve/shared/guards.js";
 import { artifactLabel, toolMediaHandle } from "./tool-media-ref.js";
 import { utf8Length } from "./shared.js";
 // Adapted from harness/compaction/{config,engine,prompt}.ts and harness/token-estimate.ts in
@@ -97,18 +99,129 @@ export function compactionLimits(settings: CompactionSettings): CompactionLimits
 
 const ratioOf = (state: CompactionState) => state.estimateRatio ?? DEFAULT_ESTIMATE_RATIO;
 
-export function estimateTokens(value: unknown): number {
-  let mediaTokens = 0;
-  const serialized = JSON.stringify(value, (_key, candidate: unknown) => {
-    if (candidate === null || typeof candidate !== "object") return candidate;
-    const part = candidate as { type?: unknown; mediaType?: unknown };
-    if ((part.type !== "file" && part.type !== "image" && part.type !== "media") || typeof part.mediaType !== "string") {
-      return candidate;
+const DENSE_TEXT_CHUNK_CHARS = 65_536;
+
+function denseTextTokens(
+  text: string,
+  minBonus: number,
+  includeSinglePunctuation: boolean,
+): number {
+  const spans =
+    /[A-Za-z0-9+/_=-]{20,}|(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]{8,}|\d+|[{}[\],":]+|\\[nrt]|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu;
+  let bonus = 0;
+  for (let offset = 0; offset < text.length;) {
+    let end = Math.min(text.length, offset + DENSE_TEXT_CHUNK_CHARS);
+    if (
+      end < text.length &&
+      text.charCodeAt(end - 1) >= 0xd800 &&
+      text.charCodeAt(end - 1) <= 0xdbff
+    ) {
+      end += 1;
     }
+    const chunk = offset === 0 && end === text.length ? text : text.slice(offset, end);
+    for (const [span] of chunk.matchAll(spans)) {
+      const bytes = utf8Length(span);
+      let tokens: number;
+      if (/^\d+$/.test(span)) tokens = Math.ceil(span.length / 3);
+      else if (span.length >= 8 && /[0-9]/.test(span) && /[A-Za-z]/.test(span)) {
+        tokens = span.length / 1.35;
+      } else if (/^[{}[\],":\\]/.test(span)) {
+        if (!includeSinglePunctuation && (span.length === 1 || span.startsWith("\\"))) continue;
+        tokens = Math.ceil(span.length / 2);
+      } else if (bytes !== span.length) tokens = bytes / 2.7;
+      else continue;
+      bonus += Math.max(0, tokens - bytes / 4);
+    }
+    offset = end;
+  }
+  return bonus >= minBonus ? bonus : 0;
+}
+
+function omitProviderOptions(
+  record: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, unknown>> {
+  if (!Object.hasOwn(record, "providerOptions")) return record;
+  const { providerOptions: _ignored, ...rest } = record;
+  return rest;
+}
+
+function stripToolResultOutputProviderOptions(
+  output: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, unknown>> {
+  let next = omitProviderOptions(output);
+  if (next.type === "content" && Array.isArray(next.value)) {
+    const items = next.value as readonly unknown[];
+    const nextValue = items.map(stripPartProviderOptions);
+    if (nextValue.some((entry, index) => entry !== items[index])) {
+      next = { ...next, value: nextValue };
+    }
+  }
+  return next;
+}
+
+function stripPartProviderOptions(part: unknown): unknown {
+  if (!isObject(part)) return part;
+  let next: Readonly<Record<string, unknown>> = omitProviderOptions(part);
+  if (next.type === "provider-opaque" && isObject(next.payload)) {
+    const cleanedPayload = stripPartProviderOptions(next.payload);
+    if (cleanedPayload !== next.payload) {
+      next = { ...next, payload: cleanedPayload };
+    }
+  }
+  if (next.type === "tool-result" && isObject(next.output)) {
+    const cleanedOutput = stripToolResultOutputProviderOptions(next.output);
+    if (cleanedOutput !== next.output) {
+      next = { ...next, output: cleanedOutput };
+    }
+  }
+  return next;
+}
+
+function stripMessageProviderOptions(value: unknown): unknown {
+  if (!isObject(value)) return value;
+  const cleaned = stripPartProviderOptions(value) as Readonly<Record<string, unknown>>;
+  const { content } = cleaned;
+  if (typeof cleaned.role === "string" && Array.isArray(content)) {
+    const nextContent = content.map(stripPartProviderOptions);
+    if (nextContent.some((part, index) => part !== content[index])) {
+      return { ...cleaned, content: nextContent };
+    }
+  }
+  return cleaned;
+}
+
+export function estimateTokens(value: unknown, scale = 1): number {
+  let mediaTokens = 0;
+  const serialize = (item: unknown) => JSON.stringify(item, (_key, part: unknown) => {
+    if (!isObject(part) || (part.type !== "file" && part.type !== "image" && part.type !== "media") ||
+        typeof part.mediaType !== "string") return part;
     if (part.mediaType.startsWith("image/")) mediaTokens += IMAGE_TOKENS;
     return { mediaType: part.mediaType, type: part.type };
-  });
-  return Math.ceil(utf8Length(serialized ?? "") / 4) + mediaTokens;
+  }) ?? "";
+  let changed = false;
+  let bonus = 0;
+  const measure = (message: unknown) => {
+    const cleaned = stripMessageProviderOptions(message);
+    if (cleaned !== message) changed = true;
+    const before = mediaTokens;
+    const serialized = serialize(cleaned);
+    const size = utf8Length(serialized);
+    if (serialized.length >= 1024 && isObject(message) && (message.role === "tool" || message.role === "user")) {
+      const tool = message.role === "tool";
+      const uplift = denseTextTokens(serialized, tool ? 32 : 64, tool);
+      bonus += Math.max(0, uplift - (size / 4 + mediaTokens - before) * Math.max(0, scale - 1));
+    }
+    return size;
+  };
+  let bytes = Array.isArray(value)
+    ? value.reduce((sum: number, item: unknown) => sum + measure(item), 2 + Math.max(0, value.length - 1))
+    : measure(value);
+  if ((changed || bonus > 0) && inWorkflowContext() && !patched("measure-visible-message-tokens")) {
+    mediaTokens = 0;
+    bytes = utf8Length(serialize(value));
+    bonus = 0;
+  }
+  return (Math.ceil(bytes / 4) + mediaTokens) * scale + Math.ceil(bonus);
 }
 
 const PROMPT_OVERHEAD_TOKENS = estimateTokens([
@@ -118,12 +231,12 @@ const PROMPT_OVERHEAD_TOKENS = estimateTokens([
 
 export function inputTokenCount(messages: readonly ModelMessage[], state: CompactionState, overhead = 0): number {
   const { inputTokens, promptMessages } = state;
-  const real = (estimate: number) => Math.ceil(estimate * ratioOf(state));
+  const scale = ratioOf(state);
   if (inputTokens === undefined || promptMessages === undefined || promptMessages > messages.length) {
-    return real(estimateTokens(messages) + overhead);
+    return Math.ceil(estimateTokens(messages, scale) + overhead * scale);
   }
   const appended = messages.slice(promptMessages);
-  return inputTokens + (appended.length === 0 ? 0 : real(estimateTokens(appended)));
+  return inputTokens + (appended.length === 0 ? 0 : Math.ceil(estimateTokens(appended, scale)));
 }
 
 export function shouldCompact(

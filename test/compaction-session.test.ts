@@ -233,3 +233,11 @@ test("a failed post-turn compaction does not fail the already-settled turn", asy
   expect(after).toHaveLength(6);
   expect(after.some((message) => message.content === CHECKPOINT_MARKER)).toBe(false);
 });
+
+test("dense identifiers trigger compaction earlier than prose of the same size", async () => {
+  const prose = await turn("prose-usage", "word ".repeat(520));
+  const dense = await turn("dense-usage", "ab34c".repeat(520));
+  expect(types(prose)).not.toContain("context.started");
+  expect(types(dense)).toContain("context.started");
+  expect(dense.at(-1)?.type).toBe("turn.end");
+});

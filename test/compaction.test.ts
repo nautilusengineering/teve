@@ -354,3 +354,26 @@ describe("a compaction", () => {
     ]);
   });
 });
+
+test("provider options are invisible, even on nested parts, but tool payloads still count", () => {
+  const providerOptions = { anthropic: { signature: "a".repeat(40_000) } };
+  const message = (metadata: object) => [{
+    role: "tool", ...metadata, content: [{
+      type: "tool-result", ...metadata,
+      output: { type: "content", ...metadata, value: [{ type: "text", text: "ok", ...metadata }] },
+    }],
+  }];
+  const annotated = message({ providerOptions });
+  const before = JSON.stringify(annotated);
+  expect(estimateTokens(annotated)).toBe(estimateTokens(message({})));
+  expect(JSON.stringify(annotated)).toBe(before);
+  const payload = { type: "json", value: { providerOptions } };
+  expect(estimateTokens([{ role: "tool", content: [{ type: "tool-result", output: payload }] }])).toBeGreaterThan(10_000);
+  expect(estimateTokens([{ role: "assistant", content: [{ type: "text", text: "Done.", providerOptions }] }])).toBe(17);
+});
+
+test("dense tool results count more than prose and small values keep the original estimate", () => {
+  const ids = "a1b2c3d4".repeat(500);
+  expect(estimateTokens(toolRound("query", ids))).toBeGreaterThan(estimateTokens(toolRound("query", "a ".repeat(2000))) * 2);
+  expect(estimateTokens([user("0123456789")])).toBe(estimateTokens([user("abcdefghij")]));
+});

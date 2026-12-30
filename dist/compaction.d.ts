@@ -32,7 +32,7 @@ export interface CompactionLimits {
     background?: number;
 }
 export declare function compactionLimits(settings: CompactionSettings): CompactionLimits;
-export declare function estimateTokens(value: unknown): number;
+export declare function estimateTokens(value: unknown, scale?: number): number;
 export declare function inputTokenCount(messages: readonly ModelMessage[], state: CompactionState, overhead?: number): number;
 export declare function shouldCompact(messages: readonly ModelMessage[], state: CompactionState, limits: CompactionLimits, overhead?: number): boolean;
 export declare function withMeasurement(state: CompactionState, call: {
