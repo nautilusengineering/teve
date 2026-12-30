@@ -59,6 +59,12 @@ export default defineMemory({
               .filter((line) => line.includes(q)),
           }),
         }),
+        ask: defineTool({
+          description: "Ask the person one question.",
+          inputSchema: z.object({ question: z.string() }),
+          endsTurn: true,
+          execute: ({ question }) => ({ asked: question }),
+        }),
       };
     },
   }),

@@ -438,7 +438,7 @@ export type ToolOutputMode = "views-v1";
 
 /** What the workflow knows about a tool. The `execute` function stays in the worker. */
 export type DeferredTarget = Pick<ToolManifest,
-  "name" | "timeout" | "retries" | "approval" | "authoredWorkflow" | "outputMode" | "readOnly"> & { source: string };
+  "name" | "timeout" | "retries" | "approval" | "authoredWorkflow" | "outputMode" | "readOnly" | "endsTurn"> & { source: string };
 
 export interface ToolManifest {
   deferredTargets?: DeferredTarget[];
@@ -461,6 +461,7 @@ export interface ToolManifest {
   taskRead?: true;
   /** Hints that the tool is read-only and safe for Claude Code to run concurrently with other read-only calls. */
   readOnly?: true;
+  endsTurn?: true;
   connection?: boolean;
 }
 

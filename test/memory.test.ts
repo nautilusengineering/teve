@@ -100,6 +100,18 @@ test("the model calls a slot's tool as <slot>__<tool>, bound to the turn's scope
   expect(tools).toContain("Notes from earlier sessions.\\n\\nSearch the notes.");
 });
 
+test("a slot's endsTurn tool ends the turn with no reply, and the model reads eve's sentence", async () => {
+  const before = mock.model.doStreamCalls.length;
+  const outputs = await send("ask", 'call notes__ask {"question":"Which repo?"}');
+  expect(outputs.find((output) => output.type === "tool.result" && output.tool === "notes__ask"))
+    .toMatchObject({ output: { asked: "Which repo?" } });
+  expect(outputs.at(-1)).toEqual({ type: "turn.end", text: "" });
+  expect(mock.model.doStreamCalls.length - before).toBe(1);
+  const ask = mock.model.doStreamCalls.at(-1)?.tools?.find((tool) => tool.name === "notes__ask");
+  expect(ask?.type === "function" && ask.description)
+    .toMatch(/^Notes from earlier sessions\.\n\nAsk the person one question\.\n\nCalling this tool ends your turn once it succeeds/);
+});
+
 test("fileMemory keeps one document for each principal, which the model edits and a later session recalls", async () => {
   const saved = await send("file-1", 'call memory__save_memory {"text":"  Likes   oolong tea. "}', alice, "filer");
   expect(saved.some((output) => output.type === "tool.result" && output.tool === "memory__save_memory")).toBe(true);

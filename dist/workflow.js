@@ -333,8 +333,10 @@ function providerAnswer(schema, text) {
     return schemaProblem(schema, input, "input") === undefined ? { input } : undefined;
 }
 const endsWithoutReply = (agent) => ({ steps }) => {
-    const quiet = new Set(agent.tools.flatMap((manifest) => (manifest.workflow === "no_reply" ? [manifest.name] : [])));
-    return steps.at(-1)?.toolResults.some((result) => quiet.has(result.toolName)) ?? false;
+    return steps.at(-1)?.toolResults.some((result) => {
+        const tool = agent.tools.find(({ name }) => name === result.toolName);
+        return tool !== undefined && (tool.workflow === "no_reply" || tool.endsTurn || deferredTarget(tool, result.input)?.endsTurn);
+    }) ?? false;
 };
 function completedStep(step) {
     const usage = step.usage;
@@ -504,7 +506,8 @@ function toolRuns(agent, events, sandbox, session, turn) {
             if (target || connection) {
                 const problem = schemaProblem(manifest.inputSchema, input, "input");
                 const error = problem !== undefined ? invalidInput(problem) :
-                    programOwner !== undefined && target?.authoredWorkflow ? new Error("Workflow tools cannot run inside a program.") : undefined;
+                    programOwner !== undefined && target?.endsTurn ? new Error("Tools that end the turn cannot run inside a program.") :
+                        programOwner !== undefined && target?.authoredWorkflow ? new Error("Workflow tools cannot run inside a program.") : undefined;
                 if (error && !wf.patched("report-invalid-catalog-calls"))
                     throw error;
                 const resolved = createRun({
@@ -631,6 +634,8 @@ function toolRuns(agent, events, sandbox, session, turn) {
                 // Opted-in turns read their frozen requester even if another person submitted a message or response.
                 const promptCall = programOwner !== undefined && wf.patched("clean-up-program-prompts")
                     ? { ...call, program: true } : call;
+                if (manifest.endsTurn && session.workingTasks?.())
+                    throw new Error("Wait for working tasks before ending the turn.");
                 const output = manifest.subscription
                     ? await session.runSubscriptionTool(request)
                     : manifest.workflow
