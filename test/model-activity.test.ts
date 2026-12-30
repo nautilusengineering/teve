@@ -2,7 +2,7 @@ import { ApplicationFailure } from "@temporalio/common";
 import { wrapLanguageModel } from "ai";
 import { convertArrayToReadableStream, MockLanguageModelV4 } from "ai/test";
 import { afterEach, expect, test, vi } from "vitest";
-import type { ModelCall, ModelPart, ModelResult } from "../src/model-activity.js";
+import { modelHeartbeatDetails, type ModelCall, type ModelPart, type ModelResult } from "../src/model-activity.js";
 import { defineModel, isDefinedModel, modelSignInName, type DefinedModel } from "../src/model-credentials.js";
 import { callCredentialedModel, type CredentialedModelAttempt, type CredentialedModelCall } from "../src/credentialed-model-activity.js";
 import { modelRetryDelay } from "../src/model-retry.js";
@@ -418,11 +418,65 @@ test("a stall and a rate limit share transient allowance and a provider retry de
     finishReason: finish.finishReason,
   });
   expect(recovered.doStreamCalls).toHaveLength(1);
+});
 
-  const stale = setup(recovered, { attempt: 4, heartbeatDetails: checkpoint });
-  await expect(stale.environment.run(stale.activities.invokeModelStreaming, call))
-    .rejects.toMatchObject({ nonRetryable: true });
-  expect(recovered.doStreamCalls).toHaveLength(1);
+test("an attempt that ended without a report is retried as one transient failure", async () => {
+  const model = streaming(finish);
+  const afterRestart = setup(model, { attempt: 2 });
+  await expect(afterRestart.environment.run(afterRestart.activities.invokeModelStreaming, call))
+    .resolves.toMatchObject({ finishReason: finish.finishReason });
+  expect(afterRestart.published[0]?.part).toEqual({ type: "restart" });
+
+  const entered = { calls: 3, emptyRetries: 0, transientRetries: 3 };
+  const heartbeats = vi.fn();
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const held = Promise.withResolvers<void>();
+  const slow = new MockLanguageModelV4({
+    doStream: async () => {
+      await held.promise;
+      return { stream: convertArrayToReadableStream([finish]) };
+    },
+  });
+  const waiting = setup(slow, { attempt: 5, heartbeatDetails: { attempt: 4, state: entered } });
+  waiting.environment.on("heartbeat", heartbeats);
+  const running = waiting.environment.run(waiting.activities.invokeModelStreaming, call);
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(heartbeats).toHaveBeenLastCalledWith({ attempt: 5, state: { ...entered, calls: 4, transientRetries: 4 } });
+  held.resolve();
+  await running;
+
+  const spent = setup(model, { attempt: 6, heartbeatDetails: heartbeats.mock.lastCall?.[0] });
+  await expect(spent.environment.run(spent.activities.invokeModelStreaming, call))
+    .rejects.toMatchObject({ type: "UnconfirmedModelAttempt", nonRetryable: true });
+  const afterTool = setup(model, { attempt: 2, heartbeatDetails: { attempt: 1, providerTool: true } });
+  await expect(afterTool.environment.run(afterTool.activities.invokeModelStreaming, call))
+    .rejects.toMatchObject({ type: "UnconfirmedModelAttempt", nonRetryable: true });
+  expect(model.doStreamCalls).toHaveLength(1);
+});
+
+test("a heartbeat around the model call reports the current attempt, so a retry never repeats a provider tool", async () => {
+  const held = Promise.withResolvers<void>();
+  const model = new MockLanguageModelV4({
+    doStream: async () => ({
+      stream: new ReadableStream<ModelPart>({
+        async start(controller) {
+          controller.enqueue({ type: "tool-call", toolCallId: "search", toolName: "web_search", input: "{}", providerExecuted: true });
+          await held.promise;
+          controller.enqueue(finish);
+          controller.close();
+        },
+      }),
+    }),
+  });
+  const previous = { attempt: 2, state: { calls: 1, emptyRetries: 0, transientRetries: 1 } };
+  const { activities, environment } = setup(model, { attempt: 2, heartbeatDetails: previous });
+  await environment.run(async () => {
+    expect(modelHeartbeatDetails()).toEqual(previous);
+    const running = activities.invokeModelStreaming(call);
+    await expect.poll(() => modelHeartbeatDetails()).toEqual({ ...previous, providerTool: true });
+    held.resolve();
+    await running;
+  });
 });
 
 test("Retry-After supports seconds, milliseconds, and HTTP dates with Eve's upper bound", () => {

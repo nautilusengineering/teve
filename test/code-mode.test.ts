@@ -383,7 +383,7 @@ describe("code mode in a Temporal session", () => {
       const latest = options.prompt.at(-1);
       if (latest?.role === "user" && latest.content.some((part) => part.type === "text" && part.text.startsWith("[Tasks]"))) {
         const command = options.prompt.findLastIndex((message) => message.role === "user" &&
-          message.content.some((part) => part.type === "text" && /^call (foreground|toolbox|resumable) /.test(part.text)));
+          message.content.some((part) => part.type === "text" && /^call (foreground|toolbox|resumable|bash) /.test(part.text)));
         if (command >= 0 && !options.prompt.slice(command + 1).some((message) => message.role === "tool")) {
           return await rootMock.doStream({ ...options, prompt: [...options.prompt, options.prompt[command]!] });
         }
@@ -836,6 +836,30 @@ describe("code mode in a Temporal session", () => {
     );
     expect(JSON.stringify(messages)).not.toContain("client only");
   }, 20_000);
+
+  test.each(["parallel", "steered"])("%s bash calls share the sandbox without waiting for each other", async (kind) => {
+    const target = { agent: "standalone", session: `overlap-${kind}` };
+    const meet = (own: string, other: string) =>
+      `touch ${own}; for i in $(seq 1 60); do if [ -f ${other} ]; then echo met; exit 0; fi; sleep 0.1; done; echo alone`;
+    const events: SessionOutput[] = [];
+    const calls = kind === "parallel"
+      ? "parallel " + JSON.stringify([["bash", { command: meet("a", "b") }], ["bash", { command: meet("b", "a") }]])
+      : "call bash " + JSON.stringify({ command: meet("a", "b") });
+    const turn = collect(sendMessage(env.client, { ...target, text: calls }), events);
+    if (kind === "steered") {
+      const send = (text: string) => env.client.workflow.getHandle(sessionWorkflowId(target)).startUpdate(MESSAGE_UPDATE, {
+        args: [{ id: crypto.randomUUID(), text }], waitForStage: "ACCEPTED",
+      });
+      await waitFor(events, "tool.call");
+      const first = await send("say change of plans");
+      await waitFor(events, "task.started");
+      const second = await send("call bash " + JSON.stringify({ command: meet("b", "a") }));
+      await Promise.all([first.result(), second.result()]);
+    }
+    await turn;
+    expect(events.flatMap((event) => "output" in event ? [event.output] : [])
+      .filter((output) => output === "met\n" || output === "alone\n")).toEqual(["met\n", "met\n"]);
+  }, 30_000);
 
   test.each(["foreground", "workflow"])("cancels %s through its task receipt", async (tool) => {
     const events: SessionOutput[] = [];

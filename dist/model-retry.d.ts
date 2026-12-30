@@ -42,6 +42,10 @@ export declare function readModelRetryState(checkpoint: unknown, attempt: number
     state: ModelRetryState;
     reset: boolean;
 } | undefined;
+export declare function afterLostModelAttempt(lastHeartbeat: unknown, initial?: ModelRetryState): {
+    state: ModelRetryState;
+    reset: boolean;
+} | undefined;
 export declare function retryDetails(state: ModelRetryState): {
     kind: string;
     state: ModelRetryState;

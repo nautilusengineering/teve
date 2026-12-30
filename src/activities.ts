@@ -1,7 +1,7 @@
 import { ActivityState, withActivityState, withoutWorkflowStepState, WorkflowStepStateError } from "./activity-state.js";
 import { STATE_TOOL_FAILURE, stateReadResult, type StateChange, type StateReadResult, type StateSnapshot } from "./session-state.js";
 import { callCredentialedModel, type CredentialedModelCall, type CredentialedModelAttempt } from "./credentialed-model-activity.js";
-import { MODEL_HEARTBEAT_INTERVAL_MS, type Model } from "./model-activity.js";
+import { MODEL_HEARTBEAT_INTERVAL_MS, modelHeartbeatDetails, type Model } from "./model-activity.js";
 import type { CredentialModel } from "./model-credentials.js";
 import { readProjectInstructions } from "./extensions.js";
 import { clientToolValue } from "./client-tool-schema.js";
@@ -1515,7 +1515,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
         return await callCredentialedModel(
           input, configured.credentialedModel, options.wrapCredentialedModel, process.env[PUBLIC_URL_ENV] || registry.publicUrl,
         );
-      }, { interval: MODEL_HEARTBEAT_INTERVAL_MS, details: () => Context.current().info.heartbeatDetails });
+      }, { interval: MODEL_HEARTBEAT_INTERVAL_MS, details: () => modelHeartbeatDetails() });
     },
     async runWorkflowProgramStep(input: ProgramStepInput) {
       const { runWorkflowProgramStep } = await import("./execution/code-mode/sandbox.js");
@@ -1660,12 +1660,9 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
                 context.client, args.sessionId, [EVENTS_TOPIC, MODEL_TOPIC], input.channel.offset, context.cancellationSignal,
               ),
               async (checkpoint, streaming) => {
-                let saved;
-                if (stateOperation !== undefined && state !== undefined) {
-                  if (state.commitDue(streaming)) await state.finish(stateOperation, checkpoint.offset);
-                  saved = state.checkpoint();
-                  if (saved === undefined) return;
-                }
+                const saved = stateOperation === undefined || state === undefined ? {}
+                  : await state.checkpoint(stateOperation, checkpoint.offset, streaming);
+                if (saved === undefined) return;
                 latest = { ...checkpoint, ...saved };
                 context.heartbeat(latest);
               }
@@ -2288,12 +2285,9 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
                     .catch(() => undefined);
                 },
                 checkpoint: async (checkpoint, streaming) => {
-                  let saved;
-                  if (args.stateOperation !== undefined && state !== undefined) {
-                    if (state.commitDue(streaming)) await state.finish(args.stateOperation, checkpoint.cursor.offset);
-                    saved = state.checkpoint();
-                    if (saved === undefined) return;
-                  }
+                  const saved = args.stateOperation === undefined || state === undefined ? {}
+                    : await state.checkpoint(args.stateOperation, checkpoint.cursor.offset, streaming);
+                  if (saved === undefined) return;
                   latest = { ...checkpoint, ...saved };
                   context.heartbeat(latest);
                 },

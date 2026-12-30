@@ -1,4 +1,5 @@
 import { type TokenUsage } from "./session-budget.js";
+import { Context } from "@temporalio/activity";
 import type { WorkerOptions } from "@temporalio/worker";
 import type { wrapProvider } from "ai";
 import { type ModelAdjustment, type ModelRetryState } from "./model-retry.js";
@@ -33,6 +34,7 @@ export interface ModelActivities {
     }): Promise<ModelActivityResult>;
 }
 export declare const MODEL_HEARTBEAT_INTERVAL_MS = 2000;
+export declare function modelHeartbeatDetails(context?: Context): unknown;
 interface CredentialStreamGuard {
     safeOutput(value: unknown): boolean;
     pendingSecretSuffix(text: string): number;

@@ -87,3 +87,41 @@ test("a later updater staged during commit survives rebasing on another writer",
     context.mockRestore();
   }
 });
+
+test("a retry that resumes before the last commit does not apply the replayed updates twice", async () => {
+  vi.useFakeTimers();
+  const counter = defineState("count", () => 0);
+  const owner = new SessionState();
+  const operation = { through: -1 };
+  const executeUpdate = vi.fn(async (_name: string, { args: [request] }: { args: [StateCommit] }) =>
+    owner.commitPart(operation, request));
+  const info = { workflowExecution: { workflowId: "session", runId: "run" }, attempt: 1 };
+  const context = vi.spyOn(Context, "current").mockReturnValue({
+    info, cancellationSignal: new AbortController().signal, client: { workflow: { getHandle: () => ({ executeUpdate }) } },
+  } as unknown as Context);
+  const deliver = async (activity: ActivityState, part: number) => {
+    activity.run(() => counter.update((value) => value + 1));
+    return await activity.checkpoint(1, part, true);
+  };
+  try {
+    const first = new ActivityState(owner.snapshot());
+    const heartbeat = await deliver(first, 1);
+    await deliver(first, 2);
+    vi.advanceTimersByTime(5_000);
+    await deliver(first, 3);
+    expect(owner.get("count")).toBe(3);
+
+    info.attempt = 2;
+    const retry = new ActivityState(heartbeat!.stateSnapshot, heartbeat!.stateChange);
+    await deliver(retry, 2);
+    await deliver(retry, 3);
+    await deliver(retry, 4);
+    vi.advanceTimersByTime(5_000);
+    await deliver(retry, 5);
+    expect(owner.get("count")).toBe(5);
+    expect(executeUpdate).toHaveBeenCalledTimes(4);
+  } finally {
+    context.mockRestore();
+    vi.useRealTimers();
+  }
+});

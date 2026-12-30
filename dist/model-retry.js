@@ -43,6 +43,15 @@ export function readModelRetryState(checkpoint, attempt) {
         return;
     return { state: checkpoint.state, reset: checkpoint.reset !== false };
 }
+export function afterLostModelAttempt(lastHeartbeat, initial) {
+    const last = isObject(lastHeartbeat) ? lastHeartbeat : {};
+    if (last.providerTool === true)
+        return;
+    const entered = isObject(last.state) ? last.state
+        : initial ?? { calls: 0, emptyRetries: 0, transientRetries: 0 };
+    const state = nextModelRetry({ ...entered, calls: entered.calls + 1 }, { kind: "transient" });
+    return state && { state, reset: true };
+}
 export function retryDetails(state) {
     return { kind: MODEL_RECOVERY_STATE, state };
 }

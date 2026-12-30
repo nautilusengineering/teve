@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { WithStartWorkflowOperation, WorkflowExecutionAlreadyStartedError, WorkflowNotFoundError } from "@temporalio/client";
+import { WithStartWorkflowOperation, WorkflowExecutionAlreadyStartedError, WorkflowNotFoundError, WorkflowUpdateFailedError } from "@temporalio/client";
 import { ApplicationFailure } from "@temporalio/common";
 import { emitData, endSession, getTurnState, respond, sessionWorkflowId } from "../client.js";
 import { identified, usesRespondUpdate } from "../interactions.js";
@@ -95,8 +95,10 @@ export function sessionOperations(host) {
             return await command();
         }
         catch (error) {
-            if (error instanceof WorkflowNotFoundError)
+            if (error instanceof WorkflowNotFoundError ||
+                (error instanceof WorkflowUpdateFailedError && error.cause instanceof ApplicationFailure && error.cause.type === "SessionNotActive")) {
                 throw new SessionNotActiveError();
+            }
             throw error;
         }
     };

@@ -498,7 +498,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
             return result;
         };
         const runInSandbox = (call) => {
-            if (!hasToolProgram && !session.serializeSandbox?.())
+            if (!hasToolProgram)
                 return invokeInSandbox(call);
             const scope = wf.CancellationScope.current();
             const pending = (sandbox.toolQueue ?? Promise.resolve()).then(() => {
@@ -691,8 +691,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
                 };
                 if (projectStartLabel && !gated) {
                     const readsWorkflow = request.offering !== undefined || agent.dynamicDefinitions !== undefined || turn.parent !== undefined;
-                    const resolveLabel = readsWorkflow && wf.patched("resolve-dynamic-tool-label-in-activity")
-                        ? resolveToolStartLabel : resolveToolStartLabelLocally;
+                    const resolveLabel = readsWorkflow ? resolveToolStartLabel : resolveToolStartLabelLocally;
                     startLabel = await resolveLabel({ ...request, sessionState: session.stateSnapshot() }).catch((error) => {
                         if (wf.isCancellation(error))
                             throw error;
@@ -1584,22 +1583,8 @@ export async function agentSession(input) {
         const operation = stateOperations.get(request.operation);
         if (operation === undefined || operation.scope.consideredCancelled)
             return { status: "closed" };
-        const { part, change } = request;
-        if (!Number.isSafeInteger(part) || part < 0 || change.initialize === true) {
-            return { status: "rejected", message: "Invalid session state commit." };
-        }
-        const checkpoint = part > 0 && part < Number.MAX_SAFE_INTEGER;
-        if (part <= operation.through) {
-            return { status: "committed", slots: checkpoint ? snapshotState() : sessionState.select(Object.keys(change.write)) };
-        }
         try {
-            const result = sessionState.tryCommit(change);
-            if (result.status === "committed") {
-                operation.through = part;
-                if (checkpoint)
-                    return { status: "committed", slots: snapshotState() };
-            }
-            return result;
+            return sessionState.commitPart(operation, request);
         }
         catch (error) {
             return { status: "rejected", message: rootMessage(error) };
@@ -2638,7 +2623,6 @@ export async function agentSession(input) {
             return source;
         },
         pinToolWork,
-        serializeSandbox: () => beginForeground !== undefined && (tasks?.programs.size ?? 0) > 0,
         foregroundTasks() {
             if (beginForeground === undefined)
                 return;
@@ -5666,8 +5650,7 @@ export async function agentSession(input) {
                         const waiting = hold || holds();
                         if (missingReply && !waiting && !resumeLength && (!safeToContinue || last === undefined || last.finishReason === "length" ||
                             last.finishReason === "error" || last.finishReason === "content-filter" ||
-                            replyRetries >= MAX_REPLY_RETRIES || stepBase + steps.length >= agent.maxSteps ||
-                            await endsWithoutReply(offered, endingCalls)({ steps })))
+                            replyRetries >= MAX_REPLY_RETRIES || stepBase + steps.length >= agent.maxSteps || silent))
                             throw new MissingStructuredReplyError();
                         if (resumeLength || waiting || missingReply) {
                             if (steps.length === 0 || stepBase + steps.length >= agent.maxSteps) {

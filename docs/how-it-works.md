@@ -298,7 +298,7 @@ The loader keeps the automatic sandbox tools when an agent omits `defaultTools` 
 
 The four sandbox exports carry a symbol that survives spreading the definition. The loader uses the symbol to select the default sandbox when the agent has no sandbox configuration. The explicit definitions return the raw result and project it separately inside the activity. Automatic `bash`, `write_file`, and `edit_file` use the legacy adapter; automatic `read_file` uses the same media-aware projector as `@nautilusengineering/teve/tools/read_file`.
 
-The model activity translates the `web_search` descriptor into a provider tool. An early rejection can retry without search. The workflow remembers rejected tools and lowered output caps by model ID across Continue-As-New. Temporal resumes confirmed activity retries from their heartbeats. Overflow compaction resubmits the same step with its spent retry budget. Provider search schedules no local tool activity.
+The model activity translates the `web_search` descriptor into a provider tool. An early rejection can retry without search. The workflow remembers rejected tools and lowered output caps by model ID across Continue-As-New. Temporal resumes confirmed activity retries from their heartbeats. An attempt that ends without a report, such as one a worker restart interrupts, counts as one transient retry unless a provider tool may have run. Overflow compaction resubmits the same step with its spent retry budget. Provider search schedules no local tool activity.
 
 ## How a tool result reaches the client and model
 

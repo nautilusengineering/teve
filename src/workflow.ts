@@ -523,7 +523,6 @@ interface SessionTools {
   clientResult(call: Pick<RunToolInput, "callId" | "tool">, input: JSONValue, outputSchema: JsonSchema, started: () => void): Promise<JSONValue>;
   protocolTurnId(): string;
   workingTasks?(): boolean;
-  serializeSandbox?(): boolean;
   foregroundTasks?(): { runtime: TaskRuntime; identity: TurnIdentity } | undefined;
   pinToolWork?(request: RunToolInput): () => void;
   runTaskTool?(manifest: ToolManifest, request: RunToolInput, startTask?: StartTaskCall, programTools?: ProgramTools, offeredTasks?: AgentManifest["tasks"]): Promise<unknown>;
@@ -820,7 +819,7 @@ function toolRuns(
       };
 
       const runInSandbox = (call: RunToolInput) => {
-        if (!hasToolProgram && !session.serializeSandbox?.()) return invokeInSandbox(call);
+        if (!hasToolProgram) return invokeInSandbox(call);
         const scope = wf.CancellationScope.current();
         const pending = (sandbox.toolQueue ?? Promise.resolve()).then(() => {
           if (scope.consideredCancelled) throw new wf.CancelledFailure("Sandbox tool cancelled before dispatch.");
@@ -1007,8 +1006,7 @@ function toolRuns(
           };
           if (projectStartLabel && !gated) {
             const readsWorkflow = request.offering !== undefined || agent.dynamicDefinitions !== undefined || turn.parent !== undefined;
-            const resolveLabel = readsWorkflow && wf.patched("resolve-dynamic-tool-label-in-activity")
-              ? resolveToolStartLabel : resolveToolStartLabelLocally;
+            const resolveLabel = readsWorkflow ? resolveToolStartLabel : resolveToolStartLabelLocally;
             startLabel = await resolveLabel({ ...request, sessionState: session.stateSnapshot() }).catch((error: unknown) => {
               if (wf.isCancellation(error)) throw error;
               return undefined;
@@ -1975,21 +1973,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
   wf.setHandler(wf.defineUpdate<StateCommitResult, [StateCommit]>(STATE_COMMIT_UPDATE), (request) => {
     const operation = stateOperations.get(request.operation);
     if (operation === undefined || operation.scope.consideredCancelled) return { status: "closed" };
-    const { part, change } = request;
-    if (!Number.isSafeInteger(part) || part < 0 || change.initialize === true) {
-      return { status: "rejected", message: "Invalid session state commit." };
-    }
-    const checkpoint = part > 0 && part < Number.MAX_SAFE_INTEGER;
-    if (part <= operation.through) {
-      return { status: "committed", slots: checkpoint ? snapshotState() : sessionState.select(Object.keys(change.write)) };
-    }
     try {
-      const result = sessionState.tryCommit(change);
-      if (result.status === "committed") {
-        operation.through = part;
-        if (checkpoint) return { status: "committed", slots: snapshotState() };
-      }
-      return result;
+      return sessionState.commitPart(operation, request);
     } catch (error) {
       return { status: "rejected", message: rootMessage(error) };
     }
@@ -2979,7 +2964,6 @@ export async function agentSession(input: SessionInput): Promise<void> {
       return source;
     },
     pinToolWork,
-    serializeSandbox: () => beginForeground !== undefined && (tasks?.programs.size ?? 0) > 0,
     foregroundTasks() {
       if (beginForeground === undefined) return;
       if (taskIdentity === undefined) beginForeground();
@@ -6016,8 +6000,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
             if (missingReply && !waiting && !resumeLength && (
               !safeToContinue || last === undefined || last.finishReason === "length" ||
               last.finishReason === "error" || last.finishReason === "content-filter" ||
-              replyRetries >= MAX_REPLY_RETRIES || stepBase + steps.length >= agent.maxSteps ||
-              await endsWithoutReply(offered, endingCalls)({ steps })
+              replyRetries >= MAX_REPLY_RETRIES || stepBase + steps.length >= agent.maxSteps || silent
             )) throw new MissingStructuredReplyError();
             if (resumeLength || waiting || missingReply) {
               if (steps.length === 0 || stepBase + steps.length >= agent.maxSteps) {

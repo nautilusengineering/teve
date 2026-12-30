@@ -41,6 +41,7 @@ function replayUpdaters(updates: StagedSlot["updates"], current: JSONValue): unk
 export class ActivityState {
   private readonly slots = new Map<string, StagedSlot>();
   private committedAt = 0;
+  private through?: number;
 
   constructor(private base: StateSnapshot, prior?: StateChange) {
     for (const [name, value] of Object.entries(prior?.write ?? {})) {
@@ -100,15 +101,17 @@ export class ActivityState {
     return change;
   }
 
-  checkpoint(): { stateSnapshot: StateSnapshot; stateChange?: StateChange } | undefined {
+  async checkpoint(
+    operation: number, part: number, streaming: boolean,
+  ): Promise<{ stateSnapshot: StateSnapshot; stateChange?: StateChange } | undefined> {
+    const resuming = this.through === undefined && Context.current().info.attempt > 1;
+    if (!streaming || resuming || part <= (this.through ?? -1) ||
+        Date.now() - this.committedAt >= STREAMING_COMMIT_INTERVAL_MS) {
+      this.committedAt = Date.now();
+      await this.finish(operation, part);
+    }
     if (this.change("mutation") !== undefined) return undefined;
     return { stateSnapshot: this.base, stateChange: this.initializations() };
-  }
-
-  commitDue(streaming: boolean): boolean {
-    if (streaming && Date.now() - this.committedAt < STREAMING_COMMIT_INTERVAL_MS) return false;
-    this.committedAt = Date.now();
-    return true;
   }
 
   private initializations(): StateChange | undefined {
@@ -125,6 +128,10 @@ export class ActivityState {
       throw ApplicationFailure.nonRetryable("The tool put a credential in session state. Store data fetched with the credential instead.");
     }
     if (operation === undefined || change === undefined) return result;
+    if (part <= (this.through ?? -1)) {
+      for (const name of Object.keys(change.write)) this.slots.delete(name);
+      return result;
+    }
     const context = Context.current();
     const execution = context.info.workflowExecution;
     if (execution === undefined || context.info.isLocal) {
@@ -144,7 +151,8 @@ export class ActivityState {
       if (reply.status === "closed") throw ApplicationFailure.nonRetryable("The session stopped accepting state for this activity.");
       if (reply.status === "rejected") throw ApplicationFailure.nonRetryable(reply.message);
       if (reply.status === "committed") {
-        this.base = part > 0 && part < Number.MAX_SAFE_INTEGER ? reply.slots : { ...this.base, ...reply.slots };
+        this.through = reply.through ?? part;
+        this.base =part > 0 && part < Number.MAX_SAFE_INTEGER ? reply.slots : { ...this.base, ...reply.slots };
         for (const { name, value, count } of sent) {
           const slot = this.slots.get(name)!;
           const local = plainJson(slot.value, `State "${name}"`);

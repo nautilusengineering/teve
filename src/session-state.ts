@@ -28,7 +28,7 @@ export interface StateCommit {
 }
 
 export type StateCommitResult =
-  | { status: "committed" | "stale"; slots: StateSnapshot }
+  | { status: "committed" | "stale"; slots: StateSnapshot; through?: number }
   | { status: "closed" }
   | { status: "rejected"; message: string };
 
@@ -90,6 +90,23 @@ export class SessionState {
     if (stale.length > 0) return { status: "stale", slots: this.select(stale) };
     this.commitAuthored(change);
     return { status: "committed", slots: this.select(names) };
+  }
+
+  commitPart(operation: { through: number }, { part, change }: StateCommit): StateCommitResult {
+    if (!Number.isSafeInteger(part) || part < 0 || change.initialize === true) {
+      return { status: "rejected", message: "Invalid session state commit." };
+    }
+    const checkpoint = part > 0 && part < Number.MAX_SAFE_INTEGER;
+    if (part <= operation.through) {
+      return {
+        status: "committed", through: operation.through,
+        slots: checkpoint ? this.state : this.select(Object.keys(change.write)),
+      };
+    }
+    const result = this.tryCommit(change);
+    if (result.status !== "committed") return result;
+    operation.through = part;
+    return checkpoint ? { status: "committed", slots: this.state } : result;
   }
 
   private commit(change?: StateChange): void {

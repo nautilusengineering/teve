@@ -57,12 +57,17 @@ import { Context } from "@temporalio/activity";
 import { ApplicationFailure } from "@temporalio/common";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import { isContextOverflow, MODEL_CONTEXT_OVERFLOW } from "./context-overflow.js";
-import { MAX_MODEL_STREAM_ATTEMPTS, modelRetryDelay, nextModelRetry, readModelRetryState, retryDetails, transientModelError, } from "./model-retry.js";
+import { afterLostModelAttempt, MAX_MODEL_STREAM_ATTEMPTS, modelRetryDelay, nextModelRetry, readModelRetryState, retryDetails, transientModelError, } from "./model-retry.js";
 import { providerAttempt, providerRejection, withoutImages } from "./tools/provider-tools.js";
 import { readHttpStatus } from "./vendor/eve/shared/error-status.js";
 import { isObject } from "./vendor/eve/shared/guards.js";
 import { MODEL_RESTART } from "./types.js";
 export const MODEL_HEARTBEAT_INTERVAL_MS = 2_000;
+const attemptHeartbeats = new WeakMap();
+export function modelHeartbeatDetails(context = Context.current()) {
+    const details = attemptHeartbeats.get(context);
+    return details === undefined ? context.info.heartbeatDetails : details();
+}
 const FIRST_CHUNK_TIMEOUT_MS = 4 * 60_000;
 const OUTPUT_TIMEOUT_MS = 6 * 60_000;
 const STALL_MESSAGE = "The model stopped responding. Please try again.";
@@ -204,7 +209,9 @@ class EmptyModelResponse extends Error {
 async function runModelAttempt(args, streaming, invoke, credential) {
     const context = Context.current();
     const { attempt, heartbeatDetails } = context.info;
-    const resumed = attempt > 1 ? readModelRetryState(heartbeatDetails, attempt) : undefined;
+    const resumed = attempt > 1
+        ? readModelRetryState(heartbeatDetails, attempt) ?? afterLostModelAttempt(heartbeatDetails, args.retryState)
+        : undefined;
     const checkpoint = resumed?.state ?? args.retryState;
     if ((attempt > 1 && resumed === undefined) || (checkpoint?.calls ?? 0) >= MAX_MODEL_STREAM_ATTEMPTS) {
         throw ApplicationFailure.nonRetryable("The previous model attempt could not be safely retried.", "UnconfirmedModelAttempt");
@@ -216,7 +223,10 @@ async function runModelAttempt(args, streaming, invoke, credential) {
     };
     const progress = { providerTool: false, output: false, reset: resumed?.reset ?? false };
     const scoped = { state, initial: args.adjustment };
-    const heartbeat = setInterval(() => context.heartbeat(heartbeatDetails), MODEL_HEARTBEAT_INTERVAL_MS);
+    attemptHeartbeats.set(context, () => ({
+        attempt, state: checkpoint, ...(progress.providerTool && { providerTool: true }),
+    }));
+    const heartbeat = setInterval(() => context.heartbeat(modelHeartbeatDetails(context)), MODEL_HEARTBEAT_INTERVAL_MS);
     const cap = state.adjustment?.maxOutputTokens;
     const options = retryEmptyResponse(cap === undefined ? args.options : {
         ...args.options,
@@ -299,7 +309,9 @@ async function runModelAttempt(args, streaming, invoke, credential) {
         }
         clearInterval(heartbeat);
         const reset = reason.kind === "empty" || reason.kind === "transient";
-        context.heartbeat({ attempt: attempt + 1, state: next, ...(!reset && { reset: false }) });
+        const retry = { attempt: attempt + 1, state: next, ...(!reset && { reset: false }) };
+        attemptHeartbeats.set(context, () => retry);
+        context.heartbeat(retry);
         throw ApplicationFailure.create({
             message: credential === undefined ? message : "The credentialed model call failed.",
             type: credential === undefined ? type : "MODEL_CALL_FAILED",
