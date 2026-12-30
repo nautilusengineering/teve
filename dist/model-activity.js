@@ -55,9 +55,185 @@ import { fileURLToPath } from "node:url";
 import { Context } from "@temporalio/activity";
 import { ApplicationFailure } from "@temporalio/common";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
+import { isContextOverflow, MODEL_CONTEXT_OVERFLOW } from "./context-overflow.js";
+import { MAX_MODEL_STREAM_ATTEMPTS, modelRetryDelay, nextModelRetry, readModelRetryState, retryDetails, transientModelError, } from "./model-retry.js";
+import { providerAttempt, providerRejection, withoutImages } from "./tools/provider-tools.js";
+import { isObject } from "./vendor/eve/shared/guards.js";
 import { MODEL_RESTART } from "./types.js";
 const HEARTBEAT_INTERVAL_MS = 2_000;
+const FIRST_CHUNK_TIMEOUT_MS = 4 * 60_000;
+const OUTPUT_TIMEOUT_MS = 6 * 60_000;
+const STALL_MESSAGE = "The model stopped responding. Please try again.";
 const encoder = new TextEncoder();
+function retryEmptyResponse(options, nudge) {
+    if (nudge === undefined)
+        return options;
+    const isLength = nudge.reason === "length";
+    const toolList = nudge.truncatedToolNames?.join(", ");
+    let instruction;
+    if (isLength && toolList) {
+        instruction = `Your previous step hit the single-step output length limit while generating a tool call (${toolList}), so that call was truncated and not executed. Split the work into smaller modular files or write a compact skeleton first and append incrementally in smaller tool calls.`;
+    }
+    else if (isLength) {
+        instruction = "Your previous step hit the single-step output length limit before emitting a tool call or reply. Keep your reasoning concise and split any large writes or outputs into smaller incremental steps.";
+    }
+    else {
+        instruction = "Your previous reply was empty and was not delivered. Continue the current user request. Reuse completed results when they satisfy the request. If existing results are stale or insufficient, use the appropriate read tools to get fresh results.";
+    }
+    const text = instruction + " Do not repeat writes or other side effects that already completed. Do not mention this notice.";
+    const prompt = options.prompt.slice();
+    const lastAssistant = prompt.at(-1)?.role === "tool" ? prompt.findLast((message) => message.role === "assistant") : undefined;
+    if (lastAssistant?.content.some((part) => part.type === "tool-call" && part.providerExecuted)) {
+        prompt.unshift({ role: "system", content: text });
+    }
+    else {
+        prompt.push({ role: "user", content: [{ type: "text", text }] });
+    }
+    return { ...options, prompt, ...(isLength && { reasoning: "low" }) };
+}
+function isModelOutput(part) {
+    if (part.type === "text-delta" || part.type === "reasoning-delta" || part.type === "tool-input-delta") {
+        return part.delta.length > 0;
+    }
+    return part.type === "file" || part.type === "reasoning-file" || part.type === "tool-call";
+}
+async function consumeModelStream(context, model, options, accept) {
+    const deadline = new AbortController();
+    const abortSignal = AbortSignal.any([context.cancellationSignal, deadline.signal]);
+    const stalled = Promise.withResolvers();
+    const expire = () => {
+        const error = new DOMException(STALL_MESSAGE, "TimeoutError");
+        stalled.reject(error);
+        deadline.abort(error);
+    };
+    let timer = setTimeout(expire, FIRST_CHUNK_TIMEOUT_MS);
+    const read = async () => {
+        abortSignal.throwIfAborted();
+        const streamed = await model.doStream({ ...options, abortSignal });
+        const sink = new WritableStream({
+            write(part) {
+                abortSignal.throwIfAborted();
+                if (isModelOutput(part)) {
+                    clearTimeout(timer);
+                    timer = setTimeout(expire, OUTPUT_TIMEOUT_MS);
+                }
+                accept(part);
+            },
+        });
+        await streamed.stream.pipeTo(sink, { signal: abortSignal });
+        return streamed;
+    };
+    try {
+        return await Promise.race([read(), context.cancelled, stalled.promise]);
+    }
+    catch (error) {
+        context.cancellationSignal.throwIfAborted();
+        if (!deadline.signal.aborted)
+            throw error;
+        throw ApplicationFailure.create({
+            message: STALL_MESSAGE,
+            type: "ModelStreamStalledError",
+        });
+    }
+    finally {
+        clearTimeout(timer);
+    }
+}
+class EmptyModelResponse extends Error {
+    nudge;
+    constructor(message, nudge) {
+        super(message);
+        this.nudge = nudge;
+    }
+}
+async function runModelAttempt(args, streaming, invoke) {
+    const context = Context.current();
+    const { attempt, heartbeatDetails } = context.info;
+    const resumed = attempt > 1 ? readModelRetryState(heartbeatDetails, attempt) : undefined;
+    const checkpoint = resumed?.state ?? args.retryState;
+    if ((attempt > 1 && resumed === undefined) || (checkpoint?.calls ?? 0) >= MAX_MODEL_STREAM_ATTEMPTS) {
+        throw ApplicationFailure.nonRetryable("The previous model attempt could not be safely retried.", "UnconfirmedModelAttempt");
+    }
+    const state = {
+        ...(checkpoint ?? { emptyRetries: 0, transientRetries: 0 }),
+        calls: (checkpoint?.calls ?? 0) + 1,
+        adjustment: checkpoint?.adjustment ?? args.adjustment,
+    };
+    const progress = { providerTool: false, output: false, reset: resumed?.reset ?? false };
+    const scoped = { state, initial: args.adjustment };
+    const heartbeat = setInterval(() => context.heartbeat(heartbeatDetails), HEARTBEAT_INTERVAL_MS);
+    const cap = state.adjustment?.maxOutputTokens;
+    const options = retryEmptyResponse(cap === undefined ? args.options : {
+        ...args.options,
+        maxOutputTokens: Math.min(cap, args.options.maxOutputTokens ?? cap),
+    }, state.nudge);
+    try {
+        const result = await providerAttempt.run(scoped, () => invoke(context, options, state, progress));
+        if (result == null)
+            throw ApplicationFailure.nonRetryable("Received undefined response from model activity.", "InvalidModelResponse");
+        return {
+            ...result,
+            ...(state.adjustment !== undefined && { adjustment: state.adjustment }),
+            ...(progress.providerTool && { providerToolMayHaveRun: true }),
+        };
+    }
+    catch (error) {
+        if (context.cancellationSignal.aborted)
+            throw error;
+        if (progress.output)
+            state.sawOutput = true;
+        const done = (message, type) => ApplicationFailure.nonRetryable(message, type, retryDetails(state));
+        if (progress.providerTool) {
+            throw done("The model stream failed after a provider tool may have run.", "IncompleteProviderTool");
+        }
+        if (isContextOverflow(error)) {
+            throw done("The request exceeds the model's context window.", streaming && !state.sawOutput ? MODEL_CONTEXT_OVERFLOW : "ModelContextLimit");
+        }
+        let reason;
+        let message = typeof error === "string" ? error : isObject(error) && typeof error.message === "string"
+            ? error.message : "The model call failed.";
+        let type = error instanceof ApplicationFailure ? error.type ?? "ModelCallError"
+            : error instanceof Error ? error.constructor.name : "ModelCallError";
+        if (error instanceof EmptyModelResponse) {
+            type = "EmptyModelResponse";
+            reason = { kind: "empty", nudge: error.nudge };
+        }
+        else if (!(error instanceof ApplicationFailure && error.nonRetryable)) {
+            reason = transientModelError(error);
+            const rejected = reason === undefined ? providerRejection(error) : undefined;
+            const request = scoped.request ?? options;
+            if (rejected !== undefined) {
+                type = rejected === "search" ? "ProviderWebSearchRejected" : "ProviderRequestRejected";
+                message = rejected === "search" ? "The model provider rejected web search."
+                    : rejected === "image" ? "The model provider rejected image input."
+                        : "The model provider rejected the output token limit.";
+                if (!state.sawOutput) {
+                    if (rejected === "image" && withoutImages(request) !== undefined)
+                        reason = { kind: "image" };
+                    else if (rejected === "search" && request.tools?.some((tool) => tool.type === "provider" && tool.name === "web_search")) {
+                        reason = { kind: "search" };
+                    }
+                    else if (typeof rejected === "number" && request.maxOutputTokens !== undefined && rejected < request.maxOutputTokens) {
+                        reason = { kind: "cap", maxOutputTokens: rejected };
+                    }
+                }
+            }
+        }
+        const next = reason === undefined ? undefined : nextModelRetry(state, reason);
+        if (reason === undefined || next === undefined)
+            throw done(message, type);
+        clearInterval(heartbeat);
+        const reset = reason.kind === "empty" || reason.kind === "transient";
+        context.heartbeat({ attempt: attempt + 1, state: next, ...(!reset && { reset: false }) });
+        throw ApplicationFailure.create({
+            message, type,
+            nextRetryDelay: reason.kind === "transient" ? modelRetryDelay(error, next.transientRetries) : 1,
+        });
+    }
+    finally {
+        clearInterval(heartbeat);
+    }
+}
 function mergeMetadata(existing, incoming) {
     if (incoming === undefined)
         return existing;
@@ -69,25 +245,19 @@ function mergeMetadata(existing, incoming) {
 /** The activities that run a workflow's model calls on `provider`. */
 export function createModelActivities(provider) {
     return {
-        async invokeModel({ modelId, options }) {
-            // The workflow's abort signal does not survive the activity boundary. Temporal's cancellation stands in.
-            return await provider.languageModel(modelId).doGenerate({ ...options, abortSignal: Context.current().cancellationSignal });
+        async invokeModel(args) {
+            return runModelAttempt(args, false, (context, options) => provider.languageModel(args.modelId).doGenerate({ ...options, abortSignal: context.cancellationSignal }));
         },
-        /** Publishes each part of the stream to the workflow's stream, and returns the assembled result. */
-        async invokeModelStreaming({ modelId, options, streamingTopic }) {
-            const context = Context.current();
-            // Temporal delivers cancellation with the reply to a heartbeat. A heartbeat per part alone would not see
-            // a stop while the provider still processes the prompt.
-            const heartbeat = setInterval(() => context.heartbeat(), HEARTBEAT_INTERVAL_MS);
-            try {
+        async invokeModelStreaming(args) {
+            const { modelId, streamingTopic, allowEmptyStop = true } = args;
+            return runModelAttempt(args, true, async (context, options, retry, progress) => {
                 const env_1 = { stack: [], error: void 0, hasError: false };
                 try {
                     const stream = __addDisposableResource(env_1, WorkflowStreamClient.fromWithinActivity({ batchInterval: "100 milliseconds" }), true);
                     const events = stream.topic(streamingTopic);
                     // A retry streams the step again from its start. Readers drop what the earlier attempts streamed.
-                    if (context.info.attempt > 1)
+                    if (progress.reset)
                         events.publish(encoder.encode(JSON.stringify({ type: MODEL_RESTART })));
-                    const streamed = await provider.languageModel(modelId).doStream({ ...options, abortSignal: context.cancellationSignal });
                     const content = [];
                     const warnings = [];
                     let finishReason = { unified: "other", raw: undefined };
@@ -98,6 +268,7 @@ export function createModelActivities(provider) {
                     let response;
                     let finished = false;
                     let failure;
+                    const unfinishedTools = new Map();
                     const text = new Map();
                     const textMetadata = new Map();
                     const noteText = (part) => textMetadata.set(part.id, mergeMetadata(textMetadata.get(part.id), part.providerMetadata));
@@ -107,10 +278,35 @@ export function createModelActivities(provider) {
                     // to replay the block.
                     const reasoningMetadata = new Map();
                     const noteReasoning = (part) => reasoningMetadata.set(part.id, mergeMetadata(reasoningMetadata.get(part.id), part.providerMetadata));
-                    for await (const part of streamed.stream) {
-                        context.heartbeat();
-                        events.publish(encoder.encode(JSON.stringify(part)));
+                    const prefix = [];
+                    let publishing = false;
+                    const publish = (part) => events.publish(encoder.encode(JSON.stringify(part)));
+                    const streamed = await consumeModelStream(context, provider.languageModel(modelId), options, (part) => {
+                        if (((part.type === "text-delta" || part.type === "reasoning-delta") && part.delta.trim() !== "") ||
+                            part.type === "file" || part.type === "source" || part.type === "tool-call")
+                            progress.output = true;
+                        if (part.type === "error" && (isContextOverflow(part.error) || providerRejection(part.error) !== undefined)) {
+                            throw part.error;
+                        }
+                        if (!publishing && prefix.length < 32 && (part.type === "text-start" || part.type === "reasoning-start" || part.type === "stream-start" ||
+                            part.type === "response-metadata" || part.type === "raw")) {
+                            prefix.push(part);
+                        }
+                        else {
+                            for (const buffered of prefix.splice(0))
+                                publish(buffered);
+                            publishing = true;
+                            publish(part);
+                        }
                         switch (part.type) {
+                            case "tool-input-start":
+                                if (part.providerExecuted || options.tools?.some((tool) => tool.type === "provider" && tool.name === part.toolName)) {
+                                    progress.providerTool = true;
+                                }
+                                if (options.tools?.some((tool) => tool.name === part.toolName)) {
+                                    unfinishedTools.set(part.id, part.toolName);
+                                }
+                                break;
                             case "stream-start":
                                 warnings.push(...part.warnings);
                                 break;
@@ -165,6 +361,12 @@ export function createModelActivities(provider) {
                                 break;
                             case "tool-call":
                             case "tool-result":
+                                if (part.type === "tool-call")
+                                    unfinishedTools.delete(part.toolCallId);
+                                if (part.type === "tool-result" || part.providerExecuted)
+                                    progress.providerTool = true;
+                                content.push(part);
+                                break;
                             case "file":
                             case "source":
                             case "reasoning-file":
@@ -173,17 +375,29 @@ export function createModelActivities(provider) {
                                 content.push(part);
                                 break;
                         }
-                    }
-                    // The error is untyped, so the retry policy decides, as it does for an error that `doGenerate` throws.
+                    });
                     if (failure !== undefined) {
-                        throw ApplicationFailure.retryable(`Model stream emitted an error part${finished ? "" : " and ended without a finish part"}: ${failure.error}`);
+                        if (typeof failure.error === "string") {
+                            throw new Error(`Model stream emitted an error part${finished ? "" : " and ended without a finish part"}: ${failure.error}`, { cause: { message: failure.error } });
+                        }
+                        throw failure.error;
+                    }
+                    const reason = finishReason.unified;
+                    const usable = content.some((part) => part.type === "tool-call" || part.type === "tool-result" || part.type === "tool-approval-request" ||
+                        part.type === "file" || (part.type === "text" && part.text.trim() !== ""));
+                    if (!finished || (!usable && !(allowEmptyStop && reason === "stop"))) {
+                        const message = finished ? `The model returned an empty response (${reason}).` : "The model stream ended without a finish part.";
+                        const nudge = reason === "length"
+                            ? { reason: "length", truncatedToolNames: [...new Set(unfinishedTools.values())].filter((name) => name.length <= 128).slice(0, 16) }
+                            : { reason: "empty" };
+                        throw new EmptyModelResponse(message, nudge);
                     }
                     return {
                         content,
                         finishReason,
                         usage,
                         warnings,
-                        request: streamed.request,
+                        request: retry.nudge === undefined && !retry.imageStripped && retry.adjustment === undefined ? streamed.request : undefined,
                         response: response ? { ...response, ...streamed.response } : streamed.response,
                     };
                 }
@@ -196,10 +410,7 @@ export function createModelActivities(provider) {
                     if (result_1)
                         await result_1;
                 }
-            }
-            finally {
-                clearInterval(heartbeat);
-            }
+            });
         },
     };
 }

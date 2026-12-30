@@ -1,11 +1,10 @@
-import type { Client } from "@temporalio/client";
-import { ApplicationFailure, defaultPayloadConverter } from "@temporalio/common";
-import { MockActivityEnvironment } from "@temporalio/testing";
-import { DefaultLogger } from "@temporalio/worker";
-import { decodePayloadWire } from "@temporalio/workflow-streams/workflow";
-import { convertArrayToReadableStream, MockLanguageModelV4, MockProviderV4 } from "ai/test";
+import { ApplicationFailure } from "@temporalio/common";
+import { convertArrayToReadableStream, MockLanguageModelV4 } from "ai/test";
 import { afterEach, expect, test, vi } from "vitest";
-import { createModelActivities, type ModelCall, type ModelPart, type ModelResult } from "../src/model-activity.js";
+import type { ModelCall, ModelPart, ModelResult } from "../src/model-activity.js";
+
+import { modelRetryDelay } from "../src/model-retry.js";
+import { setupModelActivity as setup } from "./model-activity-harness.js";
 
 const usage = {
   inputTokens: { total: 3, noCache: 3, cacheRead: 0, cacheWrite: 0 },
@@ -16,25 +15,6 @@ const finish: ModelPart = { type: "finish", finishReason: { unified: "stop", raw
 const options = { prompt: [], abortSignal: {} } as unknown as ModelCall;
 const call = { modelId: "mock", options, streamingTopic: "model" };
 
-function setup(model: MockLanguageModelV4) {
-  const published: { topic: string; part: unknown }[] = [];
-  const client = {
-    withAbortSignal: (_signal: AbortSignal, run: () => unknown) => run(),
-    workflow: {
-      getHandle: () => ({
-        async signal(_name: string, batch: { items: { topic: string; data: string }[] }) {
-          for (const { topic, data } of batch.items) {
-            const bytes = defaultPayloadConverter.fromPayload<Uint8Array>(decodePayloadWire(data));
-            published.push({ topic, part: JSON.parse(new TextDecoder().decode(bytes)) });
-          }
-        },
-      }),
-    },
-  } as unknown as Client;
-  const environment = new MockActivityEnvironment({}, { logger: new DefaultLogger("ERROR"), client });
-  const activities = createModelActivities(new MockProviderV4({ languageModels: { mock: model } }));
-  return { activities, environment, published };
-}
 
 const streaming = (...parts: ModelPart[]) =>
   new MockLanguageModelV4({ doStream: async () => ({ stream: convertArrayToReadableStream(parts) }) });
@@ -71,7 +51,7 @@ test("a streamed call publishes each part and returns the assembled result", asy
 
   const result = await environment.run(activities.invokeModelStreaming, call);
 
-  expect(model.doStreamCalls[0]?.abortSignal).toBe(environment.context.cancellationSignal);
+  expect(model.doStreamCalls[0]?.abortSignal?.aborted).toBe(false);
   expect(result).toEqual({
     content: [
       { type: "text", text: "Hello, world.", providerMetadata: undefined },
@@ -143,7 +123,7 @@ test("the heartbeats stop when the provider refuses the call", async () => {
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   const model = new MockLanguageModelV4({
     doStream: async () => {
-      throw new Error("The model is down.");
+      throw Object.assign(new Error("The model is down."), { statusCode: 503 });
     },
   });
   const { activities, environment } = setup(model);
@@ -151,8 +131,11 @@ test("the heartbeats stop when the provider refuses the call", async () => {
   environment.on("heartbeat", heartbeats);
 
   await expect(environment.run(activities.invokeModelStreaming, call)).rejects.toThrow("The model is down.");
+  expect(heartbeats).toHaveBeenCalledWith({
+    attempt: 2, state: { calls: 1, emptyRetries: 0, transientRetries: 1 },
+  });
   vi.advanceTimersByTime(4_000);
-  expect(heartbeats).not.toHaveBeenCalled();
+  expect(heartbeats).toHaveBeenCalledTimes(1);
 });
 
 test.each([
@@ -166,4 +149,298 @@ test.each([
   expect(failure).toBeInstanceOf(ApplicationFailure);
   expect(failure).toMatchObject({ message, nonRetryable: false });
   expect(published).toHaveLength(parts.length);
+});
+
+test("only a root session can intentionally stop without an answer", async () => {
+  const parts: ModelPart[] = [
+    { type: "text-delta", id: "blank", delta: "  " },
+    { type: "text-end", id: "blank" },
+    finish,
+  ];
+  const { activities, environment } = setup(streaming(...parts));
+  await expect(environment.run(activities.invokeModelStreaming, call)).resolves.toMatchObject({ finishReason: finish.finishReason });
+  await expect(environment.run(activities.invokeModelStreaming, { ...call, allowEmptyStop: false }))
+    .rejects.toMatchObject({ type: "EmptyModelResponse", nonRetryable: false });
+});
+
+test.each([
+  { parts: [] },
+  { parts: [{ type: "text-delta", id: "a", delta: "Partial" }, { type: "text-end", id: "a" }] },
+] satisfies { parts: ModelPart[] }[])("a clean EOF without a finish part fails the activity ($parts)", async ({ parts }) => {
+  const { activities, environment } = setup(streaming(...parts));
+  const heartbeat = vi.fn();
+  environment.on("heartbeat", heartbeat);
+  await expect(environment.run(activities.invokeModelStreaming, call))
+    .rejects.toMatchObject({ type: "EmptyModelResponse", nonRetryable: false, message: expect.stringContaining("without a finish") });
+  expect(heartbeat).toHaveBeenLastCalledWith({
+    attempt: 2, state: {
+      calls: 1, emptyRetries: 1, transientRetries: 0, nudge: { reason: "empty" },
+      ...(parts.length > 0 && { sawOutput: true }),
+    },
+  });
+});
+
+test("a second consecutive empty length response stops after one low-reasoning retry", async () => {
+  const model = streaming(
+    { type: "reasoning-delta", id: "r", delta: "Private analysis" },
+    { type: "reasoning-end", id: "r" },
+    { ...finish, finishReason: { unified: "length", raw: undefined } }
+  );
+  const { activities, environment, published } = setup(model, { attempt: 2, heartbeatDetails: { attempt: 2, state: { calls: 1, emptyRetries: 1, transientRetries: 0, nudge: { reason: "length" } } } });
+  const prompt: ModelCall["prompt"] = [{ role: "user", content: [{ type: "text", text: "Start" }] }];
+  await expect(environment.run(activities.invokeModelStreaming, { ...call, options: { prompt } }))
+    .rejects.toMatchObject({ type: "EmptyModelResponse", nonRetryable: true });
+  expect(published[0]?.part).toEqual({ type: "restart" });
+  expect(model.doStreamCalls[0]).toMatchObject({
+    reasoning: "low",
+    prompt: [prompt[0], { role: "user", content: [{ type: "text", text: expect.stringContaining("Do not repeat writes") }] }],
+  });
+  expect(prompt).toHaveLength(1);
+});
+
+test("a completed tool call is usable even without text, but a missing finish after provider execution is unsafe to retry", async () => {
+  const tool: ModelPart = { type: "tool-call", toolName: "write", toolCallId: "call", input: "{}" };
+  const local = setup(streaming(tool, { ...finish, finishReason: { unified: "tool-calls", raw: undefined } }));
+  await expect(local.environment.run(local.activities.invokeModelStreaming, { ...call, allowEmptyStop: false }))
+    .resolves.toMatchObject({ content: [tool] });
+  const remote = setup(streaming({ ...tool, providerExecuted: true }));
+  await expect(remote.environment.run(remote.activities.invokeModelStreaming, call))
+    .rejects.toMatchObject({ type: "IncompleteProviderTool", nonRetryable: true });
+});
+
+test("an empty retry keeps the provider tool exchange intact and the nudge out of history", async () => {
+  const prompt: ModelCall["prompt"] = [
+    { role: "assistant", content: [
+      { type: "tool-call", toolCallId: "search", toolName: "search", input: {}, providerExecuted: true },
+      { type: "tool-call", toolCallId: "local", toolName: "read", input: {} },
+    ] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: "local", toolName: "read", output: { type: "text", value: "Done" } }] },
+  ];
+  const model = streaming({ type: "text-delta", id: "a", delta: "Recovered" }, { type: "text-end", id: "a" }, finish);
+  const { activities, environment } = setup(model, { attempt: 2, heartbeatDetails: { attempt: 2, state: { calls: 1, emptyRetries: 1, transientRetries: 0, nudge: { reason: "empty" } } } });
+  const result: ModelResult = await environment.run(activities.invokeModelStreaming, { ...call, options: { prompt }, allowEmptyStop: false });
+  expect(model.doStreamCalls[0]?.prompt).toEqual([{ role: "system", content: expect.stringContaining("Do not repeat writes") }, ...prompt]);
+  expect(result.content).toEqual([{ type: "text", text: "Recovered" }]);
+  expect(prompt).toHaveLength(2);
+});
+
+test.each([
+  {
+    failures: ["empty", "transient", "empty", "transient", "empty", "empty"],
+    terminal: "EmptyModelResponse",
+  },
+  {
+    failures: ["empty", "transient", "transient", "empty", "transient", "transient", "transient"],
+    terminal: "Error",
+  },
+  {
+    failures: ["length", "transient", "length"],
+    terminal: "EmptyModelResponse",
+  },
+  {
+    failures: ["length", "empty", "length", "empty"],
+    terminal: "EmptyModelResponse",
+  },
+])("retry allowance exhausts after $failures", async ({ failures, terminal }) => {
+  let heartbeatDetails: unknown;
+  let previousNudge: ModelCall["prompt"] | undefined;
+  for (const [index, failure] of failures.entries()) {
+    const model = failure === "transient"
+      ? streaming({ type: "error", error: "Temporarily unavailable" })
+      : failure === "length" ? streaming({ ...finish, finishReason: { unified: "length", raw: undefined } }) : streaming();
+    const { activities, environment } = setup(model, { attempt: index + 1, heartbeatDetails });
+    environment.on("heartbeat", (details) => { heartbeatDetails = details; });
+    const exhausted = index === failures.length - 1;
+    await expect(environment.run(activities.invokeModelStreaming, call)).rejects.toMatchObject({
+      nonRetryable: exhausted,
+      ...(exhausted && { type: terminal }),
+    });
+    if (previousNudge !== undefined) expect(model.doStreamCalls[0]?.prompt).toEqual(previousNudge);
+    previousNudge = failure === "transient" ? model.doStreamCalls[0]?.prompt : undefined;
+  }
+});
+
+test("the length retry names the unfinished tool without adding its partial input or reasoning to the request", async () => {
+  const model = streaming(
+    { type: "reasoning-delta", id: "r", delta: "PRIVATE_REASONING" },
+    { type: "reasoning-end", id: "r" },
+    { type: "tool-input-start", id: "call", toolName: "write_file" },
+    { type: "tool-input-delta", id: "call", delta: "PRIVATE_PARTIAL_INPUT" },
+    { type: "tool-input-end", id: "call" },
+    { ...finish, finishReason: { unified: "length", raw: undefined } },
+  );
+  const first = setup(model);
+  const heartbeat = vi.fn();
+  first.environment.on("heartbeat", heartbeat);
+  const tools: NonNullable<ModelCall["tools"]> = [
+    { type: "function", name: "write_file", inputSchema: { type: "object" } },
+  ];
+  const args = { ...call, options: { ...options, tools } };
+  await expect(first.environment.run(first.activities.invokeModelStreaming, args))
+    .rejects.toMatchObject({ type: "EmptyModelResponse", nonRetryable: false });
+
+  const recovered = new MockLanguageModelV4({
+    doStream: async ({ prompt }) => ({
+      stream: convertArrayToReadableStream([finish]),
+      request: { body: JSON.stringify(prompt) },
+    }),
+  });
+  const retry = setup(recovered, { attempt: 2, heartbeatDetails: heartbeat.mock.lastCall?.[0] });
+  const result = await retry.environment.run(retry.activities.invokeModelStreaming, args);
+  const retriedOptions = recovered.doStreamCalls[0];
+  const nudge = JSON.stringify(retriedOptions?.prompt);
+  expect(retriedOptions?.reasoning).toBe("low");
+  expect(nudge).toContain("tool call (write_file)");
+  expect(nudge).toContain("smaller modular files");
+  expect(nudge).not.toContain("PRIVATE");
+  expect(JSON.stringify(heartbeat.mock.lastCall)).not.toContain("PRIVATE");
+  expect(JSON.stringify(result)).not.toContain("smaller modular files");
+  expect(JSON.stringify(retry.published)).not.toContain("smaller modular files");
+});
+
+function pendingStream(heartbeatDetails?: unknown) {
+  vi.useFakeTimers();
+  let controller!: ReadableStreamDefaultController<ModelPart>;
+  const cancel = vi.fn();
+  const stream = new ReadableStream<ModelPart>({
+    start(source) {
+      controller = source;
+    },
+    cancel,
+  });
+  const model = new MockLanguageModelV4({ doStream: async () => ({ stream }) });
+  const { activities, environment, published } = setup(model, heartbeatDetails === undefined ? {} : { attempt: 2, heartbeatDetails });
+  const running = environment.run(activities.invokeModelStreaming, call).catch((error: unknown) => error);
+  return { controller, cancel, model, running, environment, published };
+}
+
+test("a stalled provider opening the stream gets one Temporal retry", async () => {
+  vi.useFakeTimers();
+  const model = new MockLanguageModelV4({ doStream: () => new Promise<never>(() => {}) });
+  const { activities, environment } = setup(model);
+  const running = environment.run(activities.invokeModelStreaming, call).catch((error: unknown) => error);
+
+  await vi.advanceTimersByTimeAsync(239_999);
+  expect(model.doStreamCalls[0]?.abortSignal?.aborted).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+
+  expect(await running).toMatchObject({ type: "ModelStreamStalledError", nonRetryable: false });
+  expect(model.doStreamCalls[0]?.abortSignal?.reason).toMatchObject({ name: "TimeoutError" });
+  expect(environment.context.cancellationSignal.aborted).toBe(false);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+test("metadata and empty deltas do not postpone the first output deadline on the final attempt", async () => {
+  const { controller, cancel, running, published } = pendingStream({
+    attempt: 2, state: { calls: 1, emptyRetries: 0, transientRetries: 1, stallRetried: true },
+  });
+  await vi.advanceTimersByTimeAsync(120_000);
+  controller.enqueue({ type: "stream-start", warnings: [] });
+  controller.enqueue({ type: "response-metadata", id: "response" });
+  controller.enqueue({ type: "text-start", id: "a" });
+  controller.enqueue({ type: "text-delta", id: "a", delta: "" });
+  await vi.advanceTimersByTimeAsync(119_999);
+  expect(cancel).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+
+  expect(await running).toMatchObject({ type: "ModelStreamStalledError", nonRetryable: true });
+  expect(cancel).toHaveBeenCalledWith(expect.objectContaining({ name: "TimeoutError" }));
+  expect(published[0]?.part).toEqual({ type: "restart" });
+});
+
+test("each output delta renews the six-minute deadline, but metadata does not", async () => {
+  const { controller, cancel, running } = pendingStream();
+  controller.enqueue({ type: "reasoning-delta", id: "r", delta: "Thinking" });
+  await vi.advanceTimersByTimeAsync(239_000);
+  controller.enqueue({ type: "text-delta", id: "a", delta: "Hi" });
+  await vi.advanceTimersByTimeAsync(150_000);
+  controller.enqueue({ type: "text-end", id: "a" });
+  await vi.advanceTimersByTimeAsync(209_999);
+  expect(cancel).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+
+  expect(await running).toMatchObject({ type: "ModelStreamStalledError", nonRetryable: false });
+  expect(cancel).toHaveBeenCalledTimes(1);
+});
+
+test("Temporal cancellation stops a silent stream without reporting a stall", async () => {
+  const { model, environment, running, cancel } = pendingStream();
+  await vi.advanceTimersByTimeAsync(2_000);
+  environment.cancel();
+
+  const reason = environment.context.cancellationSignal.reason;
+  expect(await running).toBe(reason);
+  expect(model.doStreamCalls[0]?.abortSignal?.reason).toBe(reason);
+  expect(cancel).toHaveBeenCalledWith(reason);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+test("finishing the stream clears its pending output deadline", async () => {
+  const { controller, model, running } = pendingStream();
+  controller.enqueue({ type: "tool-call", toolCallId: "1", toolName: "get_weather", input: "{}" });
+  await vi.advanceTimersByTimeAsync(300_000);
+  controller.enqueue(finish);
+  controller.close();
+  expect(await running).toMatchObject({ finishReason: finish.finishReason });
+  await vi.advanceTimersByTimeAsync(360_000);
+  expect(model.doStreamCalls[0]?.abortSignal?.aborted).toBe(false);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+test("a stall and a rate limit share transient allowance and a provider retry delay survives a worker replacement", async () => {
+  vi.useFakeTimers();
+  const stalled = new MockLanguageModelV4({ doStream: () => new Promise<never>(() => {}) });
+  const first = setup(stalled);
+  let checkpoint: unknown;
+  first.environment.on("heartbeat", (value) => { checkpoint = value; });
+  const failed = first.environment.run(first.activities.invokeModelStreaming, call).catch((error: unknown) => error);
+  await vi.advanceTimersByTimeAsync(240_000);
+  expect(await failed).toMatchObject({ type: "ModelStreamStalledError", nonRetryable: false });
+  expect(stalled.doStreamCalls).toHaveLength(1);
+
+  const limited = new MockLanguageModelV4({
+    doStream: async () => {
+      throw Object.assign(new Error("rate limit"), { statusCode: 429, responseHeaders: { "Retry-After": "120" } });
+    },
+  });
+  const second = setup(limited, { attempt: 2, heartbeatDetails: checkpoint });
+  second.environment.on("heartbeat", (value) => { checkpoint = value; });
+  await expect(second.environment.run(second.activities.invokeModelStreaming, call))
+    .rejects.toMatchObject({ nonRetryable: false, nextRetryDelay: 30_000 });
+  expect(limited.doStreamCalls).toHaveLength(1);
+
+  const recovered = streaming(finish);
+  const replacement = setup(recovered, { attempt: 3, heartbeatDetails: checkpoint });
+  await expect(replacement.environment.run(replacement.activities.invokeModelStreaming, call)).resolves.toMatchObject({
+    finishReason: finish.finishReason,
+  });
+  expect(recovered.doStreamCalls).toHaveLength(1);
+
+  const stale = setup(recovered, { attempt: 4, heartbeatDetails: checkpoint });
+  await expect(stale.environment.run(stale.activities.invokeModelStreaming, call))
+    .rejects.toMatchObject({ nonRetryable: true });
+  expect(recovered.doStreamCalls).toHaveLength(1);
+});
+
+test("Retry-After supports seconds, milliseconds, and HTTP dates with Eve's upper bound", () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-12-30T12:00:00.000Z"));
+  expect(modelRetryDelay({ responseHeaders: { "Retry-After": "7" } }, 1)).toBe(7000);
+  expect(modelRetryDelay({ responseHeaders: { "Retry-After": "20", "ReTrY-AfTeR-mS": "1200" } }, 1)).toBe(1200);
+  expect(modelRetryDelay({ cause: { responseHeaders: { "Retry-After": "Wed, 30 Dec 2026 12:00:03 GMT" } } }, 1)).toBe(3000);
+  expect(modelRetryDelay({ responseHeaders: { "Retry-After": "120" } }, 1)).toBe(30000);
+  expect(modelRetryDelay({ responseHeaders: { "Retry-After": "0.001" } }, 2)).toBeGreaterThanOrEqual(1000);
+});
+
+test("a gateway stream timeout consumes one transient retry, even through a wrapper", async () => {
+  const model = new MockLanguageModelV4({
+    doStream: async () => { throw new Error("Stream exceeded maximum duration", { cause: { code: "gateway_stream_timeout" } }); },
+  });
+  const first = setup(model);
+  let heartbeatDetails: unknown;
+  first.environment.on("heartbeat", (value) => { heartbeatDetails = value; });
+  await expect(first.environment.run(first.activities.invokeModelStreaming, call)).rejects.toMatchObject({ nonRetryable: false });
+  const retry = setup(model, { attempt: 2, heartbeatDetails });
+  await expect(retry.environment.run(retry.activities.invokeModelStreaming, call)).rejects.toMatchObject({ nonRetryable: true });
+  expect(model.doStreamCalls).toHaveLength(2);
 });

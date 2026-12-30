@@ -229,6 +229,14 @@ export function inputTokenCount(messages, state, overhead = 0) {
     const appended = messages.slice(promptMessages);
     return inputTokens + (appended.length === 0 ? 0 : Math.ceil(estimate(appended, scale, eve)));
 }
+export function overflowLimits(messages, state, limits, overhead) {
+    const history = conversationTokens(messages, state);
+    return {
+        ...limits,
+        target: Math.min(limits.target, Math.ceil(history / 2 + overhead * ratioOf(state))),
+        summary: Math.min(limits.summary, Math.ceil(history * 0.75 + PROMPT_OVERHEAD_TOKENS * ratioOf(state))),
+    };
+}
 export function shouldCompact(messages, state, limits, overhead = 0) {
     return messages.length > 0 && inputTokenCount(messages, state, overhead) + PROMPT_OVERHEAD_TOKENS > limits.threshold;
 }
@@ -379,16 +387,17 @@ export async function compactMessages(messages, state, limits, summarize, overhe
         const fits = (candidate) => estimateTokens(checkpointHead(candidate)) <= checkpointCap;
         return fits(text) ? text : clipSummary(text, fits) ?? "";
     };
-    if (!legacy && !idle && state.lastStage === undefined && current !== undefined) {
+    if (!legacy && !idle && (state.lastStage === undefined || options?.overflow) && current !== undefined) {
         const anchor = options?.turnStart === undefined ? -1 : conversation.lastIndexOf(options.turnStart, currentIndex);
         const start = anchor < 0 ? currentIndex : anchor;
         const turn = conversation.slice(start);
         const earlier = conversation.slice(0, start);
+        const hasEarlier = earlier.some((message) => !isFramework(message));
         const build = (text) => resumeAfter([...checkpointHead(text), ...turn], undefined, room);
-        if (earlier.some((message) => !isFramework(message)) &&
+        if ((hasEarlier || (options?.overflow && turn.some(({ role }) => role === "tool"))) &&
             (turn.length > 1 || estimateTokens(turn) > budget) &&
             within(build(""))) {
-            const summary = capSummary(await summarizeMessages(capToolResults(earlier)));
+            const summary = capSummary(await summarizeMessages(capToolResults(hasEarlier ? earlier : turn)));
             const kept = build(summary);
             return { messages: within(kept) ? kept : build(clipSummary(summary, (text) => within(build(text))) ?? ""), stage: "tail" };
         }

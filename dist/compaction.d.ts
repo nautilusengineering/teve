@@ -34,6 +34,7 @@ export interface CompactionLimits {
 export declare function compactionLimits(settings: CompactionSettings): CompactionLimits;
 export declare function estimateTokens(value: unknown, scale?: number): number;
 export declare function inputTokenCount(messages: readonly ModelMessage[], state: CompactionState, overhead?: number): number;
+export declare function overflowLimits(messages: readonly ModelMessage[], state: CompactionState, limits: CompactionLimits, overhead: number): CompactionLimits;
 export declare function shouldCompact(messages: readonly ModelMessage[], state: CompactionState, limits: CompactionLimits, overhead?: number): boolean;
 export declare function withMeasurement(state: CompactionState, call: {
     inputTokens: number | undefined;
@@ -73,6 +74,7 @@ export declare function compactMessages(messages: readonly ModelMessage[], state
     idle?: boolean;
     legacy?: boolean;
     turnStart?: ModelMessage;
+    overflow?: boolean;
 }): Promise<{
     messages: ModelMessage[];
     stage: CompactionStage;

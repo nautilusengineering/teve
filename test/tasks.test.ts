@@ -266,6 +266,12 @@ describe("managed tasks on a native session", () => {
     async doStream(options) {
       const last = options.prompt.at(-1);
       const text = last?.role === "user" ? last.content.find((part) => part.type === "text")?.text : undefined;
+      const empty = options.prompt.find((message) => message.role === "user" &&
+        message.content.some((part) => part.type === "text" && part.text.startsWith("empty-response-")));
+      if (empty) {
+        const unified = JSON.stringify(empty).includes("empty-response-length") ? "length" : "stop";
+        return { stream: convertArrayToReadableStream<Part>([{ type: "finish", finishReason: { unified, raw: undefined }, usage }]) };
+      }
       if (options.prompt.some((message) => message.role === "user" &&
           message.content.some((part) => part.type === "text" && part.text === "prepare orphan relay"))) {
         const prompt = JSON.stringify(options.prompt);
@@ -523,6 +529,20 @@ describe("managed tasks on a native session", () => {
   const childEvents = (binding: ChildBinding) =>
     env.client.workflow.getHandle(binding.workflowId).query<EventsPage, [number]>(EVENTS_QUERY, 0);
   const sawHold = (outputs: SessionOutput[]) => outputs.some((event) => event.type === "text.delta" && event.text.includes("Working on it"));
+
+  test.each([["stop", 4], ["length", 2]] as const)("an empty delegated %s retries just the model activity", async (reason, attempts) => {
+    const session = `empty-response-${reason}`;
+    const output = await send(session, `delegate:${session}`);
+    expect(output.filter((event) => event.type === "call.started")).toHaveLength(1);
+    expect(output.filter((event) => event.type === "call.settled")).toMatchObject([{ outcome: "failed" }]);
+    const calls = specialistModel.doStreamCalls.filter(({ prompt }) => JSON.stringify(prompt).includes(session));
+    expect(calls).toHaveLength(attempts);
+    expect(JSON.stringify(calls[0]!.prompt)).not.toContain("Do not repeat writes");
+    for (const retry of calls.slice(1)) {
+      expect(JSON.stringify(retry.prompt).match(/Do not repeat writes/g)).toHaveLength(1);
+      if (reason === "length") expect(retry.reasoning).toBe("low");
+    }
+  });
 
   test("parallel children hold the turn, separate receipts from replies, and resume across runs", async () => {
     const session = "parallel";

@@ -265,6 +265,7 @@ export type TurnOutcome = {
 } | {
     type: "error";
     message: string;
+    code?: string;
 } | {
     type: "cancelled";
     withdrawn?: true;
@@ -655,6 +656,7 @@ export type SessionEvent = InteractionEvent | {
 } | {
     type: "turn.error";
     message: string;
+    code?: string;
 }
 /**
  * A cancel stopped the turn, or a clear did. `id` is the ID of the update
