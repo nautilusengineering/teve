@@ -73,6 +73,7 @@ import {
 import { clientToolDeclarations, clientToolValue } from "./client-tool-schema.js";
 import { withClientTools } from "./client-tool-turn.js";
 import { activityModels } from "./workflow-model.js";
+import { MAX_MODEL_STREAM_ATTEMPTS } from "./model-retry.js";
 import type { CompletedSignIn, ConnectionToolResult } from "./connections/runtime.js";
 import type { ModelStepSummary, StepPreparation } from "./define.js";
 import {
@@ -1186,7 +1187,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     ...modelOptions,
     streamingTopic: MODEL_TOPIC,
     allowEmptyStop: child === undefined,
-    retry: { maximumAttempts: 4 },
+    retry: { maximumAttempts: MAX_MODEL_STREAM_ATTEMPTS, maximumInterval: "8 seconds" },
   });
   const publishTask = (event: TaskEvent) => {
     if (event.type === "task.ended") interactions.closeRelays(event.taskId);
@@ -4520,6 +4521,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
               // A workflow cannot download a file. The worker reads each file when it calls the model.
               experimental_download: async (requests) => requests.map(() => null),
               model: turnProvider.languageModel(agent.model),
+              maxRetries: 0,
               ...(!perStep && agent.reasoning !== undefined && { reasoning: agent.reasoning }),
               ...(!perStep && agent.maxOutputTokens !== undefined && { maxOutputTokens: agent.maxOutputTokens }),
               system: call.system,

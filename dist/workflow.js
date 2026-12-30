@@ -20,6 +20,7 @@ import { EPHEMERAL_CONTEXT_MAX_BYTES, EPHEMERAL_CONTEXT_MAX_ITEMS, rootMessage, 
 import { clientToolDeclarations, clientToolValue } from "./client-tool-schema.js";
 import { withClientTools } from "./client-tool-turn.js";
 import { activityModels } from "./workflow-model.js";
+import { MAX_MODEL_STREAM_ATTEMPTS } from "./model-retry.js";
 import { hasClearHooks, hasOpeningHooks, hasSessionEndHooks, HOOK_ACTION_SIGNAL, } from "./hooks/types.js";
 import { applyStepDelta, carriedDynamicMemos, dynamicPage, DYNAMIC_CARRY_BYTES, DYNAMIC_FRAME_BYTES, DYNAMIC_RUN_BYTES, DYNAMIC_SNAPSHOT_LIMIT, DYNAMIC_SNAPSHOT_PAGED, DYNAMIC_TURN_BYTES, } from "./dynamic-state.js";
 import { APPROVAL_ID_PREFIX, APPROVAL_OPTIONS, APPROVAL_TIMEOUT_MS, RELAY_ID_PREFIX, identified, Interactions, samePrincipal, CLIENT_TOOL_TIMEOUT_MS, } from "./interactions.js";
@@ -905,7 +906,7 @@ export async function agentSession(input) {
         ...modelOptions,
         streamingTopic: MODEL_TOPIC,
         allowEmptyStop: child === undefined,
-        retry: { maximumAttempts: 4 },
+        retry: { maximumAttempts: MAX_MODEL_STREAM_ATTEMPTS, maximumInterval: "8 seconds" },
     });
     const publishTask = (event) => {
         if (event.type === "task.ended")
@@ -4192,6 +4193,7 @@ export async function agentSession(input) {
                             // A workflow cannot download a file. The worker reads each file when it calls the model.
                             experimental_download: async (requests) => requests.map(() => null),
                             model: turnProvider.languageModel(agent.model),
+                            maxRetries: 0,
                             ...(!perStep && agent.reasoning !== undefined && { reasoning: agent.reasoning }),
                             ...(!perStep && agent.maxOutputTokens !== undefined && { maxOutputTokens: agent.maxOutputTokens }),
                             system: call.system,

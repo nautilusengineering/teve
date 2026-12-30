@@ -151,8 +151,9 @@ test("the heartbeats stop when the provider refuses the call", async () => {
   environment.on("heartbeat", heartbeats);
 
   await expect(environment.run(activities.invokeModelStreaming, call)).rejects.toThrow("The model is down.");
+  expect(heartbeats).toHaveBeenCalledWith({ emptyRetries: 0, transientRetries: 1 });
   vi.advanceTimersByTime(4_000);
-  expect(heartbeats).not.toHaveBeenCalled();
+  expect(heartbeats).toHaveBeenCalledTimes(1);
 });
 
 test.each([
@@ -189,7 +190,9 @@ test.each([
   environment.on("heartbeat", heartbeat);
   await expect(environment.run(activities.invokeModelStreaming, call))
     .rejects.toMatchObject({ type: "EmptyModelResponse", nonRetryable: false, message: expect.stringContaining("without a finish") });
-  expect(heartbeat).toHaveBeenLastCalledWith("empty");
+  expect(heartbeat).toHaveBeenLastCalledWith({
+    emptyRetries: 1, transientRetries: 0, nudge: { reason: "empty" },
+  });
 });
 
 test("a second consecutive empty length response stops after one low-reasoning retry", async () => {
@@ -234,4 +237,78 @@ test("an empty retry keeps the provider tool exchange intact and the nudge out o
   expect(model.doStreamCalls[0]?.prompt).toEqual([{ role: "system", content: expect.stringContaining("Do not repeat writes") }, ...prompt]);
   expect(result.content).toEqual([{ type: "text", text: "Recovered" }]);
   expect(prompt).toHaveLength(2);
+});
+
+test.each([
+  {
+    failures: ["empty", "transient", "empty", "transient", "empty", "empty"],
+    terminal: "EmptyModelResponse",
+  },
+  {
+    failures: ["empty", "transient", "transient", "empty", "transient", "transient", "transient"],
+    terminal: "Error",
+  },
+  {
+    failures: ["length", "transient", "length"],
+    terminal: "EmptyModelResponse",
+  },
+  {
+    failures: ["length", "empty", "length", "empty"],
+    terminal: "EmptyModelResponse",
+  },
+])("retry allowance exhausts after $failures", async ({ failures, terminal }) => {
+  let heartbeatDetails: unknown;
+  let previousNudge: ModelCall["prompt"] | undefined;
+  for (const [index, failure] of failures.entries()) {
+    const model = failure === "transient"
+      ? streaming({ type: "error", error: "Temporarily unavailable" })
+      : failure === "length" ? streaming({ ...finish, finishReason: { unified: "length", raw: undefined } }) : streaming();
+    const { activities, environment } = setup(model, { attempt: index + 1, heartbeatDetails });
+    environment.on("heartbeat", (details) => { heartbeatDetails = details; });
+    const exhausted = index === failures.length - 1;
+    await expect(environment.run(activities.invokeModelStreaming, call)).rejects.toMatchObject({
+      nonRetryable: exhausted,
+      ...(exhausted && { type: terminal }),
+    });
+    if (previousNudge !== undefined) expect(model.doStreamCalls[0]?.prompt).toEqual(previousNudge);
+    previousNudge = failure === "transient" ? model.doStreamCalls[0]?.prompt : undefined;
+  }
+});
+
+test("the length retry names the unfinished tool without adding its partial input or reasoning to the request", async () => {
+  const model = streaming(
+    { type: "reasoning-delta", id: "r", delta: "PRIVATE_REASONING" },
+    { type: "reasoning-end", id: "r" },
+    { type: "tool-input-start", id: "call", toolName: "write_file" },
+    { type: "tool-input-delta", id: "call", delta: "PRIVATE_PARTIAL_INPUT" },
+    { type: "tool-input-end", id: "call" },
+    { ...finish, finishReason: { unified: "length", raw: undefined } },
+  );
+  const first = setup(model);
+  const heartbeat = vi.fn();
+  first.environment.on("heartbeat", heartbeat);
+  const tools: NonNullable<ModelCall["tools"]> = [
+    { type: "function", name: "write_file", inputSchema: { type: "object" } },
+  ];
+  const args = { ...call, options: { ...options, tools } };
+  await expect(first.environment.run(first.activities.invokeModelStreaming, args))
+    .rejects.toMatchObject({ type: "EmptyModelResponse", nonRetryable: false });
+
+  const recovered = new MockLanguageModelV4({
+    doStream: async ({ prompt }) => ({
+      stream: convertArrayToReadableStream([finish]),
+      request: { body: JSON.stringify(prompt) },
+    }),
+  });
+  const retry = setup(recovered, { attempt: 2, heartbeatDetails: heartbeat.mock.lastCall?.[0] });
+  const result = await retry.environment.run(retry.activities.invokeModelStreaming, args);
+  const retriedOptions = recovered.doStreamCalls[0];
+  const nudge = JSON.stringify(retriedOptions?.prompt);
+  expect(retriedOptions?.reasoning).toBe("low");
+  expect(nudge).toContain("tool call (write_file)");
+  expect(nudge).toContain("smaller modular files");
+  expect(nudge).not.toContain("PRIVATE");
+  expect(JSON.stringify(heartbeat.mock.lastCall)).not.toContain("PRIVATE");
+  expect(JSON.stringify(result)).not.toContain("smaller modular files");
+  expect(JSON.stringify(retry.published)).not.toContain("smaller modular files");
 });

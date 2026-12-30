@@ -4,7 +4,8 @@ import { historyToJSON } from "@temporalio/common/lib/proto-utils.js";
 import type { Client } from "@temporalio/client";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, type LogEntry, Runtime, type Worker } from "@temporalio/worker";
-import { afterAll, beforeAll, expect, test } from "vitest";
+import { convertArrayToReadableStream } from "ai/test";
+import { afterAll, beforeAll, expect, test, vi } from "vitest";
 import {
   answerQuestion,
   cancelTurn,
@@ -14,6 +15,7 @@ import {
   sessionWorkflowId,
 } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
+import type { ModelPart } from "../src/model-activity.js";
 import { ANSWER_UPDATE, MESSAGE_SIGNAL, MESSAGE_UPDATE } from "../src/types.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
 import { copyFixture } from "./helpers.js";
@@ -159,6 +161,43 @@ test("a model failure ends the turn with an error and leaves the session usable"
 
   const next = await turn("model-error", "hello");
   expect(next.at(-1)).toEqual({ type: "turn.end", text: "You said: hello" });
+});
+
+test("transient failures leave all three empty-response retries available in a real session", async () => {
+  const usage = {
+    inputTokens: { total: 3, noCache: 3, cacheRead: 0, cacheWrite: 0 },
+    outputTokens: { total: 1, text: 1, reasoning: 0 },
+  };
+  const mockStream = vi.spyOn(mock.model, "doStream");
+  let attempts = 0;
+  mockStream.mockImplementation(async () => {
+    attempts += 1;
+    if (attempts <= 3 || attempts === 5) throw new Error("Temporary provider failure.");
+    const parts: ModelPart[] = attempts <= 7 ? [] : [
+      { type: "text-start", id: "answer" },
+      { type: "text-delta", id: "answer", delta: "Recovered" },
+      { type: "text-end", id: "answer" },
+      { type: "finish", finishReason: { unified: "stop", raw: undefined }, usage },
+    ];
+    return { stream: convertArrayToReadableStream(parts) };
+  });
+  try {
+    const outputs = await turn("independent-model-retries", "Recover the response.");
+    expect(outputs.at(-1)).toEqual({ type: "turn.end", text: "Recovered" });
+    expect(attempts).toBe(8);
+    expect(outputs.filter((output) => output.type === "text.reset")).toHaveLength(7);
+    const prompts = mockStream.mock.calls.map(([options]) => options.prompt);
+    expect(prompts.slice(0, 4)).toEqual(Array(4).fill(prompts[0]));
+    expect(prompts.slice(4)).toEqual(Array(4).fill([
+      ...prompts[0]!,
+      { role: "user", content: [{ type: "text", text: expect.stringContaining("Your previous reply was empty") }] },
+    ]));
+    const messages = await getMessages(client, { agent: "weather", session: "independent-model-retries" });
+    expect(messages.map(({ role }) => role)).toEqual(["user", "assistant"]);
+    expect(JSON.stringify(messages)).not.toContain("Your previous reply was empty");
+  } finally {
+    mockStream.mockRestore();
+  }
 });
 
 test("a model call that fails after streaming starts over, and a reader that drops the reset text shows the answer once", async () => {
