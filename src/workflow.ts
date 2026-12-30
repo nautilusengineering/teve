@@ -1244,7 +1244,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         );
   const releaseClaudeImages = (kept: ClaudeKept | undefined) => {
     const handles = claudeImageHandles(kept?.batches);
-    if (handles.length > 0 && tracksMediaReferences()) releaseMedia(handles);
+    if (handles.length > 0 && hasToolArtifacts && wf.patched("release-claude-code-images")) releaseMedia(handles);
   };
   type ClaudeCall = { tool: string; input: unknown; running: Promise<ClaudeToolOutcome>; outcome?: ClaudeToolOutcome };
   type ClaudeSteered = { uuid: string; message: MessageInput; text: string };
@@ -3783,7 +3783,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
         const shown = output.modelOutput;
         if (shown.type === "content") {
           return {
-            text: claudeToolText(undefined, shown.value.map((part) => part.type === "text" ? part.text : artifactLabel(part)).join("\n")),
+            text: claudeToolText(undefined, shown.value.map((part) => part.type === "text"
+              ? part.text
+              : `${artifactLabel(part)} did not reach you. To see it, call the tool again.`).join("\n")),
             content: shown.value,
           };
         }

@@ -104,7 +104,7 @@ Drivers that return ETags and enforce `ifMatch` / `ifNoneMatch` get strict atomi
 
 An agent with `harness: "claude-code"` receives a tool's PNG, JPEG, GIF, or WebP image when the worker has an artifact store. Claude Code cannot read a PDF from a tool, so the model gets a note that tells it to extract the text or convert the file to images.
 
-Claude Code writes each image into its transcript twice, after it shrinks a large one. Before teve sends the transcript to the session workflow, it saves Claude Code's copy in the store and puts one line of text in its place. The next turn puts the same bytes back, so the model still sees the image and the prompt cache still matches. teve frees the tool's original from the quota once Claude Code has it, and frees the copies when a summary or a clear drops the transcript.
+Claude Code writes each image into its transcript twice, after it shrinks a large one. Before teve sends the transcript to the session workflow, it saves Claude Code's copy in the store and puts one line of text in its place. The next turn puts the same bytes back, so the model still sees the image and the prompt cache still matches. teve frees the tool's original from the quota as soon as the turn has the result, and frees the copies when a summary or a clear drops the transcript.
 
 - Use a store that all workers share when you run more than one. A tool and the turn that called it can run on different workers.
 - An image that the store no longer has becomes a note that asks the model to call the tool again.

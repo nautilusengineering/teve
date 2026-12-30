@@ -309,9 +309,13 @@ test("a summary frees the images of the conversation that it replaces", async ()
   expect(claudeImageHandles(await transcriptOf("media-summary"))).toEqual([]);
 });
 
-test("a turn that resumes after a crash says that Claude Code has not seen the image", async () => {
+test("a turn that resumes after a crash says that Claude Code has not seen the image, and frees it", async () => {
+  const already = released.length;
   const outputs = await turn("media-crash", MEDIA.replace("call", "crash"));
-  expect(outputs.at(-1)).toMatchObject({ type: "turn.end", text: expect.stringContaining("You have not seen the files of this result") });
+  expect(outputs.at(-1)).toMatchObject({ type: "turn.end", text: expect.stringContaining("did not reach you. To see it, call the tool again.") });
+  const [result] = outputs.filter((output) => output.type === "tool.result");
+  expect(result?.output).toMatchObject({ attachments: [{ handle: expect.any(String) }] });
+  expect([...new Set(released.slice(already))]).toEqual([(result?.output as { attachments: { handle: string }[] }).attachments[0]!.handle]);
 });
 
 test("Claude Code gets text for an image that the worker cannot load", async () => {

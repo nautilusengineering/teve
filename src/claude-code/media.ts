@@ -1,7 +1,7 @@
 import { releaseToolArtifactMedia, readToolArtifact, storeToolArtifact } from "../tool-artifacts.js";
-import { artifactLabel, claudeImageMarker, parseClaudeImageMarker, toolMediaHandle, type ToolMediaPart } from "../tool-media-ref.js";
+import { artifactLabel, claudeImageMarker, parseClaudeImageMarker, toolMediaHandle } from "../tool-media-ref.js";
 import type { ArtifactTarget } from "../tools/media-result.js";
-import type { ClaudeTranscriptLine } from "../types.js";
+import type { ClaudeToolOutcome, ClaudeTranscriptLine } from "../types.js";
 
 export const IMAGE = /^image\/(png|jpeg|gif|webp)$/;
 
@@ -38,30 +38,38 @@ async function replaceBlocks(
   return copy;
 }
 
+type ToolParts = NonNullable<ClaudeToolOutcome["content"]>;
+
 const text = (value: string) => ({ type: "text" as const, text: value });
 
 export class ClaudeMedia {
   private readonly stored = new Map<string, Promise<string>>();
   private readonly loaded = new Map<string, Promise<Block>>();
 
-  constructor(private readonly target: ArtifactTarget | undefined) {}
+  constructor(
+    private readonly target: ArtifactTarget | undefined,
+    private readonly warn: (message: string, error: unknown) => void = () => undefined,
+  ) {}
 
-  async toolContent(parts: readonly ({ type: "text"; text: string } | ToolMediaPart)[]): Promise<ClaudeToolContent[]> {
-    const content = await Promise.all(parts.map(async (part): Promise<ClaudeToolContent> => {
+  async release(parts: ToolParts | undefined): Promise<void> {
+    const handles = (parts ?? []).flatMap((part) => toolMediaHandle(part) ?? []);
+    if (this.target === undefined || handles.length === 0) return;
+    await releaseToolArtifactMedia(this.target, handles).catch((error: unknown) => {
+      this.warn("teve could not release the files of a tool result", error);
+    });
+  }
+
+  async toolContent(parts: ToolParts): Promise<ClaudeToolContent[]> {
+    return await Promise.all(parts.map(async (part): Promise<ClaudeToolContent> => {
       if (part.type === "text") return part;
       if (!IMAGE.test(part.mediaType)) {
         return text(`${artifactLabel(part)} did not reach you: Claude Code reads only PNG, JPEG, GIF, and WebP files from a tool. Extract its text or convert it to images.`);
       }
-      const found = await this.read(toolMediaHandle(part) ?? "");
+      const found = await this.read(toolMediaHandle(part) ?? "", part.mediaType);
       return found === undefined
         ? text(`${artifactLabel(part)} is unavailable on this worker. Call the tool again.`)
         : { type: "image", data: Buffer.from(found.bytes).toString("base64"), mimeType: part.mediaType };
     }));
-    const handles = parts.flatMap((part) => toolMediaHandle(part) ?? []);
-    if (this.target !== undefined && handles.length > 0) {
-      await releaseToolArtifactMedia(this.target, handles).catch(() => undefined);
-    }
-    return content;
   }
 
   async dehydrate(line: ClaudeTranscriptLine): Promise<ClaudeTranscriptLine> {
@@ -81,7 +89,7 @@ export class ClaudeMedia {
       const { handle, mediaType } = markedImage(block)!;
       let image = this.loaded.get(handle);
       if (image === undefined) {
-        image = this.read(handle).then((found) => found === undefined
+        image = this.read(handle, mediaType).then((found) => found === undefined
           ? text("The image from this tool is no longer available. Call the tool again to see it.")
           : { type: "image", source: { type: "base64", data: Buffer.from(found.bytes).toString("base64"), media_type: mediaType } });
         this.loaded.set(handle, image);
@@ -97,13 +105,21 @@ export class ClaudeMedia {
         this.target.store, this.target.scope, Buffer.from(data, "base64"), { kind: "media", mediaType, filename: "claude-code-transcript" }, this.target.expiresAt,
       );
       return claudeImageMarker(handle, mediaType);
-    } catch {
+    } catch (error) {
+      this.warn("teve could not store an image of a Claude Code transcript", error);
       return "The image from this tool could not be kept for later turns. Call the tool again to see it.";
     }
   }
 
-  private async read(handle: string) {
+  private async read(handle: string, mediaType: string) {
     if (this.target === undefined) return undefined;
-    return await readToolArtifact(this.target.store, this.target.scope, handle).catch(() => undefined);
+    try {
+      const found = await readToolArtifact(this.target.store, this.target.scope, handle);
+      if (found?.descriptor.kind === "media" && found.descriptor.mediaType === mediaType) return found;
+      throw new Error("The store has no such image.");
+    } catch (error) {
+      this.warn("teve could not load a tool image for Claude Code", error);
+      return undefined;
+    }
   }
 }

@@ -135,8 +135,6 @@ export function claudeEffort(
 const TOOLS_NOTE = `Your only tools are this agent's, the ${TOOL_PREFIX} tools; you have no shell, file, search or web tools of your own.`;
 const NO_TOOLS_NOTE = "You have no tools in this session: no shell, file, search or web tools. Answer from the conversation.";
 
-const FILES_LOST_NOTE = "You have not seen the files of this result. To see one, call the tool again.";
-
 const BARRIER_MS = 10_000;
 export const CLAUDE_TOOL_CONCURRENCY = 4;
 const DRAIN_MS = 10_000;
@@ -352,7 +350,7 @@ export async function runClaudeTurn(input: ClaudeTurnInput, deps: ClaudeTurnDeps
     // attempt that still runs, so what this attempt reads next is all that the earlier ones did.
     if (!input.summarize) await send([], 0);
 
-    const media = new ClaudeMedia(deps.artifacts);
+    const media = new ClaudeMedia(deps.artifacts, (message, error) => log.warn(message, { error: rootMessage(error) }));
     const lines: ClaudeTranscriptLine[] = [];
     for (let from = 0; ; ) {
       const page = await retryWorkflowRpc(
@@ -466,8 +464,9 @@ export async function runClaudeTurn(input: ClaudeTurnInput, deps: ClaudeTurnDeps
         }
         const outcome = state.outcome ?? (await outcomeOf({ callId: call.callId, tool: name, input: call.input }));
         if (outcome === undefined) break;
+        await media.release(outcome.content);
         if (outcome.endsTurn) return { text: "", silent: true };
-        calls.push({ ...call, name, status: outcome.error ? "failed" : "completed", text: outcome.content === undefined ? outcome.text : `${outcome.text}\n${FILES_LOST_NOTE}` });
+        calls.push({ ...call, name, status: outcome.error ? "failed" : "completed", text: outcome.text });
       }
       if (context.cancellationSignal.aborted) throw new CancelledFailure("The turn was cancelled.");
       if (failure !== undefined) throw failure;
@@ -539,6 +538,7 @@ export async function runClaudeTurn(input: ClaudeTurnInput, deps: ClaudeTurnDeps
         if (over || abort.signal.aborted) return { kind: "stop" };
         const outcome = await outcomeOf({ callId, tool: name, input: args });
         if (outcome === undefined) return { kind: "stop" };
+        await media.release(outcome.content);
         return { kind: "outcome", outcome };
       });
 

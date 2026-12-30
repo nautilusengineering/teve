@@ -1512,6 +1512,9 @@ export function createActivities(registry, options = {}) {
         async runClaudeCodeTurn(args) {
             const manifest = args.recordedManifest ?? await turnManifest(await agentFor(args.agent, args.turn), args.agent, args.turn);
             const artifacts = await artifactTarget(msToNumber(manifest.sessionTimeout));
+            if (options.toolArtifacts !== undefined && artifacts === undefined) {
+                throw ApplicationFailure.retryable("teve could not resolve the session's tool artifact store. The turn starts again.");
+            }
             return await runClaudeTurn(args, {
                 manifest,
                 ...(options.claudeSdk !== undefined && { sdk: options.claudeSdk }),

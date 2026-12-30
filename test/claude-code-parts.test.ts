@@ -8,6 +8,8 @@ import { TurnInput } from "../src/claude-code/input.js";
 import { createScriptedClaudeSdk, LIMIT_REACHED, LIMITED_TOKEN } from "./claude-sdk.js";
 import { finishedTurn, openCalls, recoveryNote } from "../src/claude-code/recovery.js";
 import { ClaudeMedia } from "../src/claude-code/media.js";
+import { storeToolArtifact, type ToolArtifactObject, type ToolArtifactStore } from "../src/tool-artifacts.js";
+import { claudeImageMarker } from "../src/tool-media-ref.js";
 import { WorkflowTranscript } from "../src/claude-code/transcript.js";
 import {
   type ClaudeSdk,
@@ -494,6 +496,17 @@ test("built-in read-only tools set readOnly: true while mutating and control too
   expect(catalog.get(CALL_TOOL_NAME)?.readOnly).toBeUndefined();
 });
 
+function memoryArtifacts() {
+  const objects = new Map<string, ToolArtifactObject>();
+  const store: ToolArtifactStore = {
+    put: async (scope, object) => { objects.set(scope + object.descriptor.handle, object); },
+    read: async (scope, handle) => objects.get(scope + handle),
+    releaseMedia: async () => undefined,
+    lease: async () => undefined,
+  };
+  return { store, objects };
+}
+
 test("a PDF or a file without a store reaches Claude Code as a note", async () => {
   const file = (mediaType: string) =>
     ({ type: "file", data: { type: "reference", reference: { teve: "a".repeat(64) } }, mediaType, filename: "report" }) as const;
@@ -522,4 +535,15 @@ test("an image that cannot be stored leaves a note in the transcript, and the li
   expect(JSON.stringify(sent).length).toBeLessThan(1_000);
   expect(JSON.stringify(sent)).toContain("could not be kept");
   expect(transcript.all()).toEqual([line]);
+});
+
+test("a marker for a file of another type does not become an image", async () => {
+  const { store } = memoryArtifacts();
+  const target = { store, scope: "s", expiresAt: Date.now() + 60_000 };
+  const pdf = await storeToolArtifact(store, "s", Buffer.from("%PDF-1.7"), { kind: "media", mediaType: "application/pdf" }, target.expiresAt);
+  const line = {
+    type: "user", uuid: "u", message: { role: "user", content: [{ type: "text", text: claudeImageMarker(pdf.handle, "image/png") }] },
+  };
+  const hydrated = await new ClaudeMedia(target).hydrate(line);
+  expect(hydrated.message).toMatchObject({ content: [{ type: "text", text: expect.stringContaining("no longer available") }] });
 });

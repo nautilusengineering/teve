@@ -948,7 +948,7 @@ export async function agentSession(input) {
         : claudeKept(input.carried.claude.id, input.carried.claude.batches, input.carried.claude.summary, measuresClaude ? input.carried.claude.contextTokens : undefined);
     const releaseClaudeImages = (kept) => {
         const handles = claudeImageHandles(kept?.batches);
-        if (handles.length > 0 && tracksMediaReferences())
+        if (handles.length > 0 && hasToolArtifacts && wf.patched("release-claude-code-images"))
             releaseMedia(handles);
     };
     let claudeTurn;
@@ -3458,7 +3458,9 @@ export async function agentSession(input) {
                 const shown = output.modelOutput;
                 if (shown.type === "content") {
                     return {
-                        text: claudeToolText(undefined, shown.value.map((part) => part.type === "text" ? part.text : artifactLabel(part)).join("\n")),
+                        text: claudeToolText(undefined, shown.value.map((part) => part.type === "text"
+                            ? part.text
+                            : `${artifactLabel(part)} did not reach you. To see it, call the tool again.`).join("\n")),
                         content: shown.value,
                     };
                 }
