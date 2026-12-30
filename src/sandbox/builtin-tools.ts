@@ -1,3 +1,4 @@
+import { toolOutputOf } from "../tools/progress.js";
 import type { ClientToolDefinition, ToolContext, ToolDefinition } from "../define.js";
 import { invalidInput, type JsonSchema, schemaProblem } from "../json-schema.js";
 import type { WorkflowToolKind } from "../types.js";
@@ -78,7 +79,7 @@ export function adapt<INPUT, OUTPUT>(tool: EveToolDefinition<INPUT, OUTPUT>): To
   const definition: ToolDefinition = {
     ...raw,
     async execute(input, ctx: ToolContext) {
-      const output = await raw.execute(input, ctx);
+      const output = await toolOutputOf(raw.execute(input, ctx)) as OUTPUT;
       if (tool.toModelOutput === undefined) return output;
       return flattenToolModelOutput(await tool.toModelOutput(output, {
         callId: ctx.callId,
@@ -98,7 +99,7 @@ export const requiresSandbox = (definition: ToolDefinition | ClientToolDefinitio
 
 export function sandboxTool<INPUT, OUTPUT>(tool: EveToolDefinition<INPUT, OUTPUT>): ToolDefinition<INPUT, OUTPUT> {
   const definition = rawTool(tool);
-  definition.toModelOutput = tool.toModelOutput ?? defaultToolModelOutput;
+  definition.toModelOutput = (tool.toModelOutput ?? defaultToolModelOutput) as ToolDefinition<INPUT, OUTPUT>["toModelOutput"];
   return Object.assign(definition, { [EVE_TOOL]: true, [SANDBOX_REQUIRED]: true });
 }
 

@@ -140,6 +140,36 @@ test("a repeated withdrawal succeeds, and a resend of the withdrawn ID does not 
   expect((await userTexts("repeat")).slice(1)).toEqual(["say settled"]);
 });
 
+test("a reader retrying an already withdrawn admission sees its cancellation", async () => {
+  const { ref, release, queue } = await busy("reader-retry");
+  const { deliveryId } = await queue("say withdrawn");
+  await withdrawMessage(client, { ...ref, deliveryId });
+  release();
+  await say(ref.session);
+  const retry = sendMessage(client, {
+    ...ref, deliveryId, text: "say withdrawn", turnPolicy: "queue", signal: AbortSignal.timeout(5_000),
+  });
+  expect(await collect(retry)).toEqual([{ type: "turn.cancelled", id: deliveryId }]);
+});
+
+test("withdrawal receipts survive unrelated admissions and stay scoped to the sender", async () => {
+  const { ref, release, queue } = await busy("receipt", alice);
+  try {
+    const { deliveryId } = await queue("say withdrawn");
+    const request = { ...ref, deliveryId, auth: alice };
+    await withdrawMessage(client, request);
+    for (let i = 0; i < 33; i++) await queue("say " + i);
+    expect(await withdrawMessage(client, request)).toEqual({ status: "withdrawn" });
+    for (const auth of [bob, { ...alice, subject: "someone-else" }, { ...alice, attributes: { org: "other" } }]) {
+      await expect(withdrawMessage(client, { ...request, auth })).rejects.toMatchObject({
+        cause: { message: "Only the sender can withdraw this message." },
+      });
+    }
+  } finally {
+    release();
+  }
+});
+
 test("a message that started, finished or never existed is not queued", async () => {
   const { ref, release } = await busy("started");
   expect(await withdrawMessage(client, { ...ref, deliveryId: "started-first" })).toEqual({ status: "not_queued" });

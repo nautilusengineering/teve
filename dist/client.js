@@ -100,11 +100,11 @@ function outcomeEvent(outcome) {
     }
 }
 /** The offset of the first event at or after `offset` in the session's stream that `mine` matches. */
-async function streamOffsetOf(client, workflowId, offset, mine) {
+async function streamOffsetOf(client, workflowId, offset, deliveryId, mine) {
     const handle = client.workflow.getHandle(workflowId);
     for (let from = offset;;) {
         const page = await handle.query(EVENTS_QUERY, from);
-        const found = page.events.find(([, event]) => event.type !== "cancel.ignored" && event.type !== "message.withdrawn" && mine(event));
+        const found = page.events.find(([, event]) => event.type === "message.withdrawn" ? event.id === deliveryId : event.type !== "cancel.ignored" && mine(event));
         if (found !== undefined)
             return found[0];
         if (page.next >= page.end || page.next <= from)
@@ -208,7 +208,7 @@ export async function* sendMessage(client, options) {
         if (begun)
             return undefined;
         const admitted = outcome.type === "admitted";
-        const at = await streamOffsetOf(client, workflowId, admitted ? 0 : offset, mine).catch(() => undefined);
+        const at = await streamOffsetOf(client, workflowId, admitted ? 0 : offset, message.id, mine).catch(() => undefined);
         if (admitted)
             return at === undefined || at >= offset ? undefined : readFrom(at);
         if (at !== undefined)

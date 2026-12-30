@@ -10,6 +10,7 @@ export type CompactionStrategy = (typeof COMPACTION_STRATEGIES)[number];
 export interface CompactionSettings {
     threshold: number;
     afterTurnThreshold?: number;
+    backgroundThreshold?: number;
     model?: string;
     maxOutputTokens?: number;
     reasoning?: ModelReasoning;
@@ -28,6 +29,7 @@ export interface CompactionLimits {
     threshold: number;
     target: number;
     summary: number;
+    background?: number;
 }
 export declare function compactionLimits(settings: CompactionSettings): CompactionLimits;
 export declare function estimateTokens(value: unknown): number;
@@ -40,6 +42,22 @@ export declare function withMeasurement(state: CompactionState, call: {
 }): CompactionState;
 /** The state after a compaction: the prompt changed, so the provider's count no longer applies. */
 export declare function afterCompaction(state: CompactionState, stage: CompactionStage): CompactionState;
+export declare const conversationTokens: (messages: readonly ModelMessage[], state: CompactionState, overhead?: number) => number;
+export declare function startsWithMessages(messages: readonly ModelMessage[], prefix: readonly ModelMessage[]): boolean;
+export interface PreparedCompaction {
+    prefix: ModelMessage[];
+    profile: string;
+    outcome?: {
+        messages: ModelMessage[];
+        stage: CompactionStage;
+    } | "failed";
+}
+export declare function carriedCompaction(prepared: PreparedCompaction | undefined, messages: readonly ModelMessage[]): {
+    messages: ModelMessage[];
+    stage: CompactionStage;
+    profile: string;
+    covers: number;
+} | undefined;
 export type Summarize = (prompt: {
     system: string;
     prompt: string;

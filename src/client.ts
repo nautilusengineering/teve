@@ -268,12 +268,12 @@ function outcomeEvent(outcome: Exclude<TurnOutcome, { type: "admitted" }>): Sess
 }
 
 /** The offset of the first event at or after `offset` in the session's stream that `mine` matches. */
-async function streamOffsetOf(client: Client, workflowId: string, offset: number, mine: (event: SessionEvent) => boolean) {
+async function streamOffsetOf(client: Client, workflowId: string, offset: number, deliveryId: string, mine: (event: SessionEvent) => boolean) {
   const handle = client.workflow.getHandle(workflowId);
   for (let from = offset; ;) {
     const page = await handle.query<EventsPage, [number]>(EVENTS_QUERY, from);
     const found = page.events.find(([, event]) =>
-      event.type !== "cancel.ignored" && event.type !== "message.withdrawn" && mine(event));
+      event.type === "message.withdrawn" ? event.id === deliveryId : event.type !== "cancel.ignored" && mine(event));
     if (found !== undefined) return found[0];
     if (page.next >= page.end || page.next <= from) return undefined;
     from = page.next;
@@ -396,7 +396,7 @@ export async function* sendMessage(client: Client, options: SendMessageOptions<b
     async (outcome): Promise<TurnReader | undefined> => {
       if (begun) return undefined;
       const admitted = outcome.type === "admitted";
-      const at = await streamOffsetOf(client, workflowId, admitted ? 0 : offset, mine).catch(() => undefined);
+      const at = await streamOffsetOf(client, workflowId, admitted ? 0 : offset, message.id, mine).catch(() => undefined);
       if (admitted) return at === undefined || at >= offset ? undefined : readFrom(at);
       if (at !== undefined) return undefined;
       const event = outcomeEvent(outcome);

@@ -52,6 +52,8 @@ The summary is a model call of its own, through `generateText`. The `invokeModel
 
 When the turn ends, the workflow replaces its conversation with the compacted messages and what the model answered after them. A turn that fails leaves the conversation as it was, as it does without compaction.
 
+With `backgroundThreshold`, the same summary runs beside the turn on a copy of the messages. The workflow remembers which messages the copy had. At `threshold`, it checks that the conversation still starts with those messages, and only then puts the summary in their place. This one check covers a clear, a failed turn, and any other change to the earlier messages. A cancel of the turn that started the summary also cancels the summary. The workflow does not continue as a new run while a summary is being written, unless a dynamic budget requires it. A finished summary is part of the carried state when it has at most 256 KiB.
+
 A session that started before this version has no compaction until it continues as a new run. Temporal's `patched("compaction")` says whether a run started with compaction, and a run that did not replays exactly as it ran.
 
 The worker looks up the context window in the `loadAgent` activity, from the AI Gateway's public list of models. It asks the Gateway once an hour, and only when the Gateway resolves the project's models.
@@ -326,6 +328,8 @@ Temporal tells an activity of a cancel in the reply to a heartbeat. A worker sen
 The model call has no heartbeat timeout. A timeout would end the wait for a call whose worker died, which sends no heartbeat and cannot confirm a cancel.
 
 What the model reads after a cancel follows eve. A tool call that the cancel stopped stays in the conversation, with eve's sentence as its result. The AI SDK ends a step when its tool calls have ended, also with an error, so such a step has finished and the session keeps it. A model call that the cancel stopped has finished no step, and the AI SDK gives the session nothing of it. A message that joined the turn in that call would be lost with the call. So the session records each joined message with the step that read it, and adds the messages whose step never finished.
+
+Here teve differs from eve. When the conversation then ends with a person's message, the session adds the user message `[The turn was cancelled before it finished.]`. Without it, the model reads two messages in a row and answers both, so the next turn also finishes the work that the person stopped. In a test on 2026-12-21, Claude Opus 5, 5.5, and 5.6 did that in 11 of 12 runs without the note and in none of 12 with it. A cancel after a finished step needs no note: none of those models went back to the stopped work.
 
 A cancel is also a delivery in eve's stream, and eve's client follows each cancel to its end. The session therefore publishes something for every cancel. `turn.cancelled` names the cancel that stopped the turn. A cancel that stopped nothing gets an event of its own, `cancel.ignored`, which only the readers of eve's lines use.
 
@@ -668,7 +672,7 @@ The AI SDK needs Web APIs that the workflow sandbox lacks: `Headers`, `structure
 - **A sign-in on Vercel needs routes elsewhere.** A Daemon accepts no inbound traffic, so no provider can reach the callback route of a worker that `teve deploy` deployed.
 - **Each connection call opens the server again.** A call connects to the MCP server, lists its tools, and closes. A server with many tools pays for the list on every call.
 - **No test runs the Docker provider or the Vercel provider.** The tests run real sessions on just-bash and on a test provider that records its calls. One manual run on 2026-11-18 used `DefaultSandbox` with Docker: the container started, stopped after the idle time, resumed with its files, and was gone after `endSession`. The Vercel code is eve's and passes the type check, and nothing here has started a Vercel Sandbox with it.
-- **Sandbox media reads use the worker's artifact store.** `read_file` returns an image or PDF to a supported model on the native harness when the worker has an artifact store, and file metadata without one. [Tool media reference](reference.md#return-an-image-or-pdf-from-a-tool)
+- **Sandbox media reads use the worker's artifact store.** `read_file` returns an image or PDF to a supported model when the worker has an artifact store, and file metadata without one. [Tool media reference](reference.md#return-an-image-or-pdf-from-a-tool)
 - **The AI Gateway path is tested only up to the gateway's key check.** The example and the tests set a provider. Without one, teve resolves each model ID with the AI SDK's `gateway` provider, and no run here had a gateway key.
 
 ## How teve loads subagents

@@ -58,6 +58,34 @@ for await (const output of sendMessage(client, {
 - The signal does not cancel a turn. To stop the turn, call `cancelTurn`.
 - To read the turn later, call `streamTurn` with a saved offset and the message's `deliveryId`.
 
+## Report progress from a tool (`yield`)
+
+Write `execute` as an async generator to show each step of a long call while it runs:
+
+```ts
+import { defineTool } from "@nautilusengineering/teve/tools";
+import { z } from "zod";
+import { goLive, upload } from "../lib/site.js";
+
+export default defineTool({
+	description: "Publish the site.",
+	inputSchema: z.object({ siteId: z.string() }),
+	async *execute({ siteId }) {
+		yield { step: "Uploading" };
+		const build = await upload(siteId);
+		yield { step: "Going live" };
+		return await goLive(build);
+	},
+});
+```
+
+- Each yield is a `call.progress` event. In a chat, `callPreview(view, callId)?.output` from `@nautilusengineering/teve/events` is the latest one, until the call settles.
+- The returned value is the tool's result. A tool that returns nothing settles with its last yield. The model reads only the result.
+- teve sends the first update at once, then the latest one each second. It skips a repeated update, and an update over 16 KiB with a warning in the worker's log. An update that was not sent does not fail the call.
+- An update that is not JSON, or that contains a credential from `ctx.getToken`, fails the call.
+- A cancel aborts `ctx.abortSignal`. Pass it to the work between yields, and clean up in `finally`.
+- A code-mode program does not forward its tools' yields. It reports its own progress with `ctx.progress`.
+
 ## Take back a queued message (`withdrawMessage`)
 
 A message that waits behind a running turn can be taken back until a turn starts with it:
@@ -70,7 +98,7 @@ const { deliveryId } = await submitMessage(client, { ...ref, text: "And tomorrow
 const { status } = await withdrawMessage(client, { ...ref, deliveryId });
 ```
 
-- `"withdrawn"`: the message never runs, and a send that repeats its `deliveryId` does not queue it again. A repeated withdrawal gets the same answer.
+- `"withdrawn"`: the message never runs, and a send that repeats its `deliveryId` does not queue it again. The session retains withdrawal receipts for 24 hours across worker restarts and workflow runs. If the live receipts reach 256 entries or 64 KiB, another withdrawal fails and the message stays queued.
 - `"not_queued"`: a turn has the message, or the session does not know it. To stop that turn, call `cancelTurn`.
 - To edit a queued message, withdraw it and send the new text once the status is `"withdrawn"`. The new message goes to the end of the queue.
 - With `auth`, only the caller who sent the message can withdraw it. Without `auth`, teve trusts your server.

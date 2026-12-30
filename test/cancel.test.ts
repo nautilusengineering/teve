@@ -71,6 +71,7 @@ afterAll(async () => {
 
 const LONG_SLEEP = 'call sleep {"seconds":600}';
 const CANCELLED_CALL = "The turn was cancelled before this call finished.";
+const CANCELLED_TURN = { role: "user", content: "[The turn was cancelled before it finished.]" };
 const COLORS = {
   question: "Which color?",
   options: [
@@ -115,7 +116,7 @@ test("a cancel stops the turn that runs, and the session takes the next message"
   expect(JSON.stringify(conversation[2])).toContain(CANCELLED_CALL);
 });
 
-test("a cancel stops a model call that runs, and the call leaves nothing behind", async () => {
+test("a cancel stops a model call that runs, and the next turn reads that the message was cancelled", async () => {
   const ref = { agent: "waiter", session: "model-call" };
   const outputs: SessionOutput[] = [];
   const started = Date.now();
@@ -130,12 +131,18 @@ test("a cancel stops a model call that runs, and the call leaves nothing behind"
 
   expect(Date.now() - started).toBeLessThan(20_000);
   expect(outputs.at(-1)).toMatchObject({ type: "turn.cancelled" });
-  expect(await getMessages(client, ref)).toEqual([{ role: "user", content: "hang" }]);
+  expect(await getMessages(client, ref)).toEqual([{ role: "user", content: "hang" }, CANCELLED_TURN]);
 
   const next: SessionOutput[] = [];
   for await (const output of sendMessage(client, { ...ref, text: "hello" })) next.push(output);
   const text = next.flatMap((output) => (output.type === "text.delta" ? [output.text] : [])).join("");
   expect(text).toBe("You said: hello");
+  const prompt = mock.model.doStreamCalls.at(-1)!.prompt.filter((message) => message.role !== "system");
+  expect(prompt.map((message) => JSON.stringify(message.content))).toEqual([
+    expect.stringContaining("hang"),
+    expect.stringContaining(CANCELLED_TURN.content),
+    expect.stringContaining("hello"),
+  ]);
 });
 
 test("a message that joined the turn stays in the conversation when a cancel stops the model call that read it", async () => {
@@ -155,8 +162,8 @@ test("a message that joined the turn stays in the conversation when a cancel sto
   });
 
   const conversation = await getMessages(client, ref);
-  expect(conversation.map((message) => message.role)).toEqual(["user", "assistant", "tool", "user"]);
-  expect(conversation.at(-1)).toEqual({ role: "user", content: "hang" });
+  expect(conversation.map((message) => message.role)).toEqual(["user", "assistant", "tool", "user", "user"]);
+  expect(conversation.slice(-2)).toEqual([{ role: "user", content: "hang" }, CANCELLED_TURN]);
 });
 
 test("a cancel does nothing for another turn, for no turn, and for a session at rest", async () => {

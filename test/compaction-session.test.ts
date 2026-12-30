@@ -170,8 +170,9 @@ test("a turn that a cancel stops keeps the conversation that it had before the t
 
   const after = await conversation("cancelled");
   expect(after.slice(0, before.length)).toEqual(before);
-  expect(after).toHaveLength(before.length + 1);
-  expect(textOf(after.at(-1))).toBe("hang");
+  expect(after).toHaveLength(before.length + 2);
+  expect(textOf(after.at(-2))).toBe("hang");
+  expect(textOf(after.at(-1))).toBe("[The turn was cancelled before it finished.]");
 
   const next = await turn("cancelled", "and now?");
   expect(types(next)).toEqual(["message.user", "context.started", "context.settled", "turn.end"]);

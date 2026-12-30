@@ -47,7 +47,7 @@ test("stages file snapshots and redacts client media, including when storage is 
   const storage = { project: "media", store };
   const target = { store, scope: artifactScope(storage.project, scoped.namespace, scoped.workflowId, scoped.firstRunId), expiresAt: Date.now() + 60_000 };
   try {
-    const views = await projectStoredToolResult(tool, png, context, { target, claude: false, signal });
+    const views = await projectStoredToolResult(tool, png, context, { target, signal });
     expect(isToolResultViews(views)).toBe(true);
     expect(isToolResultViews({
       ...views, modelOutput: { type: "content", value: [{ type: "file", data: bytes, mediaType: "image/png" }] },
@@ -58,12 +58,9 @@ test("stages file snapshots and redacts client media, including when storage is 
     expect(JSON.stringify(views)).not.toContain(png);
     expect(await resolveToolArtifact(storage, { ...scoped, workflowId: "teve:agent:other" }, ref.handle)).toBeUndefined();
     expect(await resolveToolArtifact(storage, scoped, ref.handle)).toMatchObject({ descriptor: ref, bytes: new Uint8Array(bytes) });
-    const noStore = await projectStoredToolResult(tool, png, context, { claude: false, signal });
+    const noStore = await projectStoredToolResult(tool, png, context, { signal });
     expect(noStore.clientOutput).toMatchObject({ type: "result-unavailable" });
     expect(noStore.modelOutput).toMatchObject({ type: "error-text", value: expect.stringContaining("artifact store") });
-    const claude = await projectStoredToolResult(tool, png, context, { target, claude: true, signal });
-    expect(claude.attachments).toEqual([ref]);
-    expect(claude.modelOutput).toMatchObject({ type: "error-text", value: expect.stringContaining("Claude Code") });
 
     const pngWithSize = (width: number, height: number) => {
       const sized = Buffer.from(bytes);
@@ -71,7 +68,7 @@ test("stages file snapshots and redacts client media, including when storage is 
       sized.writeUInt32BE(height, 20);
       return sized.toString("base64");
     };
-    const maxEdge = await projectStoredToolResult(tool, pngWithSize(8000, 8000), context, { target, claude: false, signal });
+    const maxEdge = await projectStoredToolResult(tool, pngWithSize(8000, 8000), context, { target, signal });
     expect(maxEdge.attachments).toHaveLength(1);
 
     for (const file of [
@@ -83,7 +80,7 @@ test("stages file snapshots and redacts client media, including when storage is 
     ]) {
       const raw = file.type === "file" && (file.data.type === "data" ? file.data.data : file.data.url);
       const invalid = await projectStoredToolResult({ ...tool, toModelOutput: () => toolOutput.content([file]) },
-        raw, context, { target, claude: false, signal });
+        raw, context, { target, signal });
       expect(invalid.attachments).toBeUndefined();
       expect(invalid.clientOutput).toMatchObject({ type: "result-unavailable" });
       expect(invalid.modelOutput).toMatchObject({ type: "content", value: [{ text: expect.stringContaining("could not be stored") }] });
@@ -95,13 +92,13 @@ test("stages file snapshots and redacts client media, including when storage is 
         toolOutputPart.file(png, { mediaType: "image/png" });
         throw new Error("Projection failed after declaring a file.");
       },
-    }, { png }, context, { target, claude: false, signal });
+    }, { png }, context, { target, signal });
     expect(failed.clientOutput).toMatchObject({ png: { type: "result-unavailable" } });
     expect(JSON.stringify(failed)).not.toContain(png);
     const rawFile = { bytes, dataUrl: `data:image/png;base64,${png}` };
     const aliases = await projectStoredToolResult({
       ...tool, toModelOutput: () => toolOutput.content([toolOutputPart.file(png, { mediaType: "image/png" })]),
-    }, rawFile, context, { target, claude: false, signal });
+    }, rawFile, context, { target, signal });
     expect(aliases.clientOutput).toMatchObject({ bytes: ref, dataUrl: ref });
 
     const anotherWorker = localToolArtifactStore(directory);
@@ -147,8 +144,8 @@ test("archives the full client result over 768 KiB while shortening large model 
   const output = "😀".repeat(200_000);
   const definition = { toModelOutput: () => toolOutput.content([toolOutputPart.text(output)]) };
   try {
-    const archived = await projectStoredToolResult(definition, output, context, { target, claude: false, signal });
-    const inline = await projectStoredToolResult(definition, output, context, { claude: false, signal });
+    const archived = await projectStoredToolResult(definition, output, context, { target, signal });
+    const inline = await projectStoredToolResult(definition, output, context, { signal });
     expect(archived.clientOutput).toMatchObject({ type: "result-unavailable", reason: "inline-limit" });
     expect(inline.clientOutput).toEqual(archived.clientOutput);
     expect(inline.fullResult).toBeUndefined();

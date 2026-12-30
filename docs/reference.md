@@ -115,7 +115,7 @@ export default defineTool({
 
 `toolOutputPart.fileUrl(url, options)` takes a public HTTPS URL. The worker validates the address and each redirect, then saves a snapshot. A result can declare up to four files. The worker verifies each file's signature and accepts images up to 3 MiB and 8,000 pixels per side, and PDFs up to 20 MiB. The session can keep up to 24 MiB of referenced media. When compaction drops messages, it carries forward the eight newest media references from those messages. Clear and compaction free quota when they drop an object's last reference.
 
-If the worker has no artifact store, an explicit file projection gives the model an error. Both automatic and imported `read_file` return images and PDFs when the worker has an artifact store, and metadata when it has none. Claude Code returns a tool error for the model and keeps client descriptors when the worker has a store.
+If the worker has no artifact store, an explicit file projection gives the model an error. Both automatic and imported `read_file` return images and PDFs when the worker has an artifact store, and metadata when it has none. Claude Code receives images, and [a note for a PDF](tool-artifacts.md#claude-code).
 
 Supported Anthropic Messages and OpenAI Responses models receive media in the tool output. A supported [ChatGPT subscription model](#chatgpt-subscription-models) receives a PNG or JPEG image in the tool output, and a text note for any other file. OpenAI Chat and compatible image routes, Gemini, and supported Gateway routes receive files in a user message after the tool result group. Unsupported routes or file types receive a text note. For supported Anthropic Messages routes, the worker budgets 128 MB of base64-encoded tool media and up to 100 images per request on 200K-context models (600 on 1M-context models such as Sonnet/Opus 4.6+ and Claude 5), counting non-tool image attachments already in the prompt. The budget is 512 MB for OpenAI and 100 MB for Gemini, with a separate 50 MB limit on raw tool PDFs for OpenAI Responses and Gemini. Fixed Gateway routes use the matching provider's budget. Custom Chat-compatible endpoints apply their own input limits. If the budget is exceeded, newer tool media takes precedence and omitted files become text notes. Message attachments follow the normal attachment path and do not count against the byte budgets. The provider still enforces its own limits on the complete request and context.
 
@@ -1220,6 +1220,7 @@ A session sends its conversation to the model on every model call. Before a mode
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `threshold` | `0.9` | The share of the context window at which the session compacts, above `0` and at most `1`. |
+| `backgroundThreshold` | Off | [Background compaction](./background-compaction.md). |
 | `model` | The model of the turn | The model that writes the summary. |
 | `contextWindow` | From the AI Gateway | The model's context window in tokens. |
 
@@ -1229,8 +1230,6 @@ export default defineAgent({
 	compaction: { threshold: 0.75 },
 });
 ```
-
-Set `compaction: false` to send every conversation whole.
 
 teve learns the context window from the AI Gateway's public list of models, when the Gateway resolves the agent's model. With a `provider` in the project config, or for a model that the Gateway does not list, set `contextWindow`. Without a context window, the session compacts at 100,000 tokens.
 
@@ -1243,7 +1242,7 @@ A compaction does these things:
 
 The request for a summary must fit the model that writes it. teve shortens long messages in the request, oldest first, and then leaves the oldest messages out with a note. With a `model` in `compaction`, teve looks up that model's context window too. A `model` that the Gateway does not list is taken to have the context window of the turn's model.
 
-When the instructions and the tools alone are over the threshold, the conversation has no room and the turn fails with a `turn.error`. Shorten the instructions, remove tools, or raise `threshold`.
+When the instructions and tools are over the threshold, the turn fails with a `turn.error`. Shorten the instructions, remove tools, or raise `threshold`.
 
 The compacted conversation starts with the user message `Summary of our conversation so far:` and the summary as the model's answer to it. `getMessages` returns the compacted conversation, so it no longer has the older messages. The session's stream still has the events of the last turn, and the `events` Query also returns [the events of earlier turns](#the-events-of-earlier-turns) that the agent keeps.
 
@@ -2324,7 +2323,7 @@ A turn iterator stops on completion, failure, cancellation, a question, or an in
 | `turn.error` | `message` | The turn failed. The session stays open. |
 | `turn.cancelled` | `id`, `clear` | A cancel stopped the turn, or a [clear](#clear-a-conversation) did. `id` is the ID of the cancel or of the clear. `clear` is `true` for a clear, and is missing for a cancel. The session stays open. |
 | `context.started` | `changeId`, `kind`, `inputTokens` | A [compaction](#compaction) started. `kind` is `"compaction"`. `inputTokens` is the count that started it. |
-| `context.settled` | `changeId`, `kind`, `outcome`, `stage`, `message` | The compaction ended. `outcome` is `"completed"`, `"failed"`, or `"cancelled"` when a cancel stopped the turn. `stage` says what stayed word for word: `"tail"` for the recent messages, `"text-tail"` for their text, `"summary-only"` for nothing. `message` is the error of a failed one. |
+| `context.settled` | `changeId`, `kind`, `outcome`, `stage`, `contextTokens`, `message` | The compaction ended. `outcome` is `"completed"`, `"failed"`, or `"cancelled"` when a cancel stopped the turn. `stage` says what stayed word for word: `"tail"` for the recent messages, `"text-tail"` for their text, `"summary-only"` for nothing. `contextTokens` estimates the rest. `message` is the error of a failed one. |
 | `question.asked` | `callId`, `tool`, `question` | The agent asked a question with `ask_question`, and the turn waits. `question` has the `prompt` and, for a choice, the `options`, each with a `label` and a `description`. |
 | `signin.asked` | `callId`, `tool`, `attemptId`, `name`, `callbackUrl`, and the challenge | A tool call needs a [sign-in](#sign-in) to the connection `name`, and the turn waits. The challenge is `displayName`, `url`, `userCode`, `expiresAt`, and `instructions`, each present when the provider gave it. |
 | `signin.settled` | `attemptId`, `name`, `outcome`, `reason` | The sign-in ended. `outcome` is `accepted`, `declined`, `failed`, `withdrawn`, or `expired`. |
@@ -2473,11 +2472,12 @@ A cancel returns at once, before the turn has ended. The turn's end arrives wher
 
 After a cancel, the conversation that the model reads has these things from the turn:
 
-- Each message of the turn, including a message that joined it.
-- Each step that finished, with its tool calls and their results.
-- Each tool call that the cancel stopped, with the result `The turn was cancelled before this call finished.`
+- Each message of the turn, also one that joined it.
+- Each step that finished, with its tool calls and results.
+- Each tool call that it stopped, with the result `The turn was cancelled before this call finished.`
+- After a message that no finished step answered, `[The turn was cancelled before it finished.]`
 
-A model call that the cancel stopped leaves nothing in the conversation, and its text so far is not kept.
+A model call that the cancel stopped leaves no text.
 
 `turnId` names the turn to cancel, in the form that eve's stream gives it: `turn_0` for a session's first turn, `turn_1` for the next. A cancel that names another turn than the one that runs does nothing. Pass the turn that you saw, so that a cancel that arrives late stops no newer turn.
 

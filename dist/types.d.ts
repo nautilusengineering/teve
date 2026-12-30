@@ -312,6 +312,9 @@ export interface ClaudeSteer {
 }
 export interface ClaudeToolOutcome {
     text: string;
+    content?: Extract<ToolModelResult, {
+        type: "content";
+    }>["value"];
     error?: boolean;
     endsTurn?: boolean;
     cancelled?: boolean;
@@ -647,6 +650,7 @@ export type SessionEvent = InteractionEvent | {
     kind: "compaction";
     outcome: "completed" | "failed" | "cancelled";
     stage?: CompactionStage;
+    contextTokens?: number;
     message?: string;
 } | {
     type: "context.settled";
@@ -706,6 +710,12 @@ export interface SessionInput {
     /** Set only when a session continues as a new workflow run. */
     carried?: CarriedState;
 }
+export interface CarriedPreparedCompaction {
+    messages: ModelMessage[];
+    stage: CompactionStage;
+    profile: string;
+    covers: number;
+}
 export interface CarriedState {
     messages: ModelMessage[];
     inbox: string[];
@@ -714,9 +724,14 @@ export interface CarriedState {
     channel?: ChannelRecord;
     /** The outcomes of the last updates, by ID. A run answers an update that Temporal delivers again with the same outcome. */
     settled?: [id: string, outcome: TurnOutcome][];
+    withdrawals?: [id: string, receipt: {
+        owner: string;
+        expiresAt: number;
+    }][];
     turnEnds?: number[];
     history?: [offset: number, event: PublishedEvent][];
     compaction?: CompactionState;
+    preparedCompaction?: CarriedPreparedCompaction;
     dynamicCompactionProfile?: string;
     initiator?: SessionAuthContext | null;
     dynamicMemos?: DynamicMemoBank;

@@ -63,6 +63,7 @@ const BATCH_BYTES = 256 * 1024;
 
 export interface TranscriptOptions {
   loaded: ClaudeTranscriptLine[];
+  dehydrate?(line: ClaudeTranscriptLine): Promise<ClaudeTranscriptLine>;
   send(lines: ClaudeTranscriptLine[], bytes: number): Promise<void>;
   onFailure(error: unknown): void;
   coalesceMs?: number;
@@ -155,30 +156,33 @@ export class WorkflowTranscript {
     clearTimeout(this.timer);
     this.timer = undefined;
     const lines = this.held.splice(0);
+    if (lines.length === 0) return;
+    this.sending = this.sending.then(async () => {
+      if (this.failed) return;
+      try {
+        await this.sendLines(lines);
+      } catch (error) {
+        this.failed = true;
+        this.options.onFailure(error);
+      }
+    });
+  }
+
+  private async sendLines(lines: ClaudeTranscriptLine[]): Promise<void> {
     let batch: ClaudeTranscriptLine[] = [];
     let bytes = 0;
-    const send = () => {
-      if (batch.length === 0) return;
-      const [sent, size] = [batch, bytes];
-      this.sending = this.sending.then(async () => {
-        if (this.failed) return;
-        try {
-          await this.options.send(sent, size);
-        } catch (error) {
-          this.failed = true;
-          this.options.onFailure(error);
-        }
-      });
-      batch = [];
-      bytes = 0;
-    };
-    for (const line of lines) {
+    for (const held of lines) {
+      const line = this.options.dehydrate === undefined ? held : await this.options.dehydrate(held);
       const size = lineBytes(line);
-      if (bytes + size > BATCH_BYTES) send();
+      if (batch.length > 0 && bytes + size > BATCH_BYTES) {
+        await this.options.send(batch, bytes);
+        batch = [];
+        bytes = 0;
+      }
       batch.push(line);
       bytes += size;
     }
-    send();
+    if (batch.length > 0) await this.options.send(batch, bytes);
   }
 
   private note(line: ClaudeTranscriptLine): void {
