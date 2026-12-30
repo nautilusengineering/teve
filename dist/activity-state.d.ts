@@ -2,6 +2,7 @@ import { type StateChange, type StateSnapshot } from "./session-state.js";
 export declare class ActivityState {
     private base;
     private readonly slots;
+    private committedAt;
     constructor(base: StateSnapshot, prior?: StateChange);
     run<T>(fn: () => T): T;
     private ensure;
@@ -12,6 +13,7 @@ export declare class ActivityState {
         stateSnapshot: StateSnapshot;
         stateChange?: StateChange;
     } | undefined;
+    commitDue(streaming: boolean): boolean;
     private initializations;
     finish(operation?: number, part?: number, safeOutput?: (value: unknown) => boolean): Promise<StateChange | undefined>;
 }

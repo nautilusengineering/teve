@@ -7,7 +7,7 @@ import { afterAll, beforeAll, expect, test } from "vitest";
 import { createActivities } from "../src/activities.js";
 import { sessionOperations } from "../src/channels/session.js";
 import { SessionNotActiveError } from "../src/channels/shims/channel.js";
-import { DEFAULT_TASK_QUEUE, OPEN_QUESTION_QUERY } from "../src/types.js";
+import { DEFAULT_TASK_QUEUE, EVENTS_QUERY, type EventsPage, OPEN_QUESTION_QUERY } from "../src/types.js";
 import { channelFileUrl, clearSession, getMessages, pendingInteractions, sendMessage, sessionWorkflowId, streamTurn } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
 import { AgentRegistry, type ChannelHandler, createChannelHandler, createTeveWorker } from "../src/worker.js";
@@ -237,6 +237,20 @@ test("Session.reply posts once without typing or a model call and stays in assis
   await expect.poll(() => shown(thread).at(-1), { timeout: 20_000 }).toBe("You said: thanks");
   const prompt = mock.model.doStreamCalls.at(-1)!.prompt;
   expect(prompt.some((message) => message.role === "assistant" && JSON.stringify(message.content).includes(text))).toBe(true);
+});
+
+test("Session.emitData reaches a session addressed by its channel thread, and not another channel's", async () => {
+  const thread = "test:emit-data";
+  const ref = { agent: "waiter", session: `chat:${thread}` };
+  await webhook({ kind: "message", thread, id: "before", text: "hello" });
+  await expect.poll(() => shown(thread), { timeout: 20_000 }).toEqual(["You said: hello"]);
+  await chatSession(ref.session).emitData("job", { step: 1 }, { id: "job-1" });
+  const page = await client.workflow.getHandle(sessionWorkflowId(ref)).query<EventsPage, [number]>(EVENTS_QUERY, 0);
+  expect(page.events.map(([, event]) => event)).toContainEqual(
+    expect.objectContaining({ type: "data.emitted", kind: "job", value: { step: 1 } }),
+  );
+  await expect(sessionOperations({ client, agent: "waiter", channel: "silent", taskQueue: DEFAULT_TASK_QUEUE })
+    .attachSession(ref.session).emitData("job", { step: 2 })).rejects.toBeInstanceOf(SessionNotActiveError);
 });
 
 test("Session.reply queues separate turns without answering a pending question", async () => {

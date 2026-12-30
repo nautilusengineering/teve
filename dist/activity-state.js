@@ -5,6 +5,7 @@ import { SESSION_STATE_MAX_BYTES, SESSION_STATE_MAX_SLOTS, STATE_COMMIT_UPDATE, 
 import { utf8Length } from "./shared.js";
 const ACTIVITY_STATE = Symbol.for("teve.activity-state");
 const WORKFLOW_STEP = Symbol.for("teve.workflow-tool-step");
+const STREAMING_COMMIT_INTERVAL_MS = 5_000;
 function same(a, b) {
     return JSON.stringify(a) === JSON.stringify(b);
 }
@@ -19,6 +20,7 @@ function replayUpdaters(updates, current) {
 export class ActivityState {
     base;
     slots = new Map();
+    committedAt = 0;
     constructor(base, prior) {
         this.base = base;
         for (const [name, value] of Object.entries(prior?.write ?? {})) {
@@ -79,6 +81,12 @@ export class ActivityState {
         if (this.change("mutation") !== undefined)
             return undefined;
         return { stateSnapshot: this.base, stateChange: this.initializations() };
+    }
+    commitDue(streaming) {
+        if (streaming && Date.now() - this.committedAt < STREAMING_COMMIT_INTERVAL_MS)
+            return false;
+        this.committedAt = Date.now();
+        return true;
     }
     initializations() {
         const change = this.change("initial");

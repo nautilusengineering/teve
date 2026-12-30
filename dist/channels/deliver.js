@@ -614,7 +614,7 @@ export async function deliverSegment(definition, input, items, checkpoint = () =
         offset = item.offset + 1;
         begun ||= lines.length > 0;
         ended = ends && lines.some((line) => "facts" in line && line.facts.some((fact) => fact.type === "turn.settled"));
-        await checkpoint({ state, tables: ended ? undefined : tables, offset, begun });
+        await checkpoint({ state, tables: ended ? undefined : tables, offset, begun }, item.topic === MODEL_TOPIC);
         if (ends)
             break;
     }

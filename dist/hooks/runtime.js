@@ -752,7 +752,7 @@ export async function runTurnHooksSegment(hooks, sessionId, channel, input, item
             continuations: runner.continuations,
             ...(runner.emittedData.length > 0 && { emittedData: runner.emittedData }),
             ...(runner.error !== undefined && { error: runner.error }),
-        });
+        }, item.topic === MODEL_TOPIC);
         if (ended)
             break;
     }

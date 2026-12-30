@@ -274,15 +274,16 @@ export function sessionOperations(host: SessionHost): SessionOperations {
           return { sessionId, deliveryId };
         }),
       async emitData(kind, value, options) {
-        if (!sessionId.startsWith(`${host.channel}-`)) throw new SessionNotActiveError();
+        const addressed = sessionId.startsWith(`${host.channel}:`);
+        if (!addressed && !sessionId.startsWith(`${host.channel}-`)) throw new SessionNotActiveError();
         const localId = sessionId.slice(host.channel.length + 1);
-        if (OPERATION_SESSION.test(localId)) {
+        if (!addressed && OPERATION_SESSION.test(localId)) {
           const auth = options?.auth;
           if (auth !== undefined && (!identified(auth) || !isOwnSession(host, sessionId, auth))) {
             throw new SessionNotActiveError();
           }
           await assertCanReuse(sessionId);
-        } else if (!UUID.test(localId) && !/^[A-Za-z0-9_-]{32}$/.test(localId)) {
+        } else if (!addressed && !UUID.test(localId) && !/^[A-Za-z0-9_-]{32}$/.test(localId)) {
           throw new SessionNotActiveError();
         }
         await emitData(client, { agent: host.agent, session: sessionId, kind, value, id: options?.id, auth: options?.auth });
