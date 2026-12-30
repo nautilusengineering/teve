@@ -4,12 +4,12 @@ A remote agent runs as its own deployment and exposes Eve's session API. Define 
 
 ```ts
 import { defineRemoteAgent } from "@nautilusengineering/teve";
-import { bearer } from "@nautilusengineering/teve/agents/auth";
+import { httpBasic } from "@nautilusengineering/teve/agents/auth";
 
 export default defineRemoteAgent({
   description: "Check shipment status.",
   url: () => process.env.SHIPPING_AGENT_URL!,
-  auth: bearer(() => process.env.SHIPPING_AGENT_TOKEN!),
+  auth: httpBasic({ username: "shipping-router", password: () => process.env.SHIPPING_AGENT_TOKEN! }),
   forwardPrincipal: true,
 });
 ```
