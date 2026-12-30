@@ -434,7 +434,7 @@ export function translator(input: SegmentInput, tables: Tables, options?: Transl
       const started: EveEvent = {
         type: "turn.started",
         scope,
-        data: { turnId, cause: { deliveryId: event.id }, follows: null },
+        data: { turnId, cause: { deliveryId: event.id }, follows: null, ...(event.type === "message.user" && event.metadata !== undefined && { metadata: event.metadata }) },
       };
       if (event.type === "message.reply") {
         const deliveryId = event.id;

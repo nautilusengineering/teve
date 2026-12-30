@@ -3,6 +3,9 @@ export { defineChannel, GET, HEAD, OPTIONS, POST } from "./shims/channel.js";
 export type {
   Channel,
   ChannelDefinition,
+  ChannelHandoffOptions,
+  ChannelTo,
+  ChannelTurnPolicy,
   ChannelEvent,
   ChannelEventCatalog,
   ChannelEventDecision,

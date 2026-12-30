@@ -332,7 +332,7 @@ export function translator(input, tables, options) {
             const started = {
                 type: "turn.started",
                 scope,
-                data: { turnId, cause: { deliveryId: event.id }, follows: null },
+                data: { turnId, cause: { deliveryId: event.id }, follows: null, ...(event.type === "message.user" && event.metadata !== undefined && { metadata: event.metadata }) },
             };
             if (event.type === "message.reply") {
                 const deliveryId = event.id;

@@ -19,7 +19,7 @@ import { type FixedScheduleRun, type OccurrenceInput } from "./schedules/runtime
 import { type ToolArtifactStorage } from "./tool-artifacts.js";
 import { retireSessionSubscriptions as retireSubscriptions } from "./subscriptions/client.js";
 import { type CommitSubscriptionInput, type DeliverSubscriptionEventInput, type DeliverSubscriptionEventResult, type PrepareSubscriptionInput } from "./subscriptions/types.js";
-import { type AgentManifest, type PreparedModelStep, type MessageInput, type SandboxPatch, type SandboxRecord, type ToolOutputMode, type ToolManifest, type ToolOfferingReference, type ToolResultViews, type ToolSessionRef, type TurnRef } from "./types.js";
+import { type AgentManifest, type PreparedModelStep, type MessageInput, type SandboxPatch, type SandboxRecord, type ToolOutputMode, type ToolManifest, type ToolOfferingReference, type ToolResultViews, type ToolSessionRef, type TurnRef, type TurnIdentity } from "./types.js";
 import type { Answer } from "./vendor/eve/shared/input.js";
 export interface RunToolInput {
     conditionalEndsTurn?: true;
@@ -53,6 +53,8 @@ export interface RunToolInput {
     inlineAuthMode?: "v1" | "v2";
     inlineAuthPhase?: InlineAuthPhase;
     workflowTool?: WorkflowToolState;
+    stepSnapshotId?: string;
+    channel?: TurnIdentity["channel"] | null;
 }
 export interface RecallMemoryInput {
     agent: string;
