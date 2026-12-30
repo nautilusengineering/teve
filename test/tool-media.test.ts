@@ -12,6 +12,7 @@ import { DefaultLogger, Runtime } from "@temporalio/worker";
 import { convertArrayToReadableStream, MockLanguageModelV4, MockProviderV4 } from "ai/test";
 import { expect, test, vi } from "vitest";
 import { clearSession, getMessages, sendMessage, sessionWorkflowId } from "../src/client.js";
+import { estimateTokens } from "../src/compaction.js";
 import { temporalCliPath } from "../src/connect.js";
 import { defineTool } from "../src/define.js";
 import { localToolArtifactStore } from "../src/local-tool-artifacts.js";
@@ -56,6 +57,16 @@ test("stages file snapshots and redacts client media, including when storage is 
     expect(views.clientOutput).toEqual(ref);
     expect(views.modelOutput).toMatchObject({ type: "content", value: [{ data: { reference: { teve: ref.handle } } }] });
     expect(JSON.stringify(views)).not.toContain(png);
+    const image = { type: "file", mediaType: "image/png" };
+    expect(estimateTokens(views.modelOutput)).toBe(estimateTokens({ type: "content", value: [image] }) + 1);
+
+    const pdf = Buffer.from("%PDF-1.7\n1 0 obj<</Type /Page>>endobj\n2 0 obj<</Type /Page>>endobj\n")
+      .toString("base64");
+    const pdfPart = { type: "file", mediaType: "application/pdf" };
+    const document = await projectStoredToolResult({
+      ...tool, toModelOutput: () => toolOutput.content([toolOutputPart.file(pdf, { mediaType: pdfPart.mediaType })]),
+    }, pdf, context, { target, signal });
+    expect(estimateTokens(document.modelOutput)).toBe(estimateTokens({ type: "content", value: [pdfPart] }) + 6_000);
     expect(await resolveToolArtifact(storage, { ...scoped, workflowId: "teve:agent:other" }, ref.handle)).toBeUndefined();
     expect(await resolveToolArtifact(storage, scoped, ref.handle)).toMatchObject({ descriptor: ref, bytes: new Uint8Array(bytes) });
     const noStore = await projectStoredToolResult(tool, png, context, { signal });

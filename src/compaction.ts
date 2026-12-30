@@ -1,5 +1,6 @@
 import { inWorkflowContext, patched } from "@temporalio/workflow";
-import { isObject } from "./vendor/eve/shared/guards.js";
+import { estimateFilePartTokens } from "./compaction-media.js";
+import { isObject, isPlainRecord } from "./vendor/eve/shared/guards.js";
 import { artifactLabel, toolMediaHandle } from "./tool-media-ref.js";
 import { utf8Length } from "./shared.js";
 // Adapted from harness/compaction/{config,engine,prompt}.ts and harness/token-estimate.ts in
@@ -190,12 +191,27 @@ function stripMessageProviderOptions(value: unknown): unknown {
   return cleaned;
 }
 
+const usesEveTokenEstimates = () =>
+  !inWorkflowContext() || patched("eve-media-token-estimates");
+
 export function estimateTokens(value: unknown, scale = 1): number {
+  return estimate(value, scale, usesEveTokenEstimates());
+}
+
+function estimate(value: unknown, scale: number, eve: boolean): number {
+  const calibration = eve ? Math.max(1, scale) : scale;
   let mediaTokens = 0;
   const serialize = (item: unknown) => JSON.stringify(item, (_key, part: unknown) => {
-    if (!isObject(part) || (part.type !== "file" && part.type !== "image" && part.type !== "media") ||
-        typeof part.mediaType !== "string") return part;
-    if (part.mediaType.startsWith("image/")) mediaTokens += IMAGE_TOKENS;
+    if (!isObject(part)) return part;
+    if (eve) {
+      const tokens = estimateFilePartTokens(part);
+      if (tokens === undefined) return part;
+      mediaTokens += tokens;
+    } else {
+      if ((part.type !== "file" && part.type !== "image" && part.type !== "media") ||
+          typeof part.mediaType !== "string") return part;
+      if (part.mediaType.startsWith("image/")) mediaTokens += IMAGE_TOKENS;
+    }
     return { mediaType: part.mediaType, type: part.type };
   }) ?? "";
   let changed = false;
@@ -208,35 +224,60 @@ export function estimateTokens(value: unknown, scale = 1): number {
     const size = utf8Length(serialized);
     if (serialized.length >= 1024 && isObject(message) && (message.role === "tool" || message.role === "user")) {
       const tool = message.role === "tool";
-      const uplift = denseTextTokens(serialized, tool ? 32 : 64, tool);
-      bonus += Math.max(0, uplift - (size / 4 + mediaTokens - before) * Math.max(0, scale - 1));
+      if (!eve || (tool ? Array.isArray(message.content) : typeof message.content === "string" || Array.isArray(message.content))) {
+        const uplift = denseTextTokens(serialized, tool ? 32 : 64, tool);
+        bonus += Math.max(0, uplift - (size / 4 + mediaTokens - before) * Math.max(0, calibration - 1));
+      }
     }
     return size;
   };
-  let bytes = Array.isArray(value)
-    ? value.reduce((sum: number, item: unknown) => sum + measure(item), 2 + Math.max(0, value.length - 1))
-    : measure(value);
-  if ((changed || bonus > 0) && inWorkflowContext() && !patched("measure-visible-message-tokens")) {
+  const measureArray = (items: readonly unknown[]) => {
+    let size = 2 + Math.max(0, items.length - 1);
+    for (const item of items) size += measure(item) || 4;
+    return size;
+  };
+  let bytes: number;
+  if (Array.isArray(value) && (!eve || !("toJSON" in value))) {
+    bytes = eve ? measureArray(value) : value.reduce((sum: number, item: unknown) => sum + measure(item), 2 + Math.max(0, value.length - 1));
+  } else if (eve && isPlainRecord(value) && !("toJSON" in value) &&
+      typeof value.role !== "string" && (value.type !== "file" && value.type !== "image" && value.type !== "media")) {
+    bytes = 0;
+    const shell: Record<string, unknown> = Object.create(null);
+    for (const [key, item] of Object.entries(value)) {
+      if (Array.isArray(item) && !("toJSON" in item)) {
+        shell[key] = [];
+        bytes += measureArray(item) - 2;
+      } else {
+        shell[key] = item;
+      }
+    }
+    bytes += measure(shell);
+  } else {
+    bytes = measure(value);
+  }
+  if (!eve && (changed || bonus > 0) && inWorkflowContext() && !patched("measure-visible-message-tokens")) {
     mediaTokens = 0;
     bytes = utf8Length(serialize(value));
     bonus = 0;
   }
-  return (Math.ceil(bytes / 4) + mediaTokens) * scale + Math.ceil(bonus);
+  return (Math.ceil(bytes / 4) + mediaTokens) * calibration + Math.ceil(bonus);
 }
 
-const PROMPT_OVERHEAD_TOKENS = estimateTokens([
+const PROMPT_OVERHEAD_TOKENS = estimate([
   { role: "system", content: SYSTEM_PROMPT },
   { role: "user", content: formatPrompt({ previousCheckpoint: "", transcript: "" }) },
-]);
+], 1, true);
 
 export function inputTokenCount(messages: readonly ModelMessage[], state: CompactionState, overhead = 0): number {
   const { inputTokens, promptMessages } = state;
-  const scale = ratioOf(state);
-  if (inputTokens === undefined || promptMessages === undefined || promptMessages > messages.length) {
-    return Math.ceil(estimateTokens(messages, scale) + overhead * scale);
+  const eve = usesEveTokenEstimates();
+  const scale = eve ? estimateScale(state) : ratioOf(state);
+  if (inputTokens === undefined || promptMessages === undefined || promptMessages > messages.length ||
+      (eve && (!Number.isInteger(promptMessages) || promptMessages < 0))) {
+    return Math.ceil(estimate(messages, scale, eve) + overhead * scale);
   }
   const appended = messages.slice(promptMessages);
-  return inputTokens + (appended.length === 0 ? 0 : Math.ceil(estimateTokens(appended, scale)));
+  return inputTokens + (appended.length === 0 ? 0 : Math.ceil(estimate(appended, scale, eve)));
 }
 
 export function shouldCompact(
@@ -271,8 +312,17 @@ export function afterCompaction(state: CompactionState, stage: CompactionStage):
   return { ...(state.estimateRatio !== undefined && { estimateRatio: state.estimateRatio }), lastStage: stage };
 }
 
-export const conversationTokens = (messages: readonly ModelMessage[], state: CompactionState, overhead = 0): number =>
-  Math.ceil((estimateTokens(messages) + overhead) * ratioOf(state));
+function estimateScale({ estimateRatio }: CompactionState): number {
+  return estimateRatio !== undefined && Number.isFinite(estimateRatio) && estimateRatio > 1
+    ? Math.min(DEFAULT_ESTIMATE_RATIO, estimateRatio)
+    : 1;
+}
+
+export function conversationTokens(messages: readonly ModelMessage[], state: CompactionState, overhead = 0): number {
+  if (!usesEveTokenEstimates()) return Math.ceil((estimate(messages, 1, false) + overhead) * ratioOf(state));
+  const scale = estimateScale(state);
+  return Math.ceil(estimate(messages, scale, true) + overhead * scale);
+}
 
 export function startsWithMessages(messages: readonly ModelMessage[], prefix: readonly ModelMessage[]): boolean {
   return (
