@@ -1313,6 +1313,7 @@ test("the runs of these sessions replay on this version's workflow", async () =>
       return found;
     };
     await expect.poll(async () => (await runs()).length, { timeout: 20_000 }).toBeGreaterThan(session === "long-session" ? 1 : 0);
+    await endSession(client, { agent: "coder", session });
     for (const runId of await runs()) {
       const history = await client.workflow.getHandle(workflowId, runId).fetchHistory();
       await expect(
