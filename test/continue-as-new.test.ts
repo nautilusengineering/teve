@@ -1,10 +1,11 @@
-import { cpSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Client } from "@temporalio/client";
 import { defaultPayloadConverter } from "@temporalio/common";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { afterAll, beforeAll, expect, test } from "vitest";
+import { channelFrom } from "../src/channels/host.js";
 import { sessionOperations, withSessionHost } from "../src/channels/session.js";
 import { readOwnedInvocationRun } from "../src/channels/shims/session.js";
 import { getMessages, type SessionOutput, sendMessage, sessionWorkflowId, streamTurn, submitMessage } from "../src/client.js";
@@ -27,7 +28,10 @@ import { copyFixture } from "./helpers.js";
 import { createMockProvider } from "./mock-model.js";
 
 const mock = createMockProvider();
+const gate = { entered: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+Object.assign(globalThis, { [Symbol.for("teve.test.gated-delivery")]: gate });
 let root: string;
+let registry: AgentRegistry;
 let environment: TestWorkflowEnvironment;
 let client: Client;
 let worker: Worker;
@@ -51,7 +55,20 @@ beforeAll(async () => {
   writeFileSync(path.join(compactor, "agent.ts"), `
     export default { model: "mock", eventHistoryBytes: 200_000, compaction: { contextWindow: 4_000, threshold: 0.5 } };
   `);
-  const registry = new AgentRegistry(root);
+  mkdirSync(path.join(root, "agents/waiter/channels"), { recursive: true });
+  writeFileSync(path.join(root, "agents/waiter/channels/gated.ts"), `
+    import { defineChannel } from "@nautilusengineering/teve/channels";
+    const { entered, release } = globalThis[Symbol.for("teve.test.gated-delivery")];
+    export default defineChannel({
+      routes: [],
+      async deliver({ message }) {
+        if (message !== "say from bob") return;
+        entered.resolve();
+        await release.promise;
+      },
+    });
+  `);
+  registry = new AgentRegistry(root);
   expect(await registry.load()).toEqual([]);
   const cli = temporalCliPath();
   environment = await TestWorkflowEnvironment.createLocal({
@@ -409,3 +426,25 @@ test("streamTurn follows the session to the run that takes its message", async (
   await reading;
   expect(received.at(-1)).toMatchObject({ type: "turn.end", text: "after" });
 });
+
+test("a session that is due to continue as new still answers a message that its channel is delivering", async () => {
+  const caller = (principalId: string) => ({ authenticator: "test", principalType: "user", principalId, attributes: {} });
+  const conversation = channelFrom({ registry, client, taskQueue: DEFAULT_TASK_QUEUE }, "waiter", "gated")("thread");
+  const ref = { agent: "waiter", session: "gated:thread" };
+  await (await conversation.send("say warmup", { auth: caller("alice") })).result();
+  const first = await runId(ref.agent, ref.session);
+  const alice = await conversation.send('call sleep {"seconds":3}', { auth: caller("alice") });
+  await expect.poll(async () => JSON.stringify(await getMessages(client, ref)), { timeout: 10_000 }).toContain("sleep");
+  const bob = await conversation.send("say from bob", { auth: caller("bob") });
+  await gate.entered.promise;
+  await alice.result();
+  const delivered = async () => (await client.workflow.getHandle(sessionWorkflowId(ref), first).fetchHistory()).events
+    ?.filter((event) => event.activityTaskCompletedEventAttributes).length;
+  let settled: number | undefined;
+  while (settled !== (settled = await delivered())) await new Promise((resolve) => setTimeout(resolve, 1_500));
+  expect(await runId(ref.agent, ref.session)).toBe(first);
+  gate.release.resolve();
+  const timeout = new Promise((resolve) => setTimeout(resolve, 15_000, "stuck"));
+  expect(await Promise.race([bob.result(), timeout])).toMatchObject({ reply: "from bob" });
+  await expect.poll(() => runId(ref.agent, ref.session), { timeout: 10_000 }).not.toBe(first);
+}, 60_000);
