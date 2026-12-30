@@ -5,6 +5,7 @@ import { ApplicationFailure } from "@temporalio/common";
 import type { WorkerOptions } from "@temporalio/worker";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import type { wrapProvider } from "ai";
+import { isContextOverflow, MODEL_CONTEXT_OVERFLOW } from "./context-overflow.js";
 import { nextModelRetry, readModelRetryState, type EmptyResponseNudge } from "./model-retry.js";
 import { MODEL_RESTART } from "./types.js";
 
@@ -105,6 +106,15 @@ async function consumeModelStream(context: Context, model: Model, options: Model
   }
 }
 
+function rejectOverflow(error: unknown, recoverable: boolean) {
+  if (isContextOverflow(error)) {
+    throw ApplicationFailure.nonRetryable(
+      "The request exceeds the model's context window.",
+      recoverable ? MODEL_CONTEXT_OVERFLOW : "ModelContextLimit"
+    );
+  }
+}
+
 function mergeMetadata(existing: ProviderMetadata | undefined, incoming: ProviderMetadata | undefined) {
   if (incoming === undefined) return existing;
   const merged = { ...existing };
@@ -117,7 +127,12 @@ export function createModelActivities(provider: ModelProvider): ModelActivities 
   return {
     async invokeModel({ modelId, options }) {
       // The workflow's abort signal does not survive the activity boundary. Temporal's cancellation stands in.
-      return await provider.languageModel(modelId).doGenerate({ ...options, abortSignal: Context.current().cancellationSignal });
+      try {
+        return await provider.languageModel(modelId).doGenerate({ ...options, abortSignal: Context.current().cancellationSignal });
+      } catch (error) {
+        rejectOverflow(error, false);
+        throw error;
+      }
     },
 
     /** Publishes each part of the stream to the workflow's stream, and returns the assembled result. */
@@ -126,6 +141,7 @@ export function createModelActivities(provider: ModelProvider): ModelActivities 
       const retry = readModelRetryState(context.info.heartbeatDetails);
       let providerTool = false;
       let emptyResponse: { error: ApplicationFailure; nudge: EmptyResponseNudge } | undefined;
+      let beforeOutput = context.info.attempt === 1;
       // Temporal delivers cancellation with the reply to a heartbeat. A heartbeat per part alone would not see
       // a stop while the provider still processes the prompt.
       const heartbeat = setInterval(() => context.heartbeat(retry), HEARTBEAT_INTERVAL_MS);
@@ -160,6 +176,8 @@ export function createModelActivities(provider: ModelProvider): ModelActivities 
 
         const streamed = await consumeModelStream(context, provider.languageModel(modelId), retryEmptyResponse(options, retry.nudge), (part) => {
           context.heartbeat(retry);
+          if (part.type === "error") rejectOverflow(part.error, beforeOutput);
+          if (part.type !== "stream-start" && part.type !== "response-metadata" && part.type !== "raw") beforeOutput = false;
           events.publish(encoder.encode(JSON.stringify(part)));
 
           switch (part.type) {
@@ -268,6 +286,7 @@ export function createModelActivities(provider: ModelProvider): ModelActivities 
           response: response ? { ...response, ...streamed.response } : streamed.response,
         };
       } catch (error) {
+        if (!context.cancellationSignal.aborted) rejectOverflow(error, beforeOutput);
         if (context.cancellationSignal.aborted || (error instanceof ApplicationFailure && error.nonRetryable)) throw error;
         if (providerTool) {
           throw ApplicationFailure.nonRetryable("The model stream failed after a provider tool may have run.", "IncompleteProviderTool");

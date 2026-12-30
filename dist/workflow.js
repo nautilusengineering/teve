@@ -16,7 +16,7 @@ import { msToNumber } from "@temporalio/common/lib/time.js";
 import * as wf from "@temporalio/workflow";
 import { decodePayloadWire, encodePayloadWire, WorkflowStream, } from "@temporalio/workflow-streams/workflow";
 import { experimental_createSteering, generateText, jsonSchema, Output, stepCountIs, streamText, tool, } from "ai";
-import { afterCompaction, CHECKPOINT_MARKER, CompactionOverLimitError, compactionLimits, carriedCompaction, compactMessages, conversationTokens, DEFAULT_COMPACTION_THRESHOLD, estimateTokens, HANDOFF_REQUEST, inputTokenCount, shouldCompact, startsWithMessages, withMeasurement, } from "./compaction.js";
+import { afterCompaction, CHECKPOINT_MARKER, CompactionOverLimitError, compactionLimits, carriedCompaction, compactMessages, conversationTokens, DEFAULT_COMPACTION_THRESHOLD, estimateTokens, HANDOFF_REQUEST, inputTokenCount, overflowLimits, shouldCompact, startsWithMessages, withMeasurement, } from "./compaction.js";
 import { EPHEMERAL_CONTEXT_MAX_BYTES, EPHEMERAL_CONTEXT_MAX_ITEMS, rootMessage, utf8Length, validateEphemeralContext, } from "./shared.js";
 import { clientToolDeclarations, clientToolValue } from "./client-tool-schema.js";
 import { withClientTools } from "./client-tool-turn.js";
@@ -2660,8 +2660,8 @@ export async function agentSession(input) {
                 const abort = new AbortController();
                 const compacted = await nativeProfile.compact({
                     history: conversation,
-                    requested: true,
-                    overflow: false,
+                    requested: !options?.overflow,
+                    overflow: options?.overflow === true,
                     tokens: inputTokenCount(conversation, state, overhead),
                     fixedTokens: overhead,
                     session: { id: wf.workflowInfo().workflowId },
@@ -2805,6 +2805,9 @@ export async function agentSession(input) {
         try {
             const result = (background === undefined ? undefined : await takeBackgroundCompaction(background, agent, conversation, limits, overhead)) ??
                 (await condense(agent, conversation, compaction, limits, overhead, during, turnCall, options));
+            if (options?.overflow && result.messages.length === conversation.length && startsWithMessages(result.messages, conversation)) {
+                throw new Error("Compaction left the overflowing conversation unchanged.");
+            }
             compaction = afterCompaction(compaction, result.stage);
             events.publish({
                 type: "context.settled",
@@ -4216,6 +4219,7 @@ export async function agentSession(input) {
                         checkTaskTurnCancellation();
                         let failure;
                         let compactedMedia;
+                        let recoveredPrompt;
                         let lastCompactionTurnCall;
                         segmentStepBase = stepBase;
                         awaitingTasks = false;
@@ -4251,7 +4255,12 @@ export async function agentSession(input) {
                                     events.publish({ type: "message.user", text: correction.message, id: correction.callId });
                                 }
                                 calledAt = Date.now();
-                                const unmarked = caching.received(given);
+                                const previous = done.at(-1);
+                                const recovered = recoveredPrompt !== undefined && previous !== undefined
+                                    ? [...recoveredPrompt, ...previous.response.messages, ...readSteers]
+                                    : undefined;
+                                const unmarked = caching.received(recovered ?? given);
+                                recoveredPrompt = undefined;
                                 const hadSuffix = suffix.size > 0;
                                 let next = hadSuffix ? unmarked.filter((message) => !suffix.has(message)) : unmarked;
                                 suffix = new Set();
@@ -4268,7 +4277,6 @@ export async function agentSession(input) {
                                         next = [...next, ...arrived];
                                     }
                                 }
-                                const previous = done.at(-1);
                                 if (previous !== undefined) {
                                     if (legacyBudget)
                                         charge(previous.response.messages);
@@ -4390,12 +4398,13 @@ export async function agentSession(input) {
                                     append.push(taskNote);
                                 suffix = new Set(append);
                                 const baseStepProviderOptions = (settings?.providerOptions ?? call.providerOptions);
-                                lastCompactionTurnCall = {
+                                const turnCall = {
                                     system: settings?.instructions ?? call.system,
                                     tools: call.tools,
                                     providerOptions: baseStepProviderOptions,
                                     caching,
                                 };
+                                lastCompactionTurnCall = turnCall;
                                 if (limits !== undefined &&
                                     offered.compaction?.strategy === "native" &&
                                     nativeCompactionProfileOf(offered.modelProfile?.nativeCompaction) === undefined) {
@@ -4403,10 +4412,9 @@ export async function agentSession(input) {
                                 }
                                 const sent = (list) => {
                                     const rawPrompt = append.length === 0 ? list : [...list, ...append];
-                                    const baseProviderOptions = (settings?.providerOptions ?? call.providerOptions);
                                     const nativePrepared = prepareModelCompactionRequest(offered.modelProfile, offered.model, {
                                         messages: rawPrompt,
-                                        providerOptions: baseProviderOptions,
+                                        providerOptions: baseStepProviderOptions,
                                     });
                                     if (nativePrepared.warning !== undefined)
                                         wf.log.warn(nativePrepared.warning);
@@ -4427,14 +4435,55 @@ export async function agentSession(input) {
                                     }
                                     return {
                                         ...settings,
-                                        ...(effectiveProviderOptions !== baseProviderOptions && {
+                                        ...(effectiveProviderOptions !== baseStepProviderOptions && {
                                             providerOptions: effectiveProviderOptions,
                                         }),
                                         messages: marked,
                                     };
                                 };
+                                const compactStep = async (budget, overflow) => {
+                                    if (tracksMediaReferences()) {
+                                        compactedMedia ??= new Set();
+                                        for (const handle of toolMediaHandles(next))
+                                            compactedMedia.add(handle);
+                                    }
+                                    const history = own(next);
+                                    const fixed = overhead + (append.length ? estimateTokens(append) : 0);
+                                    const base = await compact(offered, history, overflow ? overflowLimits(history, compaction, budget, fixed) : budget, fixed, { turn: ref, sequence, input: turnInput, step: stepNumber }, turnCall, { overflow });
+                                    const headLength = compactionHeadLength(base);
+                                    const activeUserInstructions = effective.userInstructions ?? [];
+                                    const reannounced = pendingUserInstructions(activeUserInstructions, userMessageTexts(base));
+                                    const rebasedBase = reannounced.length === 0
+                                        ? base
+                                        : [...base.slice(0, headLength), ...reannounced.map(({ message }) => message), ...base.slice(headLength)];
+                                    if (announcedInstructions.size > 0 || activeUserInstructions.length > 0) {
+                                        pendingAnnouncements.set(stepNumber, { entries: activeUserInstructions, compactedBase: rebasedBase });
+                                    }
+                                    rebased = { base: rebasedBase, step: localStep };
+                                    next = turnEphemeral.length === 0
+                                        ? rebasedBase
+                                        : [...rebasedBase.slice(0, headLength), ...turnEphemeral, ...rebasedBase.slice(headLength)];
+                                    return sent(next);
+                                };
                                 const withSuffix = append.length === 0 ? next : [...next, ...append];
-                                const skipStrictNative = offered.compaction?.strategy === "native" && !canRunNativeCompaction(offered.modelProfile, own(next));
+                                const cannotCompact = () => offered.compaction?.strategy === "native" && !canRunNativeCompaction(offered.modelProfile, own(next));
+                                const skipStrictNative = cannotCompact();
+                                const unchanged = descriptor === undefined && agent.modelProfile?.anthropicCache === undefined &&
+                                    taskIdentity === undefined && append.length === 0 && settings === undefined && !hadSuffix && recovered === undefined &&
+                                    !hasNativeCompactionRecord(next) && !hasNativeCompactionTrigger(offered.modelProfile, baseStepProviderOptions);
+                                const budget = limits;
+                                if (budget !== undefined && !skipStrictNative) {
+                                    settings = {
+                                        ...settings,
+                                        model: turnProvider.languageModel(offered.model, async () => {
+                                            if (cannotCompact())
+                                                return undefined;
+                                            const retry = await compactStep(budget, true);
+                                            recoveredPrompt = retry.messages;
+                                            return { instructions: turnCall.system, messages: retry.messages, providerOptions: retry.providerOptions };
+                                        }),
+                                    };
+                                }
                                 if (limits === undefined ||
                                     skipStrictNative ||
                                     !shouldCompact(withSuffix, compaction, limits, overhead)) {
@@ -4446,45 +4495,12 @@ export async function agentSession(input) {
                                         shouldCompact(withSuffix, compaction, { ...limits, threshold: limits.background }, overhead)) {
                                         startBackgroundCompaction(offered, own(next), limits, overhead, { turn: ref, sequence, input: turnInput, step: stepNumber }, lastCompactionTurnCall);
                                     }
-                                    return descriptor === undefined && agent.modelProfile?.anthropicCache === undefined &&
-                                        taskIdentity === undefined && append.length === 0 && settings === undefined && !hadSuffix &&
-                                        !hasNativeCompactionRecord(next) &&
-                                        !hasNativeCompactionTrigger(offered.modelProfile, baseStepProviderOptions)
-                                        ? undefined
-                                        : sent(next);
+                                    return unchanged ? settings : sent(next);
                                 }
-                                if (tracksMediaReferences()) {
-                                    compactedMedia ??= new Set();
-                                    for (const handle of toolMediaHandles(next))
-                                        compactedMedia.add(handle);
-                                }
-                                const base = await compact(offered, own(next), limits, overhead + (append.length ? estimateTokens(append) : 0), {
-                                    turn: ref,
-                                    sequence,
-                                    input: turnInput,
-                                    step: stepNumber,
-                                }, {
-                                    system: settings?.instructions ?? call.system,
-                                    tools: call.tools,
-                                    providerOptions: baseStepProviderOptions,
-                                    caching,
-                                });
-                                const headLength = compactionHeadLength(base);
-                                const activeUserInstructions = effective.userInstructions ?? [];
-                                const reannounced = pendingUserInstructions(activeUserInstructions, userMessageTexts(base));
-                                const rebasedBase = reannounced.length === 0
-                                    ? base
-                                    : [...base.slice(0, headLength), ...reannounced.map(({ message }) => message), ...base.slice(headLength)];
-                                if (announcedInstructions.size > 0 || activeUserInstructions.length > 0) {
-                                    pendingAnnouncements.set(stepNumber, { entries: activeUserInstructions, compactedBase: rebasedBase });
-                                }
-                                rebased = { base: rebasedBase, step: localStep };
-                                prompt = turnEphemeral.length === 0
-                                    ? rebasedBase
-                                    : [...rebasedBase.slice(0, headLength), ...turnEphemeral, ...rebasedBase.slice(headLength)];
+                                const prepared = await compactStep(limits, false);
                                 for (const message of readSteers)
                                     unread?.delete(message);
-                                return sent(prompt);
+                                return prepared;
                             },
                             stopWhen: descriptor?.stop === true && outputSchema === undefined && asker === undefined
                                 ? async (options) => {
