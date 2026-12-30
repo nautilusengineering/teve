@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { clientToolDeclarations } from "./client-tool-schema.js";
 import {
   createTeveHttpClient, type ClientToolDeclaration, type ClientToolMessageOptions, type ClientToolResult, type TeveHttpClient,
@@ -29,6 +29,22 @@ export function useTeveAgent({ httpClient, ...options }: UseTeveAgentOptions = {
   const opening = useRef<Promise<Awaited<ReturnType<TeveHttpClient["sendMessage"]>>>>(undefined);
   const lifetime = useRef<AbortController>(undefined);
   const replacing = useRef(false);
+  const mounted = useRef(false);
+  const resetLifetime = useCallback(() => {
+    opening.current = undefined;
+    const previous = lifetime.current;
+    lifetime.current = undefined;
+    previous?.abort();
+  }, []);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      queueMicrotask(() => {
+        if (!mounted.current) resetLifetime();
+      });
+    };
+  }, [resetLifetime]);
   const sessionSignal = useCallback((signal?: AbortSignal) => {
     lifetime.current ??= new AbortController();
     const { signal: session } = lifetime.current;
@@ -40,10 +56,7 @@ export function useTeveAgent({ httpClient, ...options }: UseTeveAgentOptions = {
       sessionId.current = session?.sessionId;
       if (replacing.current || session === undefined) {
         replacing.current = false;
-        opening.current = undefined;
-        const previous = lifetime.current;
-        lifetime.current = undefined;
-        previous?.abort();
+        resetLifetime();
       }
       options.onSessionChange?.(session);
     },

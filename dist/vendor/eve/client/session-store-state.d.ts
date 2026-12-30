@@ -66,6 +66,7 @@ export interface ReplaceSessionOptions {
  * `ClientSession`. Saved events must be an ordered prefix of the same session stream.
  */
 export interface SessionStoreInit {
+    readonly operationId?: string;
     readonly prewarm?: boolean;
     /** Configured client for store-owned sessions; replaces `baseUrl`, `auth`, and `headers`. */
     readonly client?: Client;

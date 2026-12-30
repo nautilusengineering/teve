@@ -32,6 +32,7 @@ export function useEveAgent(options = {}) {
         }
         storeRef.current = new SessionStore({
             auth: options.auth,
+            operationId: options.operationId,
             headers: options.headers,
             baseUrl: resolveEveAgentBaseUrl({ agent: options.agent, baseUrl: options.baseUrl }),
             initialEvents: options.initialEvents,

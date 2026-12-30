@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { clientToolDeclarations } from "./client-tool-schema.js";
 import { createTeveHttpClient, } from "./http-client.js";
 import { resolveEveAgentBaseUrl } from "./vendor/eve/client/agent-base-url.js";
@@ -17,6 +17,23 @@ export function useTeveAgent({ httpClient, ...options } = {}) {
     const opening = useRef(undefined);
     const lifetime = useRef(undefined);
     const replacing = useRef(false);
+    const mounted = useRef(false);
+    const resetLifetime = useCallback(() => {
+        opening.current = undefined;
+        const previous = lifetime.current;
+        lifetime.current = undefined;
+        previous?.abort();
+    }, []);
+    useEffect(() => {
+        mounted.current = true;
+        return () => {
+            mounted.current = false;
+            queueMicrotask(() => {
+                if (!mounted.current)
+                    resetLifetime();
+            });
+        };
+    }, [resetLifetime]);
     const sessionSignal = useCallback((signal) => {
         lifetime.current ??= new AbortController();
         const { signal: session } = lifetime.current;
@@ -28,10 +45,7 @@ export function useTeveAgent({ httpClient, ...options } = {}) {
             sessionId.current = session?.sessionId;
             if (replacing.current || session === undefined) {
                 replacing.current = false;
-                opening.current = undefined;
-                const previous = lifetime.current;
-                lifetime.current = undefined;
-                previous?.abort();
+                resetLifetime();
             }
             options.onSessionChange?.(session);
         },

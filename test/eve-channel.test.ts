@@ -140,6 +140,23 @@ afterAll(async () => {
 
 const typesOf = (events: SessionStreamEvent[]) => events.map((event) => event.type).filter((type) => type !== "content.delta");
 
+test("teve accepts Eve's operationId on idle creation and creation with a first message", async () => {
+  const operationId = "client-initial-session";
+  const idleResponse = await fetch(`${baseUrl}/eve/v1/session`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ operationId }),
+  });
+  expect(idleResponse.status).toBe(200);
+  const idle = await idleResponse.json();
+  expect(idle).toEqual({ ok: true, sessionId: expect.stringMatching(/^eve-/) });
+  const { session, delivery } = await eve.sessions.create({ message: "weather in Paris", operationId });
+  expect(session.id).toMatch(/^eve-/);
+  expect(idle).not.toMatchObject({ sessionId: session.id });
+  expect(delivery.deliveryId).toBeDefined();
+  await expect(delivery.result()).resolves.toBeDefined();
+});
+
 test("eve's client starts a session, and reads the tool call and the reply of its first message", async () => {
   const { session, delivery } = await eve.sessions.create({ message: "weather in Paris" });
 

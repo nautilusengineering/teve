@@ -1,5 +1,5 @@
 // Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/frameworks/react/use-eve-agent.ts.
-// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths and backported replaceSession from vercel/eve#8049.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths and backported replaceSession from vercel/eve#8049 and initial creation operation IDs.
 import type { Delivery } from "../../../shared/delivery.js";
 import type { SessionStreamEvent } from "../../../protocol/session-event.js";
 import type { AppDataMap } from "../../../protocol/session-projection/public-view.js";
@@ -109,6 +109,7 @@ export interface UseEveAgentOptions<
    */
   readonly agent?: string;
   readonly auth?: ClientAuth;
+  readonly operationId?: string;
   readonly headers?: HeadersValue;
   /**
    * Base URL for eve client requests. Do not combine with `agent`.
@@ -195,6 +196,7 @@ export function useEveAgent<TData extends AppDataMap = AppDataMap>(
     }
     storeRef.current = new SessionStore<TData>({
       auth: options.auth,
+      operationId: options.operationId,
       headers: options.headers,
       baseUrl: resolveEveAgentBaseUrl({ agent: options.agent, baseUrl: options.baseUrl }),
       initialEvents: options.initialEvents,

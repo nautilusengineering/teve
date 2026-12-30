@@ -16,6 +16,7 @@ export function createTeveHttpClient(options) {
             }),
         });
         const data = await response.json().catch(() => undefined);
+        signal?.throwIfAborted();
         if (!response.ok || data?.ok !== true) {
             throw Object.assign(new Error(typeof data?.error === "string" ? data.error : `Teve returned HTTP ${response.status}.`), { status: response.status, code: data?.code });
         }

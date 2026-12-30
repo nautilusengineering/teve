@@ -71,6 +71,7 @@ export interface UseEveAgentOptions<TData extends AppDataMap = AppDataMap> exten
      */
     readonly agent?: string;
     readonly auth?: ClientAuth;
+    readonly operationId?: string;
     readonly headers?: HeadersValue;
     /**
      * Base URL for eve client requests. Do not combine with `agent`.

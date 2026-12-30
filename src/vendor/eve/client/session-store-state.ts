@@ -1,5 +1,5 @@
 // Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/session-store-state.ts.
-// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths and backported replaceSession from vercel/eve#8049.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths and backported replaceSession from vercel/eve#8049 and initial creation operation IDs.
 import type { SessionStreamEvent } from "../protocol/session-event.js";
 import type { Scope } from "../protocol/session-events/envelope.js";
 import type { Client } from "./client.js";
@@ -82,6 +82,7 @@ export interface ReplaceSessionOptions {
  * `ClientSession`. Saved events must be an ordered prefix of the same session stream.
  */
 export interface SessionStoreInit {
+  readonly operationId?: string;
   readonly prewarm?: boolean;
   /** Configured client for store-owned sessions; replaces `baseUrl`, `auth`, and `headers`. */
   readonly client?: Client;

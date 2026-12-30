@@ -1,5 +1,5 @@
 // Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/session-store-transport.ts.
-// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths and backported Eve 1.31 session lifecycle behavior.
 import { followClientSession, sendFollowedClientSession, } from "./session.js";
 import { serializeOutputSchema } from "../shared/schema-emission.js";
 function isSubagentReadable(value) {
@@ -12,6 +12,7 @@ export function createHttpSessionTransport(session) {
         openStream(options) {
             return followClientSession(session, {
                 onCaughtUp: options.onCaughtUp,
+                onPosition: options.onPosition,
                 resolveHeaders: options.resolveHeaders,
                 resolveReconnectPolicy: options.resolveReconnectPolicy,
                 signal: options.signal,

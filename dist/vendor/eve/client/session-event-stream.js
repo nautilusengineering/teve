@@ -16,6 +16,10 @@ export class SessionEventStream {
                         historical = false;
                         this.#caughtUp.resolve();
                     },
+                    onPosition: (position) => {
+                        if (!this.#controller.signal.aborted)
+                            options.onPosition?.(position);
+                    },
                     resolveHeaders: () => this.#headers,
                     resolveReconnectPolicy: () => this.#reconnectPolicy,
                     signal: this.#controller.signal,

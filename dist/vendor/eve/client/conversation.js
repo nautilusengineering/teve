@@ -64,6 +64,17 @@ export class Conversation {
         this.#uncommitted = [];
         this.#through = this.#committedThrough;
     }
+    discardUnacceptedAnswers() {
+        let changed = false;
+        for (const [id, pending] of this.#pendingAnswers) {
+            if (pending.deliveryId === undefined) {
+                this.#pendingAnswers.delete(id);
+                changed = true;
+            }
+        }
+        if (changed)
+            this.#answersChanged();
+    }
     answer(answers) {
         const entries = answers.map((answer) => ({
             answer,

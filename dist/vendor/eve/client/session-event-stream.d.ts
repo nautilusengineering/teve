@@ -7,6 +7,7 @@ export interface SessionEventStreamOptions {
     readonly reconnect?: SessionStreamOptions["reconnect"];
     readonly onEvent: (event: SessionStreamEvent, historical: boolean) => void;
     readonly onError: (error: unknown) => void;
+    readonly onPosition?: (position: number) => void;
 }
 export declare class SessionEventStream {
     #private;

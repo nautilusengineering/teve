@@ -105,3 +105,9 @@ const { status } = await withdrawMessage(client, { ...ref, deliveryId });
 - A reader of the message ends with `turn.cancelled`. In eve's stream, the delivery settles as `ignored` with the reason `withdrawn`.
 - Over HTTP, send `{ "deliveryId": "..." }` to `POST /eve/v1/session/:sessionId/withdraw`. `createTeveHttpClient` has `withdrawMessage(sessionId, deliveryId)`, and `useTeveAgent` has `withdrawMessage(deliveryId)`.
 - Deploy the worker before the code that calls this. An earlier worker refuses the Update.
+
+## Replace a saved client session
+
+`SessionStore` and `useTeveAgent` can swap a store-owned session in place with `replaceSession(snapshot)`. Pass `{ resume: true }` to catch up from the saved event cursor. Replacement aborts local requests and reads while server turns continue. If the client rejects the snapshot during hydration or attachment, the current session stays usable.
+
+The client forwards `operationId` on initial session creation. The teve HTTP server ignores this field and assigns a fresh session ID to each creation request, including a retry after a lost response.

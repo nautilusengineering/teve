@@ -77,3 +77,33 @@ test("a queued send cannot cross sessions when client tool prewarm completes lat
   ]);
   expect(fetch).toHaveBeenCalledTimes(1);
 });
+
+test("useTeveAgent forwards the operationId for the first session", async () => {
+  const fetch = vi.fn(async (_url: string, init: RequestInit) => init.method === "POST"
+    ? Response.json({ sessionId: "original" })
+    : new Response(null, { status: 403 }));
+  vi.stubGlobal("fetch", fetch);
+  const agent = mount({ operationId: "initial-operation" });
+  await agent.prewarm();
+  expect(JSON.parse(String(fetch.mock.calls[0]?.[1].body))).toEqual({ operationId: "initial-operation" });
+});
+
+test("unmount aborts the replacement catch-up and discards late client-tool results", async () => {
+  const interaction = Promise.withResolvers<Response>();
+  const stream = Promise.withResolvers<Response>();
+  const fetch = vi.fn((url: string, _init: RequestInit) => url.includes("/interactions") ? interaction.promise : stream.promise);
+  vi.stubGlobal("fetch", fetch);
+  const onError = vi.fn();
+  const agent = mount({ onError });
+  const resuming = agent.replaceSession(snapshot, { resume: true }).catch((error: unknown) => error);
+  const pending = agent.pendingInteractions().catch((error: unknown) => error);
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+  for (const dispose of cleanup.splice(0)) dispose();
+  await Promise.resolve();
+  interaction.resolve(Response.json({ ok: true, interactions: [] }));
+  stream.resolve(new Response(null, { status: 403 }));
+  expect(await resuming).toMatchObject({ name: "AbortError" });
+  expect(await pending).toMatchObject({ name: "AbortError" });
+  expect(fetch.mock.calls.every(([, init]) => init.signal?.aborted)).toBe(true);
+  expect(onError).not.toHaveBeenCalled();
+});

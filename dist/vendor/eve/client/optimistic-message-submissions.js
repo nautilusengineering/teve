@@ -12,6 +12,17 @@ export class OptimisticMessageSubmissions {
         this.#submissions.clear();
         this.#publish();
     }
+    discardUnconfirmed() {
+        let changed = false;
+        for (const [id, submission] of this.#submissions) {
+            if (submission.deliveryId === undefined && submission.error === undefined) {
+                this.#submissions.delete(id);
+                changed = true;
+            }
+        }
+        if (changed)
+            this.#publish();
+    }
     submit(input, turnId) {
         if (input.message === undefined)
             return undefined;

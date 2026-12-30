@@ -32,6 +32,8 @@ export declare class ConversationClient {
     hydrate(event: SessionStreamEvent): boolean;
     follow(session: SessionStoreTransport, policy: FollowAgents): void;
     stream(session: SessionStoreTransport, options: SessionEventStreamOptions): SessionEventStream;
+    advancePosition(position: number): void;
+    discardUnacceptedAnswers(): void;
     closeStream(): void;
     stop(): void;
     reset(): void;
