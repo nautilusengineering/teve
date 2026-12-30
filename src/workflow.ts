@@ -589,7 +589,16 @@ const replyTool = (schema: JsonSchema, workingTasks?: () => boolean) =>
 const endsWithReply: StopCondition<ToolSet> = ({ steps }) =>
   steps.at(-1)?.toolResults.some((result) => result.toolName === REPLY_TOOL_NAME) ?? false;
 
-const OUTPUT_SCHEMA_NOT_FULFILLED = "The agent could not produce a result matching the requested schema.";
+const OUTPUT_SCHEMA_NOT_FULFILLED = {
+  code: "OUTPUT_SCHEMA_NOT_FULFILLED",
+  message: "The agent could not produce a result matching the requested schema.",
+} as const;
+
+class MissingStructuredReplyError extends Error {
+  constructor() {
+    super(OUTPUT_SCHEMA_NOT_FULFILLED.message);
+  }
+}
 const MAX_REPLY_RETRIES = 2;
 const MISSING_REPLY_NOTICE =
   `Your reply wasn't delivered because text doesn't reach the caller on this turn. Call ${REPLY_TOOL_NAME} with your final answer in the required structure. Do not repeat completed work and do not mention this notice.`;
@@ -4514,7 +4523,6 @@ export async function agentSession(input: SessionInput): Promise<void> {
             suffix = new Set();
             rebased = undefined;
             steering = experimental_createSteering();
-            const correctingReply = replyRetries > 0;
             const result = streamText({
               experimental_steering: steering,
               // A workflow cannot download a file. The worker reads each file when it calls the model.
@@ -4527,7 +4535,6 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 ? [...messages.slice(0, heard), ...turnEphemeral, ...turnInput]
                 : [...messages.slice(0, recallAt), ...turnEphemeral, ...messages.slice(recallAt)],
               tools: call.tools,
-              ...(correctingReply && { activeTools: [REPLY_TOOL_NAME] }),
               ...(call.output !== undefined && { output: call.output }),
               ...(!perStep && call.providerOptions !== undefined && { providerOptions: call.providerOptions }),
               prepareStep: async ({ messages: given, steps: done, stepNumber: localStep, experimental_steeringMessages }) => {
@@ -4651,7 +4658,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
                     providerOptions: current.providerOptions,
                     maxOutputTokens: resolved.maxOutputTokens,
                     reasoning: resolved.reasoning,
-                    toolChoice: correctingReply ? undefined : directive?.toolChoice,
+                    toolChoice: directive?.toolChoice,
                   };
                 } else {
                   activeTaskNote = taskSystemNote();
@@ -4667,7 +4674,6 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 ];
                 const taskNote = taskIdentity === undefined ? undefined : tasks?.note(taskIdentity);
                 if (taskNote !== undefined) append.push(taskNote);
-                if (correctingReply) append.push({ role: "user", content: MISSING_REPLY_NOTICE });
                 suffix = new Set(append);
                 const baseStepProviderOptions = (settings?.providerOptions ?? call.providerOptions) as
                   | ModelProviderOptions
@@ -4811,7 +4817,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
                     }
                   }
                 : [
-                    stepCountIs(correctingReply ? 1 : agent.maxSteps - stepBase),
+                    stepCountIs(agent.maxSteps - stepBase),
                     ...(child === undefined ? [] : [() => childInteractionError !== undefined]),
                     perStep ? (options) => endsWithoutReply(offered)(options) : endsWithoutReply(agent),
                     ...(replies ? [endsWithReply] : []),
@@ -4872,12 +4878,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   ? providerAnswer(outputSchema, last?.text)
                   : last?.toolResults.find((made) => made.toolName === REPLY_TOOL_NAME);
             const missingReply = !hold && outputSchema !== undefined && reply === undefined;
-            if (missingReply && (
-              !replies || last === undefined || last.finishReason === "length" ||
-              last.finishReason === "error" || last.finishReason === "content-filter" ||
-              replyRetries >= MAX_REPLY_RETRIES || stepBase + steps.length >= agent.maxSteps ||
-              !wf.patched("retry-missing-structured-reply") || await endsWithoutReply(offered)({ steps })
-            )) throw new Error(OUTPUT_SCHEMA_NOT_FULFILLED);
+            if (missingReply && (!replies || !wf.patched("retry-missing-structured-reply"))) {
+              throw new Error(OUTPUT_SCHEMA_NOT_FULFILLED.message);
+            }
             const taken = (step: (typeof steps)[number]) => [
               ...(step.experimental_steeringMessages ?? []), ...(injected.get(stepBase + step.stepNumber) ?? []),
             ];
@@ -4911,6 +4914,12 @@ export async function agentSession(input: SessionInput): Promise<void> {
               }
             }
             const waiting = hold || holds();
+            if (missingReply && !waiting && (
+              last === undefined || last.finishReason === "length" ||
+              last.finishReason === "error" || last.finishReason === "content-filter" ||
+              replyRetries >= MAX_REPLY_RETRIES || stepBase + steps.length >= agent.maxSteps ||
+              await endsWithoutReply(offered)({ steps })
+            )) throw new MissingStructuredReplyError();
             if (waiting || missingReply) {
               if (steps.length === 0 || stepBase + steps.length >= agent.maxSteps) {
                 throw new Error("The turn reached its model step limit while waiting for delegated work.");
@@ -4921,8 +4930,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
               finished.length = 0;
               injected.clear();
               pendingAnnouncements.clear();
-              if (!waiting) replyRetries += 1;
-              else if (heldSteers.length === 0) await waitForTask();
+              if (!waiting) {
+                replyRetries += 1;
+                messages.push({ role: "user", content: MISSING_REPLY_NOTICE });
+              } else if (heldSteers.length === 0) await waitForTask();
               return steps.length;
             }
             awaitingTasks = false;
@@ -4981,8 +4992,12 @@ export async function agentSession(input: SessionInput): Promise<void> {
             if (delivering === undefined) startDelivery();
           }
           const message = turn.hookFailure ?? rootMessage(error);
-          events.publish({ type: "turn.error", message });
-          ended = { type: "error", message };
+          const code = turn.hookFailure === undefined && error instanceof MissingStructuredReplyError
+            ? OUTPUT_SCHEMA_NOT_FULFILLED.code
+            : undefined;
+          const failure = { message, ...(code !== undefined && { code }) };
+          events.publish({ type: "turn.error", ...failure });
+          ended = { type: "error", ...failure };
           settle(ended);
         } else {
           stopped = true;

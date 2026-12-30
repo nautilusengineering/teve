@@ -1307,6 +1307,8 @@ export default defineAgent({
 
 In both cases `turn.end` and the result of the `sendMessage` update have the answer as `data` and an empty `text`. A turn that ends with no answer that matches the schema fails with `The agent could not produce a result matching the requested schema.`
 
+Reply-tool turns keep up to two corrections in model history. Corrections use the normal tools and count toward `maxSteps`. A missing reply fails with `OUTPUT_SCHEMA_NOT_FULFILLED`.
+
 The agent's tools work with both settings. With `"provider"`, the model can call tools first, and the answer is the text of the model call that calls none.
 
 Anthropic's structured output takes fewer schemas than a tool's input does. For a schema that it refuses, `@ai-sdk/anthropic` sends a tool of its own named `json` in place of `output_config.format`. Such a schema has an object that takes any keys, more than ten optional properties, or a reference to itself. The reply tool is the default for that reason, and because it is what eve does.
