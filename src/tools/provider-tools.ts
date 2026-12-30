@@ -1,5 +1,6 @@
-import { ApplicationFailure } from "@temporalio/common";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { gateway, type LanguageModelMiddleware } from "ai";
+import type { ModelRetryState } from "../model-retry.js";
 import type { WebSearchSelection } from "../vendor/eve/shared/web-search.js";
 import { WEB_SEARCH_TOOL_ID } from "./provider-tool-id.js";
 
@@ -7,7 +8,11 @@ type Generate = Parameters<NonNullable<LanguageModelMiddleware["wrapGenerate"]>>
 type Model = Generate["model"];
 type ModelParams = Generate["params"];
 type ProviderTool = Extract<NonNullable<ModelParams["tools"]>[number], { type: "provider" }>;
-type StreamResult = Awaited<ReturnType<Model["doStream"]>>;
+export const providerAttempt = new AsyncLocalStorage<{
+  state: ModelRetryState;
+  initial: ModelRetryState["adjustment"];
+  request?: ModelParams;
+}>();
 
 async function providerSearch(model: Pick<Model, "modelId" | "provider">, selection: WebSearchSelection) {
   const route = model.provider.toLowerCase();
@@ -41,9 +46,10 @@ async function withSearch(model: Model, params: ModelParams) {
 
   const search = await providerSearch(model, requested.args as unknown as WebSearchSelection);
   const tools = params.tools?.filter((tool) => tool !== requested);
-  const toolChoice = params.toolChoice?.type === "tool" && params.toolChoice.toolName === requested.name
+  const forced = params.toolChoice?.type === "tool" && params.toolChoice.toolName === requested.name;
+  const toolChoice = forced || (params.toolChoice?.type === "required" && !tools?.length)
     ? { type: "auto" as const } : params.toolChoice;
-  const without = { ...params, tools, toolChoice };
+  const without = { tools, toolChoice };
   if (!search) return { without };
   return {
     without,
@@ -60,7 +66,7 @@ async function withSearch(model: Model, params: ModelParams) {
 }
 
 const searchTypes = new Set([
-  "web_search", "web_search_20250305", "web_search_call.action.sources",
+  "web_search", "web_search_20250305", "web_search_tool_result", "web_search_call.action.sources",
   "google_search", "parallel_search", "exa_search", "browserbase_search", "tako_search",
 ]);
 const rejectedTypes = [
@@ -70,137 +76,122 @@ const rejectedTypes = [
 ];
 
 const rejectsSearchInText = (text: string): boolean =>
-  /web search is not supported for this request/i.test(text) ||
+  /web search is not supported for this request|invalid encrypted_content in (?:web_)?search_result block/i.test(text) ||
   rejectedTypes.some((pattern) => searchTypes.has(pattern.exec(text)?.[1]?.toLowerCase() ?? ""));
 
-function searchRejected(error: unknown): boolean {
+const rejectedImage = /image\s+dimensions?\s+exceed|at\s+most\s+\d+\s+image\s+blocks?|too\s+many\s+images?\b|maximum\s+(?:number\s+of\s+)?images?\b|image\s+exceeds\s+\d+(?:\.\d+)?\s*(?:[KM]i?B|bytes?)\s+maximum|could\s+not\s+process\s+image|image\s+is\s+corrupt|invalid[\s_]image|unsupported[\s_]image|image_too_large|image_parse_error/i;
+const outputLimit = /\b(?:max_tokens|max_completion_tokens|max_output_tokens|maxOutputTokens|output tokens?)\b["'\s:]*(?:[\d,]+\s*)?(?:(?:must be\s+)?(?:<=|>|at most|less than or equal to)|(?:exceeds (?:the )?)?maximum(?:\s+of)?|limit(?:\s+of)?|cannot exceed|max(?:imum)?\s+value\s+is|up to)\s*(\d{1,3}(?:,\d{3})+|\d+)(?!\w|[.,]\d)/i;
+
+export type ProviderRejection = "image" | "search" | number;
+
+export function providerRejection(error: unknown): ProviderRejection | undefined {
   const seen = new Set<unknown>();
-  const matchesData = (value: unknown, depth: number): boolean => {
-    if (typeof value === "string") return rejectsSearchInText(value);
-    if (typeof value !== "object" || value === null || depth > 10 || seen.has(value)) return false;
+  const messages: string[] = [];
+  const statuses = new Set<number>();
+  const scan = (value: unknown, depth: number): void => {
+    if (typeof value === "string") {
+      messages.push(value);
+      return;
+    }
+    if (typeof value !== "object" || value === null || depth > 10 || seen.has(value)) return;
     seen.add(value);
-    return Object.values(value).some((entry) => matchesData(entry, depth + 1));
-  };
-  for (let current = error; current !== null && current !== undefined;) {
-    if (typeof current === "string") return rejectsSearchInText(current);
-    if (typeof current !== "object" || seen.has(current)) return false;
-    seen.add(current);
-    const { message, cause, data, responseBody, error } = current as Record<string, unknown>;
-    let body: unknown = responseBody;
-    if (typeof responseBody === "string") {
+    if (Array.isArray(value)) {
+      for (const item of value) scan(item, depth + 1);
+      return;
+    }
+    const record = value as Record<string, unknown>;
+    const code = record.statusCode ?? record.status;
+    if (typeof code === "number") statuses.add(code);
+    for (const key of ["message", "code", "type", "error", "data", "errors", "detail", "cause"]) {
+      scan(record[key], depth + 1);
+    }
+    let body = record.responseBody;
+    if (typeof body === "string") {
       try {
-        body = JSON.parse(responseBody);
+        body = JSON.parse(body);
       } catch {
       }
     }
-    if ([message, data, body, error].some((value) => matchesData(value, 0))) return true;
-    current = cause;
-  }
-  return false;
+    scan(body, depth + 1);
+  };
+  scan(error, 0);
+  const [status] = statuses;
+  if (statuses.size > 1 || (status !== undefined && status !== 400 && status !== 413 && status !== 422)) return;
+  const text = messages.join("\n");
+  if (/context_length_exceeded|context (?:window|limit|length)|prompt is too long|content_filter|invalid_prompt|authentication_error|rate_limit_exceeded/i.test(text)) return;
+  const search = rejectsSearchInText(text);
+  const image = rejectedImage.test(text);
+  const limit = outputLimit.exec(text)?.[1];
+  if ((search && image) || (limit !== undefined && (search || image))) return;
+  if (search) return "search";
+  if (status === undefined) return;
+  if (image) return "image";
+  if (status === 413 || limit === undefined) return;
+  const tokens = Number(limit.replaceAll(",", ""));
+  if (Number.isSafeInteger(tokens) && tokens >= 256) return tokens;
 }
 
-const searchFailure = () => ApplicationFailure.nonRetryable(
-  "The model provider rejected web search after it began streaming.", "ProviderWebSearchRejected"
-);
-
-type StreamPart = StreamResult["stream"] extends ReadableStream<infer Part> ? Part : never;
-
-function replayStream(
-  reader: ReadableStreamDefaultReader<StreamPart>,
-  prefix: StreamPart[],
-  reject: (error: unknown) => boolean,
-  failure: (error: unknown) => unknown,
-): ReadableStream<StreamPart> {
-  return new ReadableStream({
-    start(controller) {
-      for (const part of prefix) controller.enqueue(part);
-    },
-    async pull(controller) {
-      try {
-        const next = await reader.read();
-        if (next.done) {
-          reader.releaseLock();
-          controller.close();
-          return;
-        }
-        if (next.value.type === "error" && reject(next.value.error)) throw next.value.error;
-        controller.enqueue(next.value);
-      } catch (error) {
-        await reader.cancel().catch(() => undefined);
-        reader.releaseLock();
-        controller.error(failure(error));
-      }
-    },
-    async cancel(reason) {
-      try {
-        await reader.cancel(reason);
-      } finally {
-        reader.releaseLock();
-      }
-    },
+export function withoutImages(params: ModelParams): ModelParams | undefined {
+  let removed = false;
+  const omit = <T extends { type: string; mediaType?: string }>(part: T) => {
+    if (part.type !== "file" || !/^image(?:\/|$)/i.test(part.mediaType ?? "")) return part;
+    removed = true;
+    return { type: "text" as const, text: "Omitted image rejected by the model provider." };
+  };
+  const prompt = params.prompt.map((message) => {
+    if (message.role === "system") return message;
+    const content = message.content.map((part) => {
+      if (part.type !== "tool-result" || part.output.type !== "content") return omit(part);
+      return { ...part, output: { ...part.output, value: part.output.value.map(omit) } };
+    });
+    return { ...message, content } as typeof message;
   });
+  return removed ? { ...params, prompt } : undefined;
 }
 
-async function streamWithSearch(result: StreamResult): Promise<StreamResult> {
-  const reader = result.stream.getReader();
-  const prefix: StreamPart[] = [];
-  try {
-    while (prefix.length < 32) {
-      const next = await reader.read();
-      if (next.done) break;
-      const part = next.value;
-      if (part.type === "error" && searchRejected(part.error)) throw part.error;
-      prefix.push(part);
-      if (part.type !== "stream-start" && part.type !== "response-metadata" &&
-          part.type !== "text-start" && part.type !== "reasoning-start" && part.type !== "raw") break;
-    }
-  } catch (error) {
-    await reader.cancel().catch(() => undefined);
-    reader.releaseLock();
-    throw error;
+function withoutSearchHistory(prompt: ModelParams["prompt"], notify: boolean): ModelParams["prompt"] {
+  const next: ModelParams["prompt"] = notify ? [{
+    role: "system",
+    content: "The following tool is not available with the current model and has been removed: web_search. Proceed using the remaining tools or your training knowledge.",
+  }] : [];
+  for (const message of prompt) {
+    if (message.role === "assistant") {
+      const content = message.content.map((part) => {
+        if (part.type === "tool-call" && part.toolName === "web_search") {
+          return { type: "text" as const, text: "[web_search call] " + JSON.stringify(part.input) };
+        }
+        if (part.type === "tool-result" && part.toolName === "web_search") {
+          return { type: "text" as const, text: "[Previous web_search result omitted.]" };
+        }
+        return part;
+      });
+      next.push({ ...message, content });
+    } else if (message.role === "tool") {
+      const content = message.content.filter((part) => part.type !== "tool-result" || part.toolName !== "web_search");
+      if (content.length) next.push({ ...message, content });
+    } else next.push(message);
   }
-
-  // Once the activity can publish content, an unsupported-tool error must stop
-  // the stream without restarting the request and repeating that content.
-  const stream = replayStream(reader, prefix, searchRejected, (error) =>
-    searchRejected(error) ? searchFailure() : error
-  );
-  return { ...result, stream };
+  return next;
 }
 
 export function providerToolMiddleware(): LanguageModelMiddleware {
   return {
     specificationVersion: "v4",
-    async wrapStream({ model, params, doStream }) {
-      const request = await withSearch(model, params);
-      if (!request) return await doStream();
-      if (!request.with) return await model.doStream(request.without);
-      try {
-        return await streamWithSearch(await model.doStream(request.with));
-      } catch (error) {
-        if (!searchRejected(error) || params.abortSignal?.aborted) throw error;
-        const result = await model.doStream(request.without);
-        return {
-          ...result,
-          stream: replayStream(result.stream.getReader(), [], () => true, (reason) => {
-            if (reason instanceof Error) return reason;
-            const message = reason !== null && typeof reason === "object" && "message" in reason
-              ? reason.message : reason;
-            return new Error(String(message), { cause: reason });
-          }),
+    async transformParams({ model, params }) {
+      const attempt = providerAttempt.getStore();
+      const state = attempt?.state;
+      const search = await withSearch(model, params);
+      let request = search?.with ?? (search ? { ...params, ...search.without } : params);
+      if (state?.adjustment?.disabledSearch) {
+        request = {
+          ...params,
+          ...search?.without,
+          prompt: withoutSearchHistory(params.prompt, !attempt?.initial?.disabledSearch),
         };
       }
-    },
-    async wrapGenerate({ model, params, doGenerate }) {
-      const request = await withSearch(model, params);
-      if (!request) return await doGenerate();
-      if (!request.with) return await model.doGenerate(request.without);
-      try {
-        return await model.doGenerate(request.with);
-      } catch (error) {
-        if (!searchRejected(error) || params.abortSignal?.aborted) throw error;
-        return await model.doGenerate(request.without);
-      }
+      if (state?.imageStripped) request = withoutImages(request) ?? request;
+      if (attempt !== undefined) attempt.request = request;
+      return request;
     },
   };
 }

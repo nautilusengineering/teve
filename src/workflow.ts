@@ -1,4 +1,8 @@
 import { TURN_STATE_QUERY, TurnParticipants, type ActiveTurnSnapshot, type ActiveTurnWaitKind } from "./active-turn.js";
+import {
+  STATE_COMMIT_UPDATE, STATE_MAX_ACTIVE_OPERATIONS, STATE_TOOL_FAILURE,
+  SessionState, stateReadResult, type StateChange, type StateCommit, type StateCommitResult, type StateSnapshot,
+} from "./session-state.js";
 import { approvalMemoryKey } from "./approval/evaluation.js";
 import { assertWorkflowToolBudget, workflowToolJournalBytes, type WorkflowToolJournalEntry } from "./workflow-tool.js";
 import { FINAL_REPLY_TASK_SYSTEM_BLOCK, renderModelOutput, renderTaskWaitResult, TASK_APPROVAL_GUIDANCE, TASK_SYSTEM_BLOCK } from "./execution/tasks/render.js";
@@ -63,6 +67,7 @@ import {
   estimateTokens,
   HANDOFF_REQUEST,
   inputTokenCount,
+  overflowLimits,
   shouldCompact,
   startsWithMessages,
   withMeasurement,
@@ -77,6 +82,8 @@ import {
 import { clientToolDeclarations, clientToolValue } from "./client-tool-schema.js";
 import { withClientTools } from "./client-tool-turn.js";
 import { activityModels } from "./workflow-model.js";
+import { MAX_MODEL_STREAM_ATTEMPTS, MODEL_RECOVERY_STATE, type ModelAdjustment } from "./model-retry.js";
+import type { ModelActivityResult } from "./model-activity.js";
 import type { CompletedSignIn, ConnectionToolResult } from "./connections/runtime.js";
 import type { ModelStepSummary, StepPreparation } from "./define.js";
 import {
@@ -90,7 +97,6 @@ import {
   type HookDelivery,
   type HookEmittedData,
   type HookEndRequest,
-  type HookLinesResult,
   type HookTurnResult,
 } from "./hooks/types.js";
 import type { ErrorInfo } from "./vendor/eve/protocol/session-events/envelope.js";
@@ -417,12 +423,10 @@ function applySandboxPatch(record: SandboxRecord, patch?: SandboxPatch) {
   else if (patch.running !== undefined) record.running = patch.running;
 }
 
-const provider = activityModels({
-  streamingTopic: MODEL_TOPIC,
+const modelOptions = {
   startToCloseTimeout: "10 minutes",
-  retry: { maximumAttempts: 3 },
   cancellationType: wf.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
-});
+} as const;
 
 /**
  * Keep retained event offsets stable across Continue-As-New and bound the carry to the Temporal payload
@@ -490,6 +494,9 @@ interface SessionTools {
   toolSession(): ToolSessionRef;
   toolChannel(): RunToolInput["channel"];
   retainToolStep(messages: readonly ModelMessage[]): { id: string; release: () => void };
+  stateSnapshot(): StateSnapshot;
+  commitState(change?: StateChange): void;
+  runStateActivity<T>(run: (operation: number) => Promise<T>): Promise<T>;
   runSubscriptionTool(request: RunToolInput): Promise<unknown>;
   approve(call: RunToolInput, requested: (input?: JSONValue, label?: string) => void, programTaskId?: string): Promise<{
     approval: NonNullable<RunToolInput["approval"]>;
@@ -617,7 +624,19 @@ const replyTool = (schema: JsonSchema, workingTasks?: () => boolean) =>
 const endsWithReply: StopCondition<ToolSet> = ({ steps }) =>
   steps.at(-1)?.toolResults.some((result) => result.toolName === REPLY_TOOL_NAME) ?? false;
 
-const OUTPUT_SCHEMA_NOT_FULFILLED = "The agent could not produce a result matching the requested schema.";
+const OUTPUT_SCHEMA_NOT_FULFILLED = {
+  code: "OUTPUT_SCHEMA_NOT_FULFILLED",
+  message: "The agent could not produce a result matching the requested schema.",
+} as const;
+
+class MissingStructuredReplyError extends Error {
+  constructor() {
+    super(OUTPUT_SCHEMA_NOT_FULFILLED.message);
+  }
+}
+const MAX_REPLY_RETRIES = 2;
+const MISSING_REPLY_NOTICE =
+  `Your reply wasn't delivered because text doesn't reach the caller on this turn. Call ${REPLY_TOOL_NAME} with your final answer in the required structure. Do not repeat completed work and do not mention this notice.`;
 
 function providerAnswer(schema: JsonSchema, text: string | undefined): { input: unknown } | undefined {
   let input: unknown;
@@ -758,6 +777,25 @@ function toolRuns(
 
       const { runConnectionTool } = wf.proxyActivities<TeveActivities>({ ...options, heartbeatTimeout: "15 seconds" });
 
+      const recordState = async <T extends SandboxToolResult>(
+        args: RunToolInput, run: (input: RunToolInput) => Promise<T>,
+      ): Promise<T> => {
+        const running = agent.sessionStateProtocol !== "update-v1" ? run(args) :
+          session.runStateActivity((stateOperation) => run({
+            ...args, stateOperation, stateReadRunId: wf.workflowInfo().originalExecutionRunId,
+          }));
+        const result = await running.catch((error: unknown) => {
+          const failure = error instanceof wf.ActivityFailure ? error.cause : undefined;
+          if (failure instanceof wf.ApplicationFailure && failure.type === STATE_TOOL_FAILURE &&
+              !wf.CancellationScope.current().consideredCancelled) {
+            session.commitState(failure.details?.[0] as StateChange | undefined);
+          }
+          throw error;
+        });
+        if (!wf.CancellationScope.current().consideredCancelled) session.commitState(result.stateChange);
+        return result;
+      };
+
       const invokeInSandbox = async (call: RunToolInput) => {
         const invoke = call.inlineAuthPhase === undefined ? runSandboxTool : runSandboxToolOnce;
         const result = await invoke({ ...call, sandbox: sandbox.record, sandboxSession: sandbox.session });
@@ -781,6 +819,7 @@ function toolRuns(
         let askIndex = 0;
         let cumulativeBytes = 0;
         const caller = session.toolSession();
+        const sessionState = agent.sessionStateProtocol ? session.stateSnapshot() : undefined;
         const invoke = !agent.sandbox && wf.patched("ws4-tool-heartbeats") ? runHeartbeatingTool : runTool;
         while (true) {
           cumulativeBytes += workflowToolJournalBytes(entries);
@@ -791,11 +830,13 @@ function toolRuns(
               ...request,
               session: caller,
               workflowTool,
+              ...(sessionState !== undefined && { sessionState }),
               ...(phase !== undefined && { inlineAuthPhase: phase }),
             } satisfies RunToolInput;
-            if (agent.sandbox) return await runInSandbox(args);
             const activity = phase === undefined ? invoke : runOnceWithoutSandbox;
-            return (await activity(args)) as SandboxToolResult;
+            return await recordState(args, async (input) =>
+              agent.sandbox ? await runInSandbox(input) : await activity(input) as SandboxToolResult,
+            );
           });
           if (result.workflowSuspend === undefined) return result;
           const { suspend, entries: added } = result.workflowSuspend;
@@ -817,14 +858,30 @@ function toolRuns(
         }
       };
 
-      const runAuthoredTool = async (request: RunToolInput, call: PromptCall): Promise<SandboxToolResult> => {
+      const readToolResult = (result: unknown, args: RunToolInput): SandboxToolResult => {
+        if (args.stateOperation !== undefined) {
+          const { originalExecutionRunId, runId } = wf.workflowInfo();
+          if (stateReadResult(result, originalExecutionRunId, args.stateOperation) ||
+              stateReadResult(result, runId, args.stateOperation)) {
+            return { output: result.output, stateChange: result.stateChange };
+          }
+        }
+        if (args.conditionalEndsTurn) return result as SandboxToolResult;
+        if ((args.inlineAuthPhase !== undefined || args.inlineAuthMode !== undefined) &&
+            isInlineToolResult(result, args.inlineAuthMode !== "v2")) return result;
+        return { output: result };
+      };
+
+      const runAuthoredTool = async (request: RunToolInput, call: PromptCall) => {
         const caller = session.toolSession();
         const invoke = !agent.sandbox && wf.patched("ws4-tool-heartbeats") ? runHeartbeatingTool : runTool;
         const rawResults = wf.patched("raw-inline-tool-results");
         if (!rawResults && !agent.inlineToolAuth && !request.conditionalEndsTurn) {
-          const args = { ...request, session: caller };
-          if (!agent.sandbox) return { output: await invoke(args) };
-          const result = await runInSandbox(args);
+          const args = { ...request, session: caller, ...(agent.sessionStateProtocol && { sessionState: session.stateSnapshot() }) };
+          if (!agent.sandbox && args.sessionState === undefined) return { output: await invoke(args) };
+          const result = await recordState(args, async (input) =>
+            agent.sandbox ? await runInSandbox(input) : readToolResult(await invoke(input), input),
+          );
           if (result.error !== undefined) throw new Error(result.error);
           return result;
         }
@@ -835,18 +892,15 @@ function toolRuns(
           const envelope = manifest.activityLabel === "dynamic" && phase === undefined && !agent.sandbox ? "v2" : legacyMode;
           const args = {
             ...request, session: caller,
+            ...(agent.sessionStateProtocol && { sessionState: session.stateSnapshot() }),
             ...(envelope !== undefined && { inlineAuthMode: envelope }),
             ...(phase !== undefined && { inlineAuthPhase: phase }),
           } satisfies RunToolInput;
-          if (agent.sandbox) return await runInSandbox(args);
+          if (agent.sandbox) return await recordState(args, runInSandbox);
           try {
             const activity = phase === undefined ? invoke : legacyMode === undefined ? runOnceWithoutSandbox : runToolOnce;
-            const result = await activity(args);
-            if (request.conditionalEndsTurn) return result as SandboxToolResult;
-            if (phase !== undefined || envelope !== undefined) {
-              if (isInlineToolResult(result, envelope !== "v2")) return result;
-            }
-            return { output: result };
+            if (args.sessionState !== undefined) return await recordState(args, async (input) => readToolResult(await activity(input), input));
+            return readToolResult(await activity(args), args);
           } catch (error) {
             const failure = error instanceof wf.ActivityFailure ? error.cause : undefined;
             if (failure instanceof wf.ApplicationFailure && failure.type === INLINE_SIGN_IN_REQUIRED) {
@@ -938,7 +992,7 @@ function toolRuns(
           if (projectStartLabel && !gated) {
             const readsWorkflow = request.offering !== undefined || agent.dynamicDefinitions !== undefined || turn.parent !== undefined;
             const resolveLabel = readsWorkflow ? resolveToolStartLabel : resolveToolStartLabelLocally;
-            startLabel = await resolveLabel(request).catch((error: unknown) => {
+            startLabel = await resolveLabel({ ...request, sessionState: session.stateSnapshot() }).catch((error: unknown) => {
               if (wf.isCancellation(error)) throw error;
               return undefined;
             });
@@ -982,7 +1036,7 @@ function toolRuns(
               if (!request.connectionOperation?.version) throw new Error("Missing connection tool metadata.");
             }
             const clearance = await session.approve({
-              ...request, session: session.toolSession(), ...(projectStartLabel && { projectStartLabel: true }),
+              ...request, session: session.toolSession(), ...(projectStartLabel && { projectStartLabel: true, sessionState: session.stateSnapshot() }),
             }, requested, programTaskId);
             if (session.cancelled()) throw new Error(CANCELLED_CALL_RESULT);
             request.approval = clearance.approval;
@@ -1823,16 +1877,76 @@ export async function agentSession(input: SessionInput): Promise<void> {
     return value ?? null;
   });
   let turnId = "";
-  let delivering: Promise<SegmentResult> | undefined;
+  let delivering: ReturnType<TeveActivities["deliverToChannel"]> | undefined;
   let changed: Record<string, unknown> = {};
   let hookCursor: HookCursor | undefined = input.carried?.hooks;
-  let runningHooks: Promise<HookTurnResult> | undefined;
+  let runningHooks: ReturnType<TeveActivities["runTurnHooks"]> | undefined;
   let hookEndSession: HookEndRequest | undefined;
   let hookContinuation: Queued | undefined;
   let sessionEndError: ErrorInfo | undefined;
 
-  const hookContext = (cursor: HookCursor): HookContextInput => ({
+  const sessionState = new SessionState(input.carried?.sessionState);
+  const countedRecovery = wf.patched("count-model-failure-recovery");
+  const modelAdjustments = () => (sessionState.get(MODEL_RECOVERY_STATE) ?? []) as [string, ModelAdjustment][];
+  const recovery = countedRecovery ? {
+    get(modelId: string) {
+      return modelAdjustments().find(([id]) => id === modelId)?.[1];
+    },
+    set(modelId: string, adjustment: ModelAdjustment) {
+      if (modelId.length > 256) return;
+      const entries = modelAdjustments();
+      const previous = entries.find(([id]) => id === modelId)?.[1];
+      const cap = Math.min(previous?.maxOutputTokens ?? Infinity, adjustment.maxOutputTokens ?? Infinity);
+      const updated: ModelAdjustment = {
+        ...((previous?.disabledSearch || adjustment.disabledSearch) && { disabledSearch: true as const }),
+        ...(Number.isFinite(cap) && { maxOutputTokens: cap }),
+      };
+      if (previous?.disabledSearch === updated.disabledSearch && previous?.maxOutputTokens === updated.maxOutputTokens) return;
+      try {
+        sessionState.set(MODEL_RECOVERY_STATE, [[modelId, updated], ...entries.filter(([id]) => id !== modelId)].slice(0, 8));
+      } catch (error) {
+        wf.log.warn("The session state budget is full; the model adjustment could not be saved.", { error: rootMessage(error) });
+      }
+    },
+  } : undefined;
+  const provider = activityModels({
+    ...modelOptions, recovery, retry: { maximumAttempts: countedRecovery ? MAX_MODEL_STREAM_ATTEMPTS : 3 },
+  });
+  const turnProvider = activityModels({
+    ...modelOptions,
+    heartbeatTimeout: "30 seconds",
+    streamingTopic: MODEL_TOPIC,
+    allowEmptyStop: child === undefined,
+    recovery,
+    retry: { maximumAttempts: MAX_MODEL_STREAM_ATTEMPTS, maximumInterval: "30 seconds" },
+  });
+  const snapshotState = (): StateSnapshot => sessionState.snapshot();
+  const commitState = (change?: StateChange): void => sessionState.commitAuthored(change);
+  let stateOperationSequence = 0;
+  const stateOperations = new Map<number, { scope: wf.CancellationScope; through: number }>();
+  const runStateActivity = async <T>(run: (operation: number) => Promise<T>): Promise<T> => {
+    if (stateOperations.size >= STATE_MAX_ACTIVE_OPERATIONS) throw new Error("Too many active session state operations.");
+    const id = ++stateOperationSequence;
+    stateOperations.set(id, { scope: wf.CancellationScope.current(), through: -1 });
+    try {
+      return await run(id);
+    } finally {
+      stateOperations.delete(id);
+    }
+  };
+  wf.setHandler(wf.defineUpdate<StateCommitResult, [StateCommit]>(STATE_COMMIT_UPDATE), (request) => {
+    const operation = stateOperations.get(request.operation);
+    if (operation === undefined || operation.scope.consideredCancelled) return { status: "closed" };
+    try {
+      return sessionState.commitPart(operation, request);
+    } catch (error) {
+      return { status: "rejected", message: rootMessage(error) };
+    }
+  });
+
+  const hookContext = (cursor: HookCursor): HookContextInput & { sessionState: StateSnapshot } => ({
     agent: input.agent,
+    sessionState: snapshotState(),
     cursor,
     auth: { current: currentTurnAuth(), initiator: initiator ?? null },
     ...(channel !== undefined && { channel: { name: channel.name, state: channel.state } }),
@@ -1858,12 +1972,16 @@ export async function agentSession(input: SessionInput): Promise<void> {
     for (const changeId of ids) {
       const currentCursor: HookCursor | undefined = hookCursor;
       if (currentCursor === undefined) break;
-      const result: HookLinesResult | undefined = await runHookLines({
+      const result: Awaited<ReturnType<TeveActivities["runHookLines"]>> | undefined = await runStateActivity((stateOperation) => runHookLines({
         ...hookContext(currentCursor),
+        stateOperation,
         kind: "clear",
         changeId,
         now: Date.now(),
         afterOffset: streamEnd(),
+      })).then((result) => {
+        commitState(result.stateChange);
+        return result;
       }).catch((error: unknown) => {
         if (wf.isCancellation(error)) throw error;
         wf.log.warn("teve could not run hooks for a session clear", { error: rootMessage(error) });
@@ -1885,10 +2003,11 @@ export async function agentSession(input: SessionInput): Promise<void> {
       const result = await active;
       hookCursor = result.cursor;
       publishData(result.emittedData);
+       commitState(result.stateChange);
       return result;
     } catch (error) {
       if (wf.isCancellation(error)) throw error;
-      wf.log.warn("teve could not run a turn's hooks", { error: rootMessage(error) });
+      wf.log.warn("teve could not finish a turn's hooks", { error: rootMessage(error) });
       return undefined;
     }
   };
@@ -1944,14 +2063,17 @@ export async function agentSession(input: SessionInput): Promise<void> {
     channel.auth = from.auth ?? null;
     try {
       const before = channel.state as Record<string, unknown> | undefined;
-      const received = await receiveFromChannel({
+      const received = await runStateActivity((stateOperation) => receiveFromChannel({
         agent: input.agent,
+        stateOperation,
         sessionId: info.workflowId,
         turnId,
-        channel,
+        channel: channel!,
         delivery: { ...delivery, state: from.state },
-        auth: channel.auth,
-      });
+        auth: from.auth ?? null,
+        sessionState: snapshotState(),
+      }));
+      commitState(received.stateChange);
       channel.state = received.state;
       // The activity that delivers the turn has a copy of the state from before this delivery.
       // Keep what the delivery changed, to put it back when that activity returns its copy.
@@ -1973,6 +2095,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     if (channel === undefined) return;
     const stretch = {
       agent: input.agent, sessionId: info.workflowId, turnId,
+      sessionState: snapshotState(),
       channel: running?.subscriptionEvent !== undefined || running?.deferredCaller !== undefined
         ? { ...channel, auth: currentTurnAuth() }
         : channel,
@@ -1981,7 +2104,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     };
     // A delivery tells the channel how its turn ended, also when a cancel ended it. So it runs in
     // the session's scope, where a cancel of the turn does not reach it.
-    delivering = new wf.CancellationScope({ cancellable: true, parent: sessionScope }).run(() => deliverToChannel(stretch));
+    delivering = new wf.CancellationScope({ cancellable: true, parent: sessionScope }).run(() => runStateActivity((stateOperation) => deliverToChannel({ ...stretch, stateOperation })));
     delivering.catch(() => undefined);
   };
 
@@ -1995,9 +2118,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
       channel.tables = reached.tables;
       channel.offset = reached.offset;
       changed = {};
+      commitState(reached.stateChange);
     } catch (error) {
       if (wf.isCancellation(error)) throw error;
-      wf.log.warn("teve could not deliver a turn to its channel", { error: rootMessage(error) });
+      wf.log.warn("teve could not finish channel delivery", { error: rootMessage(error) });
     }
   };
 
@@ -2925,6 +3049,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
         accepted.add(name);
       }
     },
+    stateSnapshot: snapshotState,
+    commitState,
+    runStateActivity,
     async runInlineStep(call, caller, run) {
       const accepted = new Set<string>();
       let result = await run();
@@ -3122,7 +3249,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     overhead: number,
     during: CompactionMoment,
     turnCall?: CompactionTurnCall,
-    options?: { idle?: boolean; thresholdShare?: number },
+    options?: { idle?: boolean; thresholdShare?: number; overflow?: boolean },
   ): Promise<CompactedConversation> => {
     const condensed = (list: ModelMessage[], stage: CompactionStage): CompactedConversation => ({
       messages: retainToolMedia(conversation, list, tracksMediaReferences() ? 8 : undefined),
@@ -3158,8 +3285,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
         const compacted = await nativeProfile.compact(
           {
             history: conversation as Parameters<typeof nativeProfile.compact>[0]["history"],
-            requested: true,
-            overflow: false,
+            requested: !options?.overflow,
+            overflow: options?.overflow === true,
             tokens: inputTokenCount(conversation, state, overhead),
             fixedTokens: overhead,
             session: { id: wf.workflowInfo().workflowId },
@@ -3191,6 +3318,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   : [turnCall.system];
               const response = await generateText({
                 model: provider.languageModel(agent.model),
+                ...(countedRecovery && { maxRetries: 0 }),
                 ...(systemPrompt !== "" && { system: systemPrompt }),
                 messages: requestMessages,
                 ...(declarationTools !== undefined &&
@@ -3223,6 +3351,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         (agent.compaction?.model === undefined ? agent.reasoning : undefined);
       const summary = await generateText({
         model: provider.languageModel(agent.compaction?.model ?? agent.model),
+        ...(countedRecovery && { maxRetries: 0 }),
         system,
         messages: [{ role: "user", content: prompt }],
         ...((agent.dynamicDefinitions !== undefined && agent.compaction?.model !== undefined)
@@ -3235,7 +3364,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       if (summary.text.trim() === "") throw new Error("The model returned an empty summary of the conversation.");
       return summary.text;
     };
-    const compactOptions = { idle: options?.idle, legacy: !fidelity, turnStart: during.input[0] };
+    const compactOptions = { idle: options?.idle, legacy: !fidelity, turnStart: during.input[0], overflow: options?.overflow };
     const recordAt = nativeCompactionRecordIndex(agent.modelProfile, conversation);
     let result: { messages: ModelMessage[]; stage: CompactionStage };
     if (recordAt !== -1 && recordAt + 1 < conversation.length) {
@@ -3315,7 +3444,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     overhead: number,
     during: CompactionMoment,
     turnCall?: CompactionTurnCall,
-    options?: { idle?: boolean; thresholdShare?: number },
+    options?: { idle?: boolean; thresholdShare?: number; overflow?: boolean },
   ): Promise<ModelMessage[]> => {
     const changeId = wf.uuid4();
     events.publish({
@@ -3328,6 +3457,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
       const result =
         (background === undefined ? undefined : await takeBackgroundCompaction(background, agent, conversation, limits, overhead)) ??
         (await condense(agent, conversation, compaction, limits, overhead, during, turnCall, options));
+      if (options?.overflow && result.messages.length === conversation.length && startsWithMessages(result.messages, conversation)) {
+        throw new Error("Compaction left the overflowing conversation unchanged.");
+      }
       compaction = afterCompaction(compaction, result.stage);
       events.publish({
         type: "context.settled",
@@ -3422,7 +3554,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
     if (prepared.messages.length === 0) return;
     // An activity that starts late would send the request after the entry is gone, so the activity has the
     // rest of the entry's lifetime and no more.
-    const unstreamed = activityModels({ startToCloseTimeout: "2 minutes", scheduleToCloseTimeout: left, retry: { maximumAttempts: 3 } });
+    const unstreamed = activityModels({
+      startToCloseTimeout: "2 minutes", scheduleToCloseTimeout: left, retry: { maximumAttempts: 3 }, recovery,
+    });
     let settled = false;
     const scope = new wf.CancellationScope();
     const request = scope
@@ -3517,6 +3651,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     ...(child !== undefined && { child }),
     carried: {
       messages,
+      ...(Object.keys(snapshotState()).length > 0 && { sessionState: snapshotState() }),
       inbox: inbox.map((message) => message.text),
       ...carryStream(
         state, turnEnds, history, eventHistoryBytes,
@@ -4522,16 +4657,22 @@ export async function agentSession(input: SessionInput): Promise<void> {
           };
           const openingId = `${ref.id}:opening`;
           dynamicFrames.set(openingId, {
-            frame: { turn: ref, identity: turnIdentity(), input: openingParts, messages: messages.slice(), stepNumber: 0 },
+            frame: { turn: ref, identity: turnIdentity(), input: openingParts, messages: messages.slice(), stepNumber: 0,
+              ...(Object.keys(snapshotState()).length > 0 && { sessionState: snapshotState() }),
+            },
             memos: dynamicMemos,
           });
           const historySize = wf.workflowInfo().historySize;
           // Temporal does not compare activity inputs on replay. test/replay.test.ts covers histories recorded on e8a05a9.
-          const agent = directReply !== undefined
+          const { stateChange, ...agent } = directReply !== undefined
             ? await loadAgent(input.agent, "reply")
-            : child === undefined && clientDeclarations === undefined
-              ? await loadAgent(input.agent, ref, openingId, historySize)
-              : await loadAgent(input.agent, ref, openingId, historySize, child ?? true);
+            : await runStateActivity((stateOperation) => loadAgent(
+            input.agent, ref, openingId, historySize,
+            child === undefined && clientDeclarations === undefined ? undefined : child ?? true,
+            snapshotState(),
+            stateOperation,
+          ));
+          commitState(stateChange);
           const hasProgram = agent.tools.some(({ workflow, program }) => workflow === "program" && program?.version === 1);
           if (hasProgram && (harness === "claude-code" || agent.harness === "claude-code")) {
             throw new Error("workflow() requires the native harness.");
@@ -4636,7 +4777,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
           if (agent.sandbox) hasSandbox = true;
           let projectInstructions: { key: string; content: string } | undefined;
           if (agent.hooks !== undefined && wf.patched("agent-hooks")) {
-            const hookEvents = agent.hooks.events;
+            const hookConfig = agent.hooks;
+            const hookEvents = hookConfig.events;
             hookCursor = hookCursor === undefined
               ? { offset: turnStartOffset, line: 0, turns: sequence, events: hookEvents }
               : { ...hookCursor, events: hookEvents };
@@ -4650,7 +4792,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 ...(deliveries !== undefined && { deliveries }),
               };
               runningHooks = new wf.CancellationScope({ cancellable: true, parent: sessionScope }).run(() =>
-                runTurnHooks(turnInputForHooks)
+                runStateActivity((stateOperation) => runTurnHooks({ ...turnInputForHooks, stateOperation }))
               );
               runningHooks.catch(() => undefined);
             };
@@ -4658,9 +4800,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
             const needsProject = project !== undefined && !announcedInstructions.has(project);
             if (hasOpeningHooks(hookEvents) || needsProject) {
               const open = agent.hooks.sandbox ? runSandboxOpening : runHookLines;
-              const opening = await open({
-                ...hookContext(hookCursor),
-                ...(agent.hooks.sandbox && {
+              const opening = await runStateActivity((stateOperation) => open({
+                ...hookContext(hookCursor!),
+                stateOperation,
+                ...(hookConfig.sandbox && {
                   sandbox: {
                     id: sandbox.session,
                     session: sandbox.record.session,
@@ -4675,8 +4818,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 model: agent.model,
                 deliveries: hookDeliveries,
                 afterOffset: streamEnd(),
-              });
+              }));
               applySandboxPatch(sandbox.record, opening.sandbox);
+              commitState(opening.stateChange);
               hookCursor = opening.cursor;
               publishData(opening.emittedData);
               if (agent.hooks.sandbox && wf.CancellationScope.current().consideredCancelled) {
@@ -4843,7 +4987,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
             { entries: readonly { key: string; content: string }[]; compactedBase?: readonly ModelMessage[] }
           >();
           const capturedSegments: ModelMessage[] = [];
+          let replyRetries = 0;
           let recallAt = heard;
+          let lengthContinuations = 0;
+          let partialReply = "";
           const checkTaskTurnCancellation = () => {
             if (taskIdentity !== undefined && turn.cancelledBy !== undefined) {
               throw new wf.CancelledFailure("The turn was cancelled.");
@@ -4855,6 +5002,11 @@ export async function agentSession(input: SessionInput): Promise<void> {
             checkTaskTurnCancellation();
             let failure: unknown;
             let compactedMedia: Set<string> | undefined;
+            let recoveredPrompt: ModelMessage[] | undefined;
+            let providerToolMayHaveRun = false;
+            const recordModelResult = (result: ModelActivityResult) => {
+              providerToolMayHaveRun = result.providerToolMayHaveRun === true;
+            };
             let lastCompactionTurnCall: CompactionTurnCall | undefined;
             segmentStepBase = stepBase;
             awaitingTasks = false;
@@ -4872,7 +5024,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 : undefined,
               // A workflow cannot download a file. The worker reads each file when it calls the model.
               experimental_download: async (requests) => requests.map(() => null),
-              model: provider.languageModel(agent.model, onStreaming),
+              model: turnProvider.languageModel(agent.model, undefined, recordModelResult, onStreaming),
+              maxRetries: 0,
               ...(!perStep && agent.reasoning !== undefined && { reasoning: agent.reasoning }),
               ...(!perStep && agent.maxOutputTokens !== undefined && { maxOutputTokens: agent.maxOutputTokens }),
               system: call.system,
@@ -4896,7 +5049,12 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   events.publish({ type: "message.user", text: correction.message, id: correction.callId });
                 }
                 calledAt = Date.now();
-                const unmarked = caching.received(given);
+                const previous = done.at(-1);
+                const recovered = recoveredPrompt !== undefined && previous !== undefined
+                  ? [...recoveredPrompt, ...previous.response.messages, ...readSteers]
+                  : undefined;
+                const unmarked = caching.received(recovered ?? given);
+                recoveredPrompt = undefined;
                 const hadSuffix = suffix.size > 0;
                 let next = hadSuffix ? unmarked.filter((message) => !suffix.has(message)) : unmarked;
                 suffix = new Set();
@@ -4912,7 +5070,6 @@ export async function agentSession(input: SessionInput): Promise<void> {
                     next = [...next, ...arrived];
                   }
                 }
-                const previous = done.at(-1);
                 if (previous !== undefined) {
                   if (legacyBudget) charge(previous.response.messages);
                   compaction = withMeasurement(compaction, { inputTokens: previous.usage.inputTokens, prompt, overhead });
@@ -4929,12 +5086,14 @@ export async function agentSession(input: SessionInput): Promise<void> {
                     input: openingParts,
                     messages: next,
                     stepNumber,
+                    ...(Object.keys(snapshotState()).length > 0 && { sessionState: snapshotState() }),
                   };
                   dynamicFrames.set(snapshot, { frame, memos: dynamicMemos, steps: summaries.slice() });
                   const args = [input.agent, offered.dynamicDefinitions?.revision ?? descriptor.revision, snapshot, activeSnapshot, replies] as const;
                   if (legacyBudget) charge(args);
-                  const prepared = await resolveModelStep(...args);
+                  const prepared = await runStateActivity((stateOperation) => resolveModelStep(...args, snapshotState(), stateOperation));
                   charge(prepared);
+                  commitState(prepared.stateChange);
                   if (prepared.revision !== undefined && dynamicMemos?.revision !== prepared.revision) {
                     dynamicMemos = undefined;
                   }
@@ -5005,7 +5164,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   for (const name of Object.keys(call.tools)) delete call.tools[name];
                   Object.assign(call.tools, current.tools);
                   settings = {
-                    model: provider.languageModel(resolved.model, onStreaming),
+                    model: turnProvider.languageModel(resolved.model, undefined, recordModelResult, onStreaming),
                     instructions: current.system,
                     providerOptions: current.providerOptions,
                     maxOutputTokens: resolved.maxOutputTokens,
@@ -5038,12 +5197,13 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 const baseStepProviderOptions = (settings?.providerOptions ?? call.providerOptions) as
                   | ModelProviderOptions
                   | undefined;
-                lastCompactionTurnCall = {
+                const turnCall: CompactionTurnCall = {
                   system: settings?.instructions ?? call.system,
                   tools: call.tools,
                   providerOptions: baseStepProviderOptions,
                   caching,
                 };
+                lastCompactionTurnCall = turnCall;
                 if (
                   limits !== undefined &&
                   offered.compaction?.strategy === "native" &&
@@ -5053,12 +5213,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 }
                 const sent = (list: ModelMessage[]) => {
                   const rawPrompt = append.length === 0 ? list : [...list, ...append];
-                  const baseProviderOptions = (settings?.providerOptions ?? call.providerOptions) as
-                    | ModelProviderOptions
-                    | undefined;
                   const nativePrepared = prepareModelCompactionRequest(offered.modelProfile, offered.model, {
                     messages: rawPrompt,
-                    providerOptions: baseProviderOptions,
+                    providerOptions: baseStepProviderOptions,
                   });
                   if (nativePrepared.warning !== undefined) wf.log.warn(nativePrepared.warning);
                   prompt = nativePrepared.messages;
@@ -5078,15 +5235,63 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   }
                   return {
                     ...settings,
-                    ...(effectiveProviderOptions !== baseProviderOptions && {
+                    ...(effectiveProviderOptions !== baseStepProviderOptions && {
                       providerOptions: effectiveProviderOptions,
                     }),
                     messages: marked,
                   };
                 };
+                const compactStep = async (budget: CompactionLimits, overflow: boolean) => {
+                  if (tracksMediaReferences()) {
+                    compactedMedia ??= new Set();
+                    for (const handle of toolMediaHandles(next)) compactedMedia.add(handle);
+                  }
+                  const history = own(next);
+                  const fixed = overhead + (append.length ? estimateTokens(append) : 0);
+                  const base = await compact(
+                    offered,
+                    history,
+                    overflow ? overflowLimits(history, compaction, budget, fixed) : budget,
+                    fixed,
+                    { turn: ref, sequence, input: turnInput, step: stepNumber },
+                    turnCall,
+                    { overflow },
+                  );
+                  const headLength = compactionHeadLength(base);
+                  const activeUserInstructions = turnInstructions(effective);
+                  const reannounced = pendingUserInstructions(activeUserInstructions, userMessageTexts(base));
+                  const rebasedBase =
+                    reannounced.length === 0
+                      ? base
+                      : [...base.slice(0, headLength), ...reannounced.map(({ message }) => message), ...base.slice(headLength)];
+                  if (announcedInstructions.size > 0 || activeUserInstructions.length > 0) {
+                    pendingAnnouncements.set(stepNumber, { entries: activeUserInstructions, compactedBase: rebasedBase });
+                  }
+                  rebased = { base: rebasedBase, step: localStep };
+                  next = turnEphemeral.length === 0
+                    ? rebasedBase
+                    : [...rebasedBase.slice(0, headLength), ...turnEphemeral, ...rebasedBase.slice(headLength)];
+                  return sent(next);
+                };
                 const withSuffix = append.length === 0 ? next : [...next, ...append];
-                const skipStrictNative =
+                const cannotCompact = () =>
                   offered.compaction?.strategy === "native" && !canRunNativeCompaction(offered.modelProfile, own(next));
+                const skipStrictNative = cannotCompact();
+                const unchanged = descriptor === undefined && agent.modelProfile?.anthropicCache === undefined &&
+                  taskIdentity === undefined && append.length === 0 && settings === undefined && !hadSuffix && recovered === undefined &&
+                  !hasNativeCompactionRecord(next) && !hasNativeCompactionTrigger(offered.modelProfile, baseStepProviderOptions);
+                const budget = limits;
+                if (budget !== undefined && !skipStrictNative) {
+                  settings = {
+                    ...settings,
+                    model: turnProvider.languageModel(offered.model, async () => {
+                      if (cannotCompact()) return undefined;
+                      const retry = await compactStep(budget, true);
+                      recoveredPrompt = retry.messages;
+                      return { instructions: turnCall.system, messages: retry.messages, providerOptions: retry.providerOptions };
+                    }, recordModelResult, onStreaming),
+                  };
+                }
                 if (
                   limits === undefined ||
                   skipStrictNative ||
@@ -5108,51 +5313,11 @@ export async function agentSession(input: SessionInput): Promise<void> {
                       lastCompactionTurnCall,
                     );
                   }
-                  return descriptor === undefined && agent.modelProfile?.anthropicCache === undefined &&
-                    taskIdentity === undefined && append.length === 0 && settings === undefined && !hadSuffix &&
-                    !hasNativeCompactionRecord(next) &&
-                    !hasNativeCompactionTrigger(offered.modelProfile, baseStepProviderOptions)
-                    ? undefined
-                    : sent(next);
+                  return unchanged ? settings : sent(next);
                 }
-                if (tracksMediaReferences()) {
-                  compactedMedia ??= new Set();
-                  for (const handle of toolMediaHandles(next)) compactedMedia.add(handle);
-                }
-                const base = await compact(
-                  offered,
-                  own(next),
-                  limits,
-                  overhead + (append.length ? estimateTokens(append) : 0),
-                  {
-                    turn: ref,
-                    sequence,
-                    input: turnInput,
-                    step: stepNumber,
-                  },
-                  {
-                    system: settings?.instructions ?? call.system,
-                    tools: call.tools,
-                    providerOptions: baseStepProviderOptions,
-                    caching,
-                  },
-                );
-                const headLength = compactionHeadLength(base);
-                const activeUserInstructions = turnInstructions(effective);
-                const reannounced = pendingUserInstructions(activeUserInstructions, userMessageTexts(base));
-                const rebasedBase =
-                  reannounced.length === 0
-                    ? base
-                    : [...base.slice(0, headLength), ...reannounced.map(({ message }) => message), ...base.slice(headLength)];
-                if (announcedInstructions.size > 0 || activeUserInstructions.length > 0) {
-                  pendingAnnouncements.set(stepNumber, { entries: activeUserInstructions, compactedBase: rebasedBase });
-                }
-                rebased = { base: rebasedBase, step: localStep };
-                prompt = turnEphemeral.length === 0
-                  ? rebasedBase
-                  : [...rebasedBase.slice(0, headLength), ...turnEphemeral, ...rebasedBase.slice(headLength)];
+                const prepared = await compactStep(limits, false);
                 for (const message of readSteers) unread?.delete(message);
-                return sent(prompt);
+                return prepared;
               },
               stopWhen: descriptor?.stop === true && outputSchema === undefined && asker === undefined
                 ? async (options) => {
@@ -5166,9 +5331,11 @@ export async function agentSession(input: SessionInput): Promise<void> {
                     try {
                       const args = [input.agent, offered.dynamicDefinitions?.revision ?? descriptor.revision, snapshot] as const;
                       if (legacyBudget) charge(args);
-                      const stop = await stopModelStep(...args);
+                      const stop = await runStateActivity((stateOperation) => stopModelStep(...args, snapshotState(), stateOperation));
                       charge(stop);
-                      return stop;
+                      if (typeof stop === "boolean") return stop;
+                      commitState(stop.stateChange);
+                      return stop.stop;
                     } catch (error) {
                       failure = error;
                       return true;
@@ -5230,13 +5397,26 @@ export async function agentSession(input: SessionInput): Promise<void> {
             const holds = () => taskIdentity !== undefined &&
               (tasks?.working() === true || tasks?.ready(taskIdentity) === true || heldSteers.length > 0);
             const hold = holds();
+            const last = steps.at(-1);
             const reply: { input: unknown } | undefined =
               outputSchema === undefined
                 ? undefined
                 : fromProvider
-                  ? providerAnswer(outputSchema, steps.at(-1)?.text)
-                  : steps.at(-1)?.toolResults.find((made) => made.toolName === REPLY_TOOL_NAME);
-            if (!hold && outputSchema !== undefined && reply === undefined) throw new Error(OUTPUT_SCHEMA_NOT_FULFILLED);
+                  ? providerAnswer(outputSchema, last?.text)
+                  : last?.toolResults.find((made) => made.toolName === REPLY_TOOL_NAME);
+            const missingReply = !hold && outputSchema !== undefined && reply === undefined;
+            if (missingReply && (!replies || !wf.patched("retry-missing-structured-reply"))) {
+              throw new Error(OUTPUT_SCHEMA_NOT_FULFILLED.message);
+            }
+            const silent = await endsWithoutReply(offered, endingCalls)({ steps });
+            if (steps.some((step) => step.toolCalls.length > 0)) {
+              partialReply = "";
+              lengthContinuations = 0;
+            }
+            const safeToContinue = !countedRecovery || !providerToolMayHaveRun;
+            const resumeLength = (!missingReply || (countedRecovery && !fromProvider)) && safeToContinue &&
+              !hold && !silent && reply === undefined && last?.finishReason === "length" &&
+              stepBase + steps.length < agent.maxSteps && lengthContinuations < 2 && wf.patched("continue-length-limited-reply");
             const taken = (step: (typeof steps)[number]) => [
               ...(step.experimental_steeringMessages ?? []), ...(injected.get(stepBase + step.stepNumber) ?? []),
             ];
@@ -5262,7 +5442,6 @@ export async function agentSession(input: SessionInput): Promise<void> {
               tasks!.commitResults(steps.flatMap(taken));
               finished.length = 0;
             }
-            const last = steps.at(-1);
             if (last !== undefined) {
               compaction = withMeasurement(compaction, { inputTokens: last.usage.inputTokens, prompt: own(prompt), overhead });
               dynamicCompactionProfile = descriptor !== undefined && offered.compaction !== undefined ? compactionProfileOf(offered) : undefined;
@@ -5270,7 +5449,13 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 measured = compaction;
               }
             }
-            if (hold || holds()) {
+            const waiting = hold || holds();
+            if (missingReply && !waiting && !resumeLength && (
+              !safeToContinue || last === undefined || last.finishReason === "length" ||
+              last.finishReason === "error" || last.finishReason === "content-filter" ||
+              replyRetries >= MAX_REPLY_RETRIES || stepBase + steps.length >= agent.maxSteps || silent
+            )) throw new MissingStructuredReplyError();
+            if (resumeLength || waiting || missingReply) {
               if (steps.length === 0 || stepBase + steps.length >= agent.maxSteps) {
                 throw new Error("The turn reached its model step limit while waiting for delegated work.");
               }
@@ -5280,12 +5465,20 @@ export async function agentSession(input: SessionInput): Promise<void> {
               finished.length = 0;
               injected.clear();
               pendingAnnouncements.clear();
-              if (heldSteers.length === 0) await waitForTask();
+              if (resumeLength) {
+                lengthContinuations++;
+                partialReply += last?.text ?? "";
+                messages.push({ role: "user", content: countedRecovery
+                  ? "Your previous response reached the single-step output length limit before finishing. Continue directly from where it stopped, keep large writes split into smaller incremental steps or modular files, and take the next tool call or complete your reply. Do not repeat completed work and do not mention this notice."
+                  : "Your previous response reached the single-step output length limit before finishing. Continue directly from where it stopped. Keep large writes in smaller steps. Do not repeat completed work or mention this notice." });
+              } else if (!waiting) {
+                replyRetries += 1;
+                messages.push({ role: "user", content: MISSING_REPLY_NOTICE });
+              } else if (heldSteers.length === 0) await waitForTask();
               return steps.length;
             }
             awaitingTasks = false;
-            const silent = await endsWithoutReply(offered, endingCalls)({ steps });
-            const text = silent || reply !== undefined ? "" : (steps.at(-1)?.text ?? "");
+            const text = silent || reply !== undefined ? "" : partialReply + (last?.text ?? "");
             const answer = reply === undefined ? {} : { data: reply.input as unknown };
             events.publish({ type: "turn.end", text, ...answer });
             ended = { type: "reply", text, ...answer };
@@ -5339,8 +5532,12 @@ export async function agentSession(input: SessionInput): Promise<void> {
             if (delivering === undefined) startDelivery();
           }
           const message = turn.hookFailure ?? rootMessage(error);
-          events.publish({ type: "turn.error", message });
-          ended = { type: "error", message };
+          const code = turn.hookFailure === undefined && error instanceof MissingStructuredReplyError
+            ? OUTPUT_SCHEMA_NOT_FULFILLED.code
+            : undefined;
+          const failure = { message, ...(code !== undefined && { code }) };
+          events.publish({ type: "turn.error", ...failure });
+          ended = { type: "error", ...failure };
           settle(ended);
         } else {
           stopped = true;
@@ -5519,14 +5716,15 @@ export async function agentSession(input: SessionInput): Promise<void> {
     acceptingEvents = false;
     if (!continuing && hookCursor !== undefined && hasSessionEndHooks(hookCursor.events)) {
       await wf.CancellationScope.nonCancellable(() =>
-        runHookLines({
+        runStateActivity((stateOperation) => runHookLines({
           ...hookContext(hookCursor!),
+          stateOperation,
           kind: "session.ended",
           now: Date.now(),
           outcome: sessionEndError !== undefined ? "failed" : "completed",
           ...(hookEndSession !== undefined && { cause: { hook: hookEndSession.hook } }),
           ...(sessionEndError !== undefined && { error: sessionEndError }),
-        })
+        }))
       ).catch((error: unknown) => {
         wf.log.warn("teve could not run session.ended hooks", { error: rootMessage(error) });
       });

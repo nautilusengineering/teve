@@ -24,6 +24,7 @@ import { isToolResultViews } from "../src/tools/result.js";
 import { projectStoredToolResult } from "../src/tools/media-result.js";
 import { WEB_SEARCH_TOOL_ID } from "../src/tools/provider-tool-id.js";
 import { providerToolMiddleware } from "../src/tools/provider-tools.js";
+import { setupModelActivity } from "./model-activity-harness.js";
 import { DEFAULT_TASK_QUEUE, SESSION_WORKFLOW } from "../src/types.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
 import { copyFixture } from "./helpers.js";
@@ -351,16 +352,22 @@ test("real adapters receive nested media or one user message after the full tool
       ) }),
     });
     const withSearch = wrapLanguageModel({ model: searchModel, middleware: [providerToolMiddleware(), middleware] });
-    await activity.run(async () => {
-      const result = await withSearch.doStream({
-        prompt,
-        tools: [{ type: "provider", name: "web_search", id: WEB_SEARCH_TOOL_ID, args: { provider: "native" } }],
-      });
-      expect((await result.stream.getReader().read()).value?.type).toBe("stream-start");
-      expect(searchModel.doStreamCalls).toHaveLength(2);
-      expect(searchModel.doStreamCalls[0]?.tools).toHaveLength(1);
-      expect(searchModel.doStreamCalls[1]?.tools).toEqual([]);
-    });
+    const searchOptions = {
+      prompt,
+      tools: [{ type: "provider" as const, name: "web_search", id: WEB_SEARCH_TOOL_ID as typeof WEB_SEARCH_TOOL_ID, args: { provider: "native" } }],
+    };
+    const args = { modelId: "mock", options: searchOptions, streamingTopic: "model" };
+    let heartbeatDetails: unknown;
+    const first = setupModelActivity(withSearch, activity.context.info);
+    first.environment.on("heartbeat", (value) => { heartbeatDetails = value; });
+    await expect(first.environment.run(first.activities.invokeModelStreaming, args))
+      .rejects.toMatchObject({ type: "ProviderWebSearchRejected", nonRetryable: false });
+    const retry = setupModelActivity(withSearch, { ...activity.context.info, attempt: 2, heartbeatDetails });
+    await expect(retry.environment.run(retry.activities.invokeModelStreaming, args))
+      .rejects.toMatchObject({ type: "EmptyModelResponse" });
+    expect(searchModel.doStreamCalls).toHaveLength(2);
+    expect(searchModel.doStreamCalls[0]?.tools).toHaveLength(1);
+    expect(searchModel.doStreamCalls[1]?.tools).toEqual([]);
 
     const largePdf = await storeToolArtifact(store, scope, Buffer.concat([
       Buffer.from("%PDF-1.4\n" + "/Type /Page ".repeat(40)), Buffer.alloc(20 * 1024 * 1024 - 489),

@@ -610,7 +610,7 @@ export function translator(input: SegmentInput, tables: Tables, options?: Transl
         return { lines: [commit(...facts)], ends: true };
       }
       case "turn.error": {
-        const error: ErrorInfo = { code: "TURN_FAILED", message: event.message };
+        const error: ErrorInfo = { code: event.code ?? "TURN_FAILED", message: event.message };
         if (!modelEvents) {
           return {
             lines: [commit(...retire(), { type: "turn.settled", scope, data: { turnId, outcome: "failed", error } })],
@@ -678,7 +678,7 @@ export async function deliverSegment(
   definition: AnyDefinition,
   input: SegmentInput,
   items: AsyncIterable<StreamItem>,
-  checkpoint: (reached: SegmentCheckpoint) => void = () => undefined
+  checkpoint: (reached: SegmentCheckpoint, streaming: boolean) => void | Promise<void> = () => undefined
 ): Promise<SegmentResult> {
   const state = (input.channel.state as Record<string, unknown> | undefined) ?? initialState(definition);
   const tables = restoreTables(input.channel.tables);
@@ -735,7 +735,7 @@ export async function deliverSegment(
     offset = item.offset + 1;
     begun ||= lines.length > 0;
     ended = ends && lines.some((line) => "facts" in line && line.facts.some((fact) => fact.type === "turn.settled"));
-    checkpoint({ state, tables: ended ? undefined : tables, offset, begun });
+    await checkpoint({ state, tables: ended ? undefined : tables, offset, begun }, item.topic === MODEL_TOPIC);
     if (ends) break;
   }
   if (background.length > 0) {

@@ -298,7 +298,7 @@ The loader keeps the automatic sandbox tools when an agent omits `defaultTools` 
 
 The four sandbox exports carry a symbol that survives spreading the definition. The loader uses the symbol to select the default sandbox when the agent has no sandbox configuration. The explicit definitions return the raw result and project it separately inside the activity. Automatic `bash`, `write_file`, and `edit_file` use the legacy adapter; automatic `read_file` uses the same media-aware projector as `@nautilusengineering/teve/tools/read_file`.
 
-A provider-managed `web_search` appears in the turn manifest as a descriptor. The model activity replaces the descriptor with the selected provider's search tool or removes it for an unsupported route. When a provider rejects search before the activity publishes output, the activity discards that attempt and calls the model without search. The SDK receives provider results and citations on its normal model stream. Search schedules no local tool activity.
+The model activity translates the `web_search` descriptor into a provider tool. An early rejection can retry without search. The workflow remembers rejected tools and lowered output caps by model ID across Continue-As-New. Temporal resumes confirmed activity retries from their heartbeats. An attempt that ends without a report, such as one a worker restart interrupts, counts as one transient retry unless a provider tool may have run. Overflow compaction resubmits the same step with its spent retry budget. Provider search schedules no local tool activity.
 
 ## How a tool result reaches the client and model
 
@@ -325,7 +325,7 @@ The turn waits for a model call to stop before it ends. The model activity publi
 
 Temporal tells an activity of a cancel in the reply to a heartbeat. A worker sends at most one heartbeat in each throttle interval, which is 30 seconds by default for an activity with no heartbeat timeout. `createTeveWorker` sets the interval to 2 seconds. The model and tool activities send heartbeats. When a heartbeat delivers cancellation, `ctx.abortSignal` fires in the tool on either harness. Teve waits for the activity to settle. Tool code must observe the signal to stop early. Tool activities have a 15-second heartbeat timeout. If a tool blocks the event loop long enough to lose its heartbeat, Temporal can retry it under the tool's retry policy. `endSession` waits 30 seconds on cancellation before it terminates a session, which can prevent workflow cleanup.
 
-The model call has no heartbeat timeout. A timeout would end the wait for a call whose worker died, which sends no heartbeat and cannot confirm a cancel.
+A reply's model call has a 30-second heartbeat timeout, so a dead worker cannot hold the turn. A summary's call has none, because 0.4.9 workers send no heartbeat for it.
 
 After a cancel, teve keeps finished steps, including stopped tool calls with eve's cancellation result. The AI SDK discards an interrupted model call. The session tracks which step read each joined message so it can restore messages from unfinished steps. A step that starts after cancellation never calls the model. Its unread message returns to the inbox for the next turn. Histories without `patched("requeue-unread-steer-on-cancel")` replay the original behavior.
 

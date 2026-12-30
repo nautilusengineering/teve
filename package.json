@@ -71,6 +71,10 @@
       "types": "./dist/instructions.d.ts",
       "default": "./dist/instructions.js"
     },
+    "./context": {
+      "types": "./dist/context.d.ts",
+      "default": "./dist/context.js"
+    },
     "./tools": {
       "types": "./dist/tools/index.d.ts",
       "default": "./dist/tools/index.js"

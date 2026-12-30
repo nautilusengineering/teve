@@ -498,7 +498,7 @@ export function translator(input, tables, options) {
                 return { lines: [commit(...facts)], ends: true };
             }
             case "turn.error": {
-                const error = { code: "TURN_FAILED", message: event.message };
+                const error = { code: event.code ?? "TURN_FAILED", message: event.message };
                 if (!modelEvents) {
                     return {
                         lines: [commit(...retire(), { type: "turn.settled", scope, data: { turnId, outcome: "failed", error } })],
@@ -603,7 +603,7 @@ export async function deliverSegment(definition, input, items, checkpoint = () =
         offset = item.offset + 1;
         begun ||= lines.length > 0;
         ended = ends && lines.some((line) => "facts" in line && line.facts.some((fact) => fact.type === "turn.settled"));
-        checkpoint({ state, tables: ended ? undefined : tables, offset, begun });
+        await checkpoint({ state, tables: ended ? undefined : tables, offset, begun }, item.topic === MODEL_TOPIC);
         if (ends)
             break;
     }

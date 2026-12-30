@@ -2,27 +2,56 @@
 // Adapted from `src/provider.ts` of `@temporalio/ai-sdk` 1.24.0 (MIT, see NOTICE).
 import { ApplicationFailure } from "@temporalio/common";
 import * as wf from "@temporalio/workflow";
-import type { Model, ModelActivities, ModelPart, ModelResult } from "./model-activity.js";
+import type { ModelMessage, SystemModelMessage } from "ai";
+import { convertToLanguageModelPrompt } from "ai/internal";
+import { MODEL_CONTEXT_OVERFLOW } from "./context-overflow.js";
+import type { Model, ModelActivities, ModelActivityResult, ModelCall, ModelPart } from "./model-activity.js";
+import { MAX_MODEL_STREAM_ATTEMPTS, readRetryDetails, type ModelAdjustment, type ModelRetryState } from "./model-retry.js";
 
 export interface ActivityModelOptions extends wf.ActivityOptions {
   /** The topic of the workflow's stream that takes the parts of a streamed call. */
   streamingTopic?: string;
+  allowEmptyStop?: boolean;
+  recovery?: {
+    get(modelId: string): ModelAdjustment | undefined;
+    set(modelId: string, adjustment: ModelAdjustment): void;
+  };
 }
 
+type CompactStep = () => Promise<{
+  instructions: string | SystemModelMessage | SystemModelMessage[];
+  messages: ModelMessage[];
+  providerOptions?: ModelCall["providerOptions"];
+} | undefined>;
+
 /** Models whose calls run in the `invokeModel` and `invokeModelStreaming` activities, with these options. */
-export function activityModels({ streamingTopic, ...options }: ActivityModelOptions): {
-  languageModel(modelId: string, onStreaming?: (active: boolean) => void): Model;
+export function activityModels({ streamingTopic, allowEmptyStop, recovery, ...options }: ActivityModelOptions): {
+  languageModel(modelId: string, compact?: CompactStep, onResult?: (result: ModelActivityResult) => void, onStreaming?: (active: boolean) => void): Model;
 } {
   const activities = wf.proxyActivities<ModelActivities>(options);
+  const recovered = async (modelId: string, invoke: () => Promise<ModelActivityResult>) => {
+    try {
+      const result = await invoke();
+      if (result?.adjustment !== undefined) recovery?.set(modelId, result.adjustment);
+      return result;
+    } catch (error) {
+      const adjustment = error instanceof wf.ActivityFailure && error.cause instanceof ApplicationFailure
+        ? readRetryDetails(error.cause.details)?.adjustment
+        : undefined;
+      if (adjustment !== undefined) recovery?.set(modelId, adjustment);
+      throw error;
+    }
+  };
   return {
-    languageModel: (modelId, onStreaming) => ({
+    languageModel: (modelId, compact, onResult, onStreaming) => ({
       specificationVersion: "v4",
       provider: "temporal",
       modelId,
       supportedUrls: {},
 
       async doGenerate(options) {
-        const result = await activities.invokeModel({ modelId, options });
+        const adjustment = recovery?.get(modelId);
+        const result = await recovered(modelId, () => activities.invokeModel({ modelId, options, ...(adjustment !== undefined && { adjustment }) }));
         // The result is the provider's own. Without this check, a provider that returns nothing fails the
         // workflow task, and Temporal retries the task without end.
         if (result == null) throw ApplicationFailure.nonRetryable("Received undefined response from model activity.");
@@ -38,13 +67,43 @@ export function activityModels({ streamingTopic, ...options }: ActivityModelOpti
         if (streamingTopic === undefined) {
           throw ApplicationFailure.nonRetryable("This model cannot stream. Pass `streamingTopic` to `activityModels`.");
         }
-        let result: ModelResult;
-        onStreaming?.(true);
+        const run = async (options: ModelCall, retryState?: ModelRetryState) => {
+          const adjustment = recovery?.get(modelId);
+          onStreaming?.(true);
+          try {
+            return await recovered(modelId, () => activities.invokeModelStreaming({
+              modelId, options, streamingTopic, allowEmptyStop,
+              ...(adjustment !== undefined && { adjustment }),
+              ...(retryState !== undefined && { retryState: { ...retryState, adjustment: adjustment ?? retryState.adjustment } }),
+            }));
+          } finally {
+            onStreaming?.(false);
+          }
+        };
+        let result: ModelActivityResult;
         try {
-          result = await activities.invokeModelStreaming({ modelId, options, streamingTopic });
-        } finally {
-          onStreaming?.(false);
+          result = await run(options);
+        } catch (error) {
+          if (
+            compact === undefined ||
+            !(error instanceof wf.ActivityFailure) ||
+            !(error.cause instanceof ApplicationFailure) ||
+            error.cause.type !== MODEL_CONTEXT_OVERFLOW ||
+            !wf.patched("compact-on-model-context-overflow")
+          ) throw error;
+          const spent = readRetryDetails(error.cause.details);
+          if (spent !== undefined && spent.calls >= MAX_MODEL_STREAM_ATTEMPTS) throw error;
+          const retry = await compact();
+          if (retry === undefined) throw error;
+          const prompt = await convertToLanguageModelPrompt({
+            prompt: retry,
+            supportedUrls: {},
+            download: async (requests) => requests.map(() => null),
+            provider: "temporal",
+          });
+          result = await run({ ...options, prompt, providerOptions: retry.providerOptions ?? options.providerOptions }, spent);
         }
+        onResult?.(result);
         // The activity published the parts as they arrived. This stream gives the AI SDK the finished content.
         const stream = new ReadableStream<ModelPart>({
           start(controller) {

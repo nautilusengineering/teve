@@ -322,7 +322,10 @@ test("a send carries earlier conversation, a title, and a schema, and its result
   await expect.poll(() => results.length, { timeout: 30_000 }).toBe(2);
   expect(results[1]).toMatchObject({
     status: "failed",
-    error: { message: "The agent could not produce a result matching the requested schema." },
+    error: {
+      code: "OUTPUT_SCHEMA_NOT_FULFILLED",
+      message: "The agent could not produce a result matching the requested schema.",
+    },
   });
   await call("plan:t-6", "schedule__reminders__delete", { name: counter.name });
 });

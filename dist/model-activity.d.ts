@@ -1,5 +1,6 @@
 import type { WorkerOptions } from "@temporalio/worker";
 import type { wrapProvider } from "ai";
+import { type ModelAdjustment, type ModelRetryState } from "./model-retry.js";
 /** An AI SDK provider. It resolves a model ID to a model. */
 export type ModelProvider = ReturnType<typeof wrapProvider>;
 /** An AI SDK language model. */
@@ -11,16 +12,22 @@ export type ModelPart = Awaited<ReturnType<Model["doStream"]>>["stream"] extends
  * Open sessions replay against these activity names, and a workflow of one release can call a worker of
  * another. Keep the names, the argument shapes, and the result shape.
  */
+interface ModelActivityInput {
+    modelId: string;
+    options: ModelCall;
+    adjustment?: ModelAdjustment;
+    retryState?: ModelRetryState;
+}
+export type ModelActivityResult = ModelResult & {
+    adjustment?: ModelAdjustment;
+    providerToolMayHaveRun?: true;
+};
 export interface ModelActivities {
-    invokeModel(args: {
-        modelId: string;
-        options: ModelCall;
-    }): Promise<ModelResult>;
-    invokeModelStreaming(args: {
-        modelId: string;
-        options: ModelCall;
+    invokeModel(args: ModelActivityInput): Promise<ModelActivityResult>;
+    invokeModelStreaming(args: ModelActivityInput & {
         streamingTopic: string;
-    }): Promise<ModelResult>;
+        allowEmptyStop?: boolean;
+    }): Promise<ModelActivityResult>;
 }
 /** The activities that run a workflow's model calls on `provider`. */
 export declare function createModelActivities(provider: ModelProvider): ModelActivities;
@@ -29,3 +36,4 @@ export declare function createModelActivities(provider: ModelProvider): ModelAct
  * bundle, because `ai` reads `TransformStream` when it is evaluated and the workflow sandbox has none.
  */
 export declare const workflowBundlerOptions: NonNullable<WorkerOptions["bundlerOptions"]>;
+export {};

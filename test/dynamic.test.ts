@@ -673,7 +673,8 @@ test("a structured turn that an endsTurn call ends without its answer fails", as
     agent: "ends-turn", session: "structured-ask", text: "ask for data", outputSchema: { type: "object", properties: {} },
   })) outputs.push(event);
   expect(outputs.at(-1)).toEqual({
-    type: "turn.error", message: expect.stringContaining("could not produce a result matching the requested schema"),
+    type: "turn.error", code: "OUTPUT_SCHEMA_NOT_FULFILLED",
+    message: "The agent could not produce a result matching the requested schema.",
   });
   expect(endsTurnModel.doStreamCalls.length - before).toBe(1);
 });

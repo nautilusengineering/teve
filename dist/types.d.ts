@@ -1,3 +1,4 @@
+import type { StateChange, StateSnapshot } from "./session-state.js";
 import type { InteractionCarry } from "./interactions.js";
 import type { Scope } from "./vendor/eve/protocol/session-events/envelope.js";
 import type { CallRequestedData, CallSettledData, CallStartedData } from "./vendor/eve/protocol/session-events/families/call.js";
@@ -264,6 +265,7 @@ export type TurnOutcome = {
 } | {
     type: "error";
     message: string;
+    code?: string;
 } | {
     type: "cancelled";
     withdrawn?: true;
@@ -375,6 +377,7 @@ export interface TurnIdentity {
 }
 export declare const DYNAMIC_FRAME_QUERY = "teve.dynamic.frame.v1";
 export interface DynamicFrame {
+    sessionState?: StateSnapshot;
     turn: TurnRef;
     identity: TurnIdentity;
     input: MessagePart<string>[];
@@ -414,6 +417,7 @@ export interface DynamicStepDelta {
     modelTaskTargets?: TaskCatalog["targets"];
 }
 export interface PreparedModelStep {
+    stateChange?: StateChange;
     revision?: string;
     delta?: DynamicStepDelta;
     directive?: StepPreparation;
@@ -473,6 +477,8 @@ export interface ToolManifest {
  * next message without changing workflow code.
  */
 export interface AgentManifest {
+    sessionStateProtocol?: "update-v1";
+    stateChange?: StateChange;
     allowClientTools?: true;
     clientToolCatalog?: {
         deferred: string[];
@@ -650,6 +656,7 @@ export type SessionEvent = InteractionEvent | {
 } | {
     type: "turn.error";
     message: string;
+    code?: string;
 }
 /**
  * A cancel stopped the turn, or a clear did. `id` is the ID of the update
@@ -742,6 +749,7 @@ export interface CarriedPreparedCompaction {
     covers: number;
 }
 export interface CarriedState {
+    sessionState?: StateSnapshot;
     messages: ModelMessage[];
     inbox: string[];
     stream: WorkflowStreamState;

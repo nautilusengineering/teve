@@ -859,7 +859,7 @@ export async function runTurnHooksSegment(
   options: {
     readonly abortSignal: AbortSignal;
     readonly onAction?: (action: HookActionSignal) => Promise<void> | void;
-    readonly checkpoint?: (state: HookCheckpoint) => void;
+    readonly checkpoint?: (state: HookCheckpoint, streaming: boolean) => unknown;
     readonly prior?: HookCheckpoint;
   },
 ): Promise<HookTurnResult> {
@@ -936,14 +936,14 @@ export async function runTurnHooksSegment(
     if (options.abortSignal.aborted) break;
     offset = item.offset + 1;
     ended = result.ended;
-    options.checkpoint?.({
+    await options.checkpoint?.({
       cursor: snapshotCursor(offset, !ended),
       ...(runner.cancel !== undefined && { cancel: runner.cancel }),
       ...(runner.end !== undefined && { end: runner.end }),
       continuations: runner.continuations,
       ...(runner.emittedData.length > 0 && { emittedData: runner.emittedData }),
       ...(runner.error !== undefined && { error: runner.error }),
-    });
+    }, item.topic === MODEL_TOPIC);
     if (ended) break;
   }
 

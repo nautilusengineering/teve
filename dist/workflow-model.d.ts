@@ -1,10 +1,23 @@
 import * as wf from "@temporalio/workflow";
-import type { Model } from "./model-activity.js";
+import type { ModelMessage, SystemModelMessage } from "ai";
+import type { Model, ModelActivityResult, ModelCall } from "./model-activity.js";
+import { type ModelAdjustment } from "./model-retry.js";
 export interface ActivityModelOptions extends wf.ActivityOptions {
     /** The topic of the workflow's stream that takes the parts of a streamed call. */
     streamingTopic?: string;
+    allowEmptyStop?: boolean;
+    recovery?: {
+        get(modelId: string): ModelAdjustment | undefined;
+        set(modelId: string, adjustment: ModelAdjustment): void;
+    };
 }
+type CompactStep = () => Promise<{
+    instructions: string | SystemModelMessage | SystemModelMessage[];
+    messages: ModelMessage[];
+    providerOptions?: ModelCall["providerOptions"];
+} | undefined>;
 /** Models whose calls run in the `invokeModel` and `invokeModelStreaming` activities, with these options. */
-export declare function activityModels({ streamingTopic, ...options }: ActivityModelOptions): {
-    languageModel(modelId: string, onStreaming?: (active: boolean) => void): Model;
+export declare function activityModels({ streamingTopic, allowEmptyStop, recovery, ...options }: ActivityModelOptions): {
+    languageModel(modelId: string, compact?: CompactStep, onResult?: (result: ModelActivityResult) => void, onStreaming?: (active: boolean) => void): Model;
 };
+export {};
