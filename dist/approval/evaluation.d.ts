@@ -29,6 +29,7 @@ export interface ApprovalClearance {
     responder?: import("../channels/shims/channel.js").SessionAuthContext;
 }
 export interface EvaluatedApproval extends ApprovalDecision {
+    startLabel?: string;
     fingerprint: string;
     input: import("ai").JSONValue;
 }

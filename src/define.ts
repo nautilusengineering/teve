@@ -270,7 +270,16 @@ export type ToolResultOf<OUTPUT> = Awaited<OUTPUT> extends AsyncGenerator<infer 
   ? ([RETURN] extends [void] ? YIELD : RETURN)
   : Awaited<OUTPUT>;
 
+export interface ToolLabelDefinition<INPUT = unknown, OUTPUT = unknown, PARTIAL = OUTPUT> {
+  start(input: Readonly<INPUT>): string;
+  delta?(input: Readonly<INPUT>, partial: Readonly<PARTIAL>): string;
+  complete?(input: Readonly<INPUT>, output: Readonly<OUTPUT>): string;
+}
+
+type ToolProgressOf<OUTPUT> = Awaited<OUTPUT> extends AsyncGenerator<infer YIELD> ? YIELD : ToolResultOf<OUTPUT>;
+
 export interface ToolDefinition<INPUT = any, OUTPUT = unknown> {
+  label?: false | ToolLabelDefinition<INPUT, ToolResultOf<OUTPUT>, ToolProgressOf<OUTPUT>>;
   approval?: Approval<INPUT>;
   /** Set false to keep the tool in the root session. */
   availableInSubagents?: boolean;
@@ -304,6 +313,7 @@ export interface ToolDefinition<INPUT = any, OUTPUT = unknown> {
 /** A tool fulfilled by an identified client after any applicable approval. */
 export interface ClientToolDefinition<INPUT = any> extends Pick<ToolDefinition<INPUT>, "approval" | "description" | "inputSchema"> {
   execute?: never;
+  label?: never;
   deferred?: never;
   endsTurn?: never;
   outputSchema: FlexibleSchema<unknown> | Record<string, unknown>;

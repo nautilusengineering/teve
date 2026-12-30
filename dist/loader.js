@@ -127,6 +127,17 @@ export function toSchema(input) {
     }
     return jsonSchema(input);
 }
+export function activityLabelOf(definition) {
+    try {
+        const label = definition.label;
+        if (label === false)
+            return { activityLabel: "hidden" };
+        if (label)
+            return { activityLabel: "dynamic" };
+    }
+    catch { }
+    return {};
+}
 export function checkEndsTurn(definition, label, harness) {
     if (definition.endsTurn !== undefined && typeof definition.endsTurn !== "boolean" && typeof definition.endsTurn !== "function") {
         throw new Error(`${label}: "endsTurn" must be a boolean or a function.`);
@@ -953,6 +964,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
                     ...(isAuthoredWorkflowTool(definition) && { authoredWorkflow: true }),
                     ...(endsTurn && { endsTurn }),
                     ...(definition.approval !== undefined && { approval: true }),
+                    ...activityLabelOf(definition),
                     ...(definition.toModelOutput && { outputMode: "views-v1" }),
                     ...(definition.readOnly === true && { readOnly: true }),
                 });
@@ -1128,6 +1140,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
                             ...(isTaskRead(tool.definition) && { taskRead: true }),
                             ...(tool.definition.readOnly === true && { readOnly: true }),
                             ...(endsTurn && { endsTurn }),
+                            ...activityLabelOf(tool.definition),
                             ...(tool.definition.toModelOutput && { outputMode: "views-v1" }),
                         };
                     }))),

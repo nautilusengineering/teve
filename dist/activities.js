@@ -26,7 +26,7 @@ import { DYNAMIC_RESULT_BYTES, DYNAMIC_SNAPSHOT_LIMIT, DYNAMIC_SNAPSHOT_PAGED, s
 import { assertJsonBudget, digest, DynamicDefinitionError, dynamicMemos, MissingOfferingMemoError, offeringVersion, plainJson, readStepPreparation, } from "./dynamic-step.js";
 import { PROGRAM_LIMITS } from "./execution/code-mode/limits.js";
 import { callableInProgram } from "./execution/code-mode/catalog.js";
-import { checkEndsTurn, endsTurnDescription, endsTurnMode, toSchema } from "./loader.js";
+import { activityLabelOf, checkEndsTurn, endsTurnDescription, endsTurnMode, toSchema } from "./loader.js";
 import { runHookLinesSegment, runTurnHooksSegment, } from "./hooks/runtime.js";
 import { HOOK_ACTION_SIGNAL, } from "./hooks/types.js";
 import { memoryOperationId, qualifyMemoryTools, readRecall, recalledMessage, resolveMemoryScope, } from "./memory.js";
@@ -36,6 +36,7 @@ import { msToNumber } from "@temporalio/common/lib/time.js";
 import { artifactScope, releaseToolArtifactMedia, toolArtifactTarget, updateToolArtifactLease } from "./tool-artifacts.js";
 import { archiveToolClientResult, projectStoredToolResult } from "./tools/media-result.js";
 import { withToolMedia } from "./tools/read-file-media.js";
+import { toolLabels } from "./tools/labels.js";
 import { callProgress, toolOutputOf } from "./tools/progress.js";
 import { readSessionStream } from "./session-stream.js";
 import { registerChannelSubscription, retireSessionSubscriptions as retireSubscriptions, stopChannelSubscription, } from "./subscriptions/client.js";
@@ -641,6 +642,7 @@ export function createActivities(registry, options = {}) {
                 ...(tool.definition.approval !== undefined && { approval: true }),
                 ...(tool.definition.execute !== undefined && tool.definition.readOnly === true && { readOnly: true }),
                 ...(endsTurn && { endsTurn }),
+                ...activityLabelOf(tool.definition),
                 ...(tool.definition.toModelOutput && { outputMode: "views-v1" }),
             };
         }));
@@ -766,6 +768,11 @@ export function createActivities(registry, options = {}) {
             return false;
         }
     }
+    async function resolveTool(args, agent) {
+        return args.deferredSource ? agent.deferred.get(args.tool) :
+            agent.tools.get(args.tool) ??
+                (args.turn === undefined || args.offering !== undefined ? undefined : (await memoryTools(agent, args.agent, args.turn)).get(args.tool));
+    }
     async function execute(args, sandboxed) {
         let agent;
         try {
@@ -784,9 +791,7 @@ export function createActivities(registry, options = {}) {
         if (args.inlineAuthPhase !== undefined && args.inlineAuthPhase.request.revision !== revision) {
             return { error: "The tool definition changed during sign-in. Request the tool again to start a new authorization." };
         }
-        const tool = args.deferredSource ? agent.deferred.get(args.tool) :
-            agent.tools.get(args.tool) ??
-                (args.turn === undefined || args.offering !== undefined ? undefined : (await memoryTools(agent, args.agent, args.turn)).get(args.tool));
+        const tool = await resolveTool(args, agent);
         if (!tool)
             throw ApplicationFailure.nonRetryable(`Agent "${args.agent}" has no tool "${args.tool}".`);
         const executeTool = tool.definition.execute;
@@ -872,28 +877,29 @@ export function createActivities(registry, options = {}) {
                         requireAuth: authorization.requireAuth,
                     };
                     const definition = tool.definition;
+                    const label = toolLabels(definition, value, authorization.safeOutput, args.startLabel);
+                    const progress = args.programTool
+                        ? undefined
+                        : callProgress(args.callId, context.cancellationSignal, (message) => log.warn(message, { tool: args.tool }));
                     let rawOutput;
-                    if (isAuthoredWorkflowTool(definition)) {
-                        const outcome = await runWorkflowToolExecution(definition, value, baseCtx, args.workflowTool.entries, context.cancellationSignal);
-                        if (outcome.kind === "suspend")
-                            return { workflowSuspend: outcome.workflowSuspend };
-                        rawOutput = outcome.output;
-                    }
-                    else {
-                        const progress = args.programTool
-                            ? undefined
-                            : callProgress(args.callId, context.cancellationSignal, (message) => log.warn(message, { tool: args.tool }));
-                        try {
+                    try {
+                        if (isAuthoredWorkflowTool(definition)) {
+                            const outcome = await runWorkflowToolExecution(definition, value, baseCtx, args.workflowTool.entries, context.cancellationSignal);
+                            if (outcome.kind === "suspend")
+                                return { workflowSuspend: outcome.workflowSuspend };
+                            rawOutput = outcome.output;
+                        }
+                        else {
                             rawOutput = await toolOutputOf(executeTool.call(definition, value, baseCtx), (update) => {
                                 if (!authorization.safeOutput(update)) {
                                     throw new Error("The tool put a credential in a progress update. Yield a status without it instead.");
                                 }
-                                progress?.publish(update);
+                                progress?.publish(update, label("delta", update));
                             });
                         }
-                        finally {
-                            await progress?.close();
-                        }
+                    }
+                    finally {
+                        await progress?.close();
                     }
                     const auth = await authorization.interrupted();
                     if (auth.error !== undefined || auth.inlineAuth?.request || auth.inlineAuth?.started)
@@ -908,15 +914,17 @@ export function createActivities(registry, options = {}) {
                     const decision = args.conditionalEndsTurn
                         ? { endsTurn: await evaluateEndsTurn(definition.endsTurn, rawOutput, args) }
                         : undefined;
+                    const completed = context.cancellationSignal.aborted ? undefined : label("complete", output);
+                    const presentation = completed === undefined ? {} : { label: completed };
                     if (args.outputMode !== "views-v1")
-                        return { ...auth, ...decision, output: output ?? null };
+                        return { ...auth, ...decision, ...presentation, output: output ?? null };
                     const target = await artifactTarget(msToNumber(agent.manifest.sessionTimeout));
                     const views = await withToolMedia(target !== undefined, () => projectStoredToolResult(tool.definition, output, {
                         callId: args.callId,
                         toolName: args.tool,
                         getSandbox: async () => (sandboxed ? await getSandbox() : undefined),
                     }, { target, signal: context.cancellationSignal, allowProjection: authorization.safeOutput }));
-                    return { ...auth, ...decision, views };
+                    return { ...auth, ...decision, ...presentation, views };
                 }));
                 return { ...result, sandbox: await patch() };
             }, { enabled: Boolean(context.info.heartbeatTimeoutMs) });
@@ -1453,7 +1461,8 @@ export function createActivities(registry, options = {}) {
                     const result = await evaluateApproval(policies, tool?.definition.approval, approvalContext(args, input), {
                         memory, memoryKey, pending, recheck, agentDenyOnly: capability?.workflow === "program",
                     });
-                    return { ...result, input, fingerprint: checked };
+                    const startLabel = args.projectStartLabel && !recheck && tool ? toolLabels(tool.definition, input)("start") : undefined;
+                    return { ...result, input, fingerprint: checked, ...(startLabel !== undefined && { startLabel }) };
                 }
                 catch (error) {
                     if (error instanceof ApplicationFailure)
@@ -1522,6 +1531,17 @@ export function createActivities(registry, options = {}) {
             const target = await artifactTarget(0);
             if (target)
                 await releaseToolArtifactMedia(target, handles);
+        },
+        async resolveToolStartLabel(args) {
+            const agent = args.offering === undefined ? await agentFor(args.agent, args.turn) : await checkedOffering(args);
+            const tool = await resolveTool(args, agent);
+            if (tool === undefined)
+                return;
+            const checked = tool.schema.validate ? await tool.schema.validate(args.input) : undefined;
+            if (checked && !checked.success)
+                return;
+            const value = checked ? checked.value : args.deferredSource ? await validatedApprovalInput(tool, args.input) : args.input;
+            return toolLabels(tool.definition, value)("start");
         },
         async runTool(args) {
             const result = await execute(args);

@@ -91,6 +91,13 @@ export interface ResolveTurn {
     dynamic?: DynamicTurn;
 }
 export declare function toSchema(input: ToolDefinition["inputSchema"]): Schema<unknown>;
+export declare function activityLabelOf(definition: AuthoredTool): {
+    activityLabel: "hidden";
+} | {
+    activityLabel: "dynamic";
+} | {
+    activityLabel?: undefined;
+};
 export declare function checkEndsTurn(definition: AuthoredTool, label: string, harness: AgentConfig["harness"]): void;
 export declare function endsTurnMode(definition: AuthoredTool, applies: boolean): DeferredTarget["endsTurn"];
 export declare const endsTurnDescription: (description: string, endsTurn: boolean) => string;

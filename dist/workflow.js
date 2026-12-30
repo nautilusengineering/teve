@@ -75,6 +75,10 @@ const { evaluateToolApproval } = wf.proxyActivities({
     heartbeatTimeout: "15 seconds",
     retry: { maximumAttempts: 1 },
 });
+const { resolveToolStartLabel } = wf.proxyLocalActivities({
+    scheduleToCloseTimeout: "1 second",
+    retry: { maximumAttempts: 1 },
+});
 const { readParentSteering } = wf.proxyActivities({
     startToCloseTimeout: "5 seconds",
     scheduleToCloseTimeout: "15 seconds",
@@ -439,7 +443,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
                     return (await activity(args));
                 });
                 if (result.workflowSuspend === undefined)
-                    return result.views ?? result.output;
+                    return result;
                 const { suspend, entries: added } = result.workflowSuspend;
                 entries.push(...added);
                 assertWorkflowToolBudget(entries, cumulativeBytes);
@@ -465,18 +469,19 @@ function toolRuns(agent, events, sandbox, session, turn) {
             if (!rawResults && !agent.inlineToolAuth && !request.conditionalEndsTurn) {
                 const args = { ...request, session: caller };
                 if (!agent.sandbox)
-                    return await invoke(args);
+                    return { output: await invoke(args) };
                 const result = await runInSandbox(args);
                 if (result.error !== undefined)
                     throw new Error(result.error);
-                return result.views ?? result.output;
+                return result;
             }
             // Already dispatched calls from the earlier protocol can still return their recorded envelopes.
             const legacyMode = rawResults ? undefined : agent.inlineToolAuth === "v2" ? "v2" : "v1";
-            return await session.callInlineTool(call, caller, async (phase) => {
+            return await session.runInlineStep(call, caller, async (phase) => {
+                const envelope = manifest.activityLabel === "dynamic" && phase === undefined && !agent.sandbox ? "v2" : legacyMode;
                 const args = {
                     ...request, session: caller,
-                    ...(legacyMode !== undefined && { inlineAuthMode: legacyMode }),
+                    ...(envelope !== undefined && { inlineAuthMode: envelope }),
                     ...(phase !== undefined && { inlineAuthPhase: phase }),
                 };
                 if (agent.sandbox)
@@ -486,8 +491,8 @@ function toolRuns(agent, events, sandbox, session, turn) {
                     const result = await activity(args);
                     if (request.conditionalEndsTurn)
                         return result;
-                    if (phase !== undefined || legacyMode !== undefined) {
-                        if (isInlineToolResult(result, legacyMode !== "v2"))
+                    if (phase !== undefined || envelope !== undefined) {
+                        if (isInlineToolResult(result, envelope !== "v2"))
                             return result;
                     }
                     return { output: result };
@@ -527,32 +532,43 @@ function toolRuns(agent, events, sandbox, session, turn) {
                     !agent.approvalExemptSignIns?.includes(name ?? ""))));
             const interactive = gated || clientSchema !== undefined || programOwner !== undefined;
             const call = { callId, tool: manifest.name };
+            const visibility = manifest.activityLabel === "hidden" ? { hidden: true } : {};
+            const projectStartLabel = manifest.activityLabel === "dynamic" && wf.patched("tool-label-on-call-requested");
             let announced = false;
             let taskStarted = false;
-            const requested = (value) => {
+            let startLabel;
+            const requested = (value, label) => {
                 if (announced)
                     return;
                 if (clientSchema !== undefined && value !== undefined)
                     session.reserveClientTool(value, clientSchema);
                 announced = true;
+                startLabel = label;
                 events.publish({
                     type: "call.requested", callId, owner: programOwner === undefined ? { turnId: session.protocolTurnId() } : { callId: programOwner },
                     capability: {
+                        ...visibility,
+                        ...(label !== undefined && { label }),
                         kind: manifest.workflow === "agent" ? "agent" : manifest.name === "load_skill" ? "skill" : "tool",
                         name: manifest.name === "load_skill" ? catalogCallName(value) ?? manifest.name : manifest.name,
                     },
                     ...(value !== undefined && { input: value }),
                 });
             };
-            const completed = (output) => {
+            const completed = (output, label) => {
+                const presentation = label === undefined ? {} : { label };
                 if (interactive && !taskStarted)
-                    events.publish({ type: "call.settled", callId, outcome: "completed", output: output });
-                if (gated || !interactive || taskStarted || programOwner !== undefined)
-                    events.publish({ type: "tool.result", ...call, output }, interactive ? true : undefined);
+                    events.publish({
+                        type: "call.settled", callId, outcome: "completed", output: output, ...presentation,
+                    });
+                if (gated || !interactive || taskStarted || programOwner !== undefined) {
+                    events.publish({ type: "tool.result", ...call, output, ...presentation }, interactive ? true : undefined);
+                }
             };
             const delegated = manifest.workflow === "agent" || manifest.program?.mode === "task";
+            const explicitRequest = projectStartLabel && !interactive && !resolution?.error;
             if (gated || !interactive || programOwner !== undefined) {
-                events.publish({ type: "tool.call", ...call, input, ...(delegated && { delegated: true }) }, interactive ? true : undefined);
+                events.publish({ type: "tool.call", ...call, ...visibility, input, ...(delegated && { delegated: true }) }, interactive || explicitRequest ? true : undefined);
             }
             try {
                 if (resolution?.error)
@@ -569,6 +585,13 @@ function toolRuns(agent, events, sandbox, session, turn) {
                     ...(deferredSource && { deferredSource }),
                     ...(programOwner !== undefined && { programTool: true }),
                 };
+                if (projectStartLabel && !gated) {
+                    startLabel = await resolveToolStartLabel(request).catch((error) => {
+                        if (wf.isCancellation(error))
+                            throw error;
+                        return undefined;
+                    });
+                }
                 if (clientSchema !== undefined) {
                     session.requireClientToolRequester();
                     let clearance;
@@ -606,7 +629,9 @@ function toolRuns(agent, events, sandbox, session, turn) {
                         if (!request.connectionOperation?.version)
                             throw new Error("Missing connection tool metadata.");
                     }
-                    const clearance = await session.approve({ ...request, session: session.toolSession() }, requested);
+                    const clearance = await session.approve({
+                        ...request, session: session.toolSession(), ...(projectStartLabel && { projectStartLabel: true }),
+                    }, requested);
                     if (session.cancelled())
                         throw new Error(CANCELLED_CALL_RESULT);
                     request.approval = clearance.approval;
@@ -620,10 +645,12 @@ function toolRuns(agent, events, sandbox, session, turn) {
                     else
                         events.publish(started);
                 }
-                else if (programOwner !== undefined) {
-                    requested(input);
+                else if (programOwner !== undefined || explicitRequest) {
+                    requested(input, startLabel);
                     events.publish({ type: "call.started", callId });
                 }
+                if (startLabel !== undefined)
+                    request.startLabel = startLabel;
                 const programTools = manifest.program?.tools === true ? {
                     catalog: programCatalog,
                     async call(target, value, nestedId) {
@@ -642,15 +669,23 @@ function toolRuns(agent, events, sandbox, session, turn) {
                     ? { ...call, program: true } : call;
                 if (manifest.endsTurn && session.workingTasks?.())
                     throw new Error("Wait for working tasks before ending the turn.");
-                const output = manifest.subscription
-                    ? await session.runSubscriptionTool(request)
-                    : manifest.workflow
-                        ? await runWorkflowTool(manifest, input, call.callId, session, request, startTask, programTools, promptCall.program)
-                        : manifest.connection
-                            ? await session.callConnection(promptCall, (extra) => runConnectionTool({ ...request, ...extra }), { turn: request.turn, offering: request.offering })
-                            : manifest.authoredWorkflow
-                                ? await runAuthoredWorkflowTool(request, promptCall)
-                                : await runAuthoredTool(request, promptCall);
+                let output;
+                let label;
+                if (manifest.subscription)
+                    output = await session.runSubscriptionTool(request);
+                else if (manifest.workflow) {
+                    output = await runWorkflowTool(manifest, input, call.callId, session, request, startTask, programTools, promptCall.program);
+                }
+                else if (manifest.connection) {
+                    output = await session.callConnection(promptCall, (extra) => runConnectionTool({ ...request, ...extra }), { turn: request.turn, offering: request.offering });
+                }
+                else {
+                    const result = manifest.authoredWorkflow
+                        ? await runAuthoredWorkflowTool(request, promptCall)
+                        : await runAuthoredTool(request, promptCall);
+                    output = result.views ?? result.output;
+                    label = result.label;
+                }
                 if (manifest.outputMode === "views-v1" && isToolResultViews(output)) {
                     const raw = output;
                     const views = budget(raw, !wf.patched("tool-result-budget-v2"));
@@ -670,10 +705,10 @@ function toolRuns(agent, events, sandbox, session, turn) {
                         ...(raw.attachments?.length && { attachments: raw.attachments }),
                         ...(fullResult && { fullResult }),
                     } : views.clientOutput;
-                    completed(client);
+                    completed(client, label);
                     return programOwner === undefined ? views : raw.clientOutput;
                 }
-                completed(output);
+                completed(output, label);
                 return output;
             }
             catch (error) {
@@ -2239,7 +2274,7 @@ export async function agentSession(input) {
             finally {
                 held.evaluating--;
             }
-            requested(result.input);
+            requested(result.input, call.projectStartLabel ? result.startLabel : undefined);
             if (result.status === "denied")
                 throw approvalError(result.reason ?? "Tool execution was denied.");
             if (call.clientTool && held.messageEpoch !== messageEpoch) {
@@ -2480,10 +2515,6 @@ export async function agentSession(input) {
             if (result.endsTurn === true)
                 endingCalls.add(call.callId);
             return result;
-        },
-        async callInlineTool(call, caller, run) {
-            const result = await tools.runInlineStep(call, caller, run);
-            return result.views ?? result.output;
         },
         async ask({ program, ...call }, question, exclusive) {
             if (child !== undefined)

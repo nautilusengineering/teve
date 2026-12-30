@@ -452,8 +452,9 @@ export function translator(input: SegmentInput, tables: Tables, options?: Transl
         return { lines: [commit(...(paused ? retire() : []), { type, scope, data } as EveEvent)], ends: paused };
       }
       case "call.progress": {
-        const { callId, output } = event;
-        return { lines: [{ progress: { type: "call.progress", scope, data: { callId, output: output as JsonValue } } }], ends: false };
+        const { callId, output, label } = event;
+        const data = { callId, output: output as JsonValue, ...(label !== undefined && { label }) };
+        return { lines: [{ progress: { type: "call.progress", scope, data } }], ends: false };
       }
       case "tool.call":
         if (event.channelProjected) return { lines: [], ends: false };
@@ -466,7 +467,7 @@ export function translator(input: SegmentInput, tables: Tables, options?: Transl
                 data: {
                   callId: event.callId,
                   owner: { turnId },
-                  capability: { kind: "tool", name: event.tool },
+                  capability: { kind: "tool", name: event.tool, ...(event.hidden && { hidden: true }) },
                   input: event.input as never,
                 },
               },
@@ -536,7 +537,10 @@ export function translator(input: SegmentInput, tables: Tables, options?: Transl
             commit(...settleQuestion(event.callId, event.output), {
               type: "call.settled",
               scope,
-              data: { callId: event.callId, outcome: "completed", output: event.output as never },
+              data: {
+                callId: event.callId, outcome: "completed", output: event.output as never,
+                ...(event.label !== undefined && { label: event.label }),
+              },
             }),
           ],
           ends: false,

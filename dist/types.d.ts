@@ -423,10 +423,11 @@ export interface ToolOfferingReference {
 }
 export type ToolOutputMode = "views-v1";
 /** What the workflow knows about a tool. The `execute` function stays in the worker. */
-export type DeferredTarget = Pick<ToolManifest, "name" | "timeout" | "retries" | "approval" | "authoredWorkflow" | "outputMode" | "readOnly" | "endsTurn"> & {
+export type DeferredTarget = Pick<ToolManifest, "name" | "timeout" | "retries" | "approval" | "authoredWorkflow" | "outputMode" | "readOnly" | "endsTurn" | "activityLabel"> & {
     source: string;
 };
 export interface ToolManifest {
+    activityLabel?: "dynamic" | "hidden";
     deferredTargets?: DeferredTarget[];
     protectedConnections?: string[];
     subscription?: true;
@@ -609,11 +610,13 @@ export type SessionEvent = InteractionEvent | {
     tool: string;
     input: unknown;
     delegated?: true;
+    hidden?: true;
 } | {
     type: "tool.result";
     callId: string;
     tool: string;
     output: unknown;
+    label?: string;
 } | {
     type: "tool.error";
     callId: string;

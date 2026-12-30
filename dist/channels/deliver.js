@@ -353,8 +353,9 @@ export function translator(input, tables, options) {
                 return { lines: [commit(...(paused ? retire() : []), { type, scope, data })], ends: paused };
             }
             case "call.progress": {
-                const { callId, output } = event;
-                return { lines: [{ progress: { type: "call.progress", scope, data: { callId, output: output } } }], ends: false };
+                const { callId, output, label } = event;
+                const data = { callId, output: output, ...(label !== undefined && { label }) };
+                return { lines: [{ progress: { type: "call.progress", scope, data } }], ends: false };
             }
             case "tool.call":
                 if (event.channelProjected)
@@ -367,7 +368,7 @@ export function translator(input, tables, options) {
                             data: {
                                 callId: event.callId,
                                 owner: { turnId },
-                                capability: { kind: "tool", name: event.tool },
+                                capability: { kind: "tool", name: event.tool, ...(event.hidden && { hidden: true }) },
                                 input: event.input,
                             },
                         }, ...(event.delegated ? [] : [{ type: "call.started", scope, data: { callId: event.callId } }])),
@@ -429,7 +430,10 @@ export function translator(input, tables, options) {
                         commit(...settleQuestion(event.callId, event.output), {
                             type: "call.settled",
                             scope,
-                            data: { callId: event.callId, outcome: "completed", output: event.output },
+                            data: {
+                                callId: event.callId, outcome: "completed", output: event.output,
+                                ...(event.label !== undefined && { label: event.label }),
+                            },
                         }),
                     ],
                     ends: false,
