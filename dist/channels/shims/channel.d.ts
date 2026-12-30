@@ -9,7 +9,7 @@ import type { ChannelDelivery, ChannelDeliveryReplacement } from "../../vendor/e
 import type { Delivery } from "../../vendor/eve/shared/delivery.js";
 import { EveError } from "../../vendor/eve/shared/eve-error.js";
 import type { Answer, StrictAnswers } from "../../vendor/eve/shared/input.js";
-import type { JsonObject } from "../../vendor/eve/shared/json.js";
+import type { JsonObject, JsonValue } from "../../vendor/eve/shared/json.js";
 import type { SessionHistoryMessage } from "../../vendor/eve/shared/session-history.js";
 import type { MessageContent } from "../../vendor/eve/shared/message-content.js";
 export type { ChannelDelivery, Delivery };
@@ -159,6 +159,10 @@ export interface Session {
         readonly auth?: SessionAuthContext | null;
         readonly interactionTransport?: "http";
     }): Promise<SessionReceipt>;
+    emitData(kind: string, value: JsonValue, options?: {
+        readonly id?: string;
+        readonly auth?: SessionAuthContext | null;
+    }): Promise<void>;
     end(): Promise<void>;
     active(): Promise<boolean>;
 }

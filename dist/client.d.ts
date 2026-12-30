@@ -2,12 +2,12 @@ import type { ChildOpened } from "./execution/tasks/types.js";
 import { type TaskReadCursor } from "./subagents/read.js";
 import { type Client } from "@temporalio/client";
 import type { LanguageModelStreamPart, ModelMessage } from "ai";
-import type { SessionAuthContext } from "./channels/shims/channel.js";
+import { type SessionAuthContext } from "./channels/shims/channel.js";
 import { type PendingInteraction, type RespondInput, type RespondReceipt, type ClientToolReceipt, type ClientToolResult } from "./interactions.js";
 import { type ClientToolDeclaration } from "./client-tool-schema.js";
 import { createToolClaim } from "./shared.js";
 import type { Answer } from "./vendor/eve/protocol/session-events/families/response.js";
-import { type AnswerInput, type CancelInput, type CancelResult, type WithdrawInput, type WithdrawResult, type FileRef, type MessageInput, type PublishedEvent, type SessionEvent, type SessionSandboxState, type TurnPolicy } from "./types.js";
+import { type AnswerInput, type EmitDataInput, type CancelInput, type CancelResult, type WithdrawInput, type WithdrawResult, type FileRef, type MessageInput, type PublishedEvent, type SessionEvent, type SessionSandboxState, type TurnPolicy } from "./types.js";
 export type { AnswerInput, AskedQuestion, AskedSignIn, CacheEvent, CancelInput, CancelResult, WithdrawInput, WithdrawResult, FileRef, MessageInput, ReplyTo, SessionEvent, SessionSandboxState, TurnOutcome, TurnPolicy, } from "./types.js";
 export type { PendingInteraction, RespondInput, RespondReceipt, Answer, ClientToolReceipt, ClientToolResult };
 export { type ChannelFile, channelFileUrl } from "./file-ref.js";
@@ -113,6 +113,7 @@ export declare function streamTurn<IncludeSources extends boolean = false>(clien
 export declare function streamTurn(client: Client, ref: SessionRef, offset: number, deliveryId?: string): AsyncGenerator<SessionOutput>;
 /** Returns the current durable stream offset. Capture it before submitting a response. */
 export declare function sessionStreamOffset(client: Client, ref: SessionRef): Promise<number>;
+export declare function emitData(client: Client, options: SessionRef & EmitDataInput["data"] & Pick<EmitDataInput, "auth">): Promise<void>;
 /** Lists open interactions without using a Temporal Update slot. */
 export declare function pendingInteractions(client: Client, ref: SessionRef, auth?: SessionAuthContext | null): Promise<PendingInteraction[]>;
 /** Submits a batch using a verified backend identity, then returns after the decisions are recorded. */

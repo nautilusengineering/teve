@@ -124,6 +124,8 @@ import {
   type AskedSignIn,
   CANCEL_UPDATE,
   CLEAR_UPDATE,
+  EMIT_DATA_UPDATE,
+  type EmitDataInput,
   CLAIM_TOOL_UPDATE,
   SUBMIT_TOOL_RESULT_UPDATE,
   type CancelIgnoredEvent,
@@ -204,6 +206,7 @@ import { REPLY_TOOL_NAME } from "./vendor/eve/protocol/reply-tool.js";
 import { askQuestionBody } from "./vendor/eve/tools/provided/ask-question-body.js";
 import { toInterruptibleModelOutput } from "./vendor/eve/tools/provided/interrupted.js";
 import { frameUntrustedSubscriptionMessage } from "./subscriptions/events.js";
+import { sessionData } from "./session-data.js";
 import { sameSubscriptionCaller } from "./subscriptions/identity.js";
 import { createSubscriptionRouteWorkflow } from "./subscriptions/route-workflow.js";
 import {
@@ -1212,7 +1215,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
   let hasSandbox = input.carried?.sandbox !== undefined;
   let ending: "completed" | "expired" | "failed" = "failed";
   let continuing = false;
-  let acceptingSubscriptionEvents = true;
+  let acceptingEvents = true;
+  let emittedData = input.carried?.emittedData;
 
   // The harness of the session's first turn runs all its turns, because one loop cannot read the conversation
   // of the other. Null is teve's own loop. A run that an earlier version continued carried none.
@@ -1690,7 +1694,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     ...(child !== undefined && { parent: child.parent }),
   });
 
-  const publishHookData = (items: readonly HookEmittedData[] | undefined) => {
+  const publishData = (items: readonly HookEmittedData[] | undefined) => {
     if (items === undefined || items.length === 0) return;
     for (const item of items) {
       events.publish({
@@ -1721,7 +1725,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       });
       if (result !== undefined) {
         hookCursor = result.cursor;
-        publishHookData(result.emittedData);
+        publishData(result.emittedData);
         if (result.end !== undefined) hookEndSession ??= result.end;
       }
     }
@@ -1734,7 +1738,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     try {
       const result = await active;
       hookCursor = result.cursor;
-      publishHookData(result.emittedData);
+      publishData(result.emittedData);
       return result;
     } catch (error) {
       if (wf.isCancellation(error)) throw error;
@@ -3291,6 +3295,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       ...(settled.size > 0 ? { settled: [...settled] } : {}),
       ...(withdrawals.size > 0 && { withdrawals: [...withdrawals] }),
       turnEnds,
+      ...(emittedData !== undefined && { emittedData }),
       ...(Object.keys(compaction).length > 0 ? { compaction } : {}),
       ...(dynamicCompactionProfile !== undefined && { dynamicCompactionProfile }),
       preparedCompaction: carriedCompaction(background, messages),
@@ -3340,11 +3345,33 @@ export async function agentSession(input: SessionInput): Promise<void> {
   // immediately.
   const unfinishedPolicy = HandlerUnfinishedPolicy.ABANDON;
 
+  wf.setHandler(wf.defineUpdate<void, [EmitDataInput]>(EMIT_DATA_UPDATE), ({ data }) => {
+    emittedData ??= { count: 0, bytes: 0 };
+    emittedData.count++;
+    emittedData.bytes += utf8Length(JSON.stringify(data));
+    publishData([data]);
+  }, {
+    validator: (request) => {
+      if (!acceptingEvents || continuing || hookEndSession !== undefined || child !== undefined ||
+          request?.firstExecutionRunId !== info.firstExecutionRunId) {
+        throw wf.ApplicationFailure.nonRetryable("The session is not active.", "SessionNotActive");
+      }
+      if (request.auth !== undefined && !sameSubscriptionCaller(request.auth, initiator ?? null)) {
+        throw wf.ApplicationFailure.nonRetryable("Only the session owner can emit data.", "InteractionForbidden");
+      }
+      const data = sessionData(request.data);
+      if (Object.keys(request.data).some((key) => !Object.hasOwn(data, key))) throw new Error("Unexpected emitData fields.");
+      if ((emittedData?.count ?? 0) >= 64 || (emittedData?.bytes ?? 0) + utf8Length(JSON.stringify(data)) > 128 * 1024) {
+        throw new Error("emitData allows up to 64 events and 128 KiB between settled turns.");
+      }
+    },
+  });
+
   wf.setHandler(wf.defineUpdate<SessionSubscriptionAdmissionResult, [SessionSubscriptionDelivery]>(DELIVER_EVENT_UPDATE), (delivery) => {
     if (child !== undefined || delivery?.firstExecutionRunId !== info.firstExecutionRunId) {
       throw wf.ApplicationFailure.nonRetryable("The subscription belongs to a different session lineage.", SUBSCRIPTION_LINEAGE_MISMATCH_ERROR);
     }
-    if (!acceptingSubscriptionEvents) {
+    if (!acceptingEvents) {
       throw wf.ApplicationFailure.nonRetryable("The subscribed session is ending.", SUBSCRIPTION_REVOKED_ERROR);
     }
     const now = Date.now();
@@ -4350,7 +4377,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
               });
               applySandboxPatch(sandbox.record, opening.sandbox);
               hookCursor = opening.cursor;
-              publishHookData(opening.emittedData);
+              publishData(opening.emittedData);
               if (agent.hooks.sandbox && wf.CancellationScope.current().consideredCancelled) {
                 await wf.CancellationScope.current().cancelRequested;
               }
@@ -5014,6 +5041,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       }
       running = undefined;
       turnEnds.push(streamEnd());
+      emittedData = undefined;
       if (warm !== undefined) warm.since = Date.now();
       const clearedIds = turn.clears.splice(0);
       for (const id of clearedIds) clearConversation(id);
@@ -5141,7 +5169,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     }
     throw error;
   } finally {
-    acceptingSubscriptionEvents = false;
+    acceptingEvents = false;
     if (!continuing && hookCursor !== undefined && hasSessionEndHooks(hookCursor.events)) {
       await wf.CancellationScope.nonCancellable(() =>
         runHookLines({

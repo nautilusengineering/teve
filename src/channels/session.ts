@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { type Client, WithStartWorkflowOperation, WorkflowNotFoundError } from "@temporalio/client";
 import { ApplicationFailure, type Workflow } from "@temporalio/common";
-import { endSession, respond, sessionWorkflowId } from "../client.js";
+import { emitData, endSession, respond, sessionWorkflowId } from "../client.js";
 import { identified, usesRespondUpdate } from "../interactions.js";
 import { channelFileUrl } from "../file-ref.js";
 import {
@@ -209,6 +209,12 @@ export function sessionOperations(host: SessionHost): SessionOperations {
           }
           return { sessionId, deliveryId };
         }),
+      async emitData(kind, value, options) {
+        const namedSession = sessionId.startsWith(`${host.channel}-`) &&
+          /^[A-Za-z0-9_-]{32}$/.test(sessionId.slice(host.channel.length + 1));
+        if (!isOwnSession(host, sessionId) && !namedSession) throw new SessionNotActiveError();
+        await emitData(client, { agent: host.agent, session: sessionId, kind, value, id: options?.id, auth: options?.auth });
+      },
       end: () => endSession(client, { agent: host.agent, session: sessionId }),
       async active() {
         try {
