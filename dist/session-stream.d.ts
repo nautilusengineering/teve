@@ -9,4 +9,4 @@ import type { WorkflowStreamItem } from "@temporalio/workflow-streams/client";
  * empty read. `signal` ends the read during a wait or a Query, which `return()` cannot do until the next item, and
  * the read gives no item after it.
  */
-export declare function readSessionStream(client: Client, workflowId: string, topics: string[], from: number, signal?: AbortSignal): AsyncGenerator<WorkflowStreamItem<unknown>>;
+export declare function readSessionStream(client: Client, workflowId: string, topics: string[], from: number, signal?: AbortSignal, updateRunId?: string): AsyncGenerator<WorkflowStreamItem<unknown>>;

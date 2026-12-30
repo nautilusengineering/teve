@@ -39,10 +39,10 @@ async function beforeAbort(client, signal, run) {
         throw error;
     }
 }
-async function* readTurn(client, workflowId, offset, begins, options = {}, signal, deliveryId) {
+async function* readTurn(client, workflowId, offset, begins, options = {}, signal, deliveryId, runId) {
     const decoder = new TextDecoder();
     let begun = begins === undefined;
-    for await (const item of readSessionStream(client, workflowId, [EVENTS_TOPIC, MODEL_TOPIC], offset, signal)) {
+    for await (const item of readSessionStream(client, workflowId, [EVENTS_TOPIC, MODEL_TOPIC], offset, signal, runId)) {
         if (item.topic === MODEL_TOPIC) {
             if (!begun)
                 continue;
@@ -199,7 +199,7 @@ export async function* sendMessage(client, options) {
     const mine = (event) => (event.type === "message.user" && event.id === message.id) ||
         (event.type === "response.submitted" && event.deliveryId === message.id);
     const begins = (event) => (begun ||= mine(event));
-    const readFrom = (from) => (signal) => readTurn(client, workflowId, from, begins, options, signal, message.id);
+    const readFrom = (from) => (signal) => readTurn(client, workflowId, from, begins, options, signal, message.id, update.workflowRunId);
     // A repeated ID gets the first send's outcome while its message is before `offset` or gone with an earlier run.
     // A new message is in the stream before its outcome, so a reader that lags behind still reads its turn. A failed
     // Query counts as no message, so the outcome is never lost. A message that submitMessage admitted has no outcome:
@@ -301,7 +301,8 @@ export async function* answerQuestion(client, options) {
         });
         return { offset, update };
     });
-    yield* turnOutputs(update, (signal) => readTurn(client, workflowId, offset, undefined, options, signal), undefined, options.signal);
+    const read = (signal) => readTurn(client, workflowId, offset, undefined, options, signal, undefined, update.workflowRunId);
+    yield* turnOutputs(update, read, undefined, options.signal);
 }
 /**
  * Acknowledges cancellation of the targeted turn immediately. Follow the stream for the terminal
