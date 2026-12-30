@@ -3495,9 +3495,17 @@ export async function agentSession(input) {
             return;
         // An activity that starts late would send the request after the entry is gone, so the activity has the
         // rest of the entry's lifetime and no more.
-        const budget = checkSessionUsageLimit(kept.agent);
-        if (budget !== undefined && await budget !== undefined)
-            return endKeepWarm(kept, "usage-limit");
+        try {
+            const budget = checkSessionUsageLimit(kept.agent);
+            if (budget !== undefined && await budget !== undefined)
+                return endKeepWarm(kept, "usage-limit");
+        }
+        catch (error) {
+            if (wf.isCancellation(error))
+                throw error;
+            cache.publish({ type: "keep-warm.failed", message: rootMessage(error), at: Date.now() });
+            return endKeepWarm(kept, "failed");
+        }
         const unstreamed = activityModels({
             startToCloseTimeout: "2 minutes", scheduleToCloseTimeout: left, retry: { maximumAttempts: 3 }, recovery,
         }, recordUsage);
