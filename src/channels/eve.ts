@@ -745,14 +745,20 @@ export function createTeveRouteHandlers(options: TeveRouteOptions) {
         if (identity instanceof Response) return identity;
         const caller = sessionAuthFromResult(identity);
         if (!identified(caller)) return json({ ok: false, error: "Sign in to use this agent." }, 401);
+        const sessionId = params.sessionId ?? params.parentSessionId;
+        const allows = async (id: string, requester: SessionAuthContext) =>
+          await options.sessions.canAccess({ request, caller: requester, sessionId: id }) === true;
+        if (sessionId !== undefined && (!isChannelSessionId({ channel: "eve" }, sessionId) || !await allows(sessionId, caller))) {
+          return notActive();
+        }
         const host: SessionHost = {
           client: typeof client === "function" ? await client() : client,
           agent, channel: "eve", taskQueue, protectedInteractions: true,
           beforeSessionStart: async (id, forwardedPrincipal) => options.sessions.create({
             request, caller, sessionId: id, ...(forwardedPrincipal !== undefined && { forwardedPrincipal }),
           }),
-          canAccessSession: async (id, requester) => await options.sessions.canAccess({ request, caller: requester, sessionId: id }) === true,
-          canReuseSession: async (id) => await options.sessions.canAccess({ request, caller, sessionId: id }) === true,
+          canAccessSession: async (id, requester) => (id === sessionId && requester === caller) || await allows(id, requester),
+          canReuseSession: async (id) => await allows(id, caller),
         };
         const sessions = sessionOperations(host);
         const args = attachRouteSessionCreator({ params, attachSession: sessions.attachSession }, sessions.createSession);
