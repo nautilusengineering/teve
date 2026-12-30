@@ -9,7 +9,7 @@ import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { convertArrayToReadableStream, MockLanguageModelV4, MockProviderV4 } from "ai/test";
 import { afterAll, beforeAll, expect, test, vi } from "vitest";
 import * as activityModule from "../src/activities.js";
-import { type AskedSignIn, answerQuestion, cancelTurn, pendingInteractions, respond, sendMessage, sessionStreamOffset, sessionWorkflowId, streamTurn, type SessionOutput } from "../src/client.js";
+import { type AskedSignIn, answerQuestion, cancelTurn, getTurnState, pendingInteractions, respond, sendMessage, sessionStreamOffset, sessionWorkflowId, streamTurn, type SessionOutput } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
 import { ConnectionAuthorizationRequiredError, type InteractiveAuthorizationDefinition } from "../src/connections/index.js";
 import { INLINE_SIGN_IN_REQUIRED } from "../src/tool-auth-ref.js";
@@ -277,6 +277,9 @@ test("an app token is cached per call and a credential in a tool result is refus
 test("reuses the callback route and re-enters the same call with its original caller", async () => {
   const failuresBefore = authorizationFailures.length;
   const events = await send("authorized", "normal", async (asked) => {
+    expect(await getTurnState(client, ref("authorized"))).toEqual({
+      status: "paused", turnId: "turn_0", caller: { type: "user", id: "authorized" }, waitingOn: ["sign_in"],
+    });
     expect(authorizationFailures.slice(failuresBefore)).toMatchObject([{
       type: INLINE_SIGN_IN_REQUIRED, nonRetryable: true,
       details: [{ name: expect.stringMatching(/^teve__inline_/), revision: expect.any(String), binding: expect.any(String) }],

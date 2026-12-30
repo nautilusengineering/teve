@@ -1,5 +1,6 @@
 import type { StandardJSONSchemaV1, StandardSchemaV1 } from "@standard-schema/spec";
 import type { ToolSchemaSource } from "../../sandbox/shims/tools.js";
+import type { ActiveTurnSnapshot } from "../../active-turn.js";
 import type { MessageInput } from "../../types.js";
 import type { SessionEvent } from "../../vendor/eve/protocol/session-event.js";
 import type { AuthoringEventType } from "../../vendor/eve/protocol/session-events/authoring.js";
@@ -115,6 +116,7 @@ export interface ChannelRespondOptions<TState = undefined> {
 }
 
 export interface ChannelSource<TState = undefined> {
+  activeTurn(): Promise<ActiveTurnSnapshot | undefined>;
   send(message: MessageContent, options: ChannelSendOptions<TState>): Promise<Delivery>;
   respond<const TResponses extends readonly Answer[]>(
     answers: StrictAnswers<TResponses>,
@@ -189,6 +191,7 @@ export interface Session {
   clear(options?: { readonly auth?: SessionAuthContext | null; readonly interactionTransport?: "http" }): Promise<SessionReceipt>;
   end(): Promise<void>;
   active(): Promise<boolean>;
+  getTurnState(): Promise<ActiveTurnSnapshot>;
 }
 
 export type AttachSessionFn = (sessionId: string) => Session;

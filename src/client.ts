@@ -1,3 +1,4 @@
+import { TURN_STATE_QUERY, type ActiveTurnSnapshot } from "./active-turn.js";
 import { createHash, randomUUID } from "node:crypto";
 import { taskOwner } from "./execution/tasks/table.js";
 import type { ChildOpened } from "./execution/tasks/types.js";
@@ -74,6 +75,7 @@ export type {
   TurnPolicy,
 } from "./types.js";
 
+export type { ActiveTurnSnapshot, ActiveTurnTaskSummary, ActiveTurnWaitKind } from "./active-turn.js";
 export type { PendingInteraction, RespondInput, RespondReceipt, Answer, ClientToolReceipt, ClientToolResult };
 
 export { type ChannelFile, channelFileUrl } from "./file-ref.js";
@@ -548,6 +550,11 @@ export async function clearSession(client: Client, ref: SessionRef & Pick<Cancel
   const handle = client.workflow.getHandle(sessionWorkflowId(ref));
   if (ref.auth === undefined) await handle.executeUpdate<void, []>(CLEAR_UPDATE);
   else await handle.executeUpdate<void, [Pick<CancelInput, "auth">]>(CLEAR_UPDATE, { args: [{ auth: ref.auth }] });
+}
+
+export async function getTurnState(client: Client, ref: SessionRef): Promise<ActiveTurnSnapshot> {
+  const handle = client.workflow.getHandle(sessionWorkflowId(ref));
+  return (await handle.query<ActiveTurnSnapshot>(TURN_STATE_QUERY).catch(ignoreNotFound)) ?? { status: "idle" };
 }
 
 /** The session's conversation so far, as AI SDK messages. */

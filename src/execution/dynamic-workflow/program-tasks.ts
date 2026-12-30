@@ -9,6 +9,7 @@ import type { ProgramOptions } from "../code-mode/tool.js";
 interface ProgramTask {
   id: string;
   name: string;
+  label?: string;
   owner: string;
   initiator: string;
   background: boolean;
@@ -33,7 +34,7 @@ export class ProgramTasks {
 
   listed(identity?: TurnIdentity): ListedTask[] {
     return [...this.running.values()].filter((task) => task.background && (identity === undefined || this.owned(task, identity)))
-      .map(({ id, name }) => ({ id, tool: name }));
+      .map(({ id, name, label }) => ({ id, tool: name, ...(label !== undefined && { label }) }));
   }
 
   private owned(task: ProgramTask, identity: TurnIdentity): boolean {
@@ -63,14 +64,14 @@ export class ProgramTasks {
   }
 
   async run(
-    name: string, callId: string, identity: TurnIdentity, options: ProgramOptions,
+    name: string, callId: string, identity: TurnIdentity, options: ProgramOptions & { label?: string },
     drive: (programId: string, progress: (update: JSONValue) => void) => Promise<JSONValue>,
     startTask?: (taskId: string) => void,
   ): Promise<JSONValue> {
     const background = options.mode === "task";
     const id = background ? wf.uuid4() : callId;
     const task: ProgramTask = {
-      id, name, owner: taskOwner(identity.current), initiator: taskOwner(identity.initiator),
+      id, name, label: options.label, owner: taskOwner(identity.current), initiator: taskOwner(identity.initiator),
       background, scope: new wf.CancellationScope(),
     };
     this.running.set(id, task);

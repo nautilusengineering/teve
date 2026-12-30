@@ -1,3 +1,4 @@
+import { TURN_STATE_QUERY, TurnParticipants, type ActiveTurnSnapshot, type ActiveTurnWaitKind } from "./active-turn.js";
 import { approvalMemoryKey } from "./approval/evaluation.js";
 import { assertWorkflowToolBudget, workflowToolJournalBytes, type WorkflowToolJournalEntry } from "./workflow-tool.js";
 import { FINAL_REPLY_TASK_SYSTEM_BLOCK, renderTaskWaitResult, TASK_SYSTEM_BLOCK } from "./execution/tasks/render.js";
@@ -918,7 +919,7 @@ function toolRuns(
             } else events.publish(started);
           } else if (programOwner !== undefined || explicitRequest) {
             requested(input as JSONValue, startLabel);
-            events.publish({ type: "call.started", callId });
+            if (!delegated) events.publish({ type: "call.started", callId });
           }
           if (startLabel !== undefined) request.startLabel = startLabel;
           const programTools: ProgramTools | undefined = manifest.program?.tools === true ? {
@@ -1338,6 +1339,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
         scope: wf.CancellationScope;
         cancelledBy?: string;
         hookFailure?: string;
+        participants: TurnParticipants;
+        taskWaiters: number;
+        modelRunning: boolean;
         joined: { step: number; message: ModelMessage }[];
         clears: string[];
         approval?: TurnApproval;
@@ -1568,6 +1572,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     const said: ModelMessage = { role: "user", content: userContent([...(message.context ?? []), text], message.files) };
     messages.push(said);
     steers.read.push(said);
+    running?.participants.join(messageCaller(message));
     events.publish({ type: "message.user", text: message.text, id: message.id });
     waiting.push(message.id);
     if (delivering === undefined) startDelivery([message.id]);
@@ -2343,6 +2348,33 @@ export async function agentSession(input: SessionInput): Promise<void> {
 
   const taskWaitInterrupted = () => steered > 0 || heldSteers.length > 0;
   const taskWaitReady = () => tasks?.ready(taskIdentity) === true || tasks?.working() !== true || taskWaitInterrupted();
+  wf.setHandler(wf.defineQuery<ActiveTurnSnapshot>(TURN_STATE_QUERY), () => {
+    if (!running) return { status: "idle" };
+    const { id: turnId, participants: { caller, steeredBy } } = running;
+    const workingTasks = taskIdentity ? tasks?.listedWorking(taskIdentity) ?? [] : [];
+    const kinds = new Set(interactions.pending().filter((row) => row.turnId === turnId).map(({ request }) => request.kind));
+    const waitingOn: ActiveTurnWaitKind[] = [];
+    if (kinds.has("approval") || kinds.has("budget")) waitingOn.push("approval");
+    if (kinds.has("question") || (asked && asked.answer === undefined && !asked.forwardedAnswer && !asked.relayEnding)) {
+      waitingOn.push("question");
+    }
+    if (kinds.has("sign-in") || [...signIns.values()].some((open) =>
+      open.callbackUrl !== undefined && !open.callback && !open.decline && !open.relayEnding)) {
+      waitingOn.push("sign_in");
+    }
+    const paused = waitingOn.length > 0 ||
+      (workingTasks.length > 0 && (awaitingTasks || running.taskWaiters > 0) && !taskWaitReady());
+    if (workingTasks.length) waitingOn.push("tasks");
+    return {
+      status: paused && !running.modelRunning ? "paused" : "running",
+      turnId,
+      caller,
+      ...(steeredBy.length > 0 && { steeredBy }),
+      ...(waitingOn.length > 0 && { waitingOn }),
+      ...(workingTasks.length > 0 && { workingTasks }),
+    };
+  });
+
   const waitForTask = async () => {
     if (!taskWaitReady()) await wf.condition(taskWaitReady);
   };
@@ -2394,7 +2426,15 @@ export async function agentSession(input: SessionInput): Promise<void> {
     async runTaskTool(manifest, request, startTask, programTools) {
       const value = request.input;
       if (tasks === undefined || taskIdentity === undefined) throw new Error("Managed tasks are unavailable in this turn.");
-      if (manifest.workflow === "task-wait") return await waitForTaskTool(tasks, taskIdentity, (value as { timeoutSeconds?: number }).timeoutSeconds);
+      if (manifest.workflow === "task-wait") {
+        const turn = running!;
+        turn.taskWaiters++;
+        try {
+          return await waitForTaskTool(tasks, taskIdentity, (value as { timeoutSeconds?: number }).timeoutSeconds);
+        } finally {
+          turn.taskWaiters--;
+        }
+      }
       if (manifest.workflow === "task-cancel") return tasks.cancel((value as { taskId: string }).taskId, taskIdentity);
       if (manifest.workflow === "program" && manifest.program?.version === 1) {
         if (manifest.program.mode === "execute" && (steered > 0 || heldSteers.length > 0)) {
@@ -2554,7 +2594,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
         const parent = await readParentSteering({ binding, callId, sequence }, after);
         // Parallel gates can finish their lookups out of order. Apply a newer snapshot only once.
         if (parent.generation > held.parentSteeringGeneration) {
-          for (const auth of parent.steeredBy) recordSteering(held, auth);
+          for (const auth of parent.steeredBy) {
+            recordSteering(held, auth);
+            turn.participants.join(auth);
+          }
           if (parent.steeredByUnidentified) recordSteering(held, null);
           held.parentSteeringGeneration = parent.generation;
         }
@@ -3521,6 +3564,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         const typed = answerFromText(message.text, { interactionId: asked.interactionId ?? asked.callId, request: asked.question });
         if (typed !== undefined) {
           Object.assign(asked, { answer: typed.optionId ?? typed.text, typed: message });
+          running?.participants.join(auth, "question-answer");
           if (message.channel !== undefined) asked.from = message.channel;
           if (!message.admissionOnly) waiting.push(id);
           return await wait();
@@ -3563,6 +3607,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
           inbox.push(entry);
         }
       };
+      const joinedKind = forceSteer || (!message.text && !message.files?.length) ? "context" : "message";
       if (turn === undefined && awaitingTasks && !ownTurn) {
         const waitingTurn = running;
         const text = await accept(message);
@@ -3573,6 +3618,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
           const steeredMessage = { role: "user" as const, content: userContent([...(message.context ?? []), text], message.files) };
           appendEphemeralContext(waitingTurn, message.ephemeralContext);
           if (waitingTurn !== undefined && waitingTurn.subscriptionSteeredBy === undefined) waitingTurn.subscriptionSteeredBy = auth ?? null;
+          waitingTurn?.participants.join(auth, joinedKind);
           recordSteering(waitingTurn?.approval ?? waitingTurn?.prospectiveApproval, auth, steeredMessage);
           joinHeldTurn(steeredMessage);
           events.publish({ type: "message.user", text: message.text, id });
@@ -3624,6 +3670,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         if (forceSteer && running === acceptedTurn) withdrawInteractions();
         const queueUnread = () => {
           if (awaitingTasks && taskIdentity !== undefined && running === acceptedTurn && running?.cancelledBy === undefined) {
+            acceptedTurn?.participants.join(auth, joinedKind);
             joinHeldTurn(steeredMessage);
             events.publish({ type: "message.user", text: message.text, id });
             if (!message.admissionOnly) waiting.push(id);
@@ -3638,6 +3685,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
           void delivery.then((outcome) => {
             steeringIdentities.delete(steeredMessage);
             if (read(outcome)) {
+              acceptedTurn?.participants.join(auth, joinedKind);
               acceptedTurn?.joined.push({ step: outcome.type === "delivered" ? base + outcome.stepNumber : -1, message: steeredMessage });
               events.publish({ type: "message.user", text: message.text, id });
               if (delivering === undefined) startDelivery([id]);
@@ -3650,6 +3698,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         if (read(outcome)) {
           // A message that a compaction took is in no step's own messages. Step -1 never finishes, so a cancelled turn keeps it.
           const step = outcome.type === "delivered" ? base + outcome.stepNumber : -1;
+          acceptedTurn?.participants.join(auth, joinedKind);
           acceptedTurn?.joined.push({ step, message: steeredMessage });
           events.publish({ type: "message.user", text: message.text, id });
           if (!message.admissionOnly) waiting.push(id);
@@ -3781,10 +3830,11 @@ export async function agentSession(input: SessionInput): Promise<void> {
 
   wf.setHandler(
     wf.defineUpdate<TurnOutcome, [AnswerInput]>(ANSWER_UPDATE),
-    async ({ answer, channel: from, id, admissionOnly, ephemeralContext }) => {
+    async ({ answer, auth, channel: from, id, admissionOnly, ephemeralContext }) => {
       const key = answerKey();
       const earlier = settled.get(key);
       if (earlier !== undefined) return earlier;
+      running?.participants.join(from === undefined ? auth : from.auth, "question-answer");
       Object.assign(asked as Asked, { answer }, from !== undefined && { from }, id !== undefined && { answerId: id });
       appendEphemeralContext(running, ephemeralContext);
       if (admissionOnly) {
@@ -4158,7 +4208,15 @@ export async function agentSession(input: SessionInput): Promise<void> {
       turnId = ids[0] ?? wf.uuid4();
       refused.clear();
       acceptedInline.clear();
+      const opener = batch[batch.length - 1]!;
+      const participants = new TurnParticipants(opener.hookContinuation && opener.auth === undefined
+        ? currentTurnAuth() : messageCaller(opener));
+      for (const message of batch.slice(0, -1)) participants.join(messageCaller(message));
+      for (const auth of admission?.turnAuth?.steeredBy ?? []) participants.join(auth);
       const turn: NonNullable<typeof running> = {
+        participants,
+        taskWaiters: 0,
+        modelRunning: false,
         id: turnIdOf(turnEnds.length),
         scope: new wf.CancellationScope(),
         joined: [],
@@ -4530,6 +4588,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
               throw new wf.CancelledFailure("The turn was cancelled.");
             }
           };
+          const onStreaming = (active: boolean) => { turn.modelRunning = active; };
           const segment = async (stepBase: number): Promise<number> => {
             if (releasingMedia !== undefined) await releasingMedia;
             checkTaskTurnCancellation();
@@ -4545,7 +4604,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
               experimental_steering: steering,
               // A workflow cannot download a file. The worker reads each file when it calls the model.
               experimental_download: async (requests) => requests.map(() => null),
-              model: provider.languageModel(agent.model),
+              model: provider.languageModel(agent.model, onStreaming),
               ...(!perStep && agent.reasoning !== undefined && { reasoning: agent.reasoning }),
               ...(!perStep && agent.maxOutputTokens !== undefined && { maxOutputTokens: agent.maxOutputTokens }),
               system: call.system,
@@ -4672,7 +4731,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   for (const name of Object.keys(call.tools)) delete call.tools[name];
                   Object.assign(call.tools, current.tools);
                   settings = {
-                    model: provider.languageModel(resolved.model),
+                    model: provider.languageModel(resolved.model, onStreaming),
                     instructions: current.system,
                     providerOptions: current.providerOptions,
                     maxOutputTokens: resolved.maxOutputTokens,

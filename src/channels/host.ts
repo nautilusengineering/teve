@@ -143,8 +143,13 @@ export function channelFrom(
 ): ChannelFrom<any> {
   const { registry, client, taskQueue } = host;
   return (address) => {
-    const workflowId = sessionWorkflowId({ agent, session: `${channel}:${address}` });
+    const sessionId = `${channel}:${address}`;
+    const workflowId = sessionWorkflowId({ agent, session: sessionId });
     return {
+      async activeTurn() {
+        const session = sessionOperations({ client, taskQueue, agent, channel }).attachSession(sessionId);
+        return (await session.active()) ? session.getTurnState() : undefined;
+      },
       async send(message, sent = {}) {
         const policy = sent.turnPolicy ?? registry.get(agent).channels.get(channel)?.turnPolicy;
         const history = validateSessionHistory(sent.history);

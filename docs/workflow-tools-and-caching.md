@@ -153,3 +153,10 @@ const worker = await createTeveWorker({
 ```
 
 Omit `outputPath` to receive an in-memory `{ code: string }` bundle. Any custom `webpackConfigHook` runs before teve's polyfill entry hook so workflow sandbox polyfills always stay first.
+
+## Active turn task summaries
+
+`getTurnState(client, { agent, session })` reads status, principals, waits,
+and working tasks through a Temporal Query. An absent session reports `idle`.
+Working tasks report the task ID, tool name, and the public activity label
+from the call that started the task, when one was provided.

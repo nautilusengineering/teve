@@ -6,5 +6,5 @@ export interface ActivityModelOptions extends wf.ActivityOptions {
 }
 /** Models whose calls run in the `invokeModel` and `invokeModelStreaming` activities, with these options. */
 export declare function activityModels({ streamingTopic, ...options }: ActivityModelOptions): {
-    languageModel(modelId: string): Model;
+    languageModel(modelId: string, onStreaming?: (active: boolean) => void): Model;
 };

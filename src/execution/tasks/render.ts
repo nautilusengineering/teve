@@ -132,6 +132,7 @@ function formatDuration(ms: number): string {
 export interface ListedTask {
   readonly id: string;
   readonly tool: string;
+  readonly label?: string;
 }
 
 export function renderTasksNote(input: {

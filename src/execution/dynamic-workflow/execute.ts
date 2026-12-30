@@ -36,7 +36,7 @@ export function executeProgramTool(
 ): Promise<JSONValue> {
   const startedAtMs = Date.now();
   runtime.checkProgramCapacity();
-  return runtime.programs.run(request.tool, request.callId, identity, options, (programId, progress) => {
+  return runtime.programs.run(request.tool, request.callId, identity, { ...options, label: request.startLabel }, (programId, progress) => {
     const release = request.offering === undefined ? undefined : pinOffering?.(request.offering);
     const result = driveProgram({
       programId, step: 0, js, startedAtMs, maxSubagents: options.maxSubagents,

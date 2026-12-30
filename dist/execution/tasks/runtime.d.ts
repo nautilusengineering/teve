@@ -4,7 +4,7 @@ import type { RunToolInput } from "../../activities.js";
 import type { ProgramHostAction } from "../code-mode/types.js";
 import { ProgramTasks } from "../dynamic-workflow/program-tasks.js";
 import type { FileRef, SessionSchedule, TurnIdentity } from "../../types.js";
-import { type TaskWaitResult } from "./render.js";
+import { type ListedTask, type TaskWaitResult } from "./render.js";
 import { type AgentTask, type TaskCarry } from "./table.js";
 import { type ChildAdmission, type ChildBinding, type ChildCall, type ChildSettlement, type ChildTurnAuth, type TaskEvent, type TaskOutcome, type TaskTarget } from "./types.js";
 export declare function boundedOutcome(outcome: TaskOutcome, oneShot?: true): TaskOutcome;
@@ -42,7 +42,7 @@ export declare class TaskRuntime {
     private idleExpired;
     expired(binding: ChildBinding): void;
     private list;
-    private listedWorking;
+    listedWorking(identity?: TurnIdentity): ListedTask[];
     note(identity: TurnIdentity): {
         role: "user";
         content: string;
