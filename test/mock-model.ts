@@ -12,7 +12,7 @@ const usageOf = (options: Pick<CallOptions, "prompt">) => {
   };
 };
 
-const finish = (unified: "stop" | "tool-calls", options: CallOptions): Part => ({
+const finish = (unified: "stop" | "tool-calls" | "length", options: CallOptions): Part => ({
   type: "finish",
   finishReason: { unified, raw: undefined },
   usage: usageOf(options),
@@ -48,6 +48,15 @@ export function createMockProvider(named: Record<string, { provider: string }> =
       return say(`Tool said: ${JSON.stringify(result?.output)}`);
     }
     const text = userText(last);
+    if (text === "short answer limit" || text === "keep hitting limit") {
+      return [...say("part ").slice(0, -1), finish("length", current)];
+    }
+    if (text.startsWith("Your previous response reached")) {
+      if (current.prompt.some((entry) => userText(entry) === "keep hitting limit")) {
+        return [...say("part ").slice(0, -1), finish("length", current)];
+      }
+      return say("two");
+    }
     const city = /^weather in (.+)$/.exec(text)?.[1];
     if (city) return callTool("get_weather", { city });
     if (text === "bad input") return callTool("get_weather", { city: 5 });
