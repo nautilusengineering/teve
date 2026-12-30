@@ -1,6 +1,7 @@
 import { type ClientToolDeclaration } from "./client-tool-schema.js";
 import type { ClientToolReceipt, ClientToolResult, PendingInteraction } from "./interactions.js";
 import { createToolClaim } from "./shared.js";
+import type { WithdrawResult } from "./types.js";
 import { Client } from "./vendor/eve/client/client.js";
 import type { ClientOptions } from "./vendor/eve/client/types.js";
 import type { MessageContent } from "./vendor/eve/shared/message-content.js";
@@ -21,6 +22,7 @@ export { createToolClaim };
 /** The client-tool routes use the same auth and header resolution as eve's HTTP client. */
 export declare function createTeveHttpClient(options: ClientOptions | Client): {
     sendMessage(sessionId: string | undefined, message: MessageContent, declarations: readonly ClientToolDeclaration[], options?: ClientToolMessageOptions): Promise<DeliveryReceipt>;
+    withdrawMessage(sessionId: string, deliveryId: string, signal?: AbortSignal): Promise<WithdrawResult>;
     pendingInteractions(sessionId: string, signal?: AbortSignal): Promise<PendingInteraction[]>;
     claimTool(sessionId: string, interactionId: string, claim: string, signal?: AbortSignal): Promise<ClientToolReceipt>;
     submitToolResult(sessionId: string, interactionId: string, claim: string, result: ClientToolResult, signal?: AbortSignal): Promise<ClientToolReceipt>;

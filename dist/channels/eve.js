@@ -1,6 +1,6 @@
 import { WorkflowNotFoundError, WorkflowUpdateFailedError } from "@temporalio/client";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
-import { claimTool, pendingInteractions, submitToolResult } from "../client.js";
+import { claimTool, pendingInteractions, submitToolResult, withdrawMessage } from "../client.js";
 import { clientJson, clientToolDeclarations, CLIENT_TOOL_BYTES } from "../client-tool-schema.js";
 import { identified, usesRespondUpdate } from "../interactions.js";
 import { readSessionStream } from "../session-stream.js";
@@ -447,6 +447,18 @@ function sessionRoutes(input) {
         const receipt = await args.attachSession(sessionId).cancel({ auth, ...(turnId !== undefined && { turnId }) });
         return accepted(sessionId, receipt.deliveryId);
     });
+    const withdraw = forSession(async (sessionId, request, _args, auth) => {
+        const body = await readBody(request);
+        if (body instanceof Response)
+            return body;
+        const { deliveryId } = body;
+        if (typeof deliveryId !== "string" || !deliveryId || deliveryId.length > 128) {
+            return json({ ok: false, code: "invalid_request", error: "Name the message with its deliveryId." }, 400);
+        }
+        const { agent, client } = currentSessionHost();
+        const { status } = await withdrawMessage(client, { agent, session: sessionId, deliveryId, auth });
+        return json({ ok: true, sessionId, deliveryId, status });
+    });
     const clear = forSession(async (sessionId, request, args, auth) => {
         const body = await readBody(request);
         if (body instanceof Response)
@@ -522,6 +534,7 @@ function sessionRoutes(input) {
         endpoint("POST", EVE_SESSION_END_ROUTE_PATTERN, end),
         endpoint("POST", EVE_SESSION_RESET_ROUTE_PATTERN, end),
         endpoint("POST", EVE_SESSION_CANCEL_ROUTE_PATTERN, cancel),
+        endpoint("POST", `${EVE_SESSION_ROUTE_PATTERN}/withdraw`, withdraw),
         endpoint("POST", EVE_SESSION_CLEAR_ROUTE_PATTERN, clear),
         endpoint("POST", EVE_SESSION_COMPACT_ROUTE_PATTERN, async () => unsupported("compact a session")),
     ];

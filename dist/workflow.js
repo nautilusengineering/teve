@@ -26,7 +26,7 @@ import { APPROVAL_ID_PREFIX, APPROVAL_OPTIONS, APPROVAL_TIMEOUT_MS, RELAY_ID_PRE
 import { KEEP_WARM_MAX_OUTPUT_TOKENS, keepWarmOptions, withoutLastAnswer } from "./keep-warm.js";
 import { canRunNativeCompaction, compactionHeadLength, hasNativeCompactionRecord, hasNativeCompactionTrigger, nativeCompactionProfileOf, nativeCompactionRecordIndex, prepareModelCompactionRequest, promptCaching, } from "./prompt-cache.js";
 import { invalidInput, schemaProblem } from "./json-schema.js";
-import { ANSWER_UPDATE, CACHE_TOPIC, CANCEL_UPDATE, CLEAR_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, CLAUDE_CALL_QUERY, CLAUDE_SESSION_QUERY, CLAUDE_TOOL_UPDATE, CLAUDE_TRANSCRIPT_LIMIT_BYTES, CLAUDE_TRANSCRIPT_SIGNAL, DYNAMIC_FRAME_QUERY, EVENTS_QUERY, EVENTS_TOPIC, MAX_TOOL_RESULT_CHARS, MESSAGE_SIGNAL, MESSAGE_UPDATE, MESSAGES_QUERY, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, OPEN_QUESTION_QUERY, MODEL_TOPIC, READ_FROM_QUERY, REPLY_TEXT_PLACEHOLDER, replyMessageId, SANDBOX_STATE_QUERY, SIGN_IN_UPDATE, STREAM_ITEMS_QUERY, turnIdOf, workflowIdOfSession, } from "./types.js";
+import { ANSWER_UPDATE, CACHE_TOPIC, CANCEL_UPDATE, CLEAR_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, WITHDRAW_UPDATE, CLAUDE_CALL_QUERY, CLAUDE_SESSION_QUERY, CLAUDE_TOOL_UPDATE, CLAUDE_TRANSCRIPT_LIMIT_BYTES, CLAUDE_TRANSCRIPT_SIGNAL, DYNAMIC_FRAME_QUERY, EVENTS_QUERY, EVENTS_TOPIC, MAX_TOOL_RESULT_CHARS, MESSAGE_SIGNAL, MESSAGE_UPDATE, MESSAGES_QUERY, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, OPEN_QUESTION_QUERY, MODEL_TOPIC, READ_FROM_QUERY, REPLY_TEXT_PLACEHOLDER, replyMessageId, SANDBOX_STATE_QUERY, SIGN_IN_UPDATE, STREAM_ITEMS_QUERY, turnIdOf, workflowIdOfSession, } from "./types.js";
 import { catalogCallName, CALL_TOOL_NAME } from "./connections/catalog-tools.js";
 import { WEB_SEARCH_TOOL_ID } from "./tools/provider-tool-id.js";
 import { defaultToolModelOutput } from "./vendor/eve/tools/model-output.js";
@@ -169,6 +169,9 @@ function userContent(texts, files = []) {
     ];
 }
 const SETTLED_KEPT = 32;
+const WITHDRAWAL_TTL_MS = 24 * 60 * 60 * 1_000;
+const MAX_WITHDRAWALS = 256;
+const MAX_WITHDRAWAL_BYTES = 64 * 1024;
 const EVENTS_PAGE_BYTES = 256 * 1024;
 function applySandboxPatch(record, patch) {
     if (!patch)
@@ -1022,6 +1025,13 @@ export async function agentSession(input) {
     // Temporal can deliver an update again to the run after a continue-as-new.
     // The session then returns the outcome it already gave, and runs no second turn.
     const settled = new Map(input.carried?.settled ?? []);
+    const withdrawals = new Map(input.carried?.withdrawals);
+    const pruneWithdrawals = () => {
+        const now = Date.now();
+        for (const [id, receipt] of withdrawals)
+            if (receipt.expiresAt <= now)
+                withdrawals.delete(id);
+    };
     const settle = (outcome) => {
         for (const id of waiting.splice(0)) {
             outcomes.set(id, outcome);
@@ -2946,6 +2956,7 @@ export async function agentSession(input) {
             ...(hasSandbox ? { sandbox: sandbox.record } : {}),
             ...(channel !== undefined ? { channel } : {}),
             ...(settled.size > 0 ? { settled: [...settled] } : {}),
+            ...(withdrawals.size > 0 && { withdrawals: [...withdrawals] }),
             turnEnds,
             ...(Object.keys(compaction).length > 0 ? { compaction } : {}),
             ...(dynamicCompactionProfile !== undefined && { dynamicCompactionProfile }),
@@ -2982,6 +2993,7 @@ export async function agentSession(input) {
             utf8Length(JSON.stringify(carry(stream.getState(), false))) <= DYNAMIC_CARRY_BYTES);
     const continueAsNew = async () => {
         continuing = true;
+        pruneWithdrawals();
         const trimMemos = usesDynamicCarry && pagedDynamicBudgets();
         const trim = (tasks !== undefined || usesDynamicCarry) && boundAddedCarry();
         const memos = trimMemos || trim ? carriedDynamicMemos(dynamicMemos) : dynamicMemos;
@@ -3071,6 +3083,11 @@ export async function agentSession(input) {
     };
     wf.setHandler(wf.defineUpdate(MESSAGE_UPDATE), async (message) => {
         const { id } = message;
+        if (withdrawals.size > 0) {
+            pruneWithdrawals();
+            if (withdrawals.has(id))
+                return { type: "cancelled", withdrawn: true };
+        }
         const earlier = settled.get(id);
         if (earlier !== undefined)
             return earlier;
@@ -3632,6 +3649,38 @@ export async function agentSession(input) {
         }
         events.publish({ type: "cancel.ignored", id });
         return { status: forThisTurn ? "accepted" : "no_active_turn" };
+    });
+    wf.setHandler(wf.defineUpdate(WITHDRAW_UPDATE), ({ deliveryId, auth }) => {
+        pruneWithdrawals();
+        const checkOwner = (owner) => {
+            if (auth !== undefined && taskOwner(auth) !== owner) {
+                throw wf.ApplicationFailure.nonRetryable("Only the sender can withdraw this message.", "InteractionForbidden");
+            }
+        };
+        const earlier = withdrawals.get(deliveryId);
+        if (earlier !== undefined) {
+            checkOwner(earlier.owner);
+            return { status: "withdrawn" };
+        }
+        const queue = [inbox, deferred].find((entries) => entries.some((entry) => entry.id === deliveryId));
+        const position = queue?.findIndex((entry) => entry.id === deliveryId) ?? -1;
+        const entry = queue?.[position];
+        if (queue === undefined || entry === undefined)
+            return { status: "not_queued" };
+        const owner = taskOwner(messageCaller(entry));
+        checkOwner(owner);
+        const receipt = { owner, expiresAt: Date.now() + WITHDRAWAL_TTL_MS };
+        if (withdrawals.size >= MAX_WITHDRAWALS ||
+            utf8Length(JSON.stringify([...withdrawals, [deliveryId, receipt]])) > MAX_WITHDRAWAL_BYTES) {
+            throw wf.ApplicationFailure.nonRetryable("Too many recent withdrawals. The message is still queued.", "InteractionConflict");
+        }
+        queue.splice(position, 1);
+        withdrawals.set(deliveryId, receipt);
+        settled.delete(deliveryId);
+        if (!entry.admissionOnly)
+            outcomes.set(deliveryId, { type: "cancelled", withdrawn: true });
+        events.publish({ type: "message.withdrawn", id: deliveryId });
+        return { status: "withdrawn" };
     });
     const clearConversation = (id) => {
         events.publish({ type: "context.started", changeId: id, kind: "clear" });

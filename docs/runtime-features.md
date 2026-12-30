@@ -85,3 +85,23 @@ export default defineTool({
 - An update that is not JSON, or that contains a credential from `ctx.getToken`, fails the call.
 - A cancel aborts `ctx.abortSignal`. Pass it to the work between yields, and clean up in `finally`.
 - A code-mode program does not forward its tools' yields. It reports its own progress with `ctx.progress`.
+
+## Take back a queued message (`withdrawMessage`)
+
+A message that waits behind a running turn can be taken back until a turn starts with it:
+
+```ts
+import { submitMessage, withdrawMessage } from "@nautilusengineering/teve/client";
+
+const ref = { agent: "weather", session: "thread-42" };
+const { deliveryId } = await submitMessage(client, { ...ref, text: "And tomorrow?", turnPolicy: "queue" });
+const { status } = await withdrawMessage(client, { ...ref, deliveryId });
+```
+
+- `"withdrawn"`: the message never runs, and a send that repeats its `deliveryId` does not queue it again. The session retains withdrawal receipts for 24 hours across worker restarts and workflow runs. If the live receipts reach 256 entries or 64 KiB, another withdrawal fails and the message stays queued.
+- `"not_queued"`: a turn has the message, or the session does not know it. To stop that turn, call `cancelTurn`.
+- To edit a queued message, withdraw it and send the new text once the status is `"withdrawn"`. The new message goes to the end of the queue.
+- With `auth`, only the caller who sent the message can withdraw it. Without `auth`, teve trusts your server.
+- A reader of the message ends with `turn.cancelled`. In eve's stream, the delivery settles as `ignored` with the reason `withdrawn`.
+- Over HTTP, send `{ "deliveryId": "..." }` to `POST /eve/v1/session/:sessionId/withdraw`. `createTeveHttpClient` has `withdrawMessage(sessionId, deliveryId)`, and `useTeveAgent` has `withdrawMessage(deliveryId)`.
+- Deploy the worker before the code that calls this. An earlier worker refuses the Update.

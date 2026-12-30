@@ -41,6 +41,8 @@ export function useTeveAgent({ httpClient, ...options }: UseTeveAgentOptions = {
   }, []);
   const pendingInteractions = useCallback((signal?: AbortSignal) =>
     http.pendingInteractions(currentSession(), signal), [http, currentSession]);
+  const withdrawMessage = useCallback((deliveryId: string, signal?: AbortSignal) =>
+    http.withdrawMessage(currentSession(), deliveryId, signal), [http, currentSession]);
   const claimTool = useCallback((interactionId: string, claim: string, signal?: AbortSignal) =>
     http.claimTool(currentSession(), interactionId, claim, signal), [http, currentSession]);
   const submitToolResult = useCallback(async (interactionId: string, claim: string, result: ClientToolResult, signal?: AbortSignal) => {
@@ -89,5 +91,5 @@ export function useTeveAgent({ httpClient, ...options }: UseTeveAgentOptions = {
     while (opening.current !== undefined) await opening.current.catch(() => undefined);
     return sendOrdinary<TOutput>(message, sendOptions);
   }, [sendOrdinary]);
-  return { ...agent, send, sendWithClientTools, pendingInteractions, claimTool, submitToolResult };
+  return { ...agent, send, sendWithClientTools, withdrawMessage, pendingInteractions, claimTool, submitToolResult };
 }

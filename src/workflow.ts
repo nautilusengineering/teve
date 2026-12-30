@@ -130,6 +130,10 @@ import {
   type CancelInput,
   type ClearInput,
   type CancelResult,
+  type MessageWithdrawnEvent,
+  type WithdrawInput,
+  type WithdrawResult,
+  WITHDRAW_UPDATE,
   type FixedScheduleInput,
   CLAUDE_CALL_QUERY,
   CLAUDE_SESSION_QUERY,
@@ -366,11 +370,14 @@ function userContent(texts: readonly string[], files: MessageInput["files"] = []
 }
 
 const SETTLED_KEPT = 32;
+const WITHDRAWAL_TTL_MS = 24 * 60 * 60 * 1_000;
+const MAX_WITHDRAWALS = 256;
+const MAX_WITHDRAWAL_BYTES = 64 * 1024;
 
 const EVENTS_PAGE_BYTES = 256 * 1024;
 
 interface Events {
-  publish(event: SessionEvent | CancelIgnoredEvent, channelProjected?: true): void;
+  publish(event: SessionEvent | CancelIgnoredEvent | MessageWithdrawnEvent, channelProjected?: true): void;
 }
 
 interface SessionSandbox {
@@ -1356,6 +1363,11 @@ export async function agentSession(input: SessionInput): Promise<void> {
   // Temporal can deliver an update again to the run after a continue-as-new.
   // The session then returns the outcome it already gave, and runs no second turn.
   const settled = new Map<string, TurnOutcome>(input.carried?.settled ?? []);
+  const withdrawals = new Map(input.carried?.withdrawals);
+  const pruneWithdrawals = () => {
+    const now = Date.now();
+    for (const [id, receipt] of withdrawals) if (receipt.expiresAt <= now) withdrawals.delete(id);
+  };
   const settle = (outcome: TurnOutcome) => {
     for (const id of waiting.splice(0)) {
       outcomes.set(id, outcome);
@@ -3273,6 +3285,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       ...(hasSandbox ? { sandbox: sandbox.record } : {}),
       ...(channel !== undefined ? { channel } : {}),
       ...(settled.size > 0 ? { settled: [...settled] } : {}),
+      ...(withdrawals.size > 0 && { withdrawals: [...withdrawals] }),
       turnEnds,
       ...(Object.keys(compaction).length > 0 ? { compaction } : {}),
       ...(dynamicCompactionProfile !== undefined && { dynamicCompactionProfile }),
@@ -3312,6 +3325,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
 
   const continueAsNew = async (): Promise<void> => {
     continuing = true;
+    pruneWithdrawals();
     const trimMemos = usesDynamicCarry && pagedDynamicBudgets();
     const trim = (tasks !== undefined || usesDynamicCarry) && boundAddedCarry();
     const memos = trimMemos || trim ? carriedDynamicMemos(dynamicMemos) : dynamicMemos;
@@ -3406,6 +3420,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
     wf.defineUpdate<TurnOutcome, [MessageInput]>(MESSAGE_UPDATE),
     async (message) => {
       const { id } = message;
+      if (withdrawals.size > 0) {
+        pruneWithdrawals();
+        if (withdrawals.has(id)) return { type: "cancelled", withdrawn: true };
+      }
       const earlier = settled.get(id);
       if (earlier !== undefined) return earlier;
       if (message.clientTools !== undefined) {
@@ -3968,6 +3986,37 @@ export async function agentSession(input: SessionInput): Promise<void> {
     }
     events.publish({ type: "cancel.ignored", id });
     return { status: forThisTurn ? "accepted" : "no_active_turn" };
+  });
+
+  wf.setHandler(wf.defineUpdate<WithdrawResult, [WithdrawInput]>(WITHDRAW_UPDATE), ({ deliveryId, auth }) => {
+    pruneWithdrawals();
+    const checkOwner = (owner: string) => {
+      if (auth !== undefined && taskOwner(auth) !== owner) {
+        throw wf.ApplicationFailure.nonRetryable("Only the sender can withdraw this message.", "InteractionForbidden");
+      }
+    };
+    const earlier = withdrawals.get(deliveryId);
+    if (earlier !== undefined) {
+      checkOwner(earlier.owner);
+      return { status: "withdrawn" };
+    }
+    const queue = [inbox, deferred].find((entries) => entries.some((entry) => entry.id === deliveryId));
+    const position = queue?.findIndex((entry) => entry.id === deliveryId) ?? -1;
+    const entry = queue?.[position];
+    if (queue === undefined || entry === undefined) return { status: "not_queued" };
+    const owner = taskOwner(messageCaller(entry));
+    checkOwner(owner);
+    const receipt = { owner, expiresAt: Date.now() + WITHDRAWAL_TTL_MS };
+    if (withdrawals.size >= MAX_WITHDRAWALS ||
+        utf8Length(JSON.stringify([...withdrawals, [deliveryId, receipt]])) > MAX_WITHDRAWAL_BYTES) {
+      throw wf.ApplicationFailure.nonRetryable("Too many recent withdrawals. The message is still queued.", "InteractionConflict");
+    }
+    queue.splice(position, 1);
+    withdrawals.set(deliveryId, receipt);
+    settled.delete(deliveryId);
+    if (!entry.admissionOnly) outcomes.set(deliveryId, { type: "cancelled", withdrawn: true });
+    events.publish({ type: "message.withdrawn", id: deliveryId });
+    return { status: "withdrawn" };
   });
 
   const clearConversation = (id: string) => {

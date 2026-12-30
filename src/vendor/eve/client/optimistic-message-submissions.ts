@@ -1,5 +1,5 @@
 // Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/optimistic-message-submissions.ts.
-// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths and drops a withdrawn message.
 import type { LocalSubmission } from "./conversation.js";
 import { summarizeMessage } from "./session-store-helpers.js";
 import type { SendTurnPayload } from "./types.js";
@@ -53,7 +53,7 @@ export class OptimisticMessageSubmissions {
         submission.deliveryId === undefined ? undefined : view.deliveries[submission.deliveryId];
       if (submission.turnId === undefined && row?.turnId !== undefined)
         this.#submissions.set(id, { ...submission, turnId: row.turnId });
-      if (row?.consumedAt !== undefined) this.#submissions.delete(id);
+      if (row?.consumedAt !== undefined || row?.reason === "withdrawn") this.#submissions.delete(id);
       else if (
         (row?.status === "settled" || view.session.status === "ended") &&
         submission.error === undefined

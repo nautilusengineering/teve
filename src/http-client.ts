@@ -1,6 +1,7 @@
 import { clientJson, clientToolDeclarations, type ClientToolDeclaration } from "./client-tool-schema.js";
 import type { ClientToolReceipt, ClientToolResult, PendingInteraction } from "./interactions.js";
 import { createToolClaim } from "./shared.js";
+import type { WithdrawResult } from "./types.js";
 import { Client } from "./vendor/eve/client/client.js";
 import type { ClientOptions } from "./vendor/eve/client/types.js";
 import { createEveSessionRoutePath, EVE_SESSION_ROUTE_PATH } from "./vendor/eve/protocol/routes.js";
@@ -48,6 +49,10 @@ export function createTeveHttpClient(options: ClientOptions | Client) {
       const { signal, turnPolicy, idempotencyKey, clientContext } = options;
       return request<DeliveryReceipt>(sessionId === undefined ? EVE_SESSION_ROUTE_PATH : createEveSessionRoutePath(sessionId),
         { message, clientTools, turnPolicy, idempotencyKey, clientContext }, signal);
+    },
+    async withdrawMessage(sessionId: string, deliveryId: string, signal?: AbortSignal): Promise<WithdrawResult> {
+      const { status } = await request<WithdrawResult>(`${createEveSessionRoutePath(sessionId)}/withdraw`, { deliveryId }, signal);
+      return { status };
     },
     async pendingInteractions(sessionId: string, signal?: AbortSignal) {
       const { interactions } = await request<{ interactions: PendingInteraction[] }>(interactionPath(sessionId), undefined, signal);
