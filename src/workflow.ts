@@ -1413,7 +1413,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     id: string;
     auth: SessionAuthContext | null;
     scope?: wf.CancellationScope;
-    failed?: boolean;
+    failure?: "compaction-failed" | "session-usage-limit";
     cleared?: boolean;
   };
   let pendingCompact: CompactRequest | undefined;
@@ -4278,7 +4278,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
     pendingCompact = request;
     if (options?.admissionOnly) return;
     await wf.condition(() => pendingCompact !== request);
-    if (request.failed) throw wf.ApplicationFailure.nonRetryable("Session compaction failed.", "CompactionFailed");
+    if (request.failure === "session-usage-limit") {
+      throw wf.ApplicationFailure.nonRetryable(SESSION_USAGE_LIMIT_REACHED.message, "CompactionFailed", { reason: request.failure });
+    }
+    if (request.failure !== undefined) throw wf.ApplicationFailure.nonRetryable("Session compaction failed.", "CompactionFailed");
   });
 
   const clearConversation = (id: string) => {
@@ -4344,8 +4347,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
     }
   };
 
-  const compactBetweenTurns = async ({ id, auth }: CompactRequest) => {
+  const compactBetweenTurns = async (request: CompactRequest) => {
     if (messages.length === 0) return;
+    const { id, auth } = request;
     const ref: TurnRef = { id, auth, now: Date.now(), ...(channel !== undefined && { channel: channel.name }) };
     const opening = `${id}:opening`;
     const step = `${id}:model:0`;
@@ -4353,6 +4357,11 @@ export async function agentSession(input: SessionInput): Promise<void> {
     dynamicFrames.set(opening, { frame, memos: dynamicMemos });
     try {
       let agent = await loadAgent(input.agent, ref, opening, wf.workflowInfo().historySize);
+      const budget = checkSessionUsageLimit(agent);
+      if (budget !== undefined && await budget !== undefined) {
+        request.failure = "session-usage-limit";
+        return;
+      }
       if (agent.dynamicDefinitions?.perStep) {
         dynamicFrames.get(opening)!.recorded = agent;
         dynamicFrames.set(step, { frame, memos: dynamicMemos, steps: [] });
@@ -4391,10 +4400,13 @@ export async function agentSession(input: SessionInput): Promise<void> {
     try {
       await request.scope.run(() => compactBetweenTurns(request));
     } catch (error) {
-      request.failed = true;
+      request.failure = "compaction-failed";
       if (wf.isCancellation(error) && !request.cleared) throw error;
     } finally {
-      events.publish({ type: "compact.delivery", id, outcome: request.failed ? "failed" : "applied" });
+      events.publish({
+        type: "compact.delivery", id, outcome: request.failure === undefined ? "applied" : "failed",
+        ...(request.failure === "session-usage-limit" && { reason: request.failure }),
+      });
       pendingCompact = undefined;
     }
   };
@@ -5518,7 +5530,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     acceptingSubscriptionEvents = false;
     if (pendingCompact !== undefined) {
       const { id } = pendingCompact;
-      pendingCompact.failed = true;
+      pendingCompact.failure = "compaction-failed";
       events.publish({ type: "compact.delivery", id });
       events.publish({ type: "compact.delivery", id, outcome: "failed" });
       pendingCompact = undefined;

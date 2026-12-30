@@ -43,7 +43,7 @@ export function sessionLineTranslator(sessionId, turns = 0, options) {
             }
             else {
                 facts.push({ type: "delivery.settled", data: {
-                        deliveryId, outcome: event.outcome, ...(event.outcome === "failed" && { reason: "compaction-failed" }),
+                        deliveryId, outcome: event.outcome, ...(event.outcome === "failed" && { reason: event.reason ?? "compaction-failed" }),
                     } });
             }
         }

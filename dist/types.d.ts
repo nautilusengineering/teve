@@ -722,6 +722,7 @@ export interface CompactDeliveryEvent {
     type: "compact.delivery";
     id: string;
     outcome?: "applied" | "failed";
+    reason?: "session-usage-limit";
 }
 export type PublishedEvent = (SessionEvent | CancelIgnoredEvent | MessageWithdrawnEvent | CompactDeliveryEvent) & {
     at?: number;

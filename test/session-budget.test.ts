@@ -10,7 +10,7 @@ import { afterAll, beforeAll, expect, test, vi } from "vitest";
 import { eveChannel } from "../src/channels/eve.js";
 import { sessionOperations, withSessionHost } from "../src/channels/session.js";
 import { attachRouteSessionCreator, type RouteHandlerArgs } from "../src/channels/shims/channel.js";
-import { pendingInteractions, respond, sendMessage, sessionWorkflowId, submitMessage } from "../src/client.js";
+import { compactSession, getMessages, pendingInteractions, respond, sendMessage, sessionWorkflowId, submitMessage } from "../src/client.js";
 import { DEFAULT_TASK_QUEUE, EVENTS_QUERY, type EventsPage, type SessionInput } from "../src/types.js";
 import { temporalCliPath } from "../src/connect.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
@@ -58,6 +58,7 @@ beforeAll(async () => {
   agent("default-budget", 'model: "metered", compaction: false');
   agent("uncapped", 'model: "metered", compaction: false, limits: { sessionUsage: false }');
   agent("cost-budget", 'model: "metered", compaction: false, limits: { sessionUsage: ({ window }) => window.costUsd >= 0.25 && window.marketCostUsd >= 0.5 }');
+  agent("manual-budget", "limits: { sessionUsage: ({ window }) => window.outputTokens >= 2 }, eventHistoryBytes: 128_000");
   agent("compaction-budget", "limits: { sessionUsage: ({ window }) => window.outputTokens >= 4 }, compaction: { contextWindow: 4_000, threshold: 0.5 }");
   for (const [name, rootLimit, childLimit] of [
     ["parent-budget", "({ total }) => total.outputTokens >= 2", undefined],
@@ -249,41 +250,42 @@ test("a compaction summary that reaches the limit pauses before the next model c
 });
 
 
+const http = eveChannel({ auth: () => auth });
+const httpRoute = (agent: string, method: "GET" | "POST", suffix: string, sessionId?: string, body?: unknown, search = "") => {
+  const base = "/eve/v1/session";
+  const pattern = base + (sessionId === undefined ? "" : "/:sessionId") + suffix;
+  const path = base + (sessionId === undefined ? "" : "/" + sessionId) + suffix;
+  const handler = http.routes.find((route) => route.path === pattern && route.method === method)!.handler;
+  const host = { client: environment.client, taskQueue: DEFAULT_TASK_QUEUE, channel: "eve", agent };
+  const operations = sessionOperations(host);
+  const args = attachRouteSessionCreator({
+    attachSession: operations.attachSession, params: { sessionId },
+  } as unknown as RouteHandlerArgs, operations.createSession);
+  return withSessionHost(host, () => handler(
+    new Request("http://localhost" + path + search, { method, ...(body !== undefined && { body: JSON.stringify(body) }) }), args,
+  ));
+};
+
 test("an identified Eve HTTP session can approve, and the stream shows a single terminal budget failure", async () => {
-  const channel = eveChannel({ auth: () => auth });
-  const route = (agent: string, method: "GET" | "POST", suffix: string, sessionId?: string, body?: unknown) => {
-    const base = "/eve/v1/session";
-    const pattern = base + (sessionId === undefined ? "" : "/:sessionId") + suffix;
-    const path = base + (sessionId === undefined ? "" : "/" + sessionId) + suffix;
-    const handler = channel.routes.find((route) => route.path === pattern && route.method === method)!.handler;
-    const host = { client: environment.client, taskQueue: DEFAULT_TASK_QUEUE, channel: "eve", agent };
-    const operations = sessionOperations(host);
-    const args = attachRouteSessionCreator({
-      attachSession: operations.attachSession, params: { sessionId },
-    } as unknown as RouteHandlerArgs, operations.createSession);
-    return withSessionHost(host, () => handler(
-      new Request("http://localhost" + path, { method, ...(body !== undefined && { body: JSON.stringify(body) }) }), args,
-    ));
-  };
   for (const agent of ["budget", "fail-budget"]) {
-    const created = await route(agent, "POST", "", undefined, { message: "first HTTP message" });
+    const created = await httpRoute(agent, "POST", "", undefined, { message: "first HTTP message" });
     expect(created.status).toBe(200);
     const { sessionId } = await created.json() as { sessionId: string };
     const id = sessionWorkflowId({ agent, session: sessionId });
     await waitForSessionEvent(environment.client, id, (event) => event.type === "turn.end");
-    const sent = await route(agent, "POST", "", sessionId, { message: "second HTTP message" });
+    const sent = await httpRoute(agent, "POST", "", sessionId, { message: "second HTTP message" });
     expect(sent.status).toBe(200);
     if (agent === "budget") {
       await waitForSessionEvent(environment.client, id, (event) =>
         event.type === "turn.paused" || (event.type === "turn.end" && event.text.includes("second HTTP message")));
-      const response = await route(agent, "GET", "/interactions", sessionId);
+      const response = await httpRoute(agent, "GET", "/interactions", sessionId);
       const { interactions } = await response.json() as { interactions: { interactionId: string }[] };
       expect(interactions).toHaveLength(1);
-      expect((await route(agent, "POST", "", sessionId, { answers: [{ interactionId: interactions[0]!.interactionId, optionId: "approve" }] })).status).toBe(200);
+      expect((await httpRoute(agent, "POST", "", sessionId, { answers: [{ interactionId: interactions[0]!.interactionId, optionId: "approve" }] })).status).toBe(200);
       await waitForSessionEvent(environment.client, id, (event) => event.type === "turn.end" && event.text.includes("second HTTP message"));
     } else {
       await expect(environment.client.workflow.getHandle(id).result()).rejects.toMatchObject({ cause: { type: "SESSION_USAGE_LIMIT_REACHED" } });
-      const stream = await route(agent, "GET", "/stream", sessionId);
+      const stream = await httpRoute(agent, "GET", "/stream", sessionId);
       expect(stream.status).toBe(200);
       const output = await stream.text();
       expect(output.match(/"type":"session.ended"/g)).toHaveLength(1);
@@ -291,4 +293,83 @@ test("an identified Eve HTTP session can approve, and the stream shows a single 
       expect(output).toContain('"outcome":"failed"');
     }
   }
+});
+
+const exhaustedCompaction = {
+  cause: { type: "CompactionFailed", details: [{ reason: "session-usage-limit" }] },
+};
+
+test("manual compaction refuses a spent budget without changing history or opening a prompt", async () => {
+  const ref = { agent: "manual-budget", session: "manual-refused" };
+  expect(await turn(ref, "first")).toMatchObject({ type: "turn.end" });
+  expect(await turn(ref, "second")).toMatchObject({ type: "turn.end" });
+  const before = await getMessages(environment.client, ref);
+  const summaries = mock.model.doGenerateCalls.length;
+  await expect(compactSession(environment.client, { ...ref, auth })).rejects.toMatchObject(exhaustedCompaction);
+  expect(await pendingInteractions(environment.client, ref, auth)).toEqual([]);
+  expect(await getMessages(environment.client, ref)).toEqual(before);
+  expect(mock.model.doGenerateCalls).toHaveLength(summaries);
+  const handle = environment.client.workflow.getHandle(sessionWorkflowId(ref));
+  expect((await handle.describe()).status.name).toBe("RUNNING");
+  if (process.env.TEVE_RECORD_BUDGET_HISTORY) {
+    writeFileSync(new URL("./fixtures/histories/session-refused-manual-compaction.json.gz", import.meta.url),
+      gzipSync(historyToJSON(await handle.fetchHistory())));
+  }
+});
+
+test("manual compaction succeeds just under the limit and the summary spends the remaining window", async () => {
+  const ref = { agent: "manual-budget", session: "manual-under-limit" };
+  expect(await turn(ref, "first")).toMatchObject({ type: "turn.end" });
+  const summaries = mock.model.doGenerateCalls.length;
+  await compactSession(environment.client, { ...ref, auth });
+  expect(mock.model.doGenerateCalls).toHaveLength(summaries + 1);
+  await expect(compactSession(environment.client, { ...ref, auth })).rejects.toMatchObject(exhaustedCompaction);
+  expect(mock.model.doGenerateCalls).toHaveLength(summaries + 1);
+});
+
+test("manual compaction succeeds after an approved continuation", async () => {
+  const ref = { agent: "manual-budget", session: "manual-continued" };
+  expect(await turn(ref, "first")).toMatchObject({ type: "turn.end" });
+  expect(await turn(ref, "second")).toMatchObject({ type: "turn.end" });
+  await expect(compactSession(environment.client, { ...ref, auth })).rejects.toMatchObject(exhaustedCompaction);
+  expect(await turn(ref, "third")).toMatchObject({ type: "turn.paused" });
+  const [prompt] = await pendingInteractions(environment.client, ref, auth);
+  await respond(environment.client, { ...ref, auth, answers: [{ interactionId: prompt!.interactionId, optionId: "approve" }] });
+  await waitForSessionEvent(environment.client, sessionWorkflowId(ref), (event) => event.type === "turn.end" && event.text.includes("third"));
+  const summaries = mock.model.doGenerateCalls.length;
+  await compactSession(environment.client, { ...ref, auth });
+  expect(mock.model.doGenerateCalls).toHaveLength(summaries + 1);
+});
+
+test("channel and HTTP manual compaction both settle with Eve's usage-limit reason", async () => {
+  const agent = "manual-budget";
+  const created = await httpRoute(agent, "POST", "", undefined, { message: "first" });
+  const { sessionId } = await created.json() as { sessionId: string };
+  const ref = { agent, session: sessionId };
+  const id = sessionWorkflowId(ref);
+  await waitForSessionEvent(environment.client, id, (event) => event.type === "turn.end");
+  expect((await httpRoute(agent, "POST", "", sessionId, { message: "second" })).status).toBe(200);
+  await waitForSessionEvent(environment.client, id, (event) => event.type === "turn.end" && event.text.includes("second"));
+  const history = await getMessages(environment.client, ref);
+  const summaries = mock.model.doGenerateCalls.length;
+
+  const channel = sessionOperations({ agent, client: environment.client, taskQueue: DEFAULT_TASK_QUEUE, channel: "eve" });
+  const channelReceipt = await channel.attachSession(sessionId).compact({ auth });
+  const failed = async (deliveryId: string) => {
+    const handle = environment.client.workflow.getHandle(id);
+    await expect.poll(async () => (await handle.query<EventsPage, [number]>(EVENTS_QUERY, 0))
+      .events.map(([, event]) => event).filter((event) => event.type === "compact.delivery"), { timeout: 5_000 })
+      .toContainEqual(expect.objectContaining({ id: deliveryId, outcome: "failed", reason: "session-usage-limit" }));
+  };
+  await failed(channelReceipt.deliveryId);
+
+  const posted = await httpRoute(agent, "POST", "/compact", sessionId, {});
+  expect(posted.status).toBe(200);
+  const { deliveryId } = await posted.json() as { deliveryId: string };
+  await failed(deliveryId);
+  const stream = await httpRoute(agent, "GET", "/stream", sessionId, undefined, "?follow=false");
+  expect(await stream.text()).toContain(JSON.stringify({ deliveryId, outcome: "failed", reason: "session-usage-limit" }));
+  expect(mock.model.doGenerateCalls).toHaveLength(summaries);
+  expect(await getMessages(environment.client, ref)).toEqual(history);
+  expect(await pendingInteractions(environment.client, ref, auth)).toEqual([]);
 });
