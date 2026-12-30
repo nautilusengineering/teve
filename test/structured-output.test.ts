@@ -114,7 +114,7 @@ test('with `structuredOutput: "provider"`, the model call asks the provider for 
 
   const messages = await getMessages(client, { agent: "native", session: "answer" });
   expect(messages.map((message) => message.role)).toEqual(["user", "assistant"]);
-  expect(await markers("native", "answer")).toEqual(["compaction"]);
+  expect(await markers("native", "answer")).toEqual(["compaction", "eve-media-token-estimates"]);
 });
 
 test("the provider's answer can follow a tool call of the same turn", async () => {

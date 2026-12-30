@@ -16,6 +16,7 @@ beforeAll(() => {
 test.each([
   ["deferred-repair.json.gz", "teve:waiter:direct-confirm"],
   ["compaction-fidelity.json.gz", "teve:compactor:fitting"],
+  ["token-estimates.json.gz", "teve:compactor:dense-usage"],
   ["review-before-approval-fixes.json.gz", "teve:waiter:t4-before-client-tools"],
   ["session-with-approvals.json.gz", "teve:waiter:parallel-approval"],
   ["session-before-approvals-pending.json.gz", "teve:waiter:before-approvals"],

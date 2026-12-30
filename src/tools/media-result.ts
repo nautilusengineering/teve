@@ -3,7 +3,8 @@ import { utf8Length } from "../shared.js";
 import { storeToolArtifact, type ToolArtifactStore } from "../tool-artifacts.js";
 import { artifactLabel, type ToolArtifact, type ToolMediaPart } from "../tool-media-ref.js";
 import type { ToolModelResult, ToolResultViews } from "../types.js";
-import { INLINE_IMAGE_MEDIA_TYPES, readImageDimensions, verifyMediaType } from "../vendor/eve/shared/attachments/media-metadata.js";
+import { readMediaMetadata } from "../vendor/eve/attachments/read-media-metadata.js";
+import { INLINE_IMAGE_MEDIA_TYPES, verifyMediaType } from "../vendor/eve/shared/attachments/media-metadata.js";
 import {
   defaultToolModelOutput, type ToolModelOutput, type ToolModelOutputContext,
 } from "../vendor/eve/tools/model-output.js";
@@ -135,17 +136,24 @@ export async function projectStoredToolResult(
       if (limit === 0) throw new Error("Unsupported media type.");
       const bytes = await stageBytes(source, limit, options.signal);
       if (verifyMediaType(bytes, mediaType) !== mediaType) throw new Error("Wrong file signature.");
-      if (INLINE_IMAGE_MEDIA_TYPES.has(mediaType)) {
-        const size = readImageDimensions(bytes);
-        if (size !== undefined && (size.width > MAX_IMAGE_SIDE_PX || size.height > MAX_IMAGE_SIDE_PX)) {
-          throw new Error("The image exceeded its dimension limit.");
-        }
+      const { size, width, height, pages } = readMediaMetadata(bytes, mediaType);
+      if ((width ?? 0) > MAX_IMAGE_SIDE_PX || (height ?? 0) > MAX_IMAGE_SIDE_PX) {
+        throw new Error("The image exceeded its dimension limit.");
       }
       const ref = await storeToolArtifact(target.store, target.scope, bytes, {
         kind: "media", mediaType, ...(filename && { filename }),
       }, target.expiresAt);
       stored.push(ref);
-      modelParts.push({ type: "file", data: { type: "reference", reference: { teve: ref.handle } }, mediaType, ...(filename && { filename }) });
+      modelParts.push({
+        type: "file",
+        data: {
+          type: "reference", reference: { teve: ref.handle }, size,
+          ...(width !== undefined && { width }), ...(height !== undefined && { height }),
+          ...(pages !== undefined && { pages }),
+        },
+        mediaType,
+        ...(filename && { filename }),
+      });
     } catch {
       stored.push(undefined);
       modelParts.push({ type: "text", text: `${label} could not be stored. Check the file type, size, URL and session quota.` });

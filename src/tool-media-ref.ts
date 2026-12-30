@@ -10,7 +10,14 @@ export interface ToolArtifact {
 
 export interface ToolMediaPart {
   type: "file";
-  data: { type: "reference"; reference: { teve: string } };
+  data: {
+    type: "reference";
+    reference: { teve: string };
+    size?: number;
+    width?: number;
+    height?: number;
+    pages?: number;
+  };
   mediaType: string;
   filename?: string;
 }
