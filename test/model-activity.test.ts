@@ -16,7 +16,7 @@ const finish: ModelPart = { type: "finish", finishReason: { unified: "stop", raw
 const options = { prompt: [], abortSignal: {} } as unknown as ModelCall;
 const call = { modelId: "mock", options, streamingTopic: "model" };
 
-function setup(model: MockLanguageModelV4) {
+function setup(model: MockLanguageModelV4, attempt = 1) {
   const published: { topic: string; part: unknown }[] = [];
   const client = {
     withAbortSignal: (_signal: AbortSignal, run: () => unknown) => run(),
@@ -31,7 +31,7 @@ function setup(model: MockLanguageModelV4) {
       }),
     },
   } as unknown as Client;
-  const environment = new MockActivityEnvironment({}, { logger: new DefaultLogger("ERROR"), client });
+  const environment = new MockActivityEnvironment({ attempt }, { logger: new DefaultLogger("ERROR"), client });
   const activities = createModelActivities(new MockProviderV4({ languageModels: { mock: model } }));
   return { activities, environment, published };
 }
@@ -71,7 +71,7 @@ test("a streamed call publishes each part and returns the assembled result", asy
 
   const result = await environment.run(activities.invokeModelStreaming, call);
 
-  expect(model.doStreamCalls[0]?.abortSignal).toBe(environment.context.cancellationSignal);
+  expect(model.doStreamCalls[0]?.abortSignal?.aborted).toBe(false);
   expect(result).toEqual({
     content: [
       { type: "text", text: "Hello, world.", providerMetadata: undefined },
@@ -166,4 +166,91 @@ test.each([
   expect(failure).toBeInstanceOf(ApplicationFailure);
   expect(failure).toMatchObject({ message, nonRetryable: false });
   expect(published).toHaveLength(parts.length);
+});
+
+function pendingStream(attempt = 1) {
+  vi.useFakeTimers();
+  let controller!: ReadableStreamDefaultController<ModelPart>;
+  const cancel = vi.fn();
+  const stream = new ReadableStream<ModelPart>({
+    start(source) {
+      controller = source;
+    },
+    cancel,
+  });
+  const model = new MockLanguageModelV4({ doStream: async () => ({ stream }) });
+  const { activities, environment, published } = setup(model, attempt);
+  const running = environment.run(activities.invokeModelStreaming, call).catch((error: unknown) => error);
+  return { controller, cancel, model, running, environment, published };
+}
+
+test("a stalled provider opening the stream gets one Temporal retry", async () => {
+  vi.useFakeTimers();
+  const model = new MockLanguageModelV4({ doStream: () => new Promise<never>(() => {}) });
+  const { activities, environment } = setup(model);
+  const running = environment.run(activities.invokeModelStreaming, call).catch((error: unknown) => error);
+
+  await vi.advanceTimersByTimeAsync(239_999);
+  expect(model.doStreamCalls[0]?.abortSignal?.aborted).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+
+  expect(await running).toMatchObject({ type: "ModelStreamStalledError", nonRetryable: false });
+  expect(model.doStreamCalls[0]?.abortSignal?.reason).toMatchObject({ name: "TimeoutError" });
+  expect(environment.context.cancellationSignal.aborted).toBe(false);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+test("metadata and empty deltas do not postpone the first output deadline on the final attempt", async () => {
+  const { controller, cancel, running, published } = pendingStream(2);
+  await vi.advanceTimersByTimeAsync(120_000);
+  controller.enqueue({ type: "stream-start", warnings: [] });
+  controller.enqueue({ type: "response-metadata", id: "response" });
+  controller.enqueue({ type: "text-start", id: "a" });
+  controller.enqueue({ type: "text-delta", id: "a", delta: "" });
+  await vi.advanceTimersByTimeAsync(119_999);
+  expect(cancel).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+
+  expect(await running).toMatchObject({ type: "ModelStreamStalledError", nonRetryable: true });
+  expect(cancel).toHaveBeenCalledWith(expect.objectContaining({ name: "TimeoutError" }));
+  expect(published[0]?.part).toEqual({ type: "restart" });
+});
+
+test("each output delta renews the six-minute deadline, but metadata does not", async () => {
+  const { controller, cancel, running } = pendingStream();
+  controller.enqueue({ type: "reasoning-delta", id: "r", delta: "Thinking" });
+  await vi.advanceTimersByTimeAsync(239_000);
+  controller.enqueue({ type: "text-delta", id: "a", delta: "Hi" });
+  await vi.advanceTimersByTimeAsync(150_000);
+  controller.enqueue({ type: "text-end", id: "a" });
+  await vi.advanceTimersByTimeAsync(209_999);
+  expect(cancel).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+
+  expect(await running).toMatchObject({ type: "ModelStreamStalledError", nonRetryable: false });
+  expect(cancel).toHaveBeenCalledTimes(1);
+});
+
+test("Temporal cancellation stops a silent stream without reporting a stall", async () => {
+  const { model, environment, running, cancel } = pendingStream();
+  await vi.advanceTimersByTimeAsync(2_000);
+  environment.cancel();
+
+  const reason = environment.context.cancellationSignal.reason;
+  expect(await running).toBe(reason);
+  expect(model.doStreamCalls[0]?.abortSignal?.reason).toBe(reason);
+  expect(cancel).toHaveBeenCalledWith(reason);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+test("finishing the stream clears its pending output deadline", async () => {
+  const { controller, model, running } = pendingStream();
+  controller.enqueue({ type: "tool-call", toolCallId: "1", toolName: "get_weather", input: "{}" });
+  await vi.advanceTimersByTimeAsync(300_000);
+  controller.enqueue(finish);
+  controller.close();
+  expect(await running).toMatchObject({ finishReason: finish.finishReason });
+  await vi.advanceTimersByTimeAsync(360_000);
+  expect(model.doStreamCalls[0]?.abortSignal?.aborted).toBe(false);
+  expect(vi.getTimerCount()).toBe(0);
 });

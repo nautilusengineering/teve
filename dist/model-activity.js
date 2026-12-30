@@ -57,7 +57,60 @@ import { ApplicationFailure } from "@temporalio/common";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import { MODEL_RESTART } from "./types.js";
 const HEARTBEAT_INTERVAL_MS = 2_000;
+const FIRST_CHUNK_TIMEOUT_MS = 4 * 60_000;
+const OUTPUT_TIMEOUT_MS = 6 * 60_000;
+const STALL_MAX_ATTEMPTS = 2;
+const STALL_MESSAGE = "The model stopped responding. Please try again.";
 const encoder = new TextEncoder();
+function isModelOutput(part) {
+    if (part.type === "text-delta" || part.type === "reasoning-delta" || part.type === "tool-input-delta") {
+        return part.delta.length > 0;
+    }
+    return part.type === "file" || part.type === "reasoning-file" || part.type === "tool-call";
+}
+async function consumeModelStream(context, model, options, accept) {
+    const deadline = new AbortController();
+    const abortSignal = AbortSignal.any([context.cancellationSignal, deadline.signal]);
+    const stalled = Promise.withResolvers();
+    const expire = () => {
+        const error = new DOMException(STALL_MESSAGE, "TimeoutError");
+        stalled.reject(error);
+        deadline.abort(error);
+    };
+    let timer = setTimeout(expire, FIRST_CHUNK_TIMEOUT_MS);
+    const read = async () => {
+        abortSignal.throwIfAborted();
+        const streamed = await model.doStream({ ...options, abortSignal });
+        const sink = new WritableStream({
+            write(part) {
+                abortSignal.throwIfAborted();
+                if (isModelOutput(part)) {
+                    clearTimeout(timer);
+                    timer = setTimeout(expire, OUTPUT_TIMEOUT_MS);
+                }
+                accept(part);
+            },
+        });
+        await streamed.stream.pipeTo(sink, { signal: abortSignal });
+        return streamed;
+    };
+    try {
+        return await Promise.race([read(), context.cancelled, stalled.promise]);
+    }
+    catch (error) {
+        context.cancellationSignal.throwIfAborted();
+        if (!deadline.signal.aborted)
+            throw error;
+        throw ApplicationFailure.create({
+            message: STALL_MESSAGE,
+            type: "ModelStreamStalledError",
+            nonRetryable: context.info.attempt >= STALL_MAX_ATTEMPTS,
+        });
+    }
+    finally {
+        clearTimeout(timer);
+    }
+}
 function mergeMetadata(existing, incoming) {
     if (incoming === undefined)
         return existing;
@@ -87,7 +140,6 @@ export function createModelActivities(provider) {
                     // A retry streams the step again from its start. Readers drop what the earlier attempts streamed.
                     if (context.info.attempt > 1)
                         events.publish(encoder.encode(JSON.stringify({ type: MODEL_RESTART })));
-                    const streamed = await provider.languageModel(modelId).doStream({ ...options, abortSignal: context.cancellationSignal });
                     const content = [];
                     const warnings = [];
                     let finishReason = { unified: "other", raw: undefined };
@@ -107,7 +159,7 @@ export function createModelActivities(provider) {
                     // to replay the block.
                     const reasoningMetadata = new Map();
                     const noteReasoning = (part) => reasoningMetadata.set(part.id, mergeMetadata(reasoningMetadata.get(part.id), part.providerMetadata));
-                    for await (const part of streamed.stream) {
+                    const streamed = await consumeModelStream(context, provider.languageModel(modelId), options, (part) => {
                         context.heartbeat();
                         events.publish(encoder.encode(JSON.stringify(part)));
                         switch (part.type) {
@@ -173,7 +225,7 @@ export function createModelActivities(provider) {
                                 content.push(part);
                                 break;
                         }
-                    }
+                    });
                     // The error is untyped, so the retry policy decides, as it does for an error that `doGenerate` throws.
                     if (failure !== undefined) {
                         throw ApplicationFailure.retryable(`Model stream emitted an error part${finished ? "" : " and ended without a finish part"}: ${failure.error}`);
