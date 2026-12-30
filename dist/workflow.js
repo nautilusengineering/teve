@@ -184,12 +184,11 @@ function applySandboxPatch(record, patch) {
     else if (patch.running !== undefined)
         record.running = patch.running;
 }
-const provider = activityModels({
-    streamingTopic: MODEL_TOPIC,
+const modelOptions = {
     startToCloseTimeout: "10 minutes",
-    retry: { maximumAttempts: 3 },
     cancellationType: wf.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
-});
+};
+const provider = activityModels({ ...modelOptions, retry: { maximumAttempts: 3 } });
 /**
  * Keep retained event offsets stable across Continue-As-New and bound the carry to the Temporal payload
  * limit.
@@ -902,6 +901,12 @@ export async function agentSession(input) {
     const child = input.child;
     if (child !== undefined && !validChildBinding(child, info.workflowId))
         throw new Error("Invalid delegated session binding.");
+    const turnProvider = activityModels({
+        ...modelOptions,
+        streamingTopic: MODEL_TOPIC,
+        allowEmptyStop: child === undefined,
+        retry: { maximumAttempts: 4 },
+    });
     const publishTask = (event) => {
         if (event.type === "task.ended")
             interactions.closeRelays(event.taskId);
@@ -4186,7 +4191,7 @@ export async function agentSession(input) {
                             experimental_steering: steering,
                             // A workflow cannot download a file. The worker reads each file when it calls the model.
                             experimental_download: async (requests) => requests.map(() => null),
-                            model: provider.languageModel(agent.model),
+                            model: turnProvider.languageModel(agent.model),
                             ...(!perStep && agent.reasoning !== undefined && { reasoning: agent.reasoning }),
                             ...(!perStep && agent.maxOutputTokens !== undefined && { maxOutputTokens: agent.maxOutputTokens }),
                             system: call.system,
@@ -4322,7 +4327,7 @@ export async function agentSession(input) {
                                         delete call.tools[name];
                                     Object.assign(call.tools, current.tools);
                                     settings = {
-                                        model: provider.languageModel(resolved.model),
+                                        model: turnProvider.languageModel(resolved.model),
                                         instructions: current.system,
                                         providerOptions: current.providerOptions,
                                         maxOutputTokens: resolved.maxOutputTokens,

@@ -3,7 +3,7 @@
 import { ApplicationFailure } from "@temporalio/common";
 import * as wf from "@temporalio/workflow";
 /** Models whose calls run in the `invokeModel` and `invokeModelStreaming` activities, with these options. */
-export function activityModels({ streamingTopic, ...options }) {
+export function activityModels({ streamingTopic, allowEmptyStop, ...options }) {
     const activities = wf.proxyActivities(options);
     return {
         languageModel: (modelId) => ({
@@ -29,7 +29,7 @@ export function activityModels({ streamingTopic, ...options }) {
                 if (streamingTopic === undefined) {
                     throw ApplicationFailure.nonRetryable("This model cannot stream. Pass `streamingTopic` to `activityModels`.");
                 }
-                const result = await activities.invokeModelStreaming({ modelId, options, streamingTopic });
+                const result = await activities.invokeModelStreaming({ modelId, options, streamingTopic, allowEmptyStop });
                 // The activity published the parts as they arrived. This stream gives the AI SDK the finished content.
                 const stream = new ReadableStream({
                     start(controller) {

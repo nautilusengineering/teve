@@ -7,10 +7,11 @@ import type { Model, ModelActivities, ModelPart } from "./model-activity.js";
 export interface ActivityModelOptions extends wf.ActivityOptions {
   /** The topic of the workflow's stream that takes the parts of a streamed call. */
   streamingTopic?: string;
+  allowEmptyStop?: boolean;
 }
 
 /** Models whose calls run in the `invokeModel` and `invokeModelStreaming` activities, with these options. */
-export function activityModels({ streamingTopic, ...options }: ActivityModelOptions): { languageModel(modelId: string): Model } {
+export function activityModels({ streamingTopic, allowEmptyStop, ...options }: ActivityModelOptions): { languageModel(modelId: string): Model } {
   const activities = wf.proxyActivities<ModelActivities>(options);
   return {
     languageModel: (modelId) => ({
@@ -36,7 +37,7 @@ export function activityModels({ streamingTopic, ...options }: ActivityModelOpti
         if (streamingTopic === undefined) {
           throw ApplicationFailure.nonRetryable("This model cannot stream. Pass `streamingTopic` to `activityModels`.");
         }
-        const result = await activities.invokeModelStreaming({ modelId, options, streamingTopic });
+        const result = await activities.invokeModelStreaming({ modelId, options, streamingTopic, allowEmptyStop });
         // The activity published the parts as they arrived. This stream gives the AI SDK the finished content.
         const stream = new ReadableStream<ModelPart>({
           start(controller) {

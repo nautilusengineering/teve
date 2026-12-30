@@ -16,7 +16,7 @@ const finish: ModelPart = { type: "finish", finishReason: { unified: "stop", raw
 const options = { prompt: [], abortSignal: {} } as unknown as ModelCall;
 const call = { modelId: "mock", options, streamingTopic: "model" };
 
-function setup(model: MockLanguageModelV4) {
+function setup(model: MockLanguageModelV4, info: ConstructorParameters<typeof MockActivityEnvironment>[0] = {}) {
   const published: { topic: string; part: unknown }[] = [];
   const client = {
     withAbortSignal: (_signal: AbortSignal, run: () => unknown) => run(),
@@ -31,7 +31,7 @@ function setup(model: MockLanguageModelV4) {
       }),
     },
   } as unknown as Client;
-  const environment = new MockActivityEnvironment({}, { logger: new DefaultLogger("ERROR"), client });
+  const environment = new MockActivityEnvironment(info, { logger: new DefaultLogger("ERROR"), client });
   const activities = createModelActivities(new MockProviderV4({ languageModels: { mock: model } }));
   return { activities, environment, published };
 }
@@ -166,4 +166,72 @@ test.each([
   expect(failure).toBeInstanceOf(ApplicationFailure);
   expect(failure).toMatchObject({ message, nonRetryable: false });
   expect(published).toHaveLength(parts.length);
+});
+
+test("only a root session can intentionally stop without an answer", async () => {
+  const parts: ModelPart[] = [
+    { type: "text-delta", id: "blank", delta: "  " },
+    { type: "text-end", id: "blank" },
+    finish,
+  ];
+  const { activities, environment } = setup(streaming(...parts));
+  await expect(environment.run(activities.invokeModelStreaming, call)).resolves.toMatchObject({ finishReason: finish.finishReason });
+  await expect(environment.run(activities.invokeModelStreaming, { ...call, allowEmptyStop: false }))
+    .rejects.toMatchObject({ type: "EmptyModelResponse", nonRetryable: false });
+});
+
+test.each([
+  { parts: [] },
+  { parts: [{ type: "text-delta", id: "a", delta: "Partial" }, { type: "text-end", id: "a" }] },
+] satisfies { parts: ModelPart[] }[])("a clean EOF without a finish part fails the activity ($parts)", async ({ parts }) => {
+  const { activities, environment } = setup(streaming(...parts));
+  const heartbeat = vi.fn();
+  environment.on("heartbeat", heartbeat);
+  await expect(environment.run(activities.invokeModelStreaming, call))
+    .rejects.toMatchObject({ type: "EmptyModelResponse", nonRetryable: false, message: expect.stringContaining("without a finish") });
+  expect(heartbeat).toHaveBeenLastCalledWith("empty");
+});
+
+test("a second consecutive empty length response stops after one low-reasoning retry", async () => {
+  const model = streaming(
+    { type: "reasoning-delta", id: "r", delta: "Private analysis" },
+    { type: "reasoning-end", id: "r" },
+    { ...finish, finishReason: { unified: "length", raw: undefined } }
+  );
+  const { activities, environment, published } = setup(model, { attempt: 2, heartbeatDetails: "length" });
+  const prompt: ModelCall["prompt"] = [{ role: "user", content: [{ type: "text", text: "Start" }] }];
+  await expect(environment.run(activities.invokeModelStreaming, { ...call, options: { prompt } }))
+    .rejects.toMatchObject({ type: "EmptyModelResponse", nonRetryable: true });
+  expect(published[0]?.part).toEqual({ type: "restart" });
+  expect(model.doStreamCalls[0]).toMatchObject({
+    reasoning: "low",
+    prompt: [prompt[0], { role: "user", content: [{ type: "text", text: expect.stringContaining("Do not repeat writes") }] }],
+  });
+  expect(prompt).toHaveLength(1);
+});
+
+test("a completed tool call is usable even without text, but a missing finish after provider execution is unsafe to retry", async () => {
+  const tool: ModelPart = { type: "tool-call", toolName: "write", toolCallId: "call", input: "{}" };
+  const local = setup(streaming(tool, { ...finish, finishReason: { unified: "tool-calls", raw: undefined } }));
+  await expect(local.environment.run(local.activities.invokeModelStreaming, { ...call, allowEmptyStop: false }))
+    .resolves.toMatchObject({ content: [tool] });
+  const remote = setup(streaming({ ...tool, providerExecuted: true }));
+  await expect(remote.environment.run(remote.activities.invokeModelStreaming, call))
+    .rejects.toMatchObject({ type: "IncompleteProviderTool", nonRetryable: true });
+});
+
+test("an empty retry keeps the provider tool exchange intact and the nudge out of history", async () => {
+  const prompt: ModelCall["prompt"] = [
+    { role: "assistant", content: [
+      { type: "tool-call", toolCallId: "search", toolName: "search", input: {}, providerExecuted: true },
+      { type: "tool-call", toolCallId: "local", toolName: "read", input: {} },
+    ] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: "local", toolName: "read", output: { type: "text", value: "Done" } }] },
+  ];
+  const model = streaming({ type: "text-delta", id: "a", delta: "Recovered" }, { type: "text-end", id: "a" }, finish);
+  const { activities, environment } = setup(model, { attempt: 2, heartbeatDetails: "empty" });
+  const result: ModelResult = await environment.run(activities.invokeModelStreaming, { ...call, options: { prompt }, allowEmptyStop: false });
+  expect(model.doStreamCalls[0]?.prompt).toEqual([{ role: "system", content: expect.stringContaining("Do not repeat writes") }, ...prompt]);
+  expect(result.content).toEqual([{ type: "text", text: "Recovered" }]);
+  expect(prompt).toHaveLength(2);
 });
