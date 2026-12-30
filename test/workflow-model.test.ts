@@ -127,4 +127,3 @@ test("a generated call with no result fails as a call that Temporal does not ret
   expect(failure).toBeInstanceOf(ApplicationFailure);
   expect(failure).toMatchObject({ nonRetryable: true });
 });
-
