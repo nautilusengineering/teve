@@ -226,7 +226,7 @@ test("Session.reply posts once without typing or a model call and stays in assis
 test("Session.emitData reaches a session addressed by its channel thread, and not another channel's", async () => {
   const thread = "test:emit-data";
   const ref = { agent: "waiter", session: `chat:${thread}` };
-  await webhook({ kind: "message", thread, id: "before", text: "hello" });
+  await webhook({ kind: "message", thread, id: "emit-data", text: "hello" });
   await expect.poll(() => shown(thread), { timeout: 20_000 }).toEqual(["You said: hello"]);
   await chatSession(ref.session).emitData("job", { step: 1 }, { id: "job-1" });
   const page = await client.workflow.getHandle(sessionWorkflowId(ref)).query<EventsPage, [number]>(EVENTS_QUERY, 0);
