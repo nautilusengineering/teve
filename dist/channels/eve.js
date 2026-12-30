@@ -128,6 +128,7 @@ async function stream(sessionId, request, childWorkflowId) {
                     write({ at: new Date().toISOString(), facts: [{ type: "session.started", data: {} }] });
                     next = 1;
                 }
+                let sessionEnded = false;
                 let reached = !follow && (end === 0 || from > end);
                 if (!reached) {
                     if (follow) {
@@ -146,6 +147,7 @@ async function stream(sessionId, request, childWorkflowId) {
                         if (line !== undefined && index >= from) {
                             moveTo(index);
                             write(line);
+                            sessionEnded ||= "facts" in line && line.facts.some((fact) => fact.type === "session.ended");
                             next = index + 1;
                         }
                         if (index >= end) {
@@ -158,7 +160,9 @@ async function stream(sessionId, request, childWorkflowId) {
                     }
                 }
                 if (!reached && !signal.aborted) {
-                    write({ at: new Date().toISOString(), facts: [{ type: "session.ended", data: { outcome: "completed" } }] });
+                    if (!sessionEnded) {
+                        write({ at: new Date().toISOString(), facts: [{ type: "session.ended", data: { outcome: "completed" } }] });
+                    }
                     write({ $eve: "stream.ended" });
                 }
             }
@@ -255,7 +259,7 @@ function sessionRoutes(input) {
             return json({ ok: false, code: "invalid_response", error: error.message }, 400);
         }
     };
-    const deliveryTransport = (body) => {
+    const deliveryTransport = (body, auth) => {
         const host = currentSessionHost();
         if (body.clientTools !== undefined || host.protectedInteractions)
             return { interactionTransport: "http" };
@@ -263,7 +267,7 @@ function sessionRoutes(input) {
         // them relay responses while keeping the acceptance-only HTTP reply.
         if (host.runtimeInteractions)
             return { interactionTransport: "http", admissionOnly: false };
-        return {};
+        return identified(auth) ? { capabilities: { requestInput: true } } : {};
     };
     const fulfill = (operation) => forSession(async (sessionId, request, args, auth) => {
         if (!identified(auth))
@@ -370,7 +374,7 @@ function sessionRoutes(input) {
         const created = await createSession({
             auth: prepared.auth,
             ...(body.message !== undefined && {
-                ...deliveryTransport(body),
+                ...deliveryTransport(body, prepared.auth),
                 input: {
                     message: body.message,
                     ...clientTools,
@@ -394,7 +398,7 @@ function sessionRoutes(input) {
             const sent = await session.send(body.message, {
                 ...clientTools,
                 auth: prepared.auth,
-                ...deliveryTransport(body),
+                ...deliveryTransport(body, prepared.auth),
                 ...(ephemeralContext !== undefined && { ephemeralContext }),
                 ...(typeof body.idempotencyKey === "string" && { idempotencyKey: body.idempotencyKey }),
                 ...(turnPolicy !== undefined && { turnPolicy }),

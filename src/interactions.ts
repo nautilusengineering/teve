@@ -16,10 +16,17 @@ export const CLIENT_TOOL_TIMEOUT_MS = 15 * 60 * 1000;
 export const APPROVAL_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 export const APPROVAL_ID_PREFIX = "approval_";
 export { RELAY_ID_PREFIX };
-export const usesRespondUpdate = (id: string) => id.startsWith(APPROVAL_ID_PREFIX) || id.startsWith(RELAY_ID_PREFIX);
+export const isBudgetInteraction = (id: string) => /:limit:usage:\d+$/.test(id);
+export const usesRespondUpdate = (id: string) =>
+  id.startsWith(APPROVAL_ID_PREFIX) || id.startsWith(RELAY_ID_PREFIX) || isBudgetInteraction(id);
 export const APPROVAL_OPTIONS = [
   { id: "approve", label: "Approve", style: "primary" },
   { id: "deny", label: "Deny", style: "danger" },
+] as const;
+
+const BUDGET_OPTIONS = [
+  { id: "approve", label: "Approve", description: "Start a new usage window", style: "primary" },
+  { id: "deny", label: "Stop", description: "Stop now", style: "danger" },
 ] as const;
 
 export interface RespondInput {
@@ -92,7 +99,14 @@ export interface RelayRecord {
   response?: { id: string; result?: "applied" | "refused"; pending?: true };
 }
 
-type InteractionRecord = ApprovalRecord | ClientToolRecord | RelayRecord;
+interface BudgetRecord {
+  kind: "budget";
+  pending: PendingInteraction;
+  requester: SessionAuthContext;
+  resolution?: InteractionResolution;
+}
+
+type InteractionRecord = ApprovalRecord | BudgetRecord | ClientToolRecord | RelayRecord;
 type ReceiptRecord = [key: string, signature: string, receipt: RespondReceipt];
 
 export interface InteractionCarry {
@@ -200,6 +214,25 @@ export class Interactions {
       ...(!evaluation.customResponse || evaluation.callerOnly ? { audience: { principalIds: [requester.principalId] } } : {}),
     };
     const row: ApprovalRecord = { kind: "approval", pending, call, requester, evaluation, generation: args.generation };
+    this.publishOpen(row);
+    return row;
+  }
+
+  openBudget(id: string, turnId: string, requester: SessionAuthContext): BudgetRecord {
+    if (this.rows.size >= 16 || this.rows.has(id)) throw refusal("Too many interactions are pending.", "InteractionConflict");
+    const row: BudgetRecord = {
+      kind: "budget", requester,
+      pending: {
+        interactionId: id, turnId, toolName: "Session usage limit", input: null,
+        subject: { turnId },
+        audience: { principalIds: [requester.principalId] },
+        request: {
+          kind: "budget", allowFreeform: false, display: "confirmation", options: BUDGET_OPTIONS,
+          prompt: "This session has hit its usage limit. This is a guardrail against defective " +
+            "long-running sessions. If session activity looks fine, just approve to keep going.",
+        },
+      },
+    };
     this.publishOpen(row);
     return row;
   }
@@ -333,7 +366,7 @@ export class Interactions {
 
   closeApproval(id: string, outcome: "withdrawn" | "expired"): boolean {
     const row = this.rows.get(id);
-    if (row?.kind !== "approval") return false;
+    if (row?.kind !== "approval" && row?.kind !== "budget") return false;
     this.settle(row, outcome);
     return true;
   }
@@ -351,7 +384,7 @@ export class Interactions {
     }
   }
 
-  validate(input: RespondInput, now: number): { signature: string; prior?: RespondReceipt; rows: (ApprovalRecord | RelayRecord)[] } {
+  validate(input: RespondInput, now: number): { signature: string; prior?: RespondReceipt; rows: (ApprovalRecord | BudgetRecord | RelayRecord)[] } {
     if (!input || typeof input.deliveryId !== "string" || !input.deliveryId || input.deliveryId.length > 128 ||
       !Array.isArray(input.answers) || input.answers.length < 1 || input.answers.length > 16) {
       throw refusal("A response needs a delivery ID and between 1 and 16 answers.", "InteractionInvalid");
@@ -386,7 +419,7 @@ export class Interactions {
         [...ids].some((id) => this.lockedRows.has(id))) {
       throw refusal("An approval response is already in progress or the turn reached its submission limit.", "InteractionConflict");
     }
-    const rows = input.answers.map(({ interactionId }) => {
+    const rows = input.answers.map(({ interactionId, optionId, text }) => {
       const row = this.rows.get(interactionId);
       if (row === undefined || row.kind === "client-tool" || (row.kind === "relay" && row.response?.result === "applied") ||
           (row.pending.expiresAt !== undefined && row.pending.expiresAt <= now)) throw stale();
@@ -395,6 +428,13 @@ export class Interactions {
       }
       if (row.kind === "relay" && (!samePrincipal(input.auth, row.requester) || taskOwner(input.auth) !== taskOwner(row.requester))) {
         throw refusal("Only the delegated task's requester can respond.", "InteractionForbidden");
+      }
+      if (row.pending.request.kind === "budget" &&
+          ((optionId !== "approve" && optionId !== "deny") || text !== undefined)) {
+        throw refusal("Choose Approve or Stop for the usage limit.", "InteractionInvalid");
+      }
+      if (row.kind === "budget" && !samePrincipal(input.auth, row.requester)) {
+        throw refusal("Only the requester can approve more session usage.", "InteractionForbidden");
       }
       if (row.kind === "approval" && (!row.evaluation.customResponse || row.evaluation.callerOnly) && !samePrincipal(input.auth, row.requester)) {
         throw refusal("Only the person who requested this action can respond to this approval.", "InteractionForbidden");
@@ -472,12 +512,12 @@ export class Interactions {
   async respond(
     input: RespondInput, now: () => number,
     authorize: (row: ApprovalRecord, response: ApprovalResponse) => Promise<void>,
-    applied: (row: ApprovalRecord, response: ApprovalResponse) => void,
+    applied: (row: ApprovalRecord | BudgetRecord, response: ApprovalResponse) => void,
     forwardedResponseId?: string,
   ): Promise<RespondReceipt> {
     const { signature, prior, rows: records } = this.validate(input, now());
     if (prior !== undefined) return prior;
-    const rows = records.filter((row): row is ApprovalRecord => row.kind === "approval");
+    const rows = records.filter((row): row is ApprovalRecord | BudgetRecord => row.kind !== "relay");
     if (rows.length !== records.length) throw stale();
     this.activeDeliveries.add(input.deliveryId);
     this.attempts += 1;
@@ -488,7 +528,7 @@ export class Interactions {
         ...(answer.text?.trim() && { note: answer.text.trim() }),
       }));
       const checks = await Promise.allSettled(rows.flatMap((row, index) =>
-        row.evaluation.customResponse ? [authorize(row, decisions[index]!.response)] : []));
+        row.kind === "approval" && row.evaluation.customResponse ? [authorize(row, decisions[index]!.response)] : []));
       for (const check of checks) if (check.status === "rejected") throw check.reason;
       for (const row of rows) {
         if (this.rows.get(row.pending.interactionId) !== row ||
@@ -513,7 +553,7 @@ export class Interactions {
         this.settle(row, outcome, decision, responseId);
         this.publish({ type: "response.settled", responseId, outcome: "applied" });
         applied(row, decision.response);
-        const key = row.evaluation.remember;
+        const key = row.kind === "approval" ? row.evaluation.remember : undefined;
         if (key !== undefined && remembered.get(key) !== "declined") remembered.set(key, outcome);
       }
       for (const [key, value] of remembered) {

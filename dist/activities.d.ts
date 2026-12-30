@@ -9,6 +9,7 @@ import { type ClaudeSdk, type ClaudeTurnInput, type ClaudeTurnResult } from "./c
 import { type CompletedSignIn, type ConnectionToolResult, type StartedSignIn } from "./connections/runtime.js";
 import type { ModelMessage } from "ai";
 import { type WorkflowToolState, type WorkflowToolSuspendResult } from "./workflow-tool.js";
+import type { TokenUsage } from "./session-budget.js";
 import type { ProgramStepInput } from "./execution/code-mode/types.js";
 import { type AgentRegistry } from "./loader.js";
 import { type HookLinesInput, type HookLinesResult, type HookTurnInput, type HookTurnResult } from "./hooks/types.js";
@@ -153,6 +154,7 @@ export declare function createActivities(registry: AgentRegistry, options?: Acti
     receiveFromChannel({ agent, ...args }: ReceiveFromChannelInput): Promise<{
         state: unknown;
         message?: string;
+        requestInput?: true;
     }>;
     prepareSubscription(input: PrepareSubscriptionInput): Promise<import("./subscriptions/types.js").PreparedSubscription>;
     commitSubscription({ prepared, ...registration }: CommitSubscriptionInput): Promise<import("./subscriptions/types.js").RegisterSubscriptionResult>;
@@ -170,6 +172,10 @@ export declare function createActivities(registry: AgentRegistry, options?: Acti
     runConnectionTool(args: RunConnectionToolInput): Promise<ConnectionToolResult>;
     startSignIn(args: StartSignInInput): Promise<StartedSignIn>;
     loadAgent(name: string, turn?: TurnRef, snapshot?: string, historyBytes?: number, options?: true | ChildBinding): Promise<AgentManifest>;
+    evaluateSessionUsage(name: string, revision: string, usage: {
+        total: TokenUsage;
+        window: TokenUsage;
+    }): Promise<boolean>;
     resolveModelStep(name: string, _revision: string, snapshot: string, previous: string, needsReply?: boolean): Promise<PreparedModelStep>;
     stopModelStep(name: string, _revision: string, snapshot: string): Promise<boolean>;
     recallMemory({ agent: name, turn, sequence, input }: RecallMemoryInput): Promise<ModelMessage[]>;

@@ -12,7 +12,11 @@ import type { Harness, StructuredOutput } from "./types.js";
 import type { MessagePart } from "./vendor/eve/shared/message-content.js";
 import type { RuntimeSandboxSession } from "./vendor/eve/shared/sandbox-session.js";
 import type { ToolModelOutput, ToolModelOutputContext } from "./vendor/eve/tools/model-output.js";
+import type { SessionUsageLimitSetting } from "./session-budget.js";
 export interface AgentConfig {
+    limits?: {
+        readonly sessionUsage?: SessionUsageLimitSetting | false;
+    };
     /** Lets identified callers declare client tools for one message. */
     allowClientTools?: boolean;
     /** Applies an approval policy across the native agent’s tools. */

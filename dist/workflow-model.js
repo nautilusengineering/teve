@@ -2,9 +2,21 @@
 // Adapted from `src/provider.ts` of `@temporalio/ai-sdk` 1.24.0 (MIT, see NOTICE).
 import { ApplicationFailure } from "@temporalio/common";
 import * as wf from "@temporalio/workflow";
+import { providerCosts } from "./session-budget.js";
 /** Models whose calls run in the `invokeModel` and `invokeModelStreaming` activities, with these options. */
-export function activityModels({ streamingTopic, ...options }) {
+export function activityModels({ streamingTopic, ...options }, recordUsage) {
     const activities = wf.proxyActivities(options);
+    const record = (result) => {
+        if (recordUsage === undefined || result.usage?.inputTokens == null || result.usage?.outputTokens == null)
+            return;
+        recordUsage({
+            inputTokens: result.usage.inputTokens.total ?? 0,
+            outputTokens: result.usage.outputTokens.total ?? 0,
+            cacheReadTokens: result.usage.inputTokens.cacheRead ?? 0,
+            cacheWriteTokens: result.usage.inputTokens.cacheWrite ?? 0,
+            ...(result.budgetCosts ?? providerCosts(result.providerMetadata)),
+        });
+    };
     return {
         languageModel: (modelId) => ({
             specificationVersion: "v4",
@@ -23,6 +35,7 @@ export function activityModels({ streamingTopic, ...options }) {
                     if (!Number.isNaN(timestamp.getTime()))
                         result.response.timestamp = timestamp;
                 }
+                record(result);
                 return result;
             },
             async doStream(options) {
@@ -30,6 +43,7 @@ export function activityModels({ streamingTopic, ...options }) {
                     throw ApplicationFailure.nonRetryable("This model cannot stream. Pass `streamingTopic` to `activityModels`.");
                 }
                 const result = await activities.invokeModelStreaming({ modelId, options, streamingTopic });
+                record(result);
                 // The activity published the parts as they arrived. This stream gives the AI SDK the finished content.
                 const stream = new ReadableStream({
                     start(controller) {

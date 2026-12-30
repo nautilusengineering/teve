@@ -1275,6 +1275,18 @@ export function createActivities(registry, options = {}) {
                 return withTaskBudget(await resolveDynamic(name, fixed, snapshot, "opening", historyBytes, child, clientTools));
             });
         },
+        async evaluateSessionUsage(name, revision, usage) {
+            const agent = registry.get(name);
+            const policy = agent.manifest.sessionUsage;
+            if (!policy || policy.revision !== revision || !agent.sessionUsageLimit) {
+                throw ApplicationFailure.nonRetryable("The authored session usage limit changed during the turn. Send a new message to retry.");
+            }
+            const exceeded = agent.sessionUsageLimit.limit(usage);
+            if (typeof exceeded !== "boolean") {
+                throw ApplicationFailure.nonRetryable("limits.sessionUsage must return a boolean.");
+            }
+            return exceeded;
+        },
         async resolveModelStep(name, _revision, snapshot, previous, needsReply = false) {
             return await withHeartbeat(async (context) => {
                 try {

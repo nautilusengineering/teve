@@ -22,6 +22,7 @@ export interface ChannelRecord {
   name: string;
   state?: unknown;
   tables?: unknown;
+  requestInput?: true;
   offset: number;
   auth?: SessionAuthContext | null;
 }
@@ -127,7 +128,7 @@ export async function receiveDelivery(
     delivery: { message?: string; answers?: readonly Answer[]; state?: unknown };
     auth: SessionAuthContext | null;
   }
-): Promise<{ state: unknown; message?: string }> {
+): Promise<{ state: unknown; message?: string; requestInput?: true }> {
   const state = {
     ...((input.channel.state as Record<string, unknown> | undefined) ?? initialState(definition)),
     ...(input.delivery.state as Record<string, unknown> | undefined),
@@ -135,7 +136,12 @@ export async function receiveDelivery(
   const context = await channelContext(definition, state, sessionOf(input, input.auth));
   const replacement = await definition.deliver?.(input.delivery as never, context as never);
   const delivered = (replacement ?? input.delivery) as { message?: MessageContent };
-  return { state, ...(delivered.message !== undefined ? { message: textOf(delivered.message) } : {}) };
+  const events = definition.events;
+  return {
+    state,
+    ...(events?.["interaction.opened"] || events?.["turn.paused"] || events?.committed ? { requestInput: true } : {}),
+    ...(delivered.message !== undefined ? { message: textOf(delivered.message) } : {}),
+  };
 }
 
 interface ModelPart {
@@ -153,6 +159,7 @@ interface ModelPart {
 export interface TranslatorOptions {
   /** Emit model run lifecycle, reasoning, usage, structured results, and interrupted partial content. */
   readonly modelEvents?: true;
+  readonly deliverSessionFailure?: true;
   readonly model?: string;
   readonly cancelCause?: (eventId: string | undefined) => Cause | undefined;
 }
@@ -587,17 +594,23 @@ export function translator(input: SegmentInput, tables: Tables, options?: Transl
         return { lines: [commit(...facts)], ends: true };
       }
       case "turn.error": {
-        const error: ErrorInfo = { code: "TURN_FAILED", message: event.message };
+        const error: ErrorInfo = event.error ?? { code: "TURN_FAILED", message: event.message };
+        const settled = event.error === undefined
+          ? { turnId, outcome: "failed" as const, error }
+          : { turnId, outcome: "cancelled" as const };
         if (!modelEvents) {
+          const facts = options?.deliverSessionFailure && event.error
+            ? [{ type: "session.ended" as const, data: { outcome: "failed" as const, cause: { turnId }, error } }]
+            : [];
           return {
-            lines: [commit(...retire(), { type: "turn.settled", scope, data: { turnId, outcome: "failed", error } })],
+            lines: [commit(...retire(), { type: "turn.settled", scope, data: settled }, ...facts)],
             ends: true,
           };
         }
         const { facts, reply } = flushInterrupted("failed", error);
         facts.push(
           ...openTurnWork("Turn failed.", "turn-failed"),
-          { type: "turn.settled", scope, data: { turnId, outcome: "failed", error, ...(reply.length > 0 && { reply }) } },
+          { type: "turn.settled", scope, data: { ...settled, ...(reply.length > 0 && { reply }) } },
         );
         return { lines: [commit(...facts)], ends: true };
       }
@@ -661,7 +674,7 @@ export async function deliverSegment(
   const tables = restoreTables(input.channel.tables);
   const session = sessionOf(input, input.channel.auth ?? null);
   const channel = await channelContext(definition, state, session);
-  const translate = translator(input, tables);
+  const translate = translator(input, tables, { deliverSessionFailure: true });
   const events = (definition.events ?? {}) as Record<
     string,
     ((event: unknown, ctx: ChannelEventContext<unknown>) => void | Promise<void>) | undefined

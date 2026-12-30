@@ -118,7 +118,7 @@ function Part({ part, agent }: { part: EveMessagePart; agent: Agent }) {
     if (part.request.kind === "sign-in") return <SignInCard agent={agent} part={part} />;
     if (part.request.kind === "question") return <QuestionCard agent={agent} question={part} />;
     if (String(part.request.kind) === "client-tool") return <ClientToolCard key={part.interactionId} agent={agent} interaction={part} />;
-    return part.request.kind === "approval" ? <ApprovalCard input={part.call?.input} interaction={part} respond={agent.respond}
+    return part.request.kind === "approval" || part.request.kind === "budget" ? <ApprovalCard input={part.call?.input} interaction={part} respond={agent.respond}
       sourceName={part.interactionId.startsWith(RELAY_ID_PREFIX) ? part.request.title : undefined} /> : null;
   }
   if (part.type !== "tool") return null;

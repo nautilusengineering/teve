@@ -1,3 +1,7 @@
+import {
+  addTokenUsage, DEFAULT_SESSION_USAGE_LIMIT, SESSION_USAGE_LIMIT_REACHED, usageSince, ZERO_USAGE,
+  type SessionUsageError, type TokenUsage,
+} from "./session-budget.js";
 import { approvalMemoryKey } from "./approval/evaluation.js";
 import { assertWorkflowToolBudget, workflowToolJournalBytes, type WorkflowToolJournalEntry } from "./workflow-tool.js";
 import { FINAL_REPLY_TASK_SYSTEM_BLOCK, renderTaskWaitResult, TASK_SYSTEM_BLOCK } from "./execution/tasks/render.js";
@@ -96,7 +100,7 @@ import {
   DYNAMIC_TURN_BYTES,
 } from "./dynamic-state.js";
 import {
-  APPROVAL_ID_PREFIX, APPROVAL_OPTIONS, APPROVAL_TIMEOUT_MS, RELAY_ID_PREFIX, identified, Interactions, samePrincipal,
+  APPROVAL_ID_PREFIX, APPROVAL_OPTIONS, APPROVAL_TIMEOUT_MS, RELAY_ID_PREFIX, identified, Interactions, isBudgetInteraction, samePrincipal,
   CLIENT_TOOL_TIMEOUT_MS, type ClaimToolInput, type ClientToolReceipt, type SubmitToolResultInput,
   type PendingInteraction, type RespondInput, type RespondReceipt,
 } from "./interactions.js";
@@ -243,7 +247,7 @@ const { closeDelegatedArtifactLease } = wf.proxyActivities<TeveActivities>({
   retry: { maximumAttempts: 3 },
 });
 
-const { loadAgent } = wf.proxyActivities<TeveActivities>({
+const { loadAgent, evaluateSessionUsage } = wf.proxyActivities<TeveActivities>({
   startToCloseTimeout: "30 seconds",
   retry: { maximumAttempts: 3 },
 });
@@ -396,13 +400,6 @@ function applySandboxPatch(record: SandboxRecord, patch?: SandboxPatch) {
   if (patch.running === null) delete record.running;
   else if (patch.running !== undefined) record.running = patch.running;
 }
-
-const provider = activityModels({
-  streamingTopic: MODEL_TOPIC,
-  startToCloseTimeout: "10 minutes",
-  retry: { maximumAttempts: 3 },
-  cancellationType: wf.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
-});
 
 /**
  * Keep retained event offsets stable across Continue-As-New and bound the carry to the Temporal payload
@@ -1056,6 +1053,22 @@ export async function agentSession(input: SessionInput): Promise<void> {
 
   // A session that started on a version without compaction replays as it ran. It compacts once it continues as a new run.
   const compacts = wf.patched("compaction");
+  let usage = input.carried?.budget?.total ?? ZERO_USAGE;
+  let approvedAt = input.carried?.budget?.approvedAt;
+  let windowIndex = input.carried?.budget?.windowIndex ?? 0;
+  let reportedChildUsage = input.carried?.budget?.reportedChildUsage ?? ZERO_USAGE;
+  const recordUsage = (reading: TokenUsage | undefined) => {
+    if (reading !== undefined &&
+        (reading.costUsd !== undefined || reading.marketCostUsd !== undefined || Object.values(reading).some((value) => value !== 0))) {
+      usage = addTokenUsage(usage, reading);
+    }
+  };
+  const provider = activityModels({
+    streamingTopic: MODEL_TOPIC,
+    startToCloseTimeout: "10 minutes",
+    retry: { maximumAttempts: 3 },
+    cancellationType: wf.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+  }, recordUsage);
   let compaction: CompactionState = input.carried?.compaction ?? {};
   let background: BackgroundCompaction | undefined;
 
@@ -1311,6 +1324,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
         joined: { step: number; message: ModelMessage }[];
         clears: string[];
         approval?: TurnApproval;
+        budgetRequester?: SessionAuthContext;
+        budgetAnswerFrom?: ChannelInput;
+        budgetMessages?: Set<Queued>;
         prospectiveApproval?: TurnApproval;
         approvalTimeoutMs?: number | null;
         ephemeralContext?: ModelMessage[];
@@ -1418,7 +1434,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       deferred.push({ text, deferredBySubscription: true });
     } else inbox.push({ text });
   });
-  wf.setHandler(wf.defineSignal<[ChildSettlement]>(CHILD_SETTLE), (settlement) => tasks?.settle(settlement));
+  wf.setHandler(wf.defineSignal<[ChildSettlement]>(CHILD_SETTLE), (settlement) => recordUsage(tasks?.settle(settlement)));
   wf.setHandler(wf.defineSignal<[ChildBinding]>(CHILD_EXPIRED), (binding) => tasks?.expired(binding));
   wf.setHandler(wf.defineQuery<ReturnType<TaskRuntime["binding"]>, [Parameters<TaskRuntime["binding"]>[0]]>(TASK_BINDING_QUERY),
     (request) => tasks?.binding(request));
@@ -1428,7 +1444,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       if (!sameChild(child, admission?.binding) || admission.sequence !== childSequence + 1 || typeof admission.message !== "string") return;
       childSequence = admission.sequence;
       if (admission.live && activeChild?.live && !activeChild.oneShot && !admission.outputSchema &&
-          samePrincipal(admission.auth, activeChild.auth) && taskOwner(admission.auth) === taskOwner(activeChild.auth) &&
+          running?.budgetRequester === undefined && samePrincipal(admission.auth, activeChild.auth) && taskOwner(admission.auth) === taskOwner(activeChild.auth) &&
           steering !== undefined && running?.cancelledBy === undefined && childInbox.length === childSteers.size) {
         const message: ModelMessage = { role: "user", content: userContent([admission.message], admission.files) };
         if (activeChild.live.interactions && wf.patched("withdraw-approval-on-child-steer")) {
@@ -1809,6 +1825,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         auth: channel.auth,
       });
       channel.state = received.state;
+      channel.requestInput = received.requestInput;
       // The activity that delivers the turn has a copy of the state from before this delivery.
       // Keep what the delivery changed, to put it back when that activity returns its copy.
       if (delivering !== undefined) {
@@ -2057,6 +2074,107 @@ export async function agentSession(input: SessionInput): Promise<void> {
     settle({ type: "awaiting-input", ...pause });
   };
 
+  const checkSessionUsageLimit = (agent: AgentManifest) => {
+    const policy = agent.sessionUsage;
+    if (policy === false) return undefined;
+    const readings = { total: usage, window: usageSince(usage, approvedAt) };
+    const { window } = readings;
+    const readable = Object.values(window).every((value) => Number.isFinite(value) && value >= 0);
+    if (readable && window.inputTokens === 0 && window.outputTokens === 0 && !window.costUsd && !window.marketCostUsd) return undefined;
+    if (policy === undefined && readable && !DEFAULT_SESSION_USAGE_LIMIT(readings)) return undefined;
+    if (!wf.patched("session-usage-limit")) return undefined;
+    const failure = { ...SESSION_USAGE_LIMIT_REACHED, details: readings };
+    if (!policy || !readable) return failure;
+    return evaluateSessionUsage(input.agent, policy.revision, readings).then((exceeded) => exceeded ? failure : undefined);
+  };
+
+  const stopBudgetTurn = (turn: NonNullable<typeof running>, decisionId: string) => {
+    if (turn.cancelledBy !== undefined) return;
+    turn.cancelledBy = decisionId;
+    tasks?.stopWorking("session usage continuation declined");
+    turn.scope.cancel();
+  };
+
+  const budgetInteractionOpen = () => interactions.pending().some(({ request }) => request.kind === "budget");
+
+  const enforceBudget = (
+    agent: AgentManifest, turn: NonNullable<typeof running>, ref: TurnRef, transport: MessageInput["interactionTransport"],
+  ): Promise<void> | undefined => {
+    if (budgetInteractionOpen()) {
+      return wf.condition(() => !budgetInteractionOpen()).then(() => enforceBudget(agent, turn, ref, transport));
+    }
+    const check = checkSessionUsageLimit(agent);
+    if (check === undefined) return undefined;
+    return Promise.resolve(check).then((failure) => failure && requestBudgetContinuation(agent, turn, ref, transport, failure));
+  };
+
+  const requestBudgetContinuation = async (
+    agent: AgentManifest, turn: NonNullable<typeof running>, ref: TurnRef, transport: MessageInput["interactionTransport"],
+    failure: SessionUsageError,
+  ) => {
+    const requester = ref.auth;
+    const acceptsResponse = schedule?.instance === undefined &&
+      (channel === undefined ? transport !== undefined : channel.requestInput === true) &&
+      (child === undefined || activeChild?.live?.interactions === true);
+    if (!acceptsResponse || !identified(requester) || (agent.sessionUsage && agent.sessionUsage.onExceed === "fail")) {
+      throw wf.ApplicationFailure.nonRetryable(failure.message, failure.code, failure.details);
+    }
+    const suffix = `:${turn.id.slice(5)}:limit:usage:${windowIndex}`;
+    const sessionId = info.workflowId.slice(info.workflowId.indexOf(":", 5) + 1);
+    const localId = child === undefined && sessionId.length + suffix.length <= 128 && !sessionId.startsWith(RELAY_ID_PREFIX)
+      ? sessionId : info.runId;
+    const interactionId = localId + suffix;
+    const row = interactions.openBudget(interactionId, turn.id, requester);
+    turn.budgetRequester = requester;
+    pauseForInteractions();
+    try {
+      if (child !== undefined) await openChildInteraction(row.pending);
+      if (channel !== undefined) await finishDelivery();
+      await wf.condition(() => row.resolution !== undefined);
+      if (turn.budgetAnswerFrom !== undefined && row.resolution?.decision !== undefined) {
+        await receive(turn.budgetAnswerFrom, { answers: [{ interactionId, optionId: row.resolution.decision.response.decision }] });
+      }
+    } catch (error) {
+      interactions.settle(row, "interrupted");
+      throw error;
+    } finally {
+      if (channel !== undefined && delivering === undefined) startDelivery();
+      delete turn.budgetRequester;
+      delete turn.budgetAnswerFrom;
+      if (child !== undefined) {
+        const declinedUsage = row.resolution?.outcome === "declined" && usage !== reportedChildUsage
+          ? usageSince(usage, reportedChildUsage) : undefined;
+        if (declinedUsage !== undefined) reportedChildUsage = usage;
+        closeChildInteraction(interactionId, row.resolution?.outcome ?? "failed", row.resolution?.responseId, declinedUsage);
+      }
+    }
+    const resolution = row.resolution!;
+    if (resolution.outcome === "accepted") return;
+    if (resolution.outcome === "declined") {
+      stopBudgetTurn(turn, resolution.responseId ?? interactionId);
+      await turn.scope.cancelRequested;
+    }
+    throw wf.ApplicationFailure.nonRetryable(failure.message, failure.code, failure.details);
+  };
+
+  const takeBudgetMessages = async (turn: NonNullable<typeof running>) => {
+    const taken: { message: Queued; text: string; content: ModelMessage }[] = [];
+    for (const message of turn.budgetMessages ?? []) {
+      if (!inbox.includes(message)) continue;
+      const text = await accept(message);
+      const index = inbox.indexOf(message);
+      if (index === -1) continue;
+      inbox.splice(index, 1);
+      if (message.id !== undefined && !message.admissionOnly) waiting.push(message.id);
+      appendEphemeralContext(turn, message.ephemeralContext);
+      const content = { role: "user" as const, content: userContent([...(message.context ?? []), text], message.files) };
+      events.publish({ type: "message.user", text: message.text, ...(message.id !== undefined && { id: message.id }) });
+      taken.push({ message, text, content });
+    }
+    delete turn.budgetMessages;
+    return taken;
+  };
+
   const childCallOf = ({ binding, sequence, callId }: ChildCall): ChildCall => ({ binding, sequence, callId });
   const relayId = (id: string) => `${RELAY_ID_PREFIX}${id}`;
   const notifyParent = async (notice: ChildInteractionNotice) => {
@@ -2076,10 +2194,12 @@ export async function agentSession(input: SessionInput): Promise<void> {
       throw childInteractionError;
     }
   };
-  const closeChildInteraction = (id: string, outcome: Parameters<Interactions["settle"]>[1], responseId?: string) => {
+  const closeChildInteraction = (
+    id: string, outcome: Parameters<Interactions["settle"]>[1], responseId?: string, usage?: TokenUsage,
+  ) => {
     const admission = childCallOf(activeChild!);
     const settled = wf.CancellationScope.nonCancellable(() =>
-      notifyParent({ kind: "settled", admission, id, outcome, ...(responseId && { responseId }) }));
+      notifyParent({ kind: "settled", admission, id, outcome, ...(responseId && { responseId }), ...(usage && { usage }) }));
     if (wf.patched("close-orphaned-interaction-child")) {
       relaySettlements.add(settled);
       void settled.finally(() => relaySettlements.delete(settled));
@@ -2126,8 +2246,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
     const id = relayId(notice.id);
     if (notice.kind === "opened") {
       const pending = notice.pending;
-      if (pending?.interactionId !== notice.id || pending.subject == null || !("callId" in pending.subject) ||
-          pending.request?.kind === "client-tool" || !["approval", "question", "sign-in"].includes(pending.request?.kind) ||
+      const isBudget = pending?.request?.kind === "budget" && isBudgetInteraction(notice.id);
+      if (pending?.interactionId !== notice.id || pending.subject == null ||
+          pending.request.kind === "client-tool" || (!isBudget && (!("callId" in pending.subject) ||
+            !["approval", "question", "sign-in"].includes(pending.request?.kind))) ||
           utf8Length(JSON.stringify(pending)) > 16 * 1024 ||
           (pending.expiresAt !== undefined && pending.expiresAt <= Date.now())) return;
       const pauseDeadline = wf.patched("pause-call-for-forwarded-interaction");
@@ -2144,7 +2266,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
           request: { ...pending.request, title: call.name },
           origin: {
             sessionId: notice.admission.binding.childId, interactionId: notice.id,
-            call: { callId: pending.subject.callId, name: pending.toolName, ...(pending.input !== null && { input: pending.input as ProtocolJson }) },
+            ...("callId" in pending.subject && { call: {
+              callId: pending.subject.callId, name: pending.toolName,
+              ...(pending.input !== null && { input: pending.input as ProtocolJson }),
+            } }),
           },
         },
       })) {
@@ -2167,6 +2292,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
       // even when the child acknowledges receipt in an earlier workflow task.
       if (notice.kind === "settled") {
         interactions.acknowledgeRelay(row, notice.responseId, "applied", notice.outcome);
+        if (row.pending.request.kind === "budget" && notice.outcome === "declined") {
+          recordUsage(notice.usage);
+          stopBudgetTurn(turn, notice.responseId ?? id);
+        }
       } else if (!notice.accepted) {
         interactions.acknowledgeRelay(row, notice.responseId, "refused");
       }
@@ -2230,6 +2359,13 @@ export async function agentSession(input: SessionInput): Promise<void> {
     }, (row, decision) => {
       if (!applied) appendEphemeralContext(turn, response.ephemeralContext);
       applied = true;
+      if (row.kind === "budget") {
+        if (decision.decision === "approve") {
+          approvedAt = usage;
+          windowIndex++;
+        }
+        return;
+      }
       if (auth !== undefined && decision.decision === "approve" && row.generation === auth.generation &&
           samePrincipal(row.requester, decision.principal)) {
         auth.steeredBy = [];
@@ -2268,7 +2404,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     if (activeChild === undefined || !sameChild(activeChild.binding, admission.binding) ||
         activeChild.callId !== admission.callId || activeChild.sequence !== admission.sequence ||
         !samePrincipal(auth, activeChild.auth) || taskOwner(auth) !== taskOwner(activeChild.auth) ||
-        running?.cancelledBy !== undefined || hasMessage() ||
+        running?.cancelledBy !== undefined || (!isBudgetInteraction(answer.interactionId) && hasMessage()) ||
         (ephemeralContext !== undefined && validateEphemeralContext(ephemeralContext))) return false;
     const question = asked;
     if (question?.relayId === answer.interactionId && question.relayEnding === undefined &&
@@ -2292,7 +2428,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       appendEphemeralContext(running, ephemeralContext);
       return true;
     }
-    if (!answer.interactionId.startsWith(APPROVAL_ID_PREFIX)) return false;
+    if (!answer.interactionId.startsWith(APPROVAL_ID_PREFIX) && !isBudgetInteraction(answer.interactionId)) return false;
     await recordResponse({ deliveryId: responseId, answers: [answer], auth, ephemeralContext }, responseId);
     return true;
   };
@@ -3197,7 +3333,11 @@ export async function agentSession(input: SessionInput): Promise<void> {
     if (prepared.messages.length === 0) return;
     // An activity that starts late would send the request after the entry is gone, so the activity has the
     // rest of the entry's lifetime and no more.
-    const unstreamed = activityModels({ startToCloseTimeout: "2 minutes", scheduleToCloseTimeout: left, retry: { maximumAttempts: 3 } });
+    const budget = checkSessionUsageLimit(kept.agent);
+    if (budget !== undefined && await budget !== undefined) return endKeepWarm(kept, "usage-limit");
+    const unstreamed = activityModels({
+      startToCloseTimeout: "2 minutes", scheduleToCloseTimeout: left, retry: { maximumAttempts: 3 },
+    }, recordUsage);
     let settled = false;
     const scope = new wf.CancellationScope();
     const request = scope
@@ -3304,6 +3444,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
       ...(withdrawals.size > 0 && { withdrawals: [...withdrawals] }),
       turnEnds,
       ...(Object.keys(compaction).length > 0 ? { compaction } : {}),
+      ...(includeApprovals && usage !== ZERO_USAGE && { budget: {
+        total: usage, approvedAt, windowIndex,
+        ...(child !== undefined && { reportedChildUsage }),
+      } }),
       ...(dynamicCompactionProfile !== undefined && { dynamicCompactionProfile }),
       preparedCompaction: carriedCompaction(background, messages),
       initiator: initiator ?? null,
@@ -3464,9 +3608,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
       const forwarded = taskIdentity !== undefined && interactions.hasRelays() &&
         wf.patched("withdraw-forwarded-interaction");
       const relaysOnly = held === undefined && forwarded;
-      const pending = held !== undefined || relaysOnly ? interactions.pending() : [];
+      const pending = held !== undefined || relaysOnly || running?.budgetRequester !== undefined ? interactions.pending() : [];
       const requester = held !== undefined ? samePrincipal(auth, held.identity.current) :
         relaysOnly && samePrincipal(auth, taskIdentity?.current) && matchesTaskCaller(message);
+      const budgetPrompt = pending.find(({ request }) => request.kind === "budget");
       const duringApproval = pending.length > 0 || (held?.evaluating ?? 0) > 0;
       if (duringApproval && inbox.length + deferred.length >= 32) {
         throw wf.ApplicationFailure.nonRetryable("The approval turn has too many queued messages.", "InteractionConflict");
@@ -3478,6 +3623,36 @@ export async function agentSession(input: SessionInput): Promise<void> {
 
       const explicitTurn = message.history !== undefined || message.outputSchema !== undefined || message.replyTo !== undefined ||
         message.clientTools !== undefined;
+      if (budgetPrompt !== undefined && running !== undefined) {
+        const budgetTurn = running;
+        const budgetRequester = budgetTurn.budgetRequester ?? taskIdentity?.current;
+        const sameChannel = channel !== undefined && message.channel?.name === channel.name;
+        const fromRequester = identified(auth) && samePrincipal(auth, budgetRequester) &&
+          (channel === undefined || sameChannel);
+        if (fromRequester && !explicitTurn && !message.schedule && message.turnPolicy !== "idle" &&
+            (message.interactionTransport !== undefined || message.capabilities?.requestInput === true || sameChannel)) {
+          const typed = budgetPrompt.request.kind === "budget"
+            ? answerFromText(message.text, { interactionId: budgetPrompt.interactionId, request: budgetPrompt.request })
+            : undefined;
+          if (typed?.optionId !== undefined) {
+            budgetTurn.budgetAnswerFrom = message.channel;
+            if (!message.admissionOnly) waiting.push(id);
+            try {
+              await recordResponse({ deliveryId: id, answers: [typed], auth });
+            } catch (error) {
+              const position = waiting.indexOf(id);
+              if (position !== -1) waiting.splice(position, 1);
+              throw error;
+            }
+            return await wait();
+          }
+        }
+        inbox.push(message);
+        if (fromRequester && !explicitTurn && !message.schedule && message.turnPolicy !== "idle") {
+          (budgetTurn.budgetMessages ??= new Set()).add(message);
+        }
+        return await wait();
+      }
       const first = pending[0];
       const typedApproval = requester && identified(auth) && message.interactionTransport !== undefined &&
         !message.schedule && !explicitTurn && first?.request.kind === "approval"
@@ -3760,13 +3935,36 @@ export async function agentSession(input: SessionInput): Promise<void> {
   // An answer has no ID of its own, so the ID of its update names it. A second
   // answer to the same question is another update, and the session refuses it.
   const answerKey = () => `answer:${wf.currentUpdateInfo()?.id}`;
+  const channelBudgetResponse = (input: AnswerInput): RespondInput => {
+    if (input.channel === undefined || input.channel.name !== channel?.name || !identified(input.channel.auth)) {
+      throw wf.ApplicationFailure.nonRetryable("Only the requester can approve more session usage.", "InteractionForbidden");
+    }
+    return {
+      deliveryId: answerKey(), auth: input.channel.auth,
+      answers: [{ interactionId: input.callId, optionId: input.answer }],
+    };
+  };
 
   wf.setHandler(
     wf.defineUpdate<TurnOutcome, [AnswerInput]>(ANSWER_UPDATE),
-    async ({ answer, channel: from, id, admissionOnly, ephemeralContext }) => {
+    async (input) => {
+      const { answer, channel: from, id, admissionOnly, ephemeralContext } = input;
       const key = answerKey();
       const earlier = settled.get(key);
       if (earlier !== undefined) return earlier;
+      if (isBudgetInteraction(input.callId)) {
+        const response = channelBudgetResponse(input);
+        if (running !== undefined) running.budgetAnswerFrom = from;
+        waiting.push(key);
+        try {
+          await recordResponse(response);
+        } catch (error) {
+          const index = waiting.indexOf(key);
+          if (index !== -1) waiting.splice(index, 1);
+          throw error;
+        }
+        return await outcomeOf(key);
+      }
       Object.assign(asked as Asked, { answer }, from !== undefined && { from }, id !== undefined && { answerId: id });
       appendEphemeralContext(running, ephemeralContext);
       if (admissionOnly) {
@@ -3794,6 +3992,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
           throw wf.ApplicationFailure.nonRetryable("The question belongs to a different principal.", "InteractionForbidden");
         }
         if (settled.has(answerKey())) return;
+        if (isBudgetInteraction(input.callId)) {
+          interactions.validate(channelBudgetResponse(input), Date.now());
+          return;
+        }
         if (input.channel !== undefined && !matchesTaskCaller({ channel: input.channel })) {
           throw wf.ApplicationFailure.nonRetryable("The question belongs to a different principal.", "InteractionForbidden");
         }
@@ -3900,7 +4102,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     const inputTokens = kept.contextTokens ?? Math.ceil(kept.bytes / 4);
     events.publish({ type: "context.started", changeId, kind: "compaction", inputTokens });
     try {
-      const { text } = await runClaudeCodeTurn({
+      const { text, usage: summaryUsage } = await runClaudeCodeTurn({
         agent: input.agent,
         turn: ref,
         claudeSession: kept.id,
@@ -3909,6 +4111,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         summarize: true,
         ...(agent?.dynamicDefinitions && { recordedManifest: agent }),
       });
+      recordUsage(summaryUsage);
       if (text.trim() === "") throw new Error("The model returned an empty summary of the conversation.");
       if (pendingCompact?.scope !== undefined && claude !== kept) throw new Error("The conversation was cleared.");
       const fresh = (claude = claudeKept(wf.uuid4(), [], text));
@@ -3933,10 +4136,25 @@ export async function agentSession(input: SessionInput): Promise<void> {
     ref: TurnRef,
     scope: wf.CancellationScope,
     prompt: ClaudePromptPart[],
-    said: number
+    said: number,
+    turn: NonNullable<typeof running>,
+    transport: MessageInput["interactionTransport"],
   ) => {
     let kept = (claude ??= claudeKept(wf.uuid4()));
-    if (kept.bytes >= claudeLimitBytes) kept = await summarizeClaude(kept, ref, said, agent);
+    if (kept.bytes >= claudeLimitBytes) {
+      const beforeSummaryUsage = usage;
+      kept = await summarizeClaude(kept, ref, said, agent);
+      if (usage !== beforeSummaryUsage) {
+        const budget = enforceBudget(agent, turn, ref, transport);
+        if (budget !== undefined) await budget;
+        if (turn.budgetMessages !== undefined) {
+          for (const queued of await takeBudgetMessages(turn)) {
+            messages.push(queued.content);
+            prompt.push(...claudeParts(queued.message, queued.text));
+          }
+        }
+      }
+    }
     if (
       kept.summary !== undefined &&
       kept.batches.some((batch) => batch.lines.some((line) => (line.type === "user" || line.type === "assistant") && line.uuid !== undefined))
@@ -3966,6 +4184,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       });
       // A result of Claude Code named these messages as read. The transcript names each of them too, but for
       // the messages that Claude Code answered together. Those are read as well.
+      recordUsage(reply.usage);
       for (const uuid of reply.read ?? []) {
         const steer = open.steers?.handed.get(uuid);
         if (steer !== undefined) readSteer(open, steer);
@@ -3984,6 +4203,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
 
   const authorizeTurnStop = (auth: SessionAuthContext | null | undefined) => {
     const held = running?.approval?.identity;
+    if (running?.budgetRequester !== undefined && !samePrincipal(running.budgetRequester, auth) &&
+        !samePrincipal(initiator, auth)) {
+      throw wf.ApplicationFailure.nonRetryable("Only the requester or session owner can stop this turn.", "InteractionForbidden");
+    }
     if (held !== undefined && identified(auth) && !samePrincipal(held.current, auth) && !samePrincipal(held.initiator, auth)) {
       throw wf.ApplicationFailure.nonRetryable("Only the requester or session owner can stop this turn.", "InteractionForbidden");
     }
@@ -4291,9 +4514,12 @@ export async function agentSession(input: SessionInput): Promise<void> {
         if (message.id !== undefined && !message.admissionOnly) waiting.push(message.id);
       }
       if (ids.length > 0) startDelivery(ids);
+      const lastMessage = batch.at(-1);
+      const budgetTransport = lastMessage?.interactionTransport ?? (lastMessage?.capabilities?.requestInput === true ? "http" : undefined);
       const outputSchema = batch.findLast((message) => message.outputSchema !== undefined)?.outputSchema;
       const asker = batch.findLast((message) => message.replyTo !== undefined && message.id !== undefined);
       let ended: TurnEnding | undefined;
+      let terminalBudgetError: wf.ApplicationFailure | undefined;
 
       const finished: ModelMessage[] = [];
       const finishedSteps = new Set<number>();
@@ -4528,11 +4754,19 @@ export async function agentSession(input: SessionInput): Promise<void> {
             if (outputSchema !== undefined) {
               throw new Error("An agent on the Claude Code harness cannot answer a message that has an `outputSchema`.");
             }
+            const budget = enforceBudget(agent, turn, ref, budgetTransport);
+            if (budget !== undefined) await budget;
+            for (const queued of turn.budgetMessages === undefined ? [] : await takeBudgetMessages(turn)) {
+              messages.push(queued.content);
+              said.push(...claudeParts(queued.message, queued.text));
+            }
             const announcedParts = announced.map((message) => ({ type: "text" as const, text: String(message.content) }));
             const ephemeralParts = turnEphemeral.map((message) => ({ type: "text" as const, text: String(message.content) }));
             const prompt = [...announcedParts, ...ephemeralParts, ...said];
             if (legacyBudget) charge([agent, prompt], "The Claude Code turn request");
-            const reply = await runInClaudeCode(agent, ref, turn.scope, prompt, messages.length - (heard - announced.length));
+            const reply = await runInClaudeCode(
+              agent, ref, turn.scope, prompt, messages.length - (heard - announced.length), turn, budgetTransport,
+            );
             const text = reply.silent ? "" : reply.text;
             if (text !== "") messages.push({ role: "assistant", content: text });
             if (measuresClaude && claude !== undefined && reply.contextTokens !== undefined) {
@@ -4541,7 +4775,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
             const tokenLimit =
               measuresClaude && agent.compaction !== undefined ? compactionLimits(agent.compaction).threshold : undefined;
             const full = tokenLimit !== undefined && (claude?.contextTokens ?? 0) >= tokenLimit;
-            if (claude !== undefined && (full || claude.bytes >= claudeLimitBytes)) {
+            const summaryBudget = claude !== undefined && (full || claude.bytes >= claudeLimitBytes)
+              ? checkSessionUsageLimit(agent) : undefined;
+            if (claude !== undefined && (full || claude.bytes >= claudeLimitBytes) &&
+                (summaryBudget === undefined || await summaryBudget === undefined)) {
               const start = messages.indexOf(turnInput[0] as ModelMessage);
               await summarizeClaude(claude, ref, start < 0 ? 0 : messages.length - start, agent).catch((error: unknown) => {
                 if (wf.isCancellation(error)) throw error;
@@ -4640,6 +4877,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
               ...(!perStep && call.providerOptions !== undefined && { providerOptions: call.providerOptions }),
               prepareStep: async ({ messages: given, steps: done, stepNumber: localStep, experimental_steeringMessages }) => {
                 const stepNumber = stepBase + localStep;
+                const budget = enforceBudget(agent, turn, ref, budgetTransport);
+                if (budget !== undefined) await budget;
+                const budgetMessages = turn.budgetMessages === undefined ? [] :
+                  (await takeBudgetMessages(turn)).map(({ content }) => content);
                 const unread = (turn.approval ?? turn.prospectiveApproval)?.unreadSteering;
                 const readSteers: ModelMessage[] = [...(experimental_steeringMessages ?? [])];
                 for (const message of experimental_steeringMessages ?? []) {
@@ -4655,6 +4896,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 const hadSuffix = suffix.size > 0;
                 let next = hadSuffix ? unmarked.filter((message) => !suffix.has(message)) : unmarked;
                 suffix = new Set();
+                if (budgetMessages.length > 0) {
+                  injected.set(stepNumber, budgetMessages);
+                  next = [...next, ...budgetMessages];
+                }
                 if (taskIdentity !== undefined && tasks !== undefined) {
                   const steers = heldSteers.splice(0);
                   for (const steer of steers) {
@@ -4663,7 +4908,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   }
                   const arrived = [...steers.map(({ message }) => message), ...tasks.takeResults(taskIdentity)];
                   if (arrived.length > 0) {
-                    injected.set(stepNumber, arrived);
+                    injected.set(stepNumber, [...budgetMessages, ...arrived]);
                     next = [...next, ...arrived];
                   }
                 }
@@ -4850,7 +5095,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
                     );
                   }
                   return descriptor === undefined && agent.modelProfile?.anthropicCache === undefined &&
-                    taskIdentity === undefined && append.length === 0 && settings === undefined && !hadSuffix &&
+                    taskIdentity === undefined && budgetMessages.length === 0 && append.length === 0 && settings === undefined && !hadSuffix &&
                     !hasNativeCompactionRecord(next) &&
                     !hasNativeCompactionTrigger(offered.modelProfile, baseStepProviderOptions)
                     ? undefined
@@ -4860,6 +5105,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   compactedMedia ??= new Set();
                   for (const handle of toolMediaHandles(next)) compactedMedia.add(handle);
                 }
+                const beforeCompactionUsage = usage;
                 const base = await compact(
                   offered,
                   own(next),
@@ -4880,6 +5126,14 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 );
                 const headLength = compactionHeadLength(base);
                 const activeUserInstructions = effective.userInstructions ?? [];
+                if (usage !== beforeCompactionUsage) {
+                  const budget = enforceBudget(offered, turn, ref, budgetTransport);
+                  if (budget !== undefined) await budget;
+                  if (turn.budgetMessages !== undefined) {
+                    const additions = (await takeBudgetMessages(turn)).map(({ content }) => content);
+                    base.push(...additions);
+                  }
+                }
                 const reannounced = pendingUserInstructions(activeUserInstructions, userMessageTexts(base));
                 const rebasedBase =
                   reannounced.length === 0
@@ -5079,9 +5333,15 @@ export async function agentSession(input: SessionInput): Promise<void> {
             signIns.clear();
             if (delivering === undefined) startDelivery();
           }
+          if (error instanceof wf.ApplicationFailure && error.type === SESSION_USAGE_LIMIT_REACHED.code) {
+            terminalBudgetError = error;
+          }
           const message = turn.hookFailure ?? rootMessage(error);
-          events.publish({ type: "turn.error", message });
-          ended = { type: "error", message };
+          const budgetError = terminalBudgetError === undefined ? undefined : {
+            ...SESSION_USAGE_LIMIT_REACHED, details: terminalBudgetError.details?.[0] as { total: TokenUsage; window: TokenUsage },
+          };
+          events.publish({ type: "turn.error", message, ...(budgetError && { error: budgetError }) });
+          ended = { type: "error", message, ...(budgetError && { error: budgetError }) };
           settle(ended);
         } else {
           stopped = true;
@@ -5145,13 +5405,19 @@ export async function agentSession(input: SessionInput): Promise<void> {
           ending = "expired";
           return;
         }
-        await reportChildOutcome(admission, outcome ?? { type: "cancelled" });
+        await reportChildOutcome(admission, outcome ?? { type: "cancelled" }, undefined,
+          usage !== reportedChildUsage ? usageSince(usage, reportedChildUsage) : undefined);
+        reportedChildUsage = usage;
         if (outcome?.type === "reply") {
           for (const correction of consumedCorrections) {
             await reportChildOutcome(correction, { type: "reply", text: "" }, { callId: admission.callId });
           }
         }
         consumedCorrections.length = 0;
+      }
+      if (terminalBudgetError !== undefined && outcome?.type === "error" && outcome.error !== undefined) {
+        events.publish({ type: "session.ended", outcome: "failed", turnId: turn.id, error: outcome.error });
+        throw terminalBudgetError;
       }
       if (completed !== undefined) {
         const done = completed as { turn: TurnRef; messages: ModelMessage[] };
@@ -5187,23 +5453,26 @@ export async function agentSession(input: SessionInput): Promise<void> {
             bgSettings.strategy === "native" && !canRunNativeCompaction(bg.agent.modelProfile, messages);
           if (!skipStrictNative && shouldCompact(messages, compaction, bgLimits, bg.overhead)) {
             try {
-              const mediaBefore = tracksMediaReferences() ? toolMediaHandles(messages) : undefined;
-              const base = await compact(
-                bg.agent,
-                messages,
-                bgLimits,
-                bg.overhead,
-                {
-                  turn: bg.turn,
-                  sequence,
-                  input: turnInput,
-                  step: bg.step,
-                },
-                bg.turnCall,
-                { idle: true, thresholdShare: bgSettings.afterTurnThreshold },
-              );
-              installIdleCompaction(bg.agent, base, mediaBefore);
-              if (mediaBefore !== undefined && releasingMedia !== undefined) await releasingMedia;
+              const budget = checkSessionUsageLimit(bg.agent);
+              if (budget === undefined || await budget === undefined) {
+                const mediaBefore = tracksMediaReferences() ? toolMediaHandles(messages) : undefined;
+                const base = await compact(
+                  bg.agent,
+                  messages,
+                  bgLimits,
+                  bg.overhead,
+                  {
+                    turn: bg.turn,
+                    sequence,
+                    input: turnInput,
+                    step: bg.step,
+                  },
+                  bg.turnCall,
+                  { idle: true, thresholdShare: bgSettings.afterTurnThreshold },
+                );
+                installIdleCompaction(bg.agent, base, mediaBefore);
+                if (mediaBefore !== undefined && releasingMedia !== undefined) await releasingMedia;
+              }
             } catch (error) {
               if (wf.isCancellation(error)) throw error;
               wf.log.warn("teve could not compact a conversation after a turn", { error: rootMessage(error) });
@@ -5241,7 +5510,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
       // An internal close signal cancels the scope, not the workflow execution.
       if (childClosedByParent && wf.patched("complete-child-on-parent-close")) return;
     } else {
-      sessionEndError = { code: "SESSION_FAILED", message: rootMessage(error) };
+      sessionEndError = error instanceof wf.ApplicationFailure && error.type === SESSION_USAGE_LIMIT_REACHED.code
+        ? SESSION_USAGE_LIMIT_REACHED : { code: "SESSION_FAILED", message: rootMessage(error) };
     }
     throw error;
   } finally {

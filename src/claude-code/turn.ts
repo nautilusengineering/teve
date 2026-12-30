@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { ApplicationFailure, Context, log } from "@temporalio/activity";
 import { CancelledFailure } from "@temporalio/common";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
+import { addTokenUsage, ZERO_USAGE, type TokenUsage } from "../session-budget.js";
 import { rootMessage } from "../shared.js";
 import type { ArtifactTarget } from "../tools/media-result.js";
 import {
@@ -46,6 +47,7 @@ export interface ClaudeTurnInput {
 }
 
 export interface ClaudeTurnResult {
+  usage?: TokenUsage;
   text: string;
   silent?: boolean;
   contextTokens?: number;
@@ -575,9 +577,10 @@ export async function runClaudeTurn(input: ClaudeTurnInput, deps: ClaudeTurnDeps
     let stderr = "";
     let started: ClaudeUsage | undefined;
     let contextTokens: number | undefined;
+    let totalUsage: TokenUsage | undefined;
     const measured = () => {
       const named = [...handed].filter((uuid) => read.has(uuid));
-      return { ...(contextTokens !== undefined && { contextTokens }), ...(named.length > 0 && { read: named }) };
+      return { ...(contextTokens !== undefined && { contextTokens }), ...(named.length > 0 && { read: named }), ...(totalUsage !== undefined && { usage: totalUsage }) };
     };
 
     const runSdkQuery = async (config: {
@@ -710,6 +713,14 @@ export async function runClaudeTurn(input: ClaudeTurnInput, deps: ClaudeTurnDeps
             } else if (event.type === "message_delta" && event.delta?.stop_reason != null) {
               const { usage } = event;
               contextTokens = inputTokens(started, usage) ?? contextTokens;
+              if (started !== undefined || usage !== undefined) {
+                totalUsage = addTokenUsage(totalUsage ?? ZERO_USAGE, {
+                  inputTokens: inputTokens(started, usage) ?? 0,
+                  outputTokens: usage?.output_tokens ?? started?.output_tokens ?? 0,
+                  cacheReadTokens: usage?.cache_read_input_tokens ?? started?.cache_read_input_tokens ?? 0,
+                  cacheWriteTokens: usage?.cache_creation_input_tokens ?? started?.cache_creation_input_tokens ?? 0,
+                });
+              }
               const cached = (usage?.cache_read_input_tokens ?? 0) + (usage?.cache_creation_input_tokens ?? 0);
               publish({
                 type: "finish",
