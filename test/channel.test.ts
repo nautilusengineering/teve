@@ -1,8 +1,9 @@
-import { rmSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import type { Client } from "@temporalio/client";
-import { TestWorkflowEnvironment } from "@temporalio/testing";
+import { MockActivityEnvironment, TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { afterAll, beforeAll, expect, test } from "vitest";
+import { createActivities } from "../src/activities.js";
 import { channelFileUrl, getMessages, sendMessage, sessionWorkflowId } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
 import { AgentRegistry, type ChannelHandler, createChannelHandler, createTeveWorker } from "../src/worker.js";
@@ -12,6 +13,7 @@ import { createMockProvider } from "./mock-model.js";
 
 const mock = createMockProvider();
 let root: string;
+let registry: AgentRegistry;
 let environment: TestWorkflowEnvironment;
 let client: Client;
 let worker: Worker;
@@ -33,7 +35,81 @@ const shown = (thread: string) => {
 beforeAll(async () => {
   Runtime.install({ logger: new DefaultLogger("ERROR") });
   root = copyFixture();
-  const registry = new AgentRegistry(root);
+  const waiter = root + "/agents/waiter";
+  writeFileSync(waiter + "/channels/silent.ts", `
+    import { defineChannel } from "@nautilusengineering/teve/channels";
+    export default defineChannel({ routes: [] });
+  `);
+  writeFileSync(waiter + "/channels/intake.ts", `
+    import { defineChannel, POST } from "@nautilusengineering/teve/channels";
+    import chat from "./chat.js";
+    export default defineChannel({
+      routes: [POST("/intake", async (_request, ctx) => {
+        const delivery = await ctx.to(chat, { threadId: "test:intake", adapterName: "test" }).send(
+          'call forward {"mode":"identity"}', {
+            auth: { authenticator: "intake", principalType: "service", principalId: "verified-event", attributes: {} },
+            metadata: { source: "intake" },
+            history: [{ role: "assistant", text: "Earlier investigation" }],
+            context: ["Incoming incident"],
+            idempotencyKey: "intake:event-1",
+            turnPolicy: { mode: "queue" },
+            title: "Investigate",
+          },
+        );
+        const [started] = await Array.fromAsync(delivery.stream());
+        return Response.json({ sessionId: delivery.sessionId, started });
+      })],
+    });
+  `);
+  writeFileSync(waiter + "/tools/forward.ts", `
+    import { defineTool } from "@nautilusengineering/teve";
+    import { defineChannel } from "@nautilusengineering/teve/channels";
+    import chat from "../channels/chat.js";
+    import silent from "../channels/silent.js";
+    export default defineTool({
+      description: "Forward a request to chat.",
+      inputSchema: { type: "object" },
+      async execute({ mode }, ctx) {
+        if (mode === "identity") return ctx.session.auth;
+        if (mode === "messages") return { messages: ctx.messages, channel: ctx.channel };
+        const channel = mode === "foreign" ? defineChannel({ routes: [] }) : mode === "silent" ? silent : chat;
+        const target = { threadId: "test:" + mode, adapterName: "test",
+          ...(mode === "large-target" && { transient: "x".repeat(270000) }),
+        };
+        const auth = ctx.session.auth.current;
+        if (mode === "spoof") auth.attributes.tenant = "other";
+        const delivery = await ctx.to(channel, target).send('call forward {"mode":"identity"}', {
+          auth, idempotencyKey: mode === "invalid" ? "" : ctx.session.id + ":" + ctx.callId,
+          history: [{ role: "assistant", text: "Prior answer" }], context: ["Background"], turnPolicy: "queue",
+        });
+        return { id: delivery.sessionId, reply: (await delivery.result()).reply };
+      },
+    });
+  `);
+  writeFileSync(waiter + "/tools/fork.ts", `
+    import { defineWorkflowTool } from "@nautilusengineering/teve";
+    import chat from "../channels/chat.js";
+    let attempts = 0;
+    export default defineWorkflowTool({
+      description: "Hand off from a durable step.",
+      inputSchema: { type: "object" },
+      retries: 1,
+      async execute({ outside }, ctx) {
+        const target = { threadId: "test:retry", adapterName: "test" };
+        if (outside) ctx.to(chat, target);
+        const id = await ctx.step("send", async () => {
+          const delivery = await ctx.to(chat, target).send("Investigate", {
+            auth: ctx.session.auth.current, idempotencyKey: ctx.session.id + ":" + ctx.callId,
+          });
+          if (++attempts === 1) throw new Error("Lost the delivery receipt");
+          return delivery.sessionId;
+        });
+        await ctx.sleep("10 milliseconds");
+        return { id, attempts };
+      },
+    });
+  `);
+  registry = new AgentRegistry(root);
   expect(await registry.load()).toEqual([]);
   const cli = temporalCliPath();
   environment = await TestWorkflowEnvironment.createLocal(
@@ -61,7 +137,7 @@ const webhook = async (body: Inbound) => {
 };
 
 test("the channel's routes are the adapter's webhook", async () => {
-  expect(handler.routes()).toEqual(["GET /eve/v1/test", "POST /eve/v1/test"]);
+  expect(handler.routes()).toEqual(["GET /eve/v1/test", "POST /eve/v1/test", "POST /intake"]);
   expect(await handler(new Request("http://localhost/other", { method: "POST" }))).toBeUndefined();
 });
 
@@ -183,6 +259,104 @@ test("channel.receive starts a conversation from your side, and its delivery has
   expect(types.at(0)).toBe("turn.started");
   expect(types).toContain("content.completed");
   expect(types.at(-1)).toBe("turn.settled");
+});
+
+const caller = { authenticator: "test", principalType: "user", principalId: "alice", attributes: { tenant: "one" } };
+
+async function handoff(session: string, text: string) {
+  const events = [];
+  for await (const event of sendMessage(client, { agent: "waiter", session, text, auth: caller })) events.push(event);
+  return events;
+}
+
+test("ctx.to sends history, context and caller to the channel and returns its delivery", async () => {
+  const events = await handoff("source", 'call forward {"mode":"destination"}');
+  const result = events.find((event) => event.type === "tool.result");
+  expect(result).toMatchObject({ output: { id: "teve:waiter:chat:test:destination", reply: expect.stringContaining("alice") } });
+  const messages = await getMessages(client, { agent: "waiter", session: "chat:test:destination" });
+  expect(messages.slice(0, 2)).toEqual([
+    { role: "assistant", content: "Prior answer" }, { role: "user", content: "Background" },
+  ]);
+  expect(messages.find((message) => message.role === "tool")).toMatchObject({
+    content: [{ output: { value: { current: caller, initiator: caller } } }],
+  });
+});
+
+test("a route handoff keeps the verified service auth and send options", async () => {
+  const invoke = () => handler(new Request("http://localhost/intake", { method: "POST" }));
+  const response = await invoke();
+  expect(await response?.json()).toMatchObject({
+    sessionId: "teve:waiter:chat:test:intake",
+    started: { type: "turn.started", data: { metadata: { source: "intake" } } },
+  });
+  expect(await (await invoke())?.json()).toMatchObject({ sessionId: "teve:waiter:chat:test:intake" });
+  const history = await getMessages(client, { agent: "waiter", session: "chat:test:intake" });
+  expect(history.slice(0, 2)).toEqual([
+    { role: "assistant", content: "Earlier investigation" },
+    { role: "user", content: "Incoming incident" },
+  ]);
+  expect(history.filter((message) => message.role === "tool")).toEqual([
+    expect.objectContaining({ content: [expect.objectContaining({
+      output: { type: "json", value: {
+        current: { authenticator: "intake", principalType: "service", principalId: "verified-event", attributes: {} },
+        initiator: { authenticator: "intake", principalType: "service", principalId: "verified-event", attributes: {} },
+      } },
+    })] }),
+  ]);
+});
+
+test("ctx.messages contains the invoking model step, including context and preceding tool results", async () => {
+  await handoff("step-context", 'call forward {"mode":"identity"}');
+  const events = [];
+  for await (const event of sendMessage(client, {
+    agent: "waiter", session: "step-context", auth: caller,
+    text: 'call forward {"mode":"messages"}', context: ["Request context"],
+  })) events.push(event);
+  const result = events.find((event) => event.type === "tool.result");
+  expect(result).toMatchObject({ output: {
+    channel: { kind: "unknown", metadata: {} },
+    messages: [
+      { role: "user" }, { role: "assistant" }, { role: "tool" }, { role: "assistant" },
+      { role: "user", content: "Request context" },
+      { role: "user", content: 'call forward {"mode":"messages"}' },
+    ],
+  } });
+});
+
+test("only the Temporal message payload counts against the handoff budget", async () => {
+  const events = await handoff("large-target", 'call forward {"mode":"large-target"}');
+  expect(events.find((event) => event.type === "tool.result")).toMatchObject({
+    output: { id: "teve:waiter:chat:test:large-target" },
+  });
+});
+
+test("a retried send reaches one turn and replay skips the recorded workflow step", async () => {
+  const events = await handoff("retry-source", "call fork {}");
+  expect(events.find((event) => event.type === "tool.result")).toMatchObject({
+    output: { id: "teve:waiter:chat:test:retry", attempts: 2 },
+  });
+  await expect.poll(() => shown("test:retry"), { timeout: 20_000 }).toEqual(["You said: Investigate"]);
+  expect(await getMessages(client, { agent: "waiter", session: "chat:test:retry" })).toHaveLength(2);
+});
+
+test.each([
+  ["foreign", "not registered in this agent's channels"],
+  ["silent", "does not implement receive"],
+  ["spoof", "current caller"],
+  ["invalid", "idempotencyKey"],
+  ["outside", "inside ctx.step()"],
+])("refuses a %s handoff", async (mode, reason) => {
+  const text = mode === "outside" ? 'call fork {"outside":true}' : "call forward " + JSON.stringify({ mode });
+  const events = await handoff("reject-" + mode, text);
+  expect(events.find((event) => event.type === "tool.error")).toMatchObject({ message: expect.stringContaining(reason) });
+});
+
+test("a delegated tool cannot start a channel session", async () => {
+  const activity = new MockActivityEnvironment({}, { client });
+  await expect(activity.run(createActivities(registry).runTool, {
+    agent: "waiter", tool: "forward", input: { mode: "delegated" }, callId: "fork",
+    session: { parent: { sessionId: "root", callId: "delegate" }, auth: caller, initiator: caller, turnId: "t", turnSequence: 0 },
+  })).rejects.toThrow("delegated session");
 });
 
 const FILES = Symbol.for("teve.test.platform-files");

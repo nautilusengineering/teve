@@ -99,6 +99,8 @@ export interface MessageInput {
      * `history` does not join a turn that runs. It starts the next one.
      */
     history?: readonly SessionHistoryMessage[];
+    metadata?: import("./vendor/eve/shared/json.js").JsonObject;
+    matchSteeringCaller?: true;
     /** Requests a separate turn with a schema-validated result in data. */
     outputSchema?: Record<string, unknown>;
     /**
@@ -593,6 +595,7 @@ export type SessionEvent = InteractionEvent | {
     text: string;
     id?: string;
     answers?: string;
+    metadata?: MessageInput["metadata"];
 } | ({
     type: "question.asked";
 } & AskedQuestion) | ({

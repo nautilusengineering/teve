@@ -17,6 +17,7 @@ import { INLINE_SIGN_IN_REQUIRED } from "./tool-auth-ref.js";
 import { ApplicationFailure, Context, log } from "@temporalio/activity";
 import { WithStartWorkflowOperation, WorkflowNotFoundError, WorkflowUpdateFailedError } from "@temporalio/client";
 import { deliverSegment, projectDynamicChannel, receiveDelivery, } from "./channels/deliver.js";
+import { channelTo } from "./channels/host.js";
 import { UNKNOWN_WINDOW_THRESHOLD } from "./compaction.js";
 import { runClaudeTurn } from "./claude-code/turn.js";
 import { callConnection, connectionConfigFingerprint, PUBLIC_URL_ENV, startConnectionSignIn, } from "./connections/runtime.js";
@@ -30,7 +31,7 @@ import { checkEndsTurn, endsTurnDescription, toSchema } from "./loader.js";
 import { runHookLinesSegment, runTurnHooksSegment, } from "./hooks/runtime.js";
 import { HOOK_ACTION_SIGNAL, } from "./hooks/types.js";
 import { memoryOperationId, qualifyMemoryTools, readRecall, recalledMessage, resolveMemoryScope, } from "./memory.js";
-import { ContextContainer, contextStorage, SandboxKey } from "./sandbox/shims/context.js";
+import { ContextContainer, contextScopeValue, contextStorage, SandboxKey, withContextScopeValue } from "./sandbox/shims/context.js";
 import { dispatchFixedSchedule, dispatchOccurrence, occurrenceHost, PermanentScheduleError, reportOccurrenceFailure, setScheduleCaller, } from "./schedules/runtime.js";
 import { msToNumber } from "@temporalio/common/lib/time.js";
 import { artifactScope, releaseToolArtifactMedia, toolArtifactTarget, updateToolArtifactLease } from "./tool-artifacts.js";
@@ -39,6 +40,7 @@ import { withToolMedia } from "./tools/read-file-media.js";
 import { callProgress, toolOutputOf } from "./tools/progress.js";
 import { readSessionStream } from "./session-stream.js";
 import { registerChannelSubscription, retireSessionSubscriptions as retireSubscriptions, stopChannelSubscription, } from "./subscriptions/client.js";
+import { sameSubscriptionCaller } from "./subscriptions/identity.js";
 import { deliveryIdempotencyKey } from "./subscriptions/keys.js";
 import { parseSubscriptionStop, prepareChannelSubscription } from "./subscriptions/tools.js";
 import { DELIVER_EVENT_UPDATE, SESSION_QUEUE_MAX_BYTES, SUBSCRIPTION_CAPACITY_ERROR, SUBSCRIPTION_DEADLINE_EXPIRED, SUBSCRIPTION_INVALID_REQUEST, SUBSCRIPTION_LINEAGE_MISMATCH_ERROR, SUBSCRIPTION_QUEUE_FULL_ERROR, SUBSCRIPTION_REVOKED_ERROR, SUBSCRIPTION_REGISTRATION_REJECTED, SubscriptionCapacityError, } from "./subscriptions/types.js";
@@ -46,6 +48,7 @@ import { DYNAMIC_FRAME_QUERY, EVENTS_TOPIC, isDelegatedWorkflowId, MESSAGE_UPDAT
 import { REPLY_TOOL_NAME } from "./vendor/eve/protocol/reply-tool.js";
 import { withModelCall } from "./vendor/eve/connections/runtime/identity-hold.js";
 const HEARTBEAT_INTERVAL_MS = 4_000;
+const workflowToolStep = Symbol("workflow-tool-step");
 async function runWorkflowToolExecution(definition, value, baseCtx, recorded, cancellationSignal) {
     let cursor = 0;
     const appended = [];
@@ -79,7 +82,6 @@ async function runWorkflowToolExecution(definition, value, baseCtx, recorded, ca
         return never();
     };
     const workflowCtx = {
-        ...baseCtx,
         async step(name, fn) {
             if (suspended !== undefined)
                 return never();
@@ -90,7 +92,7 @@ async function runWorkflowToolExecution(definition, value, baseCtx, recorded, ca
             const previous = replay("step", name);
             if (previous !== undefined)
                 return structuredClone(previous.output);
-            const stepOutput = await fn();
+            const stepOutput = await withContextScopeValue(workflowToolStep, baseCtx.to, fn);
             if (suspended !== undefined)
                 return never();
             const normalized = normalizeJournalJson(stepOutput, `ctx.step("${name}") output`);
@@ -121,7 +123,8 @@ async function runWorkflowToolExecution(definition, value, baseCtx, recorded, ca
             return await triggerSuspend({ kind: "sleep", ms });
         },
     };
-    const finished = Promise.resolve().then(() => definition.execute(value, workflowCtx));
+    const ctx = Object.defineProperties(workflowCtx, Object.getOwnPropertyDescriptors(baseCtx));
+    const finished = Promise.resolve().then(() => definition.execute(value, ctx));
     const raced = await Promise.race([
         finished.then((output) => ({ kind: "done", output })),
         suspendReady.promise.then((workflowSuspend) => ({ kind: "suspend", workflowSuspend })),
@@ -665,6 +668,49 @@ export function createActivities(registry, options = {}) {
             },
         };
     }
+    function toolChannelTo(args, agent, caller, safeOutput) {
+        const context = Context.current();
+        const delegated = isInternalAgent(args.agent) || isDelegatedWorkflowId(context.info.workflowExecution?.workflowId) ||
+            args.session?.parent !== undefined || args.turn?.parent !== undefined;
+        const current = structuredClone(caller);
+        const sendTo = channelTo({ registry, client: context.client, taskQueue: context.info.taskQueue }, agent);
+        const to = (channel, target) => {
+            if (delegated)
+                throw new Error("ctx.to() isn't available in a delegated session. Send from a tool on the root agent.");
+            const checkStep = () => {
+                if (args.workflowTool && contextScopeValue(workflowToolStep) !== to) {
+                    throw new Error("Call ctx.to() inside ctx.step() in a workflow tool.");
+                }
+            };
+            checkStep();
+            return {
+                async send(message, options) {
+                    checkStep();
+                    context.cancellationSignal.throwIfAborted();
+                    const { auth } = options;
+                    if (auth !== null && (!auth || !sameSubscriptionCaller(current, auth))) {
+                        throw new Error("ctx.to() requires the current caller's auth or null.");
+                    }
+                    if (!safeOutput({ message, target, options }))
+                        throw new Error("A channel handoff cannot contain a credential.");
+                    return await context.client.withAbortSignal(context.cancellationSignal, () => contextStorage.run(new ContextContainer(), () => sendTo(channel, target).send(message, { ...options, auth: auth === null ? null : structuredClone(current) })));
+                },
+            };
+        };
+        return to;
+    }
+    function toolStepContext(args, agent) {
+        return {
+            get messages() {
+                if (args.stepMessages === null)
+                    throw new Error("The tool's model step exceeds the 1024 KiB message snapshot limit.");
+                return args.stepMessages ?? [];
+            },
+            get channel() {
+                return projectDynamicChannel(args.channel === undefined ? undefined : agent.channels.get(args.channel.name), args.channel, args.turn?.schedule !== undefined);
+            },
+        };
+    }
     function approvalSession(args) {
         return toolSession(Context.current().info.workflowExecution?.workflowId ?? "", args.session, args.turn?.id ?? "");
     }
@@ -848,7 +894,10 @@ export function createActivities(registry, options = {}) {
         try {
             return await withHeartbeat(async () => {
                 const result = await contextStorage.run(container, () => withModelCall(async () => {
+                    const step = toolStepContext(args, agent);
                     const baseCtx = {
+                        get messages() { return step.messages; },
+                        get channel() { return step.channel; },
                         agent: args.agent,
                         sessionId,
                         session: toolSession(sessionId, session, session.turnId),
@@ -859,6 +908,7 @@ export function createActivities(registry, options = {}) {
                         getSandbox,
                         getToken: authorization.getToken,
                         requireAuth: authorization.requireAuth,
+                        to: toolChannelTo(args, agent, session.auth, authorization.safeOutput),
                     };
                     const definition = tool.definition;
                     let rawOutput;
@@ -1139,7 +1189,10 @@ export function createActivities(registry, options = {}) {
                                 claude: agent.manifest.harness === "claude-code",
                             });
                             try {
+                                const step = toolStepContext(args, agent);
                                 const output = await toolOutputOf(tool.definition.execute(checked ? checked.value : input, {
+                                    get messages() { return step.messages; },
+                                    get channel() { return step.channel; },
                                     agent: args.agent,
                                     sessionId,
                                     session: toolSession(sessionId, args.session, args.turnId, args.auth),
@@ -1149,6 +1202,7 @@ export function createActivities(registry, options = {}) {
                                     getSandbox: () => Promise.reject(new Error("A deferred tool has no sandbox.")),
                                     getToken: authorization.getToken,
                                     requireAuth: authorization.requireAuth,
+                                    to: toolChannelTo(args, agent, args.auth, authorization.safeOutput),
                                 }));
                                 const auth = await authorization.interrupted();
                                 if (auth.error !== undefined)

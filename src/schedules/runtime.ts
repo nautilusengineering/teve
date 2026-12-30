@@ -4,11 +4,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { type Client, WithStartWorkflowOperation } from "@temporalio/client";
 import type { Workflow } from "@temporalio/common";
-import { channelFrom } from "../channels/host.js";
+import { channelFrom, receivingChannel } from "../channels/host.js";
 import {
-  type ChannelDefinition,
   type ChannelFrom,
-  channelDefinition,
   type Delivery,
   type SessionAuthContext,
   type SessionSendOptions,
@@ -387,24 +385,6 @@ function storedEnvelope(payload: unknown, expected: { application: string; colle
   } catch (error) {
     throw new PermanentScheduleError(error instanceof Error ? error.message : String(error));
   }
-}
-
-function receivingChannel(
-  agent: LoadedAgent,
-  reference: unknown
-): [name: string, channel: ChannelDefinition<any, any> & { receive: NonNullable<ChannelDefinition<any, any>["receive"]> }] {
-  const definition = channelDefinition(reference);
-  const found = definition === undefined ? undefined : [...agent.channels].find(([, candidate]) => candidate === definition);
-  if (found === undefined) {
-    throw new Error(
-      "to(): the channel passed as the first argument is not one of this agent's channels. Import the default export of channels/<name>.ts and pass that value."
-    );
-  }
-  const [name, channel] = found;
-  if (channel.receive === undefined) {
-    throw new Error(`to(): channel "${name}" does not implement receive(), so a schedule cannot start a session on it.`);
-  }
-  return [name, channel as ReturnType<typeof receivingChannel>[1]];
 }
 
 // The two functions below are copied from channel/schedule.ts in vercel/eve@08034cde67d2, with teve's error class.

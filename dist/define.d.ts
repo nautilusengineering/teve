@@ -3,7 +3,7 @@ import type { ParentSession } from "./execution/tasks/types.js";
 import type { TokenResult, ToolAuthOptions, ToolAuthProvider } from "./tools/auth.js";
 import type { Duration } from "@temporalio/common";
 import type { FlexibleSchema, JSONValue, ModelMessage } from "ai";
-import type { SessionAuthContext } from "./channels/shims/channel.js";
+import type { ChannelTo, SessionAuthContext } from "./channels/shims/channel.js";
 import type { ModelProvider } from "./model-activity.js";
 import type { ToolArtifactStorage } from "./tool-artifacts.js";
 import type { CompactionStrategy } from "./compaction.js";
@@ -234,6 +234,9 @@ export interface ToolContext {
     getSandbox(): Promise<RuntimeSandboxSession>;
     getToken(provider: ToolAuthProvider, options?: ToolAuthOptions): Promise<TokenResult>;
     requireAuth(provider: ToolAuthProvider, options?: ToolAuthOptions): never;
+    readonly messages: readonly ModelMessage[];
+    readonly channel: DynamicChannel;
+    readonly to: ChannelTo;
 }
 export interface ToolQuestionOption {
     readonly id: string;

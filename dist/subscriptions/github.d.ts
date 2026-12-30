@@ -10,5 +10,5 @@ export declare function createGitHubCiChannel(options: GitHubCiSubscriptionOptio
     readonly webhookSecret: string;
     readonly path?: string;
     readonly maxBodyBytes?: number;
-}): import("../channels/shims/channel.js").Channel<undefined, Record<string, unknown>, Record<string, unknown>>;
+}): import("../channels/shims/channel.js").Channel<undefined, Record<string, unknown>, Record<string, unknown>, import("../channels/shims/channel.js").Delivery<unknown>>;
 export {};
