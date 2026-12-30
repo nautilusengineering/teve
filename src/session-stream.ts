@@ -23,16 +23,16 @@ const paused = (ms: number, signal?: AbortSignal) => sleep(ms, true, { signal })
  * Follows a session's stream from `from` through the `streamItems` Query, which spends none of the run's
  * Workflow Updates. It reads again 100 ms after a read that found items. After an empty read it describes
  * the workflow, at a tenth of the time since the last item and between 100 ms and 1 s, and reads only once the
- * history grew. It follows Continue-As-New to the latest run, and ends after it reads the rest of a closed run.
+ * history grew. Without `updateRunId` it follows Continue-As-New to the latest run. It ends after it reads the rest of a closed run.
  * An empty `topics` reads every topic. While no worker answers the Query, it waits and reads again, as after an
  * empty read. `signal` ends the read during a wait or a Query, which `return()` cannot do until the next item, and
  * the read gives no item after it.
  */
 export async function* readSessionStream(
-  client: Client, workflowId: string, topics: string[], from: number, signal?: AbortSignal,
+  client: Client, workflowId: string, topics: string[], from: number, signal?: AbortSignal, updateRunId?: string,
 ): AsyncGenerator<WorkflowStreamItem<unknown>> {
   const { payloadConverter } = client.options.loadedDataConverter;
-  const latest = client.workflow.getHandle(workflowId);
+  const latest = client.workflow.getHandle(workflowId, updateRunId);
   let handle: WorkflowHandle = latest;
   let offset = from;
   let lastItemAt = Date.now();
@@ -45,7 +45,7 @@ export async function* readSessionStream(
     if (quiet) {
       if (!(await paused(Math.min(1_000, Math.max(100, (Date.now() - lastItemAt) / 10)), signal))) return;
       const { runId, historyLength, status } = await latest.describe();
-      closed = CLOSED.has(status.name);
+      closed = CLOSED.has(status.name) || (updateRunId !== undefined && status.name === "CONTINUED_AS_NEW");
       if (seen?.runId === runId && seen.historyLength === historyLength) {
         if (closed) return;
         continue;

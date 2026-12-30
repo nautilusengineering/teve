@@ -109,7 +109,7 @@ function delivery(
     sessionId,
     deliveryId,
     stream() {
-      const items = readSessionStream(client, sessionId, [EVENTS_TOPIC, MODEL_TOPIC], turn.offset);
+      const items = readSessionStream(client, sessionId, [EVENTS_TOPIC, MODEL_TOPIC], turn.offset, undefined, update.workflowRunId);
       const events = sessionEvents(
         { sessionId, turnId: deliveryId, channel: { name: "", offset: turn.offset }, ...(turn.begins && { begins: turn.begins }) },
         items

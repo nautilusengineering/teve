@@ -1,13 +1,14 @@
-import { cpSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Client } from "@temporalio/client";
 import { defaultPayloadConverter } from "@temporalio/common";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { afterAll, beforeAll, expect, test } from "vitest";
+import { channelFrom } from "../src/channels/host.js";
 import { sessionOperations, withSessionHost } from "../src/channels/session.js";
 import { readOwnedInvocationRun } from "../src/channels/shims/session.js";
-import { getMessages, type SessionOutput, sendMessage, sessionWorkflowId } from "../src/client.js";
+import { getMessages, type SessionOutput, sendMessage, sessionWorkflowId, streamTurn, submitMessage } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
 import { readSessionStream } from "../src/session-stream.js";
 import {
@@ -27,7 +28,10 @@ import { copyFixture } from "./helpers.js";
 import { createMockProvider } from "./mock-model.js";
 
 const mock = createMockProvider();
+const gate = { entered: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+Object.assign(globalThis, { [Symbol.for("teve.test.gated-delivery")]: gate });
 let root: string;
+let registry: AgentRegistry;
 let environment: TestWorkflowEnvironment;
 let client: Client;
 let worker: Worker;
@@ -46,7 +50,20 @@ beforeAll(async () => {
       `import { defineAgent } from "@nautilusengineering/teve";\n\nexport default defineAgent({ model: "mock", maxSteps: 3, eventHistoryBytes: ${bytes} });\n`
     );
   }
-  const registry = new AgentRegistry(root);
+  mkdirSync(path.join(root, "agents/waiter/channels"), { recursive: true });
+  writeFileSync(path.join(root, "agents/waiter/channels/gated.ts"), `
+    import { defineChannel } from "@nautilusengineering/teve/channels";
+    const { entered, release } = globalThis[Symbol.for("teve.test.gated-delivery")];
+    export default defineChannel({
+      routes: [],
+      async deliver({ message }) {
+        if (message !== "say from bob") return;
+        entered.resolve();
+        await release.promise;
+      },
+    });
+  `);
+  registry = new AgentRegistry(root);
   expect(await registry.load()).toEqual([]);
   const cli = temporalCliPath();
   environment = await TestWorkflowEnvironment.createLocal({
@@ -289,3 +306,88 @@ test("a session that a route created for a caller keeps its owner in the next ru
   expect(await ownedBy(alice)).toMatchObject({ status: "running" });
   expect(await ownedBy(bob)).toBeUndefined();
 });
+
+test("a delayed turn reader cannot consume a later caller's reply across run rotation", async () => {
+  const agent = "waiter";
+  const session = "delayed-reader";
+  const auth = { authenticator: "test", principalType: "user", principalId: "alice", attributes: { tenant: "one" } };
+  const reader = sendMessage(client, {
+    agent, session, auth, text: 'call sleep {"seconds":60}', signal: AbortSignal.timeout(20_000),
+  });
+  const received: SessionOutput[] = [];
+  for await (const event of reader) {
+    received.push(event);
+    if (event.type !== "tool.call") continue;
+    const first = await runId(agent, session);
+    const other = { ...auth, principalId: "bob", attributes: { tenant: "two" } };
+    for (let i = 0; i < 6; i++) {
+      const next = sendMessage(client, { agent, session, auth: other, turnPolicy: "queue", text: "say other caller" });
+      const events: SessionOutput[] = [];
+      for await (const output of next) events.push(output);
+      expect(events.at(-1)).toMatchObject({ type: "turn.end", text: "other caller" });
+    }
+    expect(await runId(agent, session)).not.toBe(first);
+  }
+  expect(JSON.stringify(received)).not.toContain("other caller");
+  expect(received.at(-1)).toMatchObject({ type: "turn.end", text: expect.stringContaining("Stopped early") });
+});
+
+test.each(["with", "without"] as const)("a delayed streamTurn %s a delivery ID stays on its turn's run", async (kind) => {
+  const ref = { agent: "waiter", session: `delayed-stream-${kind}` };
+  const auth = { authenticator: "test", principalType: "user", principalId: "alice", attributes: { tenant: "one" } };
+  const { deliveryId } = await submitMessage(client, { ...ref, auth, text: 'call sleep {"seconds":60}' });
+  const received: SessionOutput[] = [];
+  const reader = streamTurn(client, ref, 0, kind === "with" ? deliveryId : undefined, { signal: AbortSignal.timeout(20_000) });
+  for await (const event of reader) {
+    received.push(event);
+    if (event.type !== "tool.call") continue;
+    const first = await runId(ref.agent, ref.session);
+    const other = { ...auth, principalId: "bob", attributes: { tenant: "two" } };
+    for (let i = 0; i < 6; i++) {
+      for await (const _ of sendMessage(client, { ...ref, auth: other, turnPolicy: "queue", text: "say other caller" }));
+    }
+    expect(await runId(ref.agent, ref.session)).not.toBe(first);
+  }
+  expect(JSON.stringify(received)).not.toContain("other caller");
+  expect(received.at(-1)).toMatchObject({ type: "turn.end", text: expect.stringContaining("Stopped early") });
+});
+
+test("streamTurn follows the session to the run that takes its message", async () => {
+  const ref = { agent: "waiter", session: "early-stream" };
+  for await (const _ of sendMessage(client, { ...ref, text: "say before" }));
+  const first = await runId(ref.agent, ref.session);
+  const received: SessionOutput[] = [];
+  const reading = (async () => {
+    for await (const event of streamTurn(client, ref, 0, "later", { signal: AbortSignal.timeout(20_000) })) received.push(event);
+  })();
+  for (let i = 0; i < 12 && await runId(ref.agent, ref.session) === first; i++) {
+    for await (const _ of sendMessage(client, { ...ref, text: `say filler ${i}` }));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  expect(await runId(ref.agent, ref.session)).not.toBe(first);
+  await submitMessage(client, { ...ref, text: "say after", deliveryId: "later" });
+  await reading;
+  expect(received.at(-1)).toMatchObject({ type: "turn.end", text: "after" });
+});
+
+test("a session that is due to continue as new still answers a message that its channel is delivering", async () => {
+  const caller = (principalId: string) => ({ authenticator: "test", principalType: "user", principalId, attributes: {} });
+  const conversation = channelFrom({ registry, client, taskQueue: DEFAULT_TASK_QUEUE }, "waiter", "gated")("thread");
+  const ref = { agent: "waiter", session: "gated:thread" };
+  await (await conversation.send("say warmup", { auth: caller("alice") })).result();
+  const first = await runId(ref.agent, ref.session);
+  const alice = await conversation.send('call sleep {"seconds":3}', { auth: caller("alice") });
+  await expect.poll(async () => JSON.stringify(await getMessages(client, ref)), { timeout: 10_000 }).toContain("sleep");
+  const bob = await conversation.send("say from bob", { auth: caller("bob") });
+  await gate.entered.promise;
+  await alice.result();
+  const delivered = async () => (await client.workflow.getHandle(sessionWorkflowId(ref), first).fetchHistory()).events
+    ?.filter((event) => event.activityTaskCompletedEventAttributes).length;
+  let settled: number | undefined;
+  while (settled !== (settled = await delivered())) await new Promise((resolve) => setTimeout(resolve, 1_500));
+  expect(await runId(ref.agent, ref.session)).toBe(first);
+  gate.release.resolve();
+  const timeout = new Promise((resolve) => setTimeout(resolve, 15_000, "stuck"));
+  expect(await Promise.race([bob.result(), timeout])).toMatchObject({ reply: "from bob" });
+  await expect.poll(() => runId(ref.agent, ref.session), { timeout: 10_000 }).not.toBe(first);
+}, 60_000);

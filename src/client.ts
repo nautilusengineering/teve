@@ -208,10 +208,11 @@ async function* readTurn(
   options: SourceOptions<boolean> = {},
   signal?: AbortSignal,
   deliveryId?: string,
+  runId?: string,
 ): AsyncGenerator<SessionOutput<boolean>> {
   const decoder = new TextDecoder();
   let begun = begins === undefined;
-  for await (const item of readSessionStream(client, workflowId, [EVENTS_TOPIC, MODEL_TOPIC], offset, signal)) {
+  for await (const item of readSessionStream(client, workflowId, [EVENTS_TOPIC, MODEL_TOPIC], offset, signal, runId)) {
     if (item.topic === MODEL_TOPIC) {
       if (!begun) continue;
       const output = modelOutput(item.data, decoder, options.includeReasoning);
@@ -387,7 +388,8 @@ export async function* sendMessage(client: Client, options: SendMessageOptions<b
     (event.type === "message.user" && event.id === message.id) ||
     (event.type === "response.submitted" && event.deliveryId === message.id);
   const begins = (event: SessionEvent) => (begun ||= mine(event));
-  const readFrom = (from: number): TurnReader => (signal) => readTurn(client, workflowId, from, begins, options, signal, message.id);
+  const readFrom = (from: number): TurnReader => (signal) =>
+    readTurn(client, workflowId, from, begins, options, signal, message.id, update.workflowRunId);
   // A repeated ID gets the first send's outcome while its message is before `offset` or gone with an earlier run.
   // A new message is in the stream before its outcome, so a reader that lags behind still reads its turn. A failed
   // Query counts as no message, so the outcome is never lost. A message that submitMessage admitted has no outcome:
@@ -426,9 +428,17 @@ export async function* streamTurn(
   const begins = deliveryId === undefined ? undefined : (event: SessionEvent) =>
     (event.type === "message.user" && event.id === deliveryId) ||
     (event.type === "response.submitted" && event.deliveryId === deliveryId);
-  options.signal?.throwIfAborted();
-  yield* readTurn(client, sessionWorkflowId(ref), offset, begins, options, options.signal, deliveryId);
-  options.signal?.throwIfAborted();
+  const workflowId = sessionWorkflowId(ref);
+  for (let begun = false, read: string | undefined; !begun;) {
+    const { runId } = await beforeAbort(client, options.signal, () => client.workflow.getHandle(workflowId).describe());
+    if (runId === read) return;
+    read = runId;
+    for await (const output of readTurn(client, workflowId, offset, begins, options, options.signal, deliveryId, runId)) {
+      begun = true;
+      yield output;
+    }
+    options.signal?.throwIfAborted();
+  }
 }
 
 /** Returns the current durable stream offset. Capture it before submitting a response. */
@@ -513,7 +523,9 @@ export async function* answerQuestion(client: Client, options: AnswerQuestionOpt
       });
     return { offset, update };
   });
-  yield* turnOutputs(update, (signal) => readTurn(client, workflowId, offset, undefined, options, signal), undefined, options.signal);
+  const read: TurnReader = (signal) =>
+    readTurn(client, workflowId, offset, undefined, options, signal, undefined, update.workflowRunId);
+  yield* turnOutputs(update, read, undefined, options.signal);
 }
 
 /**
