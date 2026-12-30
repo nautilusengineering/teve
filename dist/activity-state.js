@@ -21,6 +21,7 @@ export class ActivityState {
     base;
     slots = new Map();
     committedAt = 0;
+    through;
     constructor(base, prior) {
         this.base = base;
         for (const [name, value] of Object.entries(prior?.write ?? {})) {
@@ -77,16 +78,16 @@ export class ActivityState {
         }
         return change;
     }
-    checkpoint() {
+    async checkpoint(operation, part, streaming) {
+        const resuming = this.through === undefined && Context.current().info.attempt > 1;
+        if (!streaming || resuming || part <= (this.through ?? -1) ||
+            Date.now() - this.committedAt >= STREAMING_COMMIT_INTERVAL_MS) {
+            this.committedAt = Date.now();
+            await this.finish(operation, part);
+        }
         if (this.change("mutation") !== undefined)
             return undefined;
         return { stateSnapshot: this.base, stateChange: this.initializations() };
-    }
-    commitDue(streaming) {
-        if (streaming && Date.now() - this.committedAt < STREAMING_COMMIT_INTERVAL_MS)
-            return false;
-        this.committedAt = Date.now();
-        return true;
     }
     initializations() {
         const change = this.change("initial");
@@ -100,6 +101,11 @@ export class ActivityState {
         }
         if (operation === undefined || change === undefined)
             return result;
+        if (part <= (this.through ?? -1)) {
+            for (const name of Object.keys(change.write))
+                this.slots.delete(name);
+            return result;
+        }
         const context = Context.current();
         const execution = context.info.workflowExecution;
         if (execution === undefined || context.info.isLocal) {
@@ -121,6 +127,7 @@ export class ActivityState {
             if (reply.status === "rejected")
                 throw ApplicationFailure.nonRetryable(reply.message);
             if (reply.status === "committed") {
+                this.through = reply.through ?? part;
                 this.base = part > 0 && part < Number.MAX_SAFE_INTEGER ? reply.slots : { ...this.base, ...reply.slots };
                 for (const { name, value, count } of sent) {
                     const slot = this.slots.get(name);

@@ -20,6 +20,7 @@ export interface StateCommit {
 export type StateCommitResult = {
     status: "committed" | "stale";
     slots: StateSnapshot;
+    through?: number;
 } | {
     status: "closed";
 } | {
@@ -42,6 +43,9 @@ export declare class SessionState {
     commitAuthored(change?: StateChange): void;
     select(names: readonly string[]): StateSnapshot;
     tryCommit(change: StateChange): StateCommitResult;
+    commitPart(operation: {
+        through: number;
+    }, { part, change }: StateCommit): StateCommitResult;
     private commit;
 }
 export {};

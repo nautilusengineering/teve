@@ -1566,22 +1566,8 @@ export async function agentSession(input) {
         const operation = stateOperations.get(request.operation);
         if (operation === undefined || operation.scope.consideredCancelled)
             return { status: "closed" };
-        const { part, change } = request;
-        if (!Number.isSafeInteger(part) || part < 0 || change.initialize === true) {
-            return { status: "rejected", message: "Invalid session state commit." };
-        }
-        const checkpoint = part > 0 && part < Number.MAX_SAFE_INTEGER;
-        if (part <= operation.through) {
-            return { status: "committed", slots: checkpoint ? snapshotState() : sessionState.select(Object.keys(change.write)) };
-        }
         try {
-            const result = sessionState.tryCommit(change);
-            if (result.status === "committed") {
-                operation.through = part;
-                if (checkpoint)
-                    return { status: "committed", slots: snapshotState() };
-            }
-            return result;
+            return sessionState.commitPart(operation, request);
         }
         catch (error) {
             return { status: "rejected", message: rootMessage(error) };

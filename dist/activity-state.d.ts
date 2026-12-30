@@ -3,17 +3,17 @@ export declare class ActivityState {
     private base;
     private readonly slots;
     private committedAt;
+    private through?;
     constructor(base: StateSnapshot, prior?: StateChange);
     run<T>(fn: () => T): T;
     private ensure;
     get<T>(name: string, initial: () => T): T;
     update<T>(name: string, initial: () => T, fn: (current: T) => T): void;
     private change;
-    checkpoint(): {
+    checkpoint(operation: number, part: number, streaming: boolean): Promise<{
         stateSnapshot: StateSnapshot;
         stateChange?: StateChange;
-    } | undefined;
-    commitDue(streaming: boolean): boolean;
+    } | undefined>;
     private initializations;
     finish(operation?: number, part?: number, safeOutput?: (value: unknown) => boolean): Promise<StateChange | undefined>;
 }

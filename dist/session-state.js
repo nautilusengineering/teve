@@ -54,6 +54,23 @@ export class SessionState {
         this.commitAuthored(change);
         return { status: "committed", slots: this.select(names) };
     }
+    commitPart(operation, { part, change }) {
+        if (!Number.isSafeInteger(part) || part < 0 || change.initialize === true) {
+            return { status: "rejected", message: "Invalid session state commit." };
+        }
+        const checkpoint = part > 0 && part < Number.MAX_SAFE_INTEGER;
+        if (part <= operation.through) {
+            return {
+                status: "committed", through: operation.through,
+                slots: checkpoint ? this.state : this.select(Object.keys(change.write)),
+            };
+        }
+        const result = this.tryCommit(change);
+        if (result.status !== "committed")
+            return result;
+        operation.through = part;
+        return checkpoint ? { status: "committed", slots: this.state } : result;
+    }
     commit(change) {
         if (change === undefined)
             return;
