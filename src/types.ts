@@ -457,6 +457,7 @@ export interface ToolManifest {
   providerTool?: WebSearchSelection;
   workflow?: WorkflowToolKind;
   authoredWorkflow?: true;
+  builtinBash?: true;
   program?: ProgramOptions;
   taskRead?: true;
   /** Hints that the tool is read-only and safe for Claude Code to run concurrently with other read-only calls. */

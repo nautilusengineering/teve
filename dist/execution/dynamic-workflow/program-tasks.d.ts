@@ -12,7 +12,9 @@ interface ProgramTask {
     background: boolean;
     scope: wf.CancellationScope;
     reason?: string;
-    settled?: Promise<JSONValue>;
+    settled?: Promise<unknown>;
+    detach?: () => void;
+    interruptOnSteer: boolean;
 }
 export declare class ProgramTasks {
     private readonly publish;
@@ -24,9 +26,14 @@ export declare class ProgramTasks {
     listed(identity?: TurnIdentity): ListedTask[];
     private owned;
     cancel(id: string, identity: TurnIdentity): boolean;
-    stopForeground(): void;
+    steer(canBackground: boolean): void;
     stopAll(reason: string): void;
     private stop;
-    run(name: string, callId: string, identity: TurnIdentity, options: ProgramOptions, drive: (programId: string, progress: (update: JSONValue) => void) => Promise<JSONValue>, startTask?: (taskId: string) => void): Promise<JSONValue>;
+    run<T>(name: string, callId: string, identity: TurnIdentity, options: ProgramOptions | {
+        mode: "tool";
+    }, drive: (programId: string, progress: (update: JSONValue) => void) => Promise<T>, startTask?: (taskId: string) => void, project?: (output: T) => {
+        client: unknown;
+        model: unknown;
+    }): Promise<T | string | null>;
 }
 export {};

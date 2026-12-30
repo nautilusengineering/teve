@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Context } from "@temporalio/activity";
@@ -9,7 +9,7 @@ import { DefaultLogger, Runtime, Worker } from "@temporalio/worker";
 import { convertArrayToReadableStream, MockLanguageModelV4, MockProviderV4 } from "ai/test";
 import { createRunner, RunConcurrencyError, setMaxWorkers } from "run";
 import { sessionEvents } from "../src/channels/deliver.js";
-import { answerQuestion, cancelTurn, pendingInteractions, respond, sendMessage, sessionStreamOffset, streamTurn, sessionWorkflowId, type SessionOutput } from "../src/client.js";
+import { answerQuestion, cancelTurn, getMessages, pendingInteractions, respond, sendMessage, sessionStreamOffset, streamTurn, sessionWorkflowId, type SessionOutput } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
 import { TASK_BINDING_QUERY, type ChildBinding } from "../src/execution/tasks/types.js";
 import { EVENTS_TOPIC, MESSAGE_UPDATE, OPEN_QUESTION_QUERY } from "../src/types.js";
@@ -453,6 +453,26 @@ describe("code mode in a Temporal session", () => {
       export const environment = JustBashSandbox.environment();
       export default defineSandbox(() => environment.open());
     `);
+    const standalone = path.join(root, "agents", "standalone");
+    mkdirSync(path.join(standalone, "tools"), { recursive: true });
+    writeFileSync(path.join(standalone, "agent.ts"), 'export default { model: "root" };');
+    writeFileSync(path.join(standalone, "instructions.md"), "Run the requested tool.");
+    copyFileSync(path.join(main, "sandbox.ts"), path.join(standalone, "sandbox.ts"));
+    writeFileSync(path.join(standalone, "tools", "report.ts"), `
+      import { defineWorkflowTool, toolOutput } from "@nautilusengineering/teve/tools";
+      export default defineWorkflowTool({
+        description: "Prepare a report.",
+        inputSchema: { type: "object" },
+        async execute(_, ctx) {
+          const count = await ctx.step("count", () => {
+            const key = Symbol.for("teve.test.steered-report");
+            return globalThis[key] = (globalThis[key] || 0) + 1;
+          });
+          return { count, sleep: await ctx.sleep("3 seconds"), private: "client only" };
+        },
+        toModelOutput: (value) => toolOutput.text("report " + value.count),
+      });
+    `);
     mcp = await startMcpServer(new Set(["test-token"]));
     mkdirSync(path.join(main, "connections"), { recursive: true });
     writeFileSync(path.join(main, "connections", "tracker.ts"), `
@@ -703,25 +723,37 @@ describe("code mode in a Temporal session", () => {
     }));
   }, 20_000);
 
-  test.each(["foreground", "workflow"])("steering uses the correct lifetime for %s", async (tool) => {
+  test.each(["foreground", "workflow"])("steering keeps one live task and one result for %s", async (tool) => {
     const events: SessionOutput[] = [];
     const session = `steer-${tool}`;
-    const seconds = tool === "foreground" ? 30 : 3;
     const program = run(session, `
       await ctx.progress("waiting");
-      await ctx.sleep(${seconds});
+      await ctx.sleep(3);
       return "program completed";
     `, tool, events);
     await waitFor(events, "call.progress");
     const update = await steer(session, "say steering received");
     await program;
     await update.result();
-    if (tool === "foreground") {
-      expect(events).toContainEqual(expect.objectContaining({ type: "tool.error", tool, message: expect.stringContaining("steering") }));
-    } else {
-      expect(events).toContainEqual(expect.objectContaining({ type: "tool.result", tool, output: expect.stringMatching(/^Started task/) }));
-      expect(events).toContainEqual(expect.objectContaining({ type: "call.settled", outcome: "completed", output: "program completed" }));
-    }
+    const started = events.filter((event) => event.type === "task.started");
+    expect(started).toHaveLength(1);
+    const taskId = started[0]!.taskId;
+    expect(events.filter((event) => event.type === "call.progress")).toHaveLength(1);
+    const steered = rootModel.doStreamCalls.find(({ prompt }) => {
+      const text = JSON.stringify(prompt);
+      return text.includes(taskId) && text.includes("say steering received") && !text.includes("<task_result id=");
+    });
+    expect(steered).toBeDefined();
+    expect(events).toContainEqual(expect.objectContaining({ type: "tool.result", tool, output: expect.stringContaining("Started task " + taskId) }));
+    expect(events.filter((event) => event.type === "call.settled")).toMatchObject([
+      { taskId, outcome: "completed", output: "program completed" },
+    ]);
+    const messages = await getMessages(env.client, ref(session));
+    expect(messages.filter(({ role, content }) => role === "user" && typeof content === "string" &&
+      content.startsWith(`<task_result id="${taskId}"`))).toHaveLength(1);
+    const history = await parent(session).fetchHistory();
+    expect(history.events?.filter(({ activityTaskScheduledEventAttributes: activity }) =>
+      activity?.activityType?.name === "runWorkflowProgramStep")).toHaveLength(2);
   }, 20_000);
 
   test.each(["program-step", "program-prepare"])("%s keeps a background program's offering across model steps", async (agent) => {
@@ -740,14 +772,46 @@ describe("code mode in a Temporal session", () => {
       .toHaveLength(2);
   });
 
-  test("cancels a background program through its task receipt", async () => {
+  test.each(["bash", "report"])("steers standalone %s before completion and preserves the model view", async (tool) => {
+    const target = { agent: "standalone", session: `steer-${tool}` };
     const events: SessionOutput[] = [];
-    const program = run("task-cancel", 'await ctx.progress("waiting"); return await ctx.sleep(80);', "workflow", events);
+    const input = tool === "bash" ? { command: "sleep 3; echo finished" } : {};
+    const turn = collect(sendMessage(env.client, { ...target, text: `call ${tool} ${JSON.stringify(input)}` }), events);
+    await waitFor(events, "tool.call");
+    const update = await env.client.workflow.getHandle(sessionWorkflowId(target)).startUpdate(MESSAGE_UPDATE, {
+      args: [{ id: crypto.randomUUID(), text: "say steering received" }], waitForStage: "ACCEPTED",
+    });
+    await turn;
+    await update.result();
+    const started = events.filter((event) => event.type === "task.started");
+    expect(started).toHaveLength(1);
+    const taskId = started[0]!.taskId;
+    const reply = events.findIndex((event) => event.type === "text.delta");
+    expect(reply).toBeGreaterThan(-1);
+    expect(events.findIndex((event) => event.type === "task.ended")).toBeGreaterThan(reply);
+    expect(events.filter((event) => event.type === "call.settled")).toMatchObject([{
+      outcome: "completed", taskId,
+      output: tool === "bash" ? "finished\n" : { count: 1, sleep: { waitedSeconds: 3 }, private: "client only" },
+    }]);
+    const messages = await getMessages(env.client, target);
+    const results = messages.filter(({ role, content }) => role === "user" && typeof content === "string" &&
+      content.startsWith(`<task_result id="${taskId}"`));
+    expect(results).toHaveLength(1);
+    expect(results[0]!.content).toContain(tool === "bash" ? "finished" : "report 1");
+    expect(JSON.stringify(messages)).not.toContain("client only");
+  }, 20_000);
+
+  test.each(["foreground", "workflow"])("cancels %s through its task receipt", async (tool) => {
+    const events: SessionOutput[] = [];
+    const session = `task-cancel-${tool}`;
+    const program = run(session, 'await ctx.progress("waiting"); return await ctx.sleep(80);', tool, events);
     await waitFor(events, "call.progress");
+    const first = await steer(session, "say change of plans");
+    await waitFor(events, "task.started");
     const task = events.find((event) => event.type === "task.started");
     expect(task).toMatchObject({ kind: "tool" });
-    const update = await steer("task-cancel", `call eve__task_cancel ${JSON.stringify({ taskId: task!.taskId })}`);
-    await update.result();
+    const update = await steer(session, `call eve__task_cancel ${JSON.stringify({ taskId: task!.taskId })}`);
+    await Promise.all([first.result(), update.result()]);
     expect(await program).toContainEqual(expect.objectContaining({ type: "task.ended", outcome: "cancelled", taskId: task!.taskId }));
   }, 20_000);
 
@@ -850,6 +914,7 @@ describe("code mode in a Temporal session", () => {
     expect(await initial).toContainEqual(expect.objectContaining({
       type: "signin.settled", attemptId: first.attemptId, outcome: "withdrawn",
     }));
+    expect(observed.some((event) => event.type === "task.started")).toBe(false);
     const retried: SessionOutput[] = [];
     const next = run(session, command, "toolbox", retried);
     await waitFor(retried, "signin.asked");
