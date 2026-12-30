@@ -1,3 +1,4 @@
+import { type TokenUsage } from "./session-budget.js";
 import type { WorkerOptions } from "@temporalio/worker";
 import type { wrapProvider } from "ai";
 import { type ModelAdjustment, type ModelRetryState } from "./model-retry.js";
@@ -21,6 +22,8 @@ interface ModelActivityInput {
     retryState?: ModelRetryState;
 }
 export type ModelActivityResult = ModelResult & {
+    spentUsage?: TokenUsage;
+    budgetCosts?: Pick<TokenUsage, "costUsd" | "marketCostUsd">;
     adjustment?: ModelAdjustment;
     providerToolMayHaveRun?: true;
 };

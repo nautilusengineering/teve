@@ -8,6 +8,7 @@ import { MODEL_CONTEXT_OVERFLOW } from "./context-overflow.js";
 import type { Model, ModelActivities, ModelActivityResult, ModelCall, ModelPart } from "./model-activity.js";
 import { MAX_MODEL_STREAM_ATTEMPTS, readRetryDetails, type ModelAdjustment, type ModelRetryState } from "./model-retry.js";
 import type { SessionAuthContext } from "./channels/shims/channel.js";
+import { providerCosts, readTokenUsage, type TokenUsage } from "./session-budget.js";
 
 export interface ActivityModelOptions extends wf.ActivityOptions {
   /** The topic of the workflow's stream that takes the parts of a streamed call. */
@@ -34,7 +35,7 @@ type CompactStep = () => Promise<{
 } | undefined>;
 
 /** Models whose calls run in the `invokeModel` and `invokeModelStreaming` activities, with these options. */
-export function activityModels({ streamingTopic, allowEmptyStop, recovery, ...options }: ActivityModelOptions): {
+export function activityModels({ streamingTopic, allowEmptyStop, recovery, ...options }: ActivityModelOptions, recordUsage?: (usage: TokenUsage) => void): {
   languageModel(modelId: string, compact?: CompactStep, onResult?: (result: ModelActivityResult) => void, onStreaming?: (active: boolean) => void, caller?: SessionAuthContext | null, credentialed?: RunModel): Model;
 } {
   const activities = wf.proxyActivities<ModelActivities>(options);
@@ -44,12 +45,18 @@ export function activityModels({ streamingTopic, allowEmptyStop, recovery, ...op
       if (result?.adjustment !== undefined) recovery?.set(modelId, result.adjustment);
       return result;
     } catch (error) {
-      const adjustment = error instanceof wf.ActivityFailure && error.cause instanceof ApplicationFailure
-        ? readRetryDetails(error.cause.details)?.adjustment
-        : undefined;
-      if (adjustment !== undefined) recovery?.set(modelId, adjustment);
+      const retry = error instanceof wf.ActivityFailure && error.cause instanceof ApplicationFailure
+        ? readRetryDetails(error.cause.details) : undefined;
+      if (retry?.adjustment !== undefined) recovery?.set(modelId, retry.adjustment);
+      if (retry?.spentUsage !== undefined) recordUsage?.(retry.spentUsage);
       throw error;
     }
+  };
+  const record = (result: ModelActivityResult) => {
+    if (recordUsage === undefined) return;
+    const usage = readTokenUsage(result.usage, result.budgetCosts ?? providerCosts(result.providerMetadata));
+    if (result.spentUsage !== undefined) recordUsage(result.spentUsage);
+    if (usage !== undefined) recordUsage(usage);
   };
   return {
     languageModel: (modelId, compact, onResult, onStreaming, caller, credentialed) => ({
@@ -69,6 +76,8 @@ export function activityModels({ streamingTopic, allowEmptyStop, recovery, ...op
           const timestamp = new Date(result.response.timestamp);
           if (!Number.isNaN(timestamp.getTime())) result.response.timestamp = timestamp;
         }
+        record(result);
+        record(result);
         return result;
       },
 
@@ -112,8 +121,10 @@ export function activityModels({ streamingTopic, allowEmptyStop, recovery, ...op
             download: async (requests) => requests.map(() => null),
             provider: "temporal",
           });
-          result = await run({ ...options, prompt, providerOptions: retry.providerOptions ?? options.providerOptions }, spent);
+          result = await run({ ...options, prompt, providerOptions: retry.providerOptions ?? options.providerOptions },
+            spent === undefined ? undefined : { ...spent, spentUsage: undefined });
         }
+        record(result);
         onResult?.(result);
         // The activity published the parts as they arrived. This stream gives the AI SDK the finished content.
         const stream = new ReadableStream<ModelPart>({

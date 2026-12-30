@@ -1,3 +1,4 @@
+import type { TokenUsage } from "./session-budget.js";
 import { isObject } from "./vendor/eve/shared/guards.js";
 
 const MAX_EMPTY_RESPONSE_RETRIES = 3;
@@ -20,6 +21,7 @@ export interface EmptyResponseNudge {
 
 export interface ModelRetryState {
   calls: number;
+  spentUsage?: TokenUsage;
   emptyRetries: number;
   transientRetries: number;
   stallRetried?: true;

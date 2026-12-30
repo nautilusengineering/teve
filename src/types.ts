@@ -1,4 +1,5 @@
 import type { StateChange, StateSnapshot } from "./session-state.js";
+import type { SessionUsageError, SessionUsagePolicy, TokenUsage } from "./session-budget.js";
 import type { InteractionCarry } from "./interactions.js";
 import type { Scope } from "./vendor/eve/protocol/session-events/envelope.js";
 import type { CallRequestedData, CallSettledData, CallStartedData } from "./vendor/eve/protocol/session-events/families/call.js";
@@ -73,6 +74,7 @@ export type WorkflowToolKind = "sleep" | "no_reply" | "ask_question" | "agent" |
 
 /** A message with the ID that its sender chose. The session answers each ID once. */
 export interface MessageInput {
+  capabilities?: { readonly requestInput?: boolean };
   clientTools?: readonly import("./client-tool-schema.js").ClientToolDeclaration[];
   /** Set by the trusted HTTP adapter when the channel enables declarations. */
   clientToolsAllowedByChannel?: true;
@@ -282,7 +284,7 @@ export type TurnOutcome =
   | ({ type: "awaiting-input" } & TurnPausedData)
   /** `data` is the answer of a turn whose message had an `outputSchema`. `text` is then empty. */
   | { type: "reply"; text: string; data?: unknown }
-  | { type: "error"; message: string; code?: string }
+  | { type: "error"; message: string; code?: string; error?: SessionUsageError }
   | { type: "cancelled"; withdrawn?: true }
   | ({ type: "question" } & AskedQuestion)
   | ({ type: "sign-in" } & AskedSignIn);
@@ -509,6 +511,7 @@ export interface AgentManifest {
   userInstructions?: { key: string; content: string }[];
   maxSteps: number;
   sessionTimeout: Duration;
+  sessionUsage?: SessionUsagePolicy;
   tools: ToolManifest[];
   inlineToolAuth?: true | "v2";
   sandbox?: boolean;
@@ -639,7 +642,8 @@ export type SessionEvent =
   | { type: "tool.result"; callId: string; tool: string; output: unknown; label?: string }
   | { type: "tool.error"; callId: string; tool: string; message: string }
   | { type: "turn.end"; text: string; data?: unknown }
-  | { type: "turn.error"; message: string; code?: string }
+  | { type: "turn.error"; message: string; code?: string; error?: SessionUsageError }
+  | { type: "session.ended"; outcome: "failed"; turnId: string; error: SessionUsageError }
   /**
    * A cancel stopped the turn, or a clear did. `id` is the ID of the update
    * that stopped it. `clear` is true when that update was a clear, and the
@@ -688,7 +692,7 @@ export type CacheEvent = { at: number } & (
   | { type: "keep-warm.ended"; reason: KeepWarmEnd }
 );
 
-export type KeepWarmEnd = "idle-limit" | "missed" | "expired" | "failed";
+export type KeepWarmEnd = "usage-limit" | "idle-limit" | "missed" | "expired" | "failed";
 
 export interface KeepWarmState {
   agent: AgentManifest & { cacheKeepWarm: KeepWarmSettings };
@@ -729,6 +733,7 @@ export interface CarriedState {
   emittedData?: { count: number; bytes: number };
   history?: [offset: number, event: PublishedEvent][];
   compaction?: CompactionState;
+  budget?: { total: TokenUsage; approvedAt?: TokenUsage; windowIndex: number; reportedChildUsage?: TokenUsage };
   preparedCompaction?: CarriedPreparedCompaction;
   dynamicCompactionProfile?: string;
   initiator?: SessionAuthContext | null;

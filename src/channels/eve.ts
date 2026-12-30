@@ -205,6 +205,7 @@ async function stream(sessionId: string, request: Request, childWorkflowId?: str
           write({ at: new Date().toISOString(), facts: [{ type: "session.started", data: {} }] });
           next = 1;
         }
+        let sessionEnded = false;
         let reached = !follow && (end === 0 || from > end);
         if (!reached) {
           if (follow) {
@@ -222,6 +223,7 @@ async function stream(sessionId: string, request: Request, childWorkflowId?: str
             if (line !== undefined && index >= from) {
               moveTo(index);
               write(line);
+              sessionEnded ||= "facts" in line && line.facts.some((fact) => fact.type === "session.ended");
               next = index + 1;
             }
             if (index >= end) {
@@ -234,7 +236,9 @@ async function stream(sessionId: string, request: Request, childWorkflowId?: str
           }
         }
         if (!reached && !signal.aborted) {
-          write({ at: new Date().toISOString(), facts: [{ type: "session.ended", data: { outcome: "completed" } }] });
+          if (!sessionEnded) {
+            write({ at: new Date().toISOString(), facts: [{ type: "session.ended", data: { outcome: "completed" } }] });
+          }
           write({ $eve: "stream.ended" });
         }
       } catch {
@@ -332,13 +336,13 @@ function sessionRoutes(input: EveChannelConfig) {
     }
   };
 
-  const deliveryTransport = (body: Record<string, unknown>) => {
+  const deliveryTransport = (body: Record<string, unknown>, auth: SessionAuthContext | null) => {
     const host = currentSessionHost();
     if (body.clientTools !== undefined || host.protectedInteractions) return { interactionTransport: "http" as const };
     // These opted-in agents can introduce interactions during the turn. Let
     // them relay responses while keeping the acceptance-only HTTP reply.
     if (host.runtimeInteractions) return { interactionTransport: "http" as const, admissionOnly: false as const };
-    return {};
+    return identified(auth) ? { capabilities: { requestInput: true } } : {};
   };
 
   const fulfill = (operation: "claim" | "result") => forSession(async (sessionId, request, args, auth) => {
@@ -446,7 +450,7 @@ function sessionRoutes(input: EveChannelConfig) {
       auth: prepared.auth,
       ...(continuationToken !== undefined && { continuationToken }),
       ...(body.message !== undefined && {
-        ...deliveryTransport(body),
+        ...deliveryTransport(body, prepared.auth),
         input: {
           message: body.message as MessageContent,
           ...clientTools,
@@ -469,7 +473,7 @@ function sessionRoutes(input: EveChannelConfig) {
       const sent = await session.send(body.message as MessageContent, {
         ...clientTools,
         auth: prepared.auth,
-        ...deliveryTransport(body),
+        ...deliveryTransport(body, prepared.auth),
         ...(ephemeralContext !== undefined && { ephemeralContext }),
         ...(typeof body.idempotencyKey === "string" && { idempotencyKey: body.idempotencyKey }),
         ...(turnPolicy !== undefined && { turnPolicy }),

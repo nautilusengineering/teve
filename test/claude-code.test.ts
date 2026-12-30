@@ -90,6 +90,10 @@ beforeAll(async () => {
   mkdirSync(path.join(root, "agents", "mover"), { recursive: true });
   writeFileSync(path.join(root, "agents", "mover", "agent.ts"), MOVER_ON_CLAUDE_CODE);
   writeFileSync(path.join(root, "agents", "mover", "instructions.md"), "You move between loops.");
+  mkdirSync(path.join(root, "agents", "coder-budget"), { recursive: true });
+  writeFileSync(path.join(root, "agents", "coder-budget", "agent.ts"),
+    'export default { model: "anthropic/claude-test-5.5", harness: "claude-code", limits: { sessionUsage: ({ window }) => window.inputTokens - window.cacheReadTokens >= 5 } };');
+  writeFileSync(path.join(root, "agents", "coder-budget", "instructions.md"), "Measure the uncached token usage.");
   registry = new AgentRegistry(root);
   expect(await registry.load()).toEqual([]);
   const cli = temporalCliPath();
@@ -1519,5 +1523,21 @@ export default defineTool({
     rmSync(readStatsFile, { force: true });
     rmSync(writeStatsFile, { force: true });
     await registry.load();
+  }
+});
+
+
+test("Claude Code reports uncached input and output to the session usage limit", async () => {
+  try {
+    scripted.control.contextTokens = 4_000;
+    const initial = scripted.queries.length;
+    expect((await turn("claude-budget", "hello", undefined, "coder-budget")).at(-1)).toMatchObject({ type: "turn.end" });
+    expect((await turn("claude-budget", "blocked", undefined, "coder-budget")).at(-1)).toMatchObject({
+      type: "turn.error",
+      error: { details: { total: { inputTokens: 4_000, outputTokens: 5, cacheReadTokens: 3_995, cacheWriteTokens: 2 } } },
+    });
+    expect(scripted.queries).toHaveLength(initial + 1);
+  } finally {
+    delete scripted.control.contextTokens;
   }
 });

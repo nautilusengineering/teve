@@ -13,6 +13,7 @@ import { type ClaudeSdk, type ClaudeTurnInput, type ClaudeTurnResult } from "./c
 import { type CompletedSignIn, type ConnectionToolResult, type StartedSignIn } from "./connections/runtime.js";
 import type { ModelMessage } from "ai";
 import { type WorkflowToolState, type WorkflowToolSuspendResult } from "./workflow-tool.js";
+import type { TokenUsage } from "./session-budget.js";
 import type { ProgramStepInput } from "./execution/code-mode/types.js";
 import { type AgentRegistry } from "./loader.js";
 import { type HookLinesInput, type HookLinesResult, type HookTurnInput, type HookTurnResult } from "./hooks/types.js";
@@ -177,6 +178,7 @@ export declare function createActivities(registry: AgentRegistry, options?: Acti
     receiveFromChannel({ agent, sessionState, stateOperation, ...args }: ReceiveFromChannelInput): Promise<{
         state: unknown;
         message?: string;
+        requestInput?: true;
     } & {
         stateChange?: StateChange;
     }>;
@@ -198,6 +200,10 @@ export declare function createActivities(registry: AgentRegistry, options?: Acti
     runConnectionTool(args: RunConnectionToolInput): Promise<ConnectionToolResult>;
     startSignIn(args: StartSignInInput): Promise<StartedSignIn>;
     loadAgent(name: string, turn?: TurnRef | "reply", snapshot?: string, historyBytes?: number, options?: true | ChildBinding, state?: StateSnapshot, stateOperation?: number): Promise<AgentManifest>;
+    evaluateSessionUsage(name: string, revision: string, usage: {
+        total: TokenUsage;
+        window: TokenUsage;
+    }): Promise<boolean>;
     resolveModelStep(name: string, _revision: string, snapshot: string, previous: string, needsReply?: boolean, state?: StateSnapshot, stateOperation?: number): Promise<PreparedModelStep>;
     stopModelStep(name: string, _revision: string, snapshot: string, state?: StateSnapshot, stateOperation?: number): Promise<boolean | {
         stop: boolean;

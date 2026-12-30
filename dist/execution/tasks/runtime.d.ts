@@ -10,7 +10,7 @@ import { type ChildAdmission, type ChildBinding, type ChildCall, type ChildSettl
 export declare function boundedOutcome(outcome: TaskOutcome, oneShot?: true): TaskOutcome;
 export declare function reportChildOutcome(admitted: ChildAdmission, outcome: TaskOutcome, outputOf?: {
     callId: string;
-}): Promise<void>;
+}, usage?: ChildSettlement["usage"]): Promise<void>;
 export declare class TaskRuntime {
     private readonly info;
     private readonly table;
@@ -82,7 +82,7 @@ export declare class TaskRuntime {
         owner: string;
         deadline: number;
     } | undefined;
-    settle(result: ChildSettlement): void;
+    settle(result: ChildSettlement): ChildSettlement["usage"];
     private callResult;
     private recordResult;
     private end;

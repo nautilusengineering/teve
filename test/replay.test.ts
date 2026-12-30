@@ -133,6 +133,7 @@ test.each([
   ["hooks-0.4.4-opening-emit.json.gz", "teve:emitter:hook-emit-1"],
   ["session-before-cancelled-turn-note.json.gz", "teve:waiter:before-cancelled-turn-note"],
   ["session-with-background-compaction.json.gz", "teve:background:wait"],
+  ["session-with-usage-budget.json.gz", "teve:budget:approve"],
 ])("the session in %s replays on this version's workflow", async (file, workflowId) => {
   const bytes = readFileSync(new URL(`./fixtures/histories/${file}`, import.meta.url));
   const history: unknown = JSON.parse((file.endsWith(".gz") ? gunzipSync(bytes) : bytes).toString("utf8"));

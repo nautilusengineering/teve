@@ -158,6 +158,7 @@ export function sessionOperations(host: SessionHost): SessionOperations {
             ...(options.context !== undefined && { context: options.context }),
             ...(options.ephemeralContext !== undefined && { ephemeralContext: options.ephemeralContext }),
             ...(options.turnPolicy !== undefined && { turnPolicy: options.turnPolicy }),
+            ...(options.capabilities?.requestInput === true && { capabilities: options.capabilities }),
             ...(options.interactionTransport === "http" && {
               interactionTransport: "http" as const,
               ...(options.admissionOnly !== false && { admissionOnly: true as const }),
@@ -313,6 +314,7 @@ export function sessionOperations(host: SessionHost): SessionOperations {
           ...(input.input?.context !== undefined && { context: input.input.context }),
           ...(input.input?.ephemeralContext !== undefined && { ephemeralContext: input.input.ephemeralContext }),
           ...(input.input?.turnPolicy !== undefined && { turnPolicy: input.input.turnPolicy }),
+          ...(input.capabilities?.requestInput === true && { capabilities: input.capabilities }),
           ...(input.interactionTransport === "http" && {
             interactionTransport: "http" as const,
             ...(input.admissionOnly !== false && { admissionOnly: true as const }),

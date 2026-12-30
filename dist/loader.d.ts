@@ -1,4 +1,5 @@
 import { type DefinedModel } from "./model-credentials.js";
+import { type SessionUsageLimitConfig } from "./session-budget.js";
 import { type ProjectInstructions } from "./extensions.js";
 import type { ChildBinding } from "./execution/tasks/types.js";
 import { type ModelMessage, type Schema } from "ai";
@@ -31,6 +32,7 @@ export interface LoadedTool {
     builtin?: boolean;
 }
 export interface LoadedAgent {
+    sessionUsageLimit?: SessionUsageLimitConfig | false;
     approval?: AgentConfig["approval"];
     rootApproval?: AgentConfig["approval"];
     approvalRevision(): string;

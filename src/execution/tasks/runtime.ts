@@ -52,9 +52,11 @@ export function boundedOutcome(outcome: TaskOutcome, oneShot?: true): TaskOutcom
   return { type: "error", message: "The delegated turn exceeded the 50 KiB structured result limit." };
 }
 
-export async function reportChildOutcome(admitted: ChildAdmission, outcome: TaskOutcome, outputOf?: { callId: string }): Promise<void> {
+export async function reportChildOutcome(
+  admitted: ChildAdmission, outcome: TaskOutcome, outputOf?: { callId: string }, usage?: ChildSettlement["usage"],
+): Promise<void> {
   const { binding, callId, sequence } = admitted;
-  const result: ChildSettlement = { binding, callId, sequence, outcome: boundedOutcome(outcome, admitted.oneShot), ...(outputOf && { outputOf }) };
+  const result: ChildSettlement = { binding, callId, sequence, outcome: boundedOutcome(outcome, admitted.oneShot), ...(outputOf && { outputOf }), ...(usage && { usage }) };
   try {
     await wf.getExternalWorkflowHandle(binding.parent.sessionId).signal(CHILD_SETTLE, result);
   } catch (error) {
@@ -465,7 +467,7 @@ export class TaskRuntime {
     return { name: task.target.name, owner: task.owner, deadline: active.deadline };
   }
 
-  settle(result: ChildSettlement): void {
+  settle(result: ChildSettlement): ChildSettlement["usage"] {
     const outcomeType = result?.outcome?.type;
     if (result?.binding == null || !(outcomeType === "cancelled" ||
         (outcomeType === "reply" && typeof result.outcome.text === "string") ||
@@ -482,6 +484,7 @@ export class TaskRuntime {
     if (outcome.type !== "reply") {
       this.end(task, "failed", outcome.type === "error" ? outcome.message : "The delegated turn was cancelled.");
     }
+    return result.usage;
   }
 
   private callResult(task: AgentTask, callId: string, outcome: TaskOutcome): void {
