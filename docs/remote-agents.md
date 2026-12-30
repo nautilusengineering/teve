@@ -47,7 +47,11 @@ You can use the same policy with `createTeveRouteHandlers`. Its session access h
 
 ## Recovery and differences from Eve
 
-The parent records the remote admission receipt once and follows the authenticated event stream in a heartbeating Temporal activity. If the worker restarts, a new activity attempt resumes from the saved cursor and delivery ID. The activity correlates the reply with that delivery. The parent tries a session create once. If the remote may have accepted the POST but the receipt was lost, the task reports an unknown outcome. Verify the remote deployment before dispatching again.
+The parent records the remote admission receipt once and follows the authenticated event stream in a heartbeating Temporal activity. If the worker restarts, a new activity attempt resumes from the saved cursor and delivery ID. The activity correlates the reply with that delivery.
+
+Each new remote task derives an `operationId` from its parent workflow lineage and task ID. On the standard session path, the parent first probes teve's authenticated operations endpoint. When the receiver confirms a scope, the parent can make up to three create attempts there. A lost response, HTTP 5xx, or an invalid receipt can trigger another attempt. The retry endpoint requires the same verified deployment scope. It also scopes the receipt by the forwarded current user and initiator, and reuses the original session and delivery even if that session has already ended. Serve that endpoint from one logical Temporal receiver throughout the retry window.
+
+For other receivers and custom paths, an ambiguous create returns an unknown outcome after one potentially accepted request. If an anonymous or older receiver explicitly rejects `operationId` before admission, the parent sends an ordinary create once.
 
 The worker resolves the authored URL and credentials itself. It refuses redirects and refuses to use existing session coordinates if the resolved destination changes. Workflow history holds the session and delivery IDs, a destination digest, and the result. Request credentials stay on the worker. Cancelling a task attempts to cancel its remote turn and end the session. Clearing or ending the parent retires its remote sessions.
 

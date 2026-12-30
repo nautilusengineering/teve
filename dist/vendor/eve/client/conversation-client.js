@@ -116,6 +116,12 @@ export class ConversationClient {
         });
         return this.#stream;
     }
+    advancePosition(position) {
+        this.#conversation.advancePosition(position);
+    }
+    discardUnacceptedAnswers() {
+        this.#conversation.discardUnacceptedAnswers();
+    }
     closeStream() {
         this.#stream?.close();
         this.#stream = undefined;

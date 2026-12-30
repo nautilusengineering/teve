@@ -1,5 +1,5 @@
 // Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/conversation-client.ts.
-// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths and backported Eve 1.31 session lifecycle behavior.
 import type { SessionStreamEvent } from "../protocol/session-event.js";
 import { isFactType, isProgressType } from "../protocol/session-events/catalog.js";
 import type { ConversationState, FollowAgents } from "./conversation-state.js";
@@ -149,6 +149,14 @@ export class ConversationClient {
       startIndex: options.startIndex ?? this.#conversation.view.position,
     });
     return this.#stream;
+  }
+
+  advancePosition(position: number): void {
+    this.#conversation.advancePosition(position);
+  }
+
+  discardUnacceptedAnswers(): void {
+    this.#conversation.discardUnacceptedAnswers();
   }
 
   closeStream(): void {

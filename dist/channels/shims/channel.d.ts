@@ -194,6 +194,7 @@ export interface RunHandle {
 export type Runtime = Readonly<Record<string, (...args: never[]) => Promise<unknown>>>;
 export type RouteSessionCreator = (input: RunInput & {
     readonly deliveryId?: string;
+    readonly durableOperation?: true;
 }) => Promise<RunHandle & {
     readonly deliveryId?: string;
 }>;

@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import { type Client, WorkflowNotFoundError, WorkflowUpdateFailedError } from "@temporalio/client";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import { claimTool, pendingInteractions, submitToolResult, withdrawMessage } from "../client.js";
 import { clientJson, clientToolDeclarations, CLIENT_TOOL_BYTES } from "../client-tool-schema.js";
+import { TEVE_CREATE_OPERATION_ID, TEVE_CREATE_OPERATION_PATH, TEVE_CREATE_OPERATION_SCOPE } from "../http-client.js";
 import { identified, usesRespondUpdate } from "../interactions.js";
 import { readSessionStream } from "../session-stream.js";
 import { taskOwner } from "../execution/tasks/table.js";
@@ -41,8 +43,9 @@ import type { MessageContent } from "../vendor/eve/shared/message-content.js";
 import { readBoundedRequestBytes } from "./server.js";
 import { matchPath, scoped } from "./routing.js";
 import { forwardedPrincipal, type TrustedForwarders } from "./forwarded-principal.js";
-export type { TrustedForwarders } from "./forwarded-principal.js";
-import { currentSessionHost, isOwnSession, sessionOperations, withSessionHost, type SessionHost } from "./session.js";
+import {
+  currentSessionHost, isOwnSession, operationDeliveryId, operationSessionToken, sessionOperations, withSessionHost, type SessionHost,
+} from "./session.js";
 import { sessionLineTranslator } from "./session-lines.js";
 import {
   attachRouteSessionCreator,
@@ -55,6 +58,8 @@ import {
   SessionNotActiveError,
   type TurnPolicy,
 } from "./shims/channel.js";
+
+export type { TrustedForwarders } from "./forwarded-principal.js";
 
 export type ClientContextValue = string | readonly string[] | JsonObject;
 
@@ -100,8 +105,8 @@ const notActive = (): Response =>
 const unsupported = (what: string): Response =>
   json({ ok: false, code: "unsupported", error: `teve does not ${what}.` }, 501);
 
-const accepted = (sessionId: string, deliveryId?: string): Response =>
-  json({ ok: true, sessionId, ...(deliveryId !== undefined && { deliveryId }) }, 200, { [EVE_SESSION_ID_HEADER]: sessionId });
+const accepted = (sessionId: string, deliveryId?: string, status = 200): Response =>
+  json({ ok: true, sessionId, ...(deliveryId !== undefined && { deliveryId }) }, status, { [EVE_SESSION_ID_HEADER]: sessionId });
 
 const EVE_INTERACTIONS_ROUTE = `${EVE_SESSION_ROUTE_PATTERN}/interactions`;
 
@@ -276,7 +281,7 @@ const forSession =
   (route: (sessionId: string, ...rest: Parameters<Route>) => Promise<Response>): Route =>
   async (request, args, caller) => {
     const sessionId = args.params.sessionId as string;
-    return isOwnSession(currentSessionHost(), sessionId) ? route(sessionId, request, args, caller) : notActive();
+    return isOwnSession(currentSessionHost(), sessionId, caller) ? route(sessionId, request, args, caller) : notActive();
   };
 
 function serverError(error: unknown): Response {
@@ -374,7 +379,9 @@ function sessionRoutes(input: EveChannelConfig) {
     return json({ ok: true, ...receipt });
   });
 
-  const prepare = async (request: Request, body: Record<string, unknown>, caller: SessionAuthContext, sessionId?: string) => {
+  const prepare = async (
+    request: Request, body: Record<string, unknown>, forwarded: { current: SessionAuthContext; initiator?: SessionAuthContext }, sessionId?: string,
+  ) => {
     const invalid = (error: string) => json({ ok: false, code: "invalid_request", error }, 400);
     if (body.clientContext !== undefined && body.ephemeralContext !== undefined) {
       return invalid("Use either clientContext or ephemeralContext.");
@@ -400,8 +407,6 @@ function sessionRoutes(input: EveChannelConfig) {
     }
     const requested = isTurnPolicy(body.turnPolicy) ? body.turnPolicy : undefined;
     let turnPolicy = requested ?? input.turnPolicy;
-    const forwarded = await forwardedPrincipal(body.forwardedPrincipal, caller, input.trustedForwarders);
-    if (forwarded instanceof Response) return forwarded;
     let outputSchema: JsonObject | undefined;
     if (body.outputSchema !== undefined) {
       try {
@@ -433,13 +438,48 @@ function sessionRoutes(input: EveChannelConfig) {
     return { auth, initiatorAuth: forwarded.initiator, clientTools, ephemeralContext, turnPolicy, outputSchema };
   };
 
-  const create: Route = async (request, args, auth) => {
+  const operationScope = (caller: SessionAuthContext, operationId: string) => {
+    const { agent, channel, client } = currentSessionHost();
+    return createHash("sha256").update(JSON.stringify([
+      "teve:create-operation:v1", agent, channel, client.workflow.options.namespace, operationSessionToken(caller, operationId),
+    ])).digest("hex");
+  };
+
+  const probeCreate: Route = async (request, _args, auth) => {
+    const operationId = request.headers.get(TEVE_CREATE_OPERATION_ID);
+    if (!identified(auth) || operationId === null || !/^teve_[a-f0-9]{64}$/.test(operationId)) return notActive();
+    return new Response(null, {
+      status: 204,
+      headers: { "cache-control": "no-store", [TEVE_CREATE_OPERATION_SCOPE]: operationScope(auth, operationId) },
+    });
+  };
+
+  const create = (durable: boolean): Route => async (request, args, auth) => {
     const body = await readBody(request);
     if (body instanceof Response) return body;
     if (body.clientContext !== undefined && body.message === undefined) {
       return json({ ok: false, code: "invalid_request", error: "clientContext requires a message when creating a session." }, 400);
     }
-    const prepared = await prepare(request, body, auth);
+    const forwarded = await forwardedPrincipal(body.forwardedPrincipal, auth, input.trustedForwarders);
+    if (forwarded instanceof Response) return forwarded;
+    let continuationToken: string | undefined;
+    if (durable || body.operationId !== undefined) {
+      if (typeof body.operationId !== "string" || !body.operationId) {
+        return json({ ok: false, error: "Expected 'operationId' to be a non-empty string." }, 400);
+      }
+      if (!identified(auth) || !identified(forwarded.current)) {
+        return json({ ok: false, error: "operationId requires an authenticated principal." }, 400);
+      }
+      if (durable && (!/^teve_[a-f0-9]{64}$/.test(body.operationId) ||
+          request.headers.get(TEVE_CREATE_OPERATION_SCOPE) !== operationScope(auth, body.operationId))) {
+        return json({ ok: false, error: "The verified caller does not match this remote operation." }, 409);
+      }
+      const asserted = forwarded.initiator === undefined ? undefined : [forwarded.current, forwarded.initiator];
+      continuationToken = operationSessionToken(auth, body.operationId, asserted, durable);
+      const existing = await sessionOperations(currentSessionHost()).resolveOperationSession(continuationToken, durable);
+      if (existing !== undefined) return accepted(existing.id, operationDeliveryId(existing.id), 202);
+    }
+    const prepared = await prepare(request, body, forwarded);
     if (prepared instanceof Response) return prepared;
     const { clientTools, ephemeralContext, turnPolicy, outputSchema } = prepared;
     const createSession = readRouteSessionCreator(args);
@@ -447,6 +487,8 @@ function sessionRoutes(input: EveChannelConfig) {
     const created = await createSession({
       auth: prepared.auth,
       ...(prepared.initiatorAuth !== undefined && { initiatorAuth: prepared.initiatorAuth }),
+      ...(continuationToken !== undefined && { continuationToken }),
+      ...(durable && { durableOperation: true as const }),
       ...(body.message !== undefined && {
         ...deliveryTransport(body),
         input: {
@@ -458,13 +500,15 @@ function sessionRoutes(input: EveChannelConfig) {
         },
       }),
     });
-    return accepted(created.sessionId, created.deliveryId);
+    return accepted(created.sessionId, created.deliveryId, continuationToken === undefined ? 200 : 202);
   };
 
   const send = forSession(async (sessionId, request, args, auth) => {
     const body = await readBody(request);
     if (body instanceof Response) return body;
-    const prepared = await prepare(request, body, auth, sessionId);
+    const forwarded = await forwardedPrincipal(body.forwardedPrincipal, auth, input.trustedForwarders);
+    if (forwarded instanceof Response) return forwarded;
+    const prepared = await prepare(request, body, forwarded, sessionId);
     if (prepared instanceof Response) return prepared;
     const { clientTools, ephemeralContext, turnPolicy, outputSchema } = prepared;
     const session = args.attachSession(sessionId);
@@ -565,7 +609,7 @@ function sessionRoutes(input: EveChannelConfig) {
 
   const directChild: Route = async (request, { params }, caller) => {
     const { parentSessionId, callId, childSessionId } = params;
-    if (parentSessionId === undefined || !isOwnSession(currentSessionHost(), parentSessionId) ||
+    if (parentSessionId === undefined || !isOwnSession(currentSessionHost(), parentSessionId, caller) ||
         callId === undefined || childSessionId === undefined) return notActive();
     return await streamChild(parentSessionId, callId, childSessionId, request, caller);
   };
@@ -598,7 +642,9 @@ function sessionRoutes(input: EveChannelConfig) {
 
   const endpoint = (method: "GET" | "POST", path: string, route: Route) => ({ method, path, route });
   return [
-    endpoint("POST", EVE_SESSION_ROUTE_PATH, create),
+    endpoint("GET", TEVE_CREATE_OPERATION_PATH, probeCreate),
+    endpoint("POST", TEVE_CREATE_OPERATION_PATH, create(true)),
+    endpoint("POST", EVE_SESSION_ROUTE_PATH, create(false)),
     endpoint("POST", EVE_SESSION_ROUTE_PATTERN, send),
     endpoint("GET", EVE_INTERACTIONS_ROUTE, forSession(async (sessionId, _request, _args, auth) => {
       const { client, agent } = currentSessionHost();
@@ -664,13 +710,14 @@ export function createTeveRouteHandlers(options: TeveRouteOptions) {
         if (!identified(caller)) return json({ ok: false, error: "Sign in to use this agent." }, 401);
         const sessionId = params.sessionId ?? params.parentSessionId;
         if (sessionId !== undefined) {
-          if (!isOwnSession({ channel: "eve" }, sessionId)) return notActive();
+          if (!isOwnSession({ channel: "eve" }, sessionId, caller)) return notActive();
           if (await options.sessions.canAccess({ request, caller, sessionId }) !== true) return notActive();
         }
         const host: SessionHost = {
           client: typeof client === "function" ? await client() : client,
           agent, channel: "eve", taskQueue, protectedInteractions: true,
           beforeSessionStart: async (id) => options.sessions.create({ request, caller, sessionId: id }),
+          canReuseSession: async (id) => await options.sessions.canAccess({ request, caller, sessionId: id }) === true,
         };
         const sessions = sessionOperations(host);
         const args = attachRouteSessionCreator({ params, attachSession: sessions.attachSession }, sessions.createSession);

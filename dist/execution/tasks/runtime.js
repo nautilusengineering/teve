@@ -12,11 +12,16 @@ const { admitChild, closeChild } = wf.proxyActivities({
     scheduleToCloseTimeout: "20 seconds",
     retry: { maximumAttempts: 3 },
 });
-const { admitRemoteChild } = wf.proxyActivities({
+const { admitRemoteChild, probeRemoteCreate } = wf.proxyActivities({
     startToCloseTimeout: "15 seconds",
     scheduleToCloseTimeout: "25 seconds",
     retry: { maximumAttempts: 1 },
 });
+const retryRemoteCreate = wf.proxyActivities({
+    startToCloseTimeout: "10 seconds",
+    scheduleToCloseTimeout: "35 seconds",
+    retry: { initialInterval: "1 second", maximumAttempts: 3 },
+}).admitRemoteChild;
 const { waitRemoteChild } = wf.proxyActivities({
     startToCloseTimeout: "16 minutes",
     scheduleToCloseTimeout: "16 minutes",
@@ -292,7 +297,13 @@ export class TaskRuntime {
             };
             if (task.remoteHttp && wf.patched("http-remote-subagent-activities")) {
                 const next = task.remote?.next ?? 0;
-                const delivery = await admitRemoteChild(target.agent, admission, { ...request, input: null }, task.remote);
+                const args = [target.agent, admission, { ...request, input: null }];
+                const create = task.remote === undefined && wf.patched("idempotent-http-remote-create");
+                const scope = create ? await probeRemoteCreate(...args) : undefined;
+                if (this.table.get(binding.taskId) !== task)
+                    throw new Error("The delegated task was cancelled.");
+                const delivery = scope !== undefined ? await retryRemoteCreate(...args, undefined, scope) :
+                    create ? await admitRemoteChild(...args, undefined, false) : await admitRemoteChild(...args, task.remote);
                 task.remote = { sessionId: delivery.sessionId, destination: delivery.destination, next };
                 if (this.table.get(binding.taskId) === task)
                     this.followRemote(task, request.agent, admission, delivery, next);

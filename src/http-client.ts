@@ -8,6 +8,12 @@ import { createEveSessionRoutePath, EVE_SESSION_ROUTE_PATH } from "./vendor/eve/
 import type { MessageContent } from "./vendor/eve/shared/message-content.js";
 import type { ClientContextValue } from "./channels/eve.js";
 
+export { SessionStore, type ReplaceSessionOptions } from "./vendor/eve/client/session-store.js";
+export type { SessionSnapshot } from "./vendor/eve/client/types.js";
+export const TEVE_CREATE_OPERATION_PATH = `${EVE_SESSION_ROUTE_PATH}/operations`;
+export const TEVE_CREATE_OPERATION_ID = "x-teve-operation-id";
+export const TEVE_CREATE_OPERATION_SCOPE = "x-teve-operation-scope";
+
 export type { ClientToolDeclaration, ClientToolReceipt, ClientToolResult, PendingInteraction };
 
 export interface ClientToolMessageOptions {
@@ -33,6 +39,7 @@ export function createTeveHttpClient(options: ClientOptions | Client) {
       }),
     });
     const data = await response.json().catch(() => undefined) as { ok?: unknown; error?: unknown; code?: unknown } | undefined;
+    signal?.throwIfAborted();
     if (!response.ok || data?.ok !== true) {
       throw Object.assign(new Error(typeof data?.error === "string" ? data.error : `Teve returned HTTP ${response.status}.`),
         { status: response.status, code: data?.code });

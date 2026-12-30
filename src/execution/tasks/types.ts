@@ -68,6 +68,11 @@ export interface RemoteSession {
   destination: string;
 }
 
+export interface RemoteCreateScope {
+  destination: string;
+  scope: string;
+}
+
 export interface RemoteDelivery extends RemoteSession {
   deliveryId: string;
 }

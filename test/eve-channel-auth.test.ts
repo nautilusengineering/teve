@@ -2,7 +2,7 @@ import { rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime } from "@temporalio/worker";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { sessionOperations, withSessionHost } from "../src/channels/session.js";
 import { attachRouteSessionCreator, type RouteHandlerArgs } from "../src/channels/shims/channel.js";
 import { temporalCliPath } from "../src/connect.js";
@@ -44,6 +44,25 @@ test("an auth function's other error does not send the response that it carries 
     },
   });
   await expect(createRoute(channel).handler(post(), {} as never)).rejects.toBe(upstream);
+});
+
+test("operationId rejects anonymous callers and malformed keys before dispatch", async () => {
+  const create = vi.fn(async () => ({ sessionId: "eve-stub" }));
+  const args = attachRouteSessionCreator({} as RouteHandlerArgs, create);
+  const post = (operationId: unknown) => new Request("http://localhost/eve/v1/session", {
+    method: "POST", body: JSON.stringify({ operationId }),
+  });
+  const anon = { authenticator: "none", principalId: "anonymous", principalType: "anonymous", attributes: {} };
+  const user = { ...anon, authenticator: "test", principalId: "verified", principalType: "user" };
+  const anonymous = await createRoute(eveChannel({ auth: () => anon })).handler(post("retry"), args);
+  expect(anonymous.status).toBe(400);
+  expect(await anonymous.json()).toEqual({ ok: false, error: "operationId requires an authenticated principal." });
+  for (const invalid of ["", null, 123]) {
+    const response = await createRoute(eveChannel({ auth: () => user })).handler(post(invalid), args);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ ok: false, error: "Expected 'operationId' to be a non-empty string." });
+  }
+  expect(create).not.toHaveBeenCalled();
 });
 
 test("onMessage sees the verified caller and may override or drop context before dispatch", async () => {

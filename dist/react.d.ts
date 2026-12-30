@@ -26,6 +26,7 @@ export declare function useTeveAgent({ httpClient, ...options }?: UseTeveAgentOp
     clear: () => Promise<import("./vendor/eve/shared/delivery.js").Delivery>;
     compact: () => Promise<import("./vendor/eve/shared/delivery.js").Delivery>;
     respond: <TOutput = unknown>(answers: Parameters<import("./vendor/eve/client/session.js").ClientSession["respond"]>[0], options?: import("./vendor/eve/client/types.js").RespondTurnOptions<TOutput>) => Promise<import("./vendor/eve/shared/delivery.js").Delivery<TOutput>>;
+    replaceSession: (snapshot: import("./http-client.js").SessionSnapshot, options?: import("./http-client.js").ReplaceSessionOptions) => Promise<void>;
     send: <TOutput = unknown>(message: MessageContent, sendOptions?: SendTurnOptions<TOutput>) => Promise<import("./vendor/eve/shared/delivery.js").Delivery<TOutput>>;
     sendWithClientTools: (message: MessageContent, declarations: readonly ClientToolDeclaration[], sendOptions?: ClientToolMessageOptions) => Promise<{
         sessionId: string;

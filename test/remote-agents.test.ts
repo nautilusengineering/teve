@@ -7,6 +7,8 @@ import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { afterAll, beforeAll, expect, test, vi } from "vitest";
 import { createTeveRouteHandlers } from "../src/channels/eve.js";
+import { createChannelHandler, type ChannelHandler } from "../src/channels/host.js";
+import { TEVE_CREATE_OPERATION_ID, TEVE_CREATE_OPERATION_PATH, TEVE_CREATE_OPERATION_SCOPE } from "../src/http-client.js";
 import { serveChannels } from "../src/channels/server.js";
 import { temporalCliPath } from "../src/connect.js";
 import { defineRemoteAgent } from "../src/define.js";
@@ -22,6 +24,7 @@ const callerToken = "test-dispatcher-secret";
 const auth = async (request: Request) => {
   const token = request.headers.get("authorization");
   if (token === `Bearer ${callerToken}`) return deployment;
+  if (token === "Bearer another-deployment") return { ...deployment, principalId: "another-dispatcher" };
   if (token === "Bearer operator") return operator;
   return null;
 };
@@ -46,6 +49,9 @@ const localMock = createMockProvider();
 const remoteMock = createMockProvider();
 const remotePrincipals: SessionAuthContext[] = [];
 let restartGate: Promise<void> | undefined;
+let heldAdmission: { admitted: () => void; release: Promise<void> } | undefined;
+let anonymousHandler: ChannelHandler;
+const durablePath = "/receiver" + TEVE_CREATE_OPERATION_PATH;
 const localStream = localMock.model.doStream.bind(localMock.model);
 localMock.model.doStream = (options) => localStream({
   ...options,
@@ -92,7 +98,7 @@ beforeAll(async () => {
   const receiver = createTeveRouteHandlers({
     client: peerEnv.client, agent: "receiver", taskQueue: "receiver-queue", basePath: "/receiver",
     auth, sessions: sessions(receivers),
-    trustedForwarders: (forwarder: SessionAuthContext) => forwarder.principalId === deployment.principalId,
+    trustedForwarders: (forwarder: SessionAuthContext) => ["dispatcher", "another-dispatcher"].includes(forwarder.principalId),
     onMessage: ({ eve }) => {
       remotePrincipals.push(eve.caller);
       return { auth: eve.caller };
@@ -105,19 +111,49 @@ beforeAll(async () => {
       path: url.pathname, auth: request.headers.get("authorization"), attempt: request.headers.get("x-attempt"),
       offset: Number(url.searchParams.get("startIndex") ?? 0), body,
     });
+    if (url.pathname.startsWith("/anonymous/")) {
+      const target = new URL(request.url);
+      target.pathname = target.pathname.slice("/anonymous".length);
+      const response = await anonymousHandler(new Request(target, request));
+      if (response?.ok && typeof body?.message === "string" && body.message.endsWith("say anonymous-receipt-lost")) {
+        return new Response(null, { status: 502 });
+      }
+      return response;
+    }
+    if (url.pathname === "/legacy" + TEVE_CREATE_OPERATION_PATH) return new Response(null, { status: 404 });
+    if (url.pathname === "/legacy/eve/v1/session" && body) {
+      const { operationId: _ignored, ...legacyBody } = body;
+      const response = await receiver.POST(new Request(url.origin + "/receiver/eve/v1/session", {
+        method: "POST", headers: request.headers, body: JSON.stringify(legacyBody),
+      }));
+      expect(response.ok).toBe(true);
+      return new Response(null, { status: 502 });
+    }
     const response = await receiver[request.method === "POST" ? "POST" : "GET"](request);
-    if (typeof body?.message === "string" && body.message.endsWith("say receipt-lost")) {
-      return new Response(callerToken, { status: 502 });
+    if (typeof body?.message === "string" && observed.filter((item) => item.body?.message === body.message).length === 1) {
+      if (body.message.endsWith("say receipt-lost")) return new Response(callerToken, { status: 502 });
+      if (body.message.endsWith("say receipt-unreadable")) return new Response("{", { status: 202 });
+      if (body.message.endsWith("say admitted-before-restart") && heldAdmission) {
+        heldAdmission.admitted();
+        await heldAdmission.release;
+      }
     }
     return response;
   }, 0, "127.0.0.1");
   root = mkdtempSync(path.join(import.meta.dirname, ".tmp-remote-agents-"));
-  for (const slug of ["parent", "receiver"]) {
+  for (const slug of ["parent", "receiver", "anonymous"]) {
     const dir = path.join(root, "agents", slug);
     mkdirSync(dir, { recursive: true });
     writeFileSync(path.join(dir, "agent.ts"), 'export default { model: "mock" };');
     writeFileSync(path.join(dir, "instructions.md"), "A test agent.");
   }
+  const anonymousChannels = path.join(root, "agents", "anonymous", "channels");
+  mkdirSync(anonymousChannels);
+  writeFileSync(path.join(anonymousChannels, "eve.ts"), `
+    import { none } from "@nautilusengineering/teve/channels/auth";
+    import { eveChannel } from "@nautilusengineering/teve/channels/eve";
+    export default eveChannel({ auth: none() });
+  `);
   const toolDir = path.join(root, "agents", "parent", "tools");
   mkdirSync(toolDir);
   writeFileSync(path.join(toolDir, "foreground.ts"), `
@@ -126,14 +162,14 @@ beforeAll(async () => {
   `);
   const subagents = path.join(root, "agents", "parent", "subagents");
   mkdirSync(subagents);
-  for (const [name, token, forward] of [["consult", callerToken, true], ["denied", "bad-token", false], ["plain", callerToken, false], ["hidden", callerToken, false]] as const) {
+  for (const [name, token, forward] of [["consult", callerToken, true], ["denied", "bad-token", false], ["plain", callerToken, false], ["hidden", callerToken, false], ["anonymous", callerToken, false], ["legacy", callerToken, false]] as const) {
     writeFileSync(path.join(subagents, `${name}.ts`), `
       import { defineRemoteAgent } from "@nautilusengineering/teve";
       import { bearer } from "@nautilusengineering/teve/agents/auth";
       let request = 0;
       export default defineRemoteAgent({
         description: "Consult an expert",
-        url: async () => ${JSON.stringify(urlOf(remote) + "/receiver")},
+        url: async () => ${JSON.stringify(urlOf(remote) + (name === "anonymous" || name === "legacy" ? `/${name}` : "/receiver"))},
         path: "/eve/v1/session",
         headers: () => ({ "x-attempt": String(++request), authorization: "overridden" }),
         auth: bearer(async () => ${JSON.stringify(token)}),
@@ -144,6 +180,7 @@ beforeAll(async () => {
   }
   registry = new AgentRegistry(root);
   expect(await registry.load()).toEqual([]);
+  anonymousHandler = createChannelHandler({ registry, client: peerEnv.client, taskQueue: "receiver-queue", devAgent: "anonymous" });
   const receiverWorker = await createTeveWorker({
     root, registry, connection: peerEnv.nativeConnection, taskQueue: "receiver-queue", provider: remoteMock.provider,
   });
@@ -217,7 +254,7 @@ test("uses authenticated HTTP, forwards identity explicitly and reuses the same 
   const taskId = await firstTask(parent.sessionId);
   await turn(`call consult {"message":"say second","taskId":"${taskId}"}`, parent.sessionId);
   expect(await settled(parent.sessionId, tail + 1)).toMatchObject({ outcome: "completed", output: "second" });
-  expect(observed.filter(({ path, body }) => path === "/receiver/eve/v1/session" && body)).toHaveLength(1);
+  expect(observed.filter(({ path, body }) => path === durablePath && body)).toHaveLength(1);
   expect(observed.find(({ path, body }) => path.endsWith(remoteId) && body)?.body).toMatchObject({
     idempotencyKey: expect.stringMatching(/^teve_/), forwardedPrincipal: { current: operator },
   });
@@ -277,7 +314,7 @@ test("resumes from the persisted stream position when the calling worker restart
     }, { timeout: 20_000, interval: 100 });
     gate.resolve();
     expect(await settled(parent.sessionId)).toMatchObject({ outcome: "completed", output: "resumed" });
-    expect(observed.filter(({ path, body }) => path === "/receiver/eve/v1/session" && body)).toHaveLength(1);
+    expect(observed.filter(({ path, body }) => path === durablePath && body)).toHaveLength(1);
   } finally {
     gate.resolve();
     restartGate = undefined;
@@ -305,13 +342,18 @@ test("cancels the active remote turn and ends its session", async () => {
   }, { timeout: 12_000, interval: 100 });
 });
 
-test("never creates a second session after losing the admission receipt", async () => {
+test.each(["receipt-lost", "receipt-unreadable"])("retries %s against the same remote operation", async (message) => {
   observed = [];
-  const parent = await turn('call plain {"message":"say receipt-lost"}');
-  const result = await settled(parent.sessionId);
-  expect(result).toMatchObject({ outcome: "failed", error: { message: expect.stringContaining("outcome is unknown") } });
-  expect(JSON.stringify(result)).not.toContain(callerToken);
-  expect(observed.filter(({ path, body }) => path === "/receiver/eve/v1/session" && body)).toHaveLength(1);
+  const before = receivers.size;
+  const modelCalls = remoteMock.model.doStreamCalls.length;
+  const parent = await turn(`call consult ${JSON.stringify({ message: `say ${message}` })}`);
+  expect(await settled(parent.sessionId)).toMatchObject({ outcome: "completed", output: message });
+  const attempts = observed.filter(({ body }) => typeof body?.message === "string" && body.message.endsWith(`say ${message}`));
+  expect(attempts).toHaveLength(2);
+  expect(attempts[0]?.body?.operationId).toEqual(expect.any(String));
+  expect(attempts[1]?.body?.operationId).toBe(attempts[0]?.body?.operationId);
+  expect(receivers.size).toBe(before + 1);
+  expect(remoteMock.model.doStreamCalls).toHaveLength(modelCalls + 1);
 });
 
 
@@ -333,4 +375,84 @@ test("calls a hidden remote from a workflow tool and returns its structured resu
   }
   expect(output).toContainEqual({ count: 2 });
   expect(output).toContainEqual({ incremented: 3 });
+});
+
+
+test("retries on a new worker when the first POST was admitted before shutdown", async () => {
+  observed = [];
+  const admitted = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  heldAdmission = { admitted: admitted.resolve, release: release.promise };
+  const before = receivers.size;
+  const calls = remoteMock.model.doStreamCalls.length;
+  try {
+    const parent = await turn('call plain {"message":"say admitted-before-restart"}');
+    await admitted.promise;
+    workers[0]!.shutdown();
+    await running[0];
+    await startParentWorker();
+    expect(await settled(parent.sessionId)).toMatchObject({ outcome: "completed", output: "admitted-before-restart" });
+    const attempts = observed.filter(({ path, body }) => path === durablePath && body);
+    expect(attempts).toHaveLength(2);
+    expect(attempts[0]?.body?.operationId).toEqual(expect.any(String));
+    expect(attempts[1]?.body?.operationId).toBe(attempts[0]?.body?.operationId);
+    expect(receivers.size).toBe(before + 1);
+    expect(remoteMock.model.doStreamCalls).toHaveLength(calls + 1);
+  } finally {
+    heldAdmission = undefined;
+    release.resolve();
+  }
+});
+
+test("isolates an operation by both the verified deployment and forwarded user, even after its session ends", async () => {
+  const operationId = "teve_" + "c".repeat(64);
+  const target = urlOf(remote) + durablePath;
+  const scope = async (token: string) => {
+    const response = await fetch(target, { headers: {
+      authorization: `Bearer ${token}`, [TEVE_CREATE_OPERATION_ID]: operationId,
+    } });
+    expect(response.status).toBe(204);
+    return response.headers.get(TEVE_CREATE_OPERATION_SCOPE)!;
+  };
+  const firstScope = await scope(callerToken);
+  const secondScope = await scope("another-deployment");
+  const forwarded = async (token: string, pin: string, principalId: string) => fetch(target, {
+    method: "POST", headers: {
+      authorization: `Bearer ${token}`, "content-type": "application/json", [TEVE_CREATE_OPERATION_SCOPE]: pin,
+    },
+    body: JSON.stringify({ operationId, message: "say accepted", forwardedPrincipal: { current: { ...operator, principalId } } }),
+  });
+  const read = async (response: Response) => {
+    expect(response.status).toBe(202);
+    return response.json() as Promise<{ sessionId: string; deliveryId: string }>;
+  };
+  const one = await read(await forwarded(callerToken, firstScope, "one"));
+  const two = await read(await forwarded(callerToken, firstScope, "two"));
+  expect((await forwarded("another-deployment", firstScope, "one")).status).toBe(409);
+  const three = await read(await forwarded("another-deployment", secondScope, "one"));
+  expect(new Set([one.sessionId, two.sessionId, three.sessionId]).size).toBe(3);
+  const handle = peerWorkflow(one.sessionId);
+  const firstRun = (await handle.describe()).runId;
+  await post(`${urlOf(remote)}/receiver/eve/v1/session/${one.sessionId}/end`, {}, callerToken);
+  expect(await read(await forwarded(callerToken, firstScope, "one"))).toEqual(one);
+  expect((await handle.describe()).runId).toBe(firstRun);
+});
+
+test("an anonymous receiver keeps an ambiguous ordinary create single-attempt", async () => {
+  observed = [];
+  const parent = await turn('call anonymous {"message":"say anonymous-receipt-lost"}');
+  expect(await settled(parent.sessionId)).toMatchObject({ outcome: "failed", error: { message: expect.stringContaining("outcome is unknown") } });
+  const attempts = observed.filter(({ path, body }) => path === "/anonymous/eve/v1/session" && body);
+  expect(attempts.map(({ body }) => body?.operationId)).toEqual([expect.any(String), undefined]);
+});
+
+test("an older receiver that ignores operationId gets one create after an ambiguous response", async () => {
+  observed = [];
+  const before = receivers.size;
+  const parent = await turn('call legacy {"message":"say legacy-receipt-lost"}');
+  expect(await settled(parent.sessionId)).toMatchObject({ outcome: "failed", error: { message: expect.stringContaining("outcome is unknown") } });
+  const attempts = observed.filter(({ path, body }) => path === "/legacy/eve/v1/session" && body);
+  expect(attempts).toHaveLength(1);
+  expect(attempts[0]?.body?.operationId).toEqual(expect.any(String));
+  expect(receivers.size).toBe(before + 1);
 });

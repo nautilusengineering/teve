@@ -6,6 +6,11 @@ import { Client } from "./vendor/eve/client/client.js";
 import type { ClientOptions } from "./vendor/eve/client/types.js";
 import type { MessageContent } from "./vendor/eve/shared/message-content.js";
 import type { ClientContextValue } from "./channels/eve.js";
+export { SessionStore, type ReplaceSessionOptions } from "./vendor/eve/client/session-store.js";
+export type { SessionSnapshot } from "./vendor/eve/client/types.js";
+export declare const TEVE_CREATE_OPERATION_PATH = "/eve/v1/session/operations";
+export declare const TEVE_CREATE_OPERATION_ID = "x-teve-operation-id";
+export declare const TEVE_CREATE_OPERATION_SCOPE = "x-teve-operation-scope";
 export type { ClientToolDeclaration, ClientToolReceipt, ClientToolResult, PendingInteraction };
 export interface ClientToolMessageOptions {
     clientContext?: ClientContextValue;

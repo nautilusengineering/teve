@@ -1,6 +1,7 @@
 import { Context } from "@temporalio/activity";
 import { ApplicationFailure } from "@temporalio/common";
 import { z } from "zod";
+import { TEVE_CREATE_OPERATION_ID, TEVE_CREATE_OPERATION_PATH, TEVE_CREATE_OPERATION_SCOPE } from "../http-client.js";
 import { readBoundedRequestBytes } from "../channels/server.js";
 import { digest } from "../dynamic-step.js";
 import { TASK_RESULTS_MAX_BYTES, truncateTaskResult } from "../execution/tasks/render.js";
@@ -9,7 +10,7 @@ import { utf8Length } from "../shared.js";
 import { ClientError } from "../vendor/eve/client/client-error.js";
 import { followStreamLines } from "../vendor/eve/client/open-stream.js";
 import { Client } from "../vendor/eve/client/client.js";
-import { createEveSessionCancelRoutePath, createEveSessionEndRoutePath, createEveSessionRoutePath, createEveSessionStreamRoutePath, } from "../vendor/eve/protocol/routes.js";
+import { createEveSessionCancelRoutePath, createEveSessionEndRoutePath, createEveSessionRoutePath, createEveSessionStreamRoutePath, EVE_SESSION_ROUTE_PATH, } from "../vendor/eve/protocol/routes.js";
 import { contentSchemas } from "../vendor/eve/protocol/session-events/families/content.js";
 import { deliverySchemas } from "../vendor/eve/protocol/session-events/families/delivery.js";
 import { sessionSchemas } from "../vendor/eve/protocol/session-events/families/session.js";
@@ -67,6 +68,16 @@ function identityOnly(auth) {
     return { authenticator, principalId, principalType, issuer, subject, attributes };
 }
 const receiptId = (value) => typeof value === "string" && value.length > 0 && value.length <= 256 && !/[\u0000-\u0020\u007f]/.test(value);
+const operationIdFor = (binding) => `teve_${digest(JSON.stringify(["remote-create", binding.parentRunId, binding.taskId]))}`;
+async function receiptOf(response) {
+    try {
+        const bytes = await readBoundedRequestBytes(response, 4096);
+        return bytes === undefined ? undefined : JSON.parse(bytes.toString("utf8"));
+    }
+    catch {
+        return undefined;
+    }
+}
 export function remoteActivities(registry, checkedOffering) {
     const definitionOf = (parent, agent) => {
         const definition = registry.get(parent).httpAgents?.get(agent);
@@ -87,9 +98,30 @@ export function remoteActivities(registry, checkedOffering) {
         return definitionOf(request.agent, agent);
     };
     return {
-        async admitRemoteChild(agent, admission, request, session) {
+        async probeRemoteCreate(agent, admission, request) {
             const definition = await checkedDefinition(agent, admission, request);
-            const { baseUrl, destination } = await destinationFor(definition, session);
+            if (definition.path !== EVE_SESSION_ROUTE_PATH)
+                return undefined;
+            const { baseUrl, destination } = await destinationFor(definition);
+            const headers = await headersFor(definition);
+            headers.set(TEVE_CREATE_OPERATION_ID, operationIdFor(admission.binding));
+            try {
+                const response = await new Client({ baseUrl }).fetch(TEVE_CREATE_OPERATION_PATH, {
+                    headers, signal: AbortSignal.any([Context.current().cancellationSignal, AbortSignal.timeout(3_000)]),
+                });
+                const scope = response.headers.get(TEVE_CREATE_OPERATION_SCOPE);
+                void response.body?.cancel().catch(() => undefined);
+                if (response.status === 204 && scope !== null && /^[a-f0-9]{64}$/.test(scope))
+                    return { destination, scope };
+            }
+            catch {
+                Context.current().cancellationSignal.throwIfAborted();
+            }
+        },
+        async admitRemoteChild(agent, admission, request, session, create) {
+            const definition = await checkedDefinition(agent, admission, request);
+            const durable = create !== undefined && create !== false;
+            const { baseUrl, destination } = await destinationFor(definition, durable ? create : session);
             const client = new Client({ baseUrl });
             const auth = admission.auth;
             const initiator = session === undefined ? admission.turnAuth?.initiator : undefined;
@@ -118,33 +150,48 @@ export function remoteActivities(registry, checkedOffering) {
                 ...(admission.outputSchema !== undefined && { outputSchema: admission.outputSchema }),
             };
             const action = session === undefined ? "create-session" : "continue-session";
-            const headers = await headersFor(definition);
-            headers.set("content-type", "application/json");
-            let response;
-            try {
-                response = await client.fetch(session === undefined ? definition.path : createEveSessionRoutePath(session.sessionId), {
-                    method: "POST", headers, body: JSON.stringify(body), signal: Context.current().cancellationSignal,
-                });
-            }
-            catch {
-                throw ApplicationFailure.nonRetryable(`Remote agent "${request.tool}" ${action} request failed. The outcome is unknown.`);
+            const path = durable ? TEVE_CREATE_OPERATION_PATH :
+                session === undefined ? definition.path : createEveSessionRoutePath(session.sessionId);
+            const operationId = session === undefined && create !== undefined ? operationIdFor(admission.binding) : undefined;
+            const signal = Context.current().cancellationSignal;
+            const uncertain = (message) => durable ? ApplicationFailure.retryable(message) : ApplicationFailure.nonRetryable(message);
+            const post = async (id) => {
+                const headers = await headersFor(definition);
+                headers.set("content-type", "application/json");
+                if (durable)
+                    headers.set(TEVE_CREATE_OPERATION_SCOPE, create.scope);
+                try {
+                    return await client.fetch(path, {
+                        method: "POST", headers, body: JSON.stringify(id === undefined ? body : { ...body, operationId: id }),
+                        signal: durable ? AbortSignal.any([signal, AbortSignal.timeout(7_000)]) : signal,
+                    });
+                }
+                catch {
+                    signal.throwIfAborted();
+                    throw uncertain(`Remote agent "${request.tool}" ${action} request failed. The outcome is unknown.`);
+                }
+            };
+            let response = await post(operationId);
+            if (!durable && operationId !== undefined && response.status === 400) {
+                const rejected = (await receiptOf(response))?.error;
+                if (rejected === "operationId requires an authenticated principal." ||
+                    (typeof rejected === "string" && rejected.startsWith("Unknown field 'operationId'. Accepted fields: "))) {
+                    response = await post();
+                }
             }
             if (!response.ok) {
                 void response.body?.cancel().catch(() => undefined);
-                const detail = response.status >= 500 ? " The outcome is unknown." : "";
-                throw ApplicationFailure.nonRetryable(`Remote agent "${request.tool}" ${action} request failed with HTTP ${response.status}.${detail}`);
+                const message = `Remote agent "${request.tool}" ${action} request failed with HTTP ${response.status}.`;
+                if (response.status >= 500)
+                    throw uncertain(`${message} The outcome is unknown.`);
+                const earlierAttempt = durable && Context.current().info.attempt > 1;
+                throw ApplicationFailure.nonRetryable(earlierAttempt ? `${message} The outcome is unknown.` : message);
             }
-            let receipt;
-            try {
-                const bytes = await readBoundedRequestBytes(response, 4096);
-                receipt = bytes === undefined ? undefined : JSON.parse(bytes.toString("utf8"));
-            }
-            catch {
-                throw ApplicationFailure.nonRetryable(`Remote agent "${request.tool}" returned an unreadable delivery receipt. The outcome is unknown.`);
-            }
-            if (receipt?.ok !== true || !receiptId(receipt.sessionId) || !receiptId(receipt.deliveryId) || receipt.sessionId === "." || receipt.sessionId === ".." ||
+            const receipt = await receiptOf(response);
+            if (receipt?.ok !== true || !receiptId(receipt.sessionId) || !receiptId(receipt.deliveryId) ||
+                receipt.sessionId === "." || receipt.sessionId === ".." || (durable && response.status !== 202) ||
                 (session !== undefined && receipt.sessionId !== session.sessionId)) {
-                throw ApplicationFailure.nonRetryable(`Remote agent "${request.tool}" returned an invalid delivery receipt. The outcome is unknown.`);
+                throw uncertain(`Remote agent "${request.tool}" returned an invalid delivery receipt. The outcome is unknown.`);
             }
             return { sessionId: receipt.sessionId, deliveryId: receipt.deliveryId, destination };
         },
