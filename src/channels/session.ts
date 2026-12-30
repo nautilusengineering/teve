@@ -25,6 +25,7 @@ import { contextScopeValue, withContextScopeValue } from "../sandbox/shims/conte
 import { buildInvocationAttributes } from "../vendor/eve/execution/invocation/metadata.js";
 import type { MessageContent } from "../vendor/eve/shared/message-content.js";
 import { textOf } from "./deliver.js";
+import type { ForwardedSessionPrincipal } from "./forwarded-principal.js";
 import { answerDeliveryId } from "./session-lines.js";
 import {
   type AttachSessionFn,
@@ -44,7 +45,8 @@ export interface SessionHost {
   claudeCode?: boolean;
   protectedInteractions?: boolean;
   runtimeInteractions?: boolean;
-  beforeSessionStart?: (sessionId: string) => Promise<void>;
+  beforeSessionStart?: (sessionId: string, forwardedPrincipal?: ForwardedSessionPrincipal) => Promise<void>;
+  canAccessSession?: (sessionId: string, caller: SessionAuthContext) => Promise<boolean>;
   canReuseSession?: (sessionId: string) => Promise<boolean>;
 }
 
@@ -76,13 +78,26 @@ export const operationSessionToken = (
 
 export const operationDeliveryId = (sessionId: string): string => `delivery_${sessionId}`;
 
-/** Restrict a caller-supplied session ID to this channel before attaching a workflow handle. */
-export function isOwnSession(host: Pick<SessionHost, "channel">, sessionId: string, caller: SessionAuthContext): boolean {
+export function isChannelSessionId(host: Pick<SessionHost, "channel">, sessionId: string): boolean {
   if (!sessionId.startsWith(`${host.channel}-`)) return false;
   const id = sessionId.slice(host.channel.length + 1);
-  if (UUID.test(id)) return true;
-  const owner = OPERATION_SESSION.exec(id)?.[1];
-  return owner !== undefined && identified(caller) && owner === operationOwner(caller);
+  return UUID.test(id) || OPERATION_SESSION.test(id);
+}
+
+/** Restrict a caller-supplied session ID to this channel before attaching a workflow handle. */
+export function isOwnSession(host: Pick<SessionHost, "channel">, sessionId: string, caller: SessionAuthContext): boolean {
+  if (!isChannelSessionId(host, sessionId)) return false;
+  const owner = OPERATION_SESSION.exec(sessionId.slice(host.channel.length + 1))?.[1];
+  return owner === undefined || (identified(caller) && owner === operationOwner(caller));
+}
+
+const FORWARDED_SESSION_MEMBERS = "teve.forwarded-session-members";
+
+type ForwardedSessionMembers = { transport: string; users: string[] };
+
+export function forwardedMemberKey(auth: SessionAuthContext): string {
+  const { "eve:forwarded-by": _provenance, ...attributes } = auth.attributes;
+  return operationOwner({ ...auth, attributes });
 }
 
 const fileUrl = (data: unknown): URL | undefined =>
@@ -122,6 +137,7 @@ export interface SessionOperations {
   attachSession: AttachSessionFn;
   resolveSession: ChannelResolveSession;
   resolveOperationSession(token: string, includeClosed: boolean): Promise<Session | undefined>;
+  forwardedMembers(sessionId: string): Promise<ForwardedSessionMembers | undefined>;
   createSession: RouteSessionCreator;
   workflowIdOf(sessionId: string): string;
 }
@@ -271,20 +287,39 @@ export function sessionOperations(host: SessionHost): SessionOperations {
       await assertCanReuse(session.id);
       return session;
     },
+    async forwardedMembers(sessionId) {
+      try {
+        const { memo } = await client.workflow.getHandle(workflowIdOf(sessionId)).describe();
+        return memo?.[FORWARDED_SESSION_MEMBERS] as ForwardedSessionMembers | undefined;
+      } catch (error) {
+        if (error instanceof WorkflowNotFoundError) return undefined;
+        throw error;
+      }
+    },
     async createSession(input) {
       const token = input.continuationToken;
       const operation = token !== undefined && OPERATION_TOKEN.test(token);
       const sessionId = token === undefined ? `${host.channel}-${randomUUID()}` : named(token);
       const deliveryId = operation ? operationDeliveryId(sessionId) : input.deliveryId;
       const receipt = { sessionId, ...(operation && { deliveryId }) };
-      if (host.beforeSessionStart) await host.beforeSessionStart(sessionId);
+      const forwarding = input.forwarding;
+      const members: ForwardedSessionMembers | undefined = forwarding === undefined ? undefined : {
+        transport: forwardedMemberKey(forwarding.transport),
+        users: [...new Set([forwarding.principal.current, forwarding.principal.initiator].map(forwardedMemberKey))],
+      };
+      if (host.beforeSessionStart) await host.beforeSessionStart(sessionId, forwarding?.principal);
       const start = {
         workflowId: workflowIdOf(sessionId),
         taskQueue: host.taskQueue,
         args: [{ agent: host.agent } satisfies SessionInput] as [SessionInput],
         workflowIdConflictPolicy: operation ? "FAIL" as const : "USE_EXISTING" as const,
         ...(operation && { workflowIdReusePolicy: input.durableOperation ? "REJECT_DUPLICATE" as const : "ALLOW_DUPLICATE" as const }),
-        ...(input.externalInvocation !== undefined && { memo: buildInvocationAttributes(input.externalInvocation) }),
+        ...((members !== undefined || input.externalInvocation !== undefined) && {
+          memo: {
+            ...(input.externalInvocation !== undefined && buildInvocationAttributes(input.externalInvocation)),
+            ...(members !== undefined && { [FORWARDED_SESSION_MEMBERS]: members }),
+          },
+        }),
       };
       const message = input.input?.message;
       try {

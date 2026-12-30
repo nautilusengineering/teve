@@ -3,8 +3,13 @@ import { identified } from "../interactions.js";
 import { utf8Length } from "../shared.js";
 import type { SessionAuthContext } from "./shims/channel.js";
 
+export interface ForwardedSessionPrincipal {
+  readonly current: SessionAuthContext;
+  readonly initiator: SessionAuthContext;
+}
+
 export type TrustedForwarders = (forwarder: SessionAuthContext, assertion: {
-  readonly principal?: { readonly current: SessionAuthContext; readonly initiator: SessionAuthContext };
+  readonly principal?: ForwardedSessionPrincipal;
 }) => boolean | Promise<boolean>;
 
 const principal = z.strictObject({

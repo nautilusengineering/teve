@@ -43,7 +43,9 @@ export default eveChannel({
 });
 ```
 
-You can use the same policy with `createTeveRouteHandlers`. Its session access hooks receive the verified deployment caller. The channel's `onMessage` hook receives the accepted forwarded caller when forwarding succeeds. The remote session keeps the initiator supplied at creation. The parent scopes task access to the parent session, current principal, and initiator.
+The receiving session records its forwarding deployment, current user, and initiator at creation. A deployment can read the stream and use the cancellation and end routes. When it sends a message or an answer on that session, it must assert a recorded user. The receiver checks the user's tenant attributes as part of the match. An approval or question answer uses that verified user. For each message, the channel's `onMessage` hook receives the accepted caller.
+
+With `createTeveRouteHandlers`, `sessions.create` receives the verified caller and the optional `forwardedPrincipal` with the current and initiator identities. Store those users if they need direct access through your application. `sessions.canAccess` continues to authorize the request's caller and can explicitly grant access to another direct caller. It cannot authorize a forwarding deployment to assert a different user for a recorded session. Start fresh remote sessions when upgrading from a version that did not record forwarded ownership.
 
 ## Recovery and differences from Eve
 

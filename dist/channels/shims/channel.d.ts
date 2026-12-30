@@ -12,6 +12,7 @@ import type { Answer, StrictAnswers } from "../../vendor/eve/shared/input.js";
 import type { JsonObject } from "../../vendor/eve/shared/json.js";
 import type { SessionHistoryMessage } from "../../vendor/eve/shared/session-history.js";
 import type { MessageContent } from "../../vendor/eve/shared/message-content.js";
+import type { ForwardedSessionPrincipal } from "../forwarded-principal.js";
 export type { ChannelDelivery, Delivery };
 export type TurnPolicy = "steer" | "queue";
 export type TurnMode = TurnPolicy;
@@ -195,6 +196,10 @@ export type Runtime = Readonly<Record<string, (...args: never[]) => Promise<unkn
 export type RouteSessionCreator = (input: RunInput & {
     readonly deliveryId?: string;
     readonly durableOperation?: true;
+    readonly forwarding?: {
+        readonly transport: SessionAuthContext;
+        readonly principal: ForwardedSessionPrincipal;
+    };
 }) => Promise<RunHandle & {
     readonly deliveryId?: string;
 }>;

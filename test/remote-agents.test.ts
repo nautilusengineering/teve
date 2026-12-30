@@ -6,7 +6,7 @@ import path from "node:path";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { afterAll, beforeAll, expect, test, vi } from "vitest";
-import { createTeveRouteHandlers } from "../src/channels/eve.js";
+import { createTeveRouteHandlers, type SessionAccess } from "../src/channels/eve.js";
 import { createChannelHandler, type ChannelHandler } from "../src/channels/host.js";
 import { TEVE_CREATE_OPERATION_ID, TEVE_CREATE_OPERATION_PATH, TEVE_CREATE_OPERATION_SCOPE } from "../src/http-client.js";
 import { serveChannels } from "../src/channels/server.js";
@@ -20,12 +20,14 @@ import type { SessionAuthContext } from "../src/channels/shims/channel.js";
 
 const deployment = { authenticator: "test", principalType: "service", principalId: "dispatcher", attributes: {} };
 const operator = { authenticator: "test", principalType: "user", principalId: "operator", attributes: { tenant: "acme" } };
+const otherUser = { ...operator, principalId: "other-user", attributes: { tenant: "other" } };
 const callerToken = "test-dispatcher-secret";
 const auth = async (request: Request) => {
   const token = request.headers.get("authorization");
   if (token === `Bearer ${callerToken}`) return deployment;
   if (token === "Bearer another-deployment") return { ...deployment, principalId: "another-dispatcher" };
   if (token === "Bearer operator") return operator;
+  if (token === "Bearer other-user") return otherUser;
   return null;
 };
 const urlOf = (server: Server) => `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -83,9 +85,15 @@ const parentWorkflow = (session: string) => env.client.workflow.getHandle(sessio
 const peerWorkflow = (session: string) => peerEnv.client.workflow.getHandle(sessionWorkflowId({ agent: "receiver", session }));
 
 function sessions(owners: Map<string, string>) {
+  const members = new Map<string, SessionAuthContext[]>();
   return {
-    create: ({ caller, sessionId }: { caller: SessionAuthContext; sessionId: string }) => { owners.set(sessionId, caller.principalId); },
-    canAccess: ({ caller, sessionId }: { caller: SessionAuthContext; sessionId: string }) => owners.get(sessionId) === caller.principalId,
+    create: ({ caller, sessionId, forwardedPrincipal }: SessionAccess) => {
+      owners.set(sessionId, caller.principalId);
+      if (forwardedPrincipal) members.set(sessionId, [forwardedPrincipal.current, forwardedPrincipal.initiator]);
+    },
+    canAccess: ({ caller, sessionId }: SessionAccess) => owners.get(sessionId) === caller.principalId ||
+      members.get(sessionId)?.some((member) =>
+        member.principalId === caller.principalId && member.attributes.tenant === caller.attributes.tenant) === true,
   };
 }
 
@@ -94,7 +102,12 @@ beforeAll(async () => {
   vi.stubEnv("TEVE_CODE_MODE_SIGNING_KEY", randomBytes(32).toString("base64url"));
   const cli = temporalCliPath();
   const options = cli ? { server: { executable: { type: "existing-path" as const, path: cli } } } : undefined;
-  [env, peerEnv] = await Promise.all([TestWorkflowEnvironment.createLocal(options), TestWorkflowEnvironment.createLocal(options)]);
+  [env, peerEnv] = await Promise.all([
+    TestWorkflowEnvironment.createLocal(options),
+    TestWorkflowEnvironment.createLocal({
+      server: { ...options?.server, extraArgs: ["--dynamic-config-value", "limit.historyCount.suggestContinueAsNew=75"] },
+    }),
+  ]);
   const receiver = createTeveRouteHandlers({
     client: peerEnv.client, agent: "receiver", taskQueue: "receiver-queue", basePath: "/receiver",
     auth, sessions: sessions(receivers),
@@ -147,6 +160,16 @@ beforeAll(async () => {
     writeFileSync(path.join(dir, "agent.ts"), 'export default { model: "mock" };');
     writeFileSync(path.join(dir, "instructions.md"), "A test agent.");
   }
+  const receiverTools = path.join(root, "agents", "receiver", "tools");
+  mkdirSync(receiverTools);
+  writeFileSync(path.join(receiverTools, "gate.ts"), `
+    export default {
+      description: "Review a draft.",
+      inputSchema: { type: "object", properties: { draft: { type: "string" } }, required: ["draft"] },
+      approval: { request: () => true, prompt: () => "Approve the draft?" },
+      execute: ({ draft }) => draft,
+    };
+  `);
   const anonymousChannels = path.join(root, "agents", "anonymous", "channels");
   mkdirSync(anonymousChannels);
   writeFileSync(path.join(anonymousChannels, "eve.ts"), `
@@ -455,4 +478,66 @@ test("an older receiver that ignores operationId gets one create after an ambigu
   expect(attempts).toHaveLength(1);
   expect(attempts[0]?.body?.operationId).toEqual(expect.any(String));
   expect(receivers.size).toBe(before + 1);
+});
+
+
+async function newForwardedSession(message: string, operationId?: string) {
+  const base = urlOf(remote) + "/receiver";
+  const response = await post(base + "/eve/v1/session", {
+    message, operationId, forwardedPrincipal: { current: operator, initiator: operator },
+  }, callerToken);
+  expect(response.status).toBe(operationId === undefined ? 200 : 202);
+  const id = response.headers.get("x-eve-session-id")!;
+  expect(id).toBeTruthy();
+  return { base, id, url: base + "/eve/v1/session/" + id };
+}
+
+test.each([undefined, "forwarded-owner-op"])("binds follow-ups and controls to the forwarded session members (%s)", async (operationId) => {
+  const session = await newForwardedSession("say opening", operationId);
+  expect((await post(session.url, { message: "say cross-tenant", forwardedPrincipal: { current: otherUser } }, callerToken)).status).toBe(409);
+  expect((await post(session.url, { message: "say same ID in another tenant", forwardedPrincipal: {
+    current: { ...operator, attributes: otherUser.attributes },
+  } }, callerToken)).status).toBe(409);
+  expect((await post(session.url, { message: "say without a user" }, callerToken)).status).toBe(409);
+  expect((await post(session.url, { message: "say same user", forwardedPrincipal: { current: operator } }, callerToken)).status).toBe(200);
+  expect((await post(session.url, { message: "say same user directly" })).status).toBe(200);
+  expect((await post(session.url, { message: "say different user directly" }, "other-user")).status).toBe(409);
+  for (const [token, expected] of [[callerToken, 200], ["operator", 200], ["other-user", 409]] as const) {
+    const response = await fetch(session.url + "/stream?follow=false", { headers: { authorization: `Bearer ${token}` } });
+    expect(response.status).toBe(expected);
+    await response.body?.cancel();
+    expect((await post(session.url + "/cancel", { turnId: null }, token)).status).toBe(expected);
+  }
+});
+
+test.each(["forwarded", "direct"])("an approval answer uses the requester as the responder (%s)", async (method) => {
+  const { base, id, url } = await newForwardedSession('call gate {"draft":"release"}');
+  const client = new Client({ baseUrl: base, auth: { bearer: callerToken } });
+  let interactionId: string | undefined;
+  for await (const event of client.sessions.attach(id).stream({ signal: AbortSignal.timeout(12_000) })) {
+    if (event.type === "interaction.opened" && event.data.request.kind === "approval") {
+      interactionId = event.data.interactionId;
+      break;
+    }
+  }
+  expect(interactionId).toBeTruthy();
+  const body = { answers: [{ interactionId, optionId: "deny" }] };
+  expect((await post(url, { ...body, forwardedPrincipal: { current: otherUser } }, callerToken)).status).toBe(409);
+  expect((await post(url, body, "other-user")).status).toBe(409);
+  expect((await post(url, body, callerToken)).status).toBe(409);
+  expect((await post(url, { ...body, forwardedPrincipal: { current: operator } }, callerToken)).status).toBe(200);
+});
+
+
+test("keeps the forwarded owner binding when the receiver continues as new", async () => {
+  const { base, id, url } = await newForwardedSession("say begin rotation");
+  const handle = peerWorkflow(id);
+  const firstRun = (await handle.describe()).runId;
+  const session = new Client({ baseUrl: base, auth: { bearer: "operator" } }).sessions.attach(id);
+  for (let i = 0; i < 8 && (await handle.describe()).runId === firstRun; i++) {
+    await (await session.send(`say rotation check ${i}`)).result();
+  }
+  await vi.waitFor(async () => { expect((await handle.describe()).runId).not.toBe(firstRun); });
+  expect((await post(url, { message: "say incorrect requester", forwardedPrincipal: { current: otherUser } }, callerToken)).status).toBe(409);
+  expect((await post(url, { message: "say original requester", forwardedPrincipal: { current: operator } }, callerToken)).status).toBe(200);
 });

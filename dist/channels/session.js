@@ -32,15 +32,23 @@ export const operationSessionToken = (caller, operationId, forwarded, durable = 
     return `eve:create:v2:${owner}:${JSON.stringify([durable, forwarded?.map(ownerScopeKey), operationId])}`;
 };
 export const operationDeliveryId = (sessionId) => `delivery_${sessionId}`;
-/** Restrict a caller-supplied session ID to this channel before attaching a workflow handle. */
-export function isOwnSession(host, sessionId, caller) {
+export function isChannelSessionId(host, sessionId) {
     if (!sessionId.startsWith(`${host.channel}-`))
         return false;
     const id = sessionId.slice(host.channel.length + 1);
-    if (UUID.test(id))
-        return true;
-    const owner = OPERATION_SESSION.exec(id)?.[1];
-    return owner !== undefined && identified(caller) && owner === operationOwner(caller);
+    return UUID.test(id) || OPERATION_SESSION.test(id);
+}
+/** Restrict a caller-supplied session ID to this channel before attaching a workflow handle. */
+export function isOwnSession(host, sessionId, caller) {
+    if (!isChannelSessionId(host, sessionId))
+        return false;
+    const owner = OPERATION_SESSION.exec(sessionId.slice(host.channel.length + 1))?.[1];
+    return owner === undefined || (identified(caller) && owner === operationOwner(caller));
+}
+const FORWARDED_SESSION_MEMBERS = "teve.forwarded-session-members";
+export function forwardedMemberKey(auth) {
+    const { "eve:forwarded-by": _provenance, ...attributes } = auth.attributes;
+    return operationOwner({ ...auth, attributes });
 }
 const fileUrl = (data) => data instanceof URL
     ? data
@@ -223,21 +231,42 @@ export function sessionOperations(host) {
             await assertCanReuse(session.id);
             return session;
         },
+        async forwardedMembers(sessionId) {
+            try {
+                const { memo } = await client.workflow.getHandle(workflowIdOf(sessionId)).describe();
+                return memo?.[FORWARDED_SESSION_MEMBERS];
+            }
+            catch (error) {
+                if (error instanceof WorkflowNotFoundError)
+                    return undefined;
+                throw error;
+            }
+        },
         async createSession(input) {
             const token = input.continuationToken;
             const operation = token !== undefined && OPERATION_TOKEN.test(token);
             const sessionId = token === undefined ? `${host.channel}-${randomUUID()}` : named(token);
             const deliveryId = operation ? operationDeliveryId(sessionId) : input.deliveryId;
             const receipt = { sessionId, ...(operation && { deliveryId }) };
+            const forwarding = input.forwarding;
+            const members = forwarding === undefined ? undefined : {
+                transport: forwardedMemberKey(forwarding.transport),
+                users: [...new Set([forwarding.principal.current, forwarding.principal.initiator].map(forwardedMemberKey))],
+            };
             if (host.beforeSessionStart)
-                await host.beforeSessionStart(sessionId);
+                await host.beforeSessionStart(sessionId, forwarding?.principal);
             const start = {
                 workflowId: workflowIdOf(sessionId),
                 taskQueue: host.taskQueue,
                 args: [{ agent: host.agent }],
                 workflowIdConflictPolicy: operation ? "FAIL" : "USE_EXISTING",
                 ...(operation && { workflowIdReusePolicy: input.durableOperation ? "REJECT_DUPLICATE" : "ALLOW_DUPLICATE" }),
-                ...(input.externalInvocation !== undefined && { memo: buildInvocationAttributes(input.externalInvocation) }),
+                ...((members !== undefined || input.externalInvocation !== undefined) && {
+                    memo: {
+                        ...(input.externalInvocation !== undefined && buildInvocationAttributes(input.externalInvocation)),
+                        ...(members !== undefined && { [FORWARDED_SESSION_MEMBERS]: members }),
+                    },
+                }),
             };
             const message = input.input?.message;
             try {

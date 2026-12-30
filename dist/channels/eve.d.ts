@@ -2,9 +2,9 @@ import { type Client } from "@temporalio/client";
 import { type AuthFn } from "../vendor/eve/public/channels/auth.js";
 import { type JsonObject } from "../vendor/eve/shared/json.js";
 import type { MessageContent } from "../vendor/eve/shared/message-content.js";
-import { type TrustedForwarders } from "./forwarded-principal.js";
+import { type ForwardedSessionPrincipal, type TrustedForwarders } from "./forwarded-principal.js";
 import { type Channel, type SessionAuthContext, type TurnPolicy } from "./shims/channel.js";
-export type { TrustedForwarders } from "./forwarded-principal.js";
+export type { ForwardedSessionPrincipal, TrustedForwarders } from "./forwarded-principal.js";
 export type ClientContextValue = string | readonly string[] | JsonObject;
 export interface EveMessageContext {
     readonly eve: {
@@ -38,6 +38,7 @@ export interface SessionAccess {
     readonly sessionId: string;
     readonly caller: SessionAuthContext;
     readonly request: Request;
+    readonly forwardedPrincipal?: ForwardedSessionPrincipal;
 }
 export interface TeveRouteOptions extends EveChannelConfig {
     readonly agent: string;

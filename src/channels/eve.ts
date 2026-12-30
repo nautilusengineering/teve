@@ -42,9 +42,9 @@ import type { Answer } from "../vendor/eve/shared/input.js";
 import type { MessageContent } from "../vendor/eve/shared/message-content.js";
 import { readBoundedRequestBytes } from "./server.js";
 import { matchPath, scoped } from "./routing.js";
-import { forwardedPrincipal, type TrustedForwarders } from "./forwarded-principal.js";
+import { forwardedPrincipal, type ForwardedSessionPrincipal, type TrustedForwarders } from "./forwarded-principal.js";
 import {
-  currentSessionHost, isOwnSession, operationDeliveryId, operationSessionToken, sessionOperations, withSessionHost, type SessionHost,
+  currentSessionHost, forwardedMemberKey, isChannelSessionId, isOwnSession, operationDeliveryId, operationSessionToken, sessionOperations, withSessionHost, type SessionHost,
 } from "./session.js";
 import { sessionLineTranslator } from "./session-lines.js";
 import {
@@ -59,7 +59,7 @@ import {
   type TurnPolicy,
 } from "./shims/channel.js";
 
-export type { TrustedForwarders } from "./forwarded-principal.js";
+export type { ForwardedSessionPrincipal, TrustedForwarders } from "./forwarded-principal.js";
 
 export type ClientContextValue = string | readonly string[] | JsonObject;
 
@@ -276,12 +276,30 @@ async function stream(sessionId: string, request: Request, childWorkflowId?: str
 
 type Route = (request: Request, args: SessionRouteArgs, caller: SessionAuthContext) => Promise<Response>;
 
+async function canAccessEveSession(
+  sessionId: string, caller: SessionAuthContext, delivery?: { forwarded?: SessionAuthContext },
+): Promise<boolean> {
+  const host = currentSessionHost();
+  if (!isChannelSessionId(host, sessionId)) return false;
+  const asserted = delivery?.forwarded;
+  const members = await sessionOperations(host).forwardedMembers(sessionId);
+  if (members === undefined) {
+    const actor = asserted ?? caller;
+    return isOwnSession(host, sessionId, actor) &&
+      ((await host.canAccessSession?.(sessionId, actor)) ?? asserted === undefined);
+  }
+  const user = members.users.includes(forwardedMemberKey(asserted ?? caller));
+  const transport = members.transport === forwardedMemberKey(caller);
+  if (!user && (asserted !== undefined || (transport && delivery !== undefined))) return false;
+  return (await host.canAccessSession?.(sessionId, caller)) ?? (user || transport);
+}
+
 /** Reject foreign channel session IDs as missing to avoid revealing another caller's conversation. */
 const forSession =
   (route: (sessionId: string, ...rest: Parameters<Route>) => Promise<Response>): Route =>
   async (request, args, caller) => {
     const sessionId = args.params.sessionId as string;
-    return isOwnSession(currentSessionHost(), sessionId, caller) ? route(sessionId, request, args, caller) : notActive();
+    return await canAccessEveSession(sessionId, caller) ? route(sessionId, request, args, caller) : notActive();
   };
 
 function serverError(error: unknown): Response {
@@ -487,6 +505,9 @@ function sessionRoutes(input: EveChannelConfig) {
     const created = await createSession({
       auth: prepared.auth,
       ...(prepared.initiatorAuth !== undefined && { initiatorAuth: prepared.initiatorAuth }),
+      ...(forwarded.initiator !== undefined && {
+        forwarding: { transport: auth, principal: { current: forwarded.current, initiator: forwarded.initiator } },
+      }),
       ...(continuationToken !== undefined && { continuationToken }),
       ...(durable && { durableOperation: true as const }),
       ...(body.message !== undefined && {
@@ -503,11 +524,18 @@ function sessionRoutes(input: EveChannelConfig) {
     return accepted(created.sessionId, created.deliveryId, continuationToken === undefined ? 200 : 202);
   };
 
-  const send = forSession(async (sessionId, request, args, auth) => {
+  const send: Route = async (request, args, auth) => {
+    const sessionId = args.params.sessionId as string;
+    if (!isChannelSessionId(currentSessionHost(), sessionId)) return notActive();
     const body = await readBody(request);
     if (body instanceof Response) return body;
     const forwarded = await forwardedPrincipal(body.forwardedPrincipal, auth, input.trustedForwarders);
     if (forwarded instanceof Response) return forwarded;
+    const hasAnswers = Array.isArray(body.answers) ? body.answers.length > 0 : body.answers != null;
+    const delivers = body.message !== undefined || hasAnswers || forwarded.initiator !== undefined;
+    if (!await canAccessEveSession(sessionId, auth, delivers ? {
+      ...(forwarded.initiator !== undefined && { forwarded: forwarded.current }),
+    } : undefined)) return notActive();
     const prepared = await prepare(request, body, forwarded, sessionId);
     if (prepared instanceof Response) return prepared;
     const { clientTools, ephemeralContext, turnPolicy, outputSchema } = prepared;
@@ -551,11 +579,11 @@ function sessionRoutes(input: EveChannelConfig) {
           (typeof idempotencyKey !== "string" || !idempotencyKey || idempotencyKey.length > 128)) {
         return json({ ok: false, code: "invalid_response", error: "The idempotency key must contain 1 to 128 characters." }, 400);
       }
-      const receipt = await session.respond(answers, { auth, interactionTransport: "http", idempotencyKey, ephemeralContext });
+      const receipt = await session.respond(answers, { auth: forwarded.current, interactionTransport: "http", idempotencyKey, ephemeralContext });
       return accepted(sessionId, receipt.deliveryId);
     }
     return json({ ok: true, sessionId, status: (await session.active()) ? "ready" : "no_active_session" });
-  });
+  };
 
   const end = forSession(async (sessionId, _request, args) => {
     await args.attachSession(sessionId).end();
@@ -609,7 +637,7 @@ function sessionRoutes(input: EveChannelConfig) {
 
   const directChild: Route = async (request, { params }, caller) => {
     const { parentSessionId, callId, childSessionId } = params;
-    if (parentSessionId === undefined || !isOwnSession(currentSessionHost(), parentSessionId, caller) ||
+    if (parentSessionId === undefined || !await canAccessEveSession(parentSessionId, caller) ||
         callId === undefined || childSessionId === undefined) return notActive();
     return await streamChild(parentSessionId, callId, childSessionId, request, caller);
   };
@@ -668,6 +696,7 @@ export interface SessionAccess {
   readonly sessionId: string;
   readonly caller: SessionAuthContext;
   readonly request: Request;
+  readonly forwardedPrincipal?: ForwardedSessionPrincipal;
 }
 
 export interface TeveRouteOptions extends EveChannelConfig {
@@ -708,15 +737,13 @@ export function createTeveRouteHandlers(options: TeveRouteOptions) {
         if (identity instanceof Response) return identity;
         const caller = sessionAuthFromResult(identity);
         if (!identified(caller)) return json({ ok: false, error: "Sign in to use this agent." }, 401);
-        const sessionId = params.sessionId ?? params.parentSessionId;
-        if (sessionId !== undefined) {
-          if (!isOwnSession({ channel: "eve" }, sessionId, caller)) return notActive();
-          if (await options.sessions.canAccess({ request, caller, sessionId }) !== true) return notActive();
-        }
         const host: SessionHost = {
           client: typeof client === "function" ? await client() : client,
           agent, channel: "eve", taskQueue, protectedInteractions: true,
-          beforeSessionStart: async (id) => options.sessions.create({ request, caller, sessionId: id }),
+          beforeSessionStart: async (id, forwardedPrincipal) => options.sessions.create({
+            request, caller, sessionId: id, ...(forwardedPrincipal !== undefined && { forwardedPrincipal }),
+          }),
+          canAccessSession: async (id, requester) => await options.sessions.canAccess({ request, caller: requester, sessionId: id }) === true,
           canReuseSession: async (id) => await options.sessions.canAccess({ request, caller, sessionId: id }) === true,
         };
         const sessions = sessionOperations(host);
