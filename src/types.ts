@@ -46,6 +46,7 @@ export const CLAIM_TOOL_UPDATE = "claimTool";
 export const SUBMIT_TOOL_RESULT_UPDATE = "submitToolResult";
 export const CANCEL_UPDATE = "cancelTurn";
 export const CLEAR_UPDATE = "clearSession";
+export const EMIT_DATA_UPDATE = "emitData";
 export const WITHDRAW_UPDATE = "withdrawMessage";
 export const SIGN_IN_UPDATE = "completeSignIn";
 export const MESSAGES_QUERY = "messages";
@@ -189,6 +190,12 @@ export interface CancelInput {
    * turn is active.
    */
   turnId?: string | null;
+}
+
+export interface EmitDataInput {
+  data: DataEmittedData;
+  firstExecutionRunId: string;
+  auth?: SessionAuthContext | null;
 }
 
 export interface ClearInput {
@@ -701,6 +708,7 @@ export interface CarriedState {
   settled?: [id: string, outcome: TurnOutcome][];
   withdrawals?: [id: string, receipt: { owner: string; expiresAt: number }][];
   turnEnds?: number[];
+  emittedData?: { count: number; bytes: number };
   history?: [offset: number, event: PublishedEvent][];
   compaction?: CompactionState;
   preparedCompaction?: CarriedPreparedCompaction;

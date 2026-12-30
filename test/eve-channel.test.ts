@@ -9,11 +9,13 @@ import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import type { PollInput } from "@temporalio/workflow-streams/workflow";
 import { afterAll, beforeAll, expect, test, vi } from "vitest";
 import { createChannelHandler } from "../src/channels/host.js";
+import { sessionOperations } from "../src/channels/session.js";
+import { SessionNotActiveError } from "../src/channels/shims/channel.js";
 import { serveChannels } from "../src/channels/server.js";
-import { claimTool, getMessages, pendingInteractions, sendMessage, sessionStreamOffset, sessionWorkflowId, submitMessage, submitToolResult } from "../src/client.js";
+import { claimTool, emitData, getMessages, pendingInteractions, sendMessage, sessionStreamOffset, sessionWorkflowId, submitMessage, submitToolResult } from "../src/client.js";
 import { createTeveHttpClient, createToolClaim, type ClientToolDeclaration } from "../src/http-client.js";
 import { temporalCliPath } from "../src/connect.js";
-import { CLEAR_UPDATE, MESSAGE_UPDATE, STREAM_ITEMS_QUERY } from "../src/types.js";
+import { CLEAR_UPDATE, DEFAULT_TASK_QUEUE, EMIT_DATA_UPDATE, MESSAGE_UPDATE, STREAM_ITEMS_QUERY } from "../src/types.js";
 import { Client as EveClient, SessionStore, transcriptOf } from "../src/vendor/eve/client/index.js";
 import { detachSessionStore } from "../src/vendor/eve/client/session-store.js";
 import { openStreamBody } from "../src/vendor/eve/client/open-stream.js";
@@ -23,7 +25,7 @@ import { stampDevelopmentClientAddress } from "../src/vendor/eve/internal/http/d
 import { localDev } from "../src/vendor/eve/public/channels/auth.js";
 import type { SessionStreamEvent } from "../src/vendor/eve/protocol/session-event.js";
 import { createStreamChecker } from "../src/vendor/eve/protocol/session-events/checker.js";
-import { activeTurn, latestData } from "../src/vendor/eve/public/events/index.js";
+import { activeTurn, data as dataRows, emptySessionView, foldEvents, latestData } from "../src/vendor/eve/public/events/index.js";
 import type { StoredLine } from "../src/vendor/eve/protocol/session-events/envelope.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
 import { copyFixture, waitForSessionEvent } from "./helpers.js";
@@ -1000,6 +1002,84 @@ test("openStreamBody close does not cancel a stream whose reader holds the lock"
     fetchSpy.mockRestore();
   }
 });
+
+test("session emitData appends and reconciles idle data without a model turn", async () => {
+  const { client } = environment;
+  const before = mock.model.doStreamCalls.length;
+  const { session } = await eve.sessions.create();
+  const ref = { agent: "weather", session: session.id };
+  const host = { agent: ref.agent, channel: "eve", client, taskQueue: DEFAULT_TASK_QUEUE };
+  const server = sessionOperations(host).attachSession(session.id);
+  await server.emitData("job", { step: 1 }, { id: "job-1" });
+  const first = await session.snapshot();
+  expect(first.events.map(({ type }) => type)).toEqual(["session.started", "data.emitted"]);
+  await emitData(client, { ...ref, kind: "job", value: { step: 2 }, id: "job-1" });
+  await server.emitData("note", "one");
+  await server.emitData("note", "two");
+  const suffix: SessionStreamEvent[] = [];
+  for await (const event of session.stream({ follow: false, startIndex: first.session.streamIndex })) suffix.push(event);
+  expect(suffix.map(({ type, scope, data }) => [type, scope, data])).toEqual([
+    ["data.emitted", undefined, { kind: "job", value: { step: 2 }, id: "job-1" }],
+    ["data.emitted", undefined, { kind: "note", value: "one" }],
+    ["data.emitted", undefined, { kind: "note", value: "two" }],
+  ]);
+  const view = foldEvents(emptySessionView(), [...first.events, ...suffix]);
+  expect(dataRows(view).map(({ kind, id, value }) => [kind, id, value])).toEqual([
+    ["job", "job-1", { step: 2 }], ["note", undefined, "one"], ["note", undefined, "two"],
+  ]);
+  expect(await getMessages(client, ref)).toEqual([]);
+  expect(mock.model.doStreamCalls).toHaveLength(before);
+  await server.end();
+  await expect(server.emitData("late", true)).rejects.toBeInstanceOf(SessionNotActiveError);
+  expect(await server.active()).toBe(false);
+});
+
+test("session emitData rejects invalid data, foreign channels and stale workflow lineages", async () => {
+  const { client } = environment;
+  const { session } = await eve.sessions.create();
+  const ref = { agent: "weather", session: session.id };
+  const host = { agent: ref.agent, channel: "eve", client, taskQueue: DEFAULT_TASK_QUEUE };
+  const server = sessionOperations(host).attachSession(session.id);
+  const foreign = sessionOperations({ ...host, channel: "other" }).attachSession(session.id);
+  await expect(foreign.emitData("job", true)).rejects.toBeInstanceOf(SessionNotActiveError);
+  await expect(server.emitData("  ", true)).rejects.toThrow(/kind/);
+  await expect(server.emitData("job", true, { id: "" })).rejects.toThrow(/id/);
+  await expect(server.emitData("job", NaN)).rejects.toThrow(/JSON/);
+  await expect(server.emitData("job", "🌊".repeat(4096))).rejects.toThrow(/16 KiB/);
+  const handle = client.workflow.getHandle(sessionWorkflowId(ref));
+  const firstExecutionRunId = (await handle.describe()).raw.workflowExecutionInfo!.firstRunId!;
+  const data = { kind: "job", value: true };
+  await expect(handle.executeUpdate(EMIT_DATA_UPDATE, { args: [{ data, firstExecutionRunId: "stale" }] })).rejects.toThrow();
+  await expect(handle.executeUpdate(EMIT_DATA_UPDATE, {
+    args: [{ data: { ...data, scope: { turnId: "turn_0" } }, firstExecutionRunId }],
+  })).rejects.toThrow();
+  expect(await sessionStreamOffset(client, ref)).toBe(0);
+  await server.end();
+});
+
+test("session emitData bounds pending data and checks the verified owner after a turn", async () => {
+  const { client } = environment;
+  const { session } = await eve.sessions.create();
+  const ref = { agent: "weather", session: session.id };
+  const server = sessionOperations({ agent: ref.agent, channel: "eve", client, taskQueue: DEFAULT_TASK_QUEUE }).attachSession(session.id);
+  const chunk = "x".repeat(15 * 1024);
+  for (let index = 0; index < 8; index++) await server.emitData("chunk", chunk, { id: "latest" });
+  await expect(server.emitData("chunk", chunk)).rejects.toThrow(/128 KiB/);
+  const auth = { authenticator: "test", principalType: "user", principalId: "owner", attributes: { tenant: "one" } };
+  for await (const event of sendMessage(client, { ...ref, auth, text: "say hello" })) {
+    expect(event.type).not.toBe("turn.error");
+  }
+  expect(JSON.stringify(mock.model.doStreamCalls.at(-1)?.prompt)).not.toContain(chunk);
+  const before = mock.model.doStreamCalls.length;
+  await expect(server.emitData("chunk", chunk, { auth: { ...auth, attributes: { tenant: "two" } } })).rejects.toThrow(/owner/);
+  await server.emitData("chunk", chunk, { auth });
+  const { events } = await session.snapshot();
+  expect(events.at(-1)).toMatchObject({ type: "data.emitted", data: { kind: "chunk", value: chunk } });
+  expect(events.at(-1)?.scope).toBeUndefined();
+  expect(events.filter(({ type }) => type === "turn.started")).toHaveLength(1);
+  expect(mock.model.doStreamCalls).toHaveLength(before);
+  await server.end();
+}, 60_000);
 
 test("HTTP session stream delivers turn.settled ctx.emitData live and on resume", async () => {
   const emitterServer = await serveChannels(

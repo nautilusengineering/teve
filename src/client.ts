@@ -10,10 +10,11 @@ import {
   WorkflowUpdateFailedError,
   type WorkflowUpdateHandle,
 } from "@temporalio/client";
-import type { Workflow } from "@temporalio/common";
+import { ApplicationFailure, type Workflow } from "@temporalio/common";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import type { LanguageModelStreamPart, ModelMessage } from "ai";
-import type { SessionAuthContext } from "./channels/shims/channel.js";
+import { SessionNotActiveError, type SessionAuthContext } from "./channels/shims/channel.js";
+import { sessionData } from "./session-data.js";
 import {
   identified, principalTuple, responseSignature, type PendingInteraction, type RespondInput, type RespondReceipt,
   type ClaimToolInput, type ClientToolReceipt, type ClientToolResult, type SubmitToolResultInput,
@@ -27,6 +28,8 @@ import {
   type AnswerInput,
   CANCEL_UPDATE,
   CLEAR_UPDATE,
+  EMIT_DATA_UPDATE,
+  type EmitDataInput,
   CLAIM_TOOL_UPDATE,
   SUBMIT_TOOL_RESULT_UPDATE,
   type CancelInput,
@@ -438,6 +441,28 @@ export async function* streamTurn(
 /** Returns the current durable stream offset. Capture it before submitting a response. */
 export function sessionStreamOffset(client: Client, ref: SessionRef): Promise<number> {
   return WorkflowStreamClient.create(client, sessionWorkflowId(ref)).getOffset();
+}
+
+export async function emitData(
+  client: Client, options: SessionRef & EmitDataInput["data"] & Pick<EmitDataInput, "auth">,
+): Promise<void> {
+  const data = sessionData(options);
+  const handle = client.workflow.getHandle(sessionWorkflowId(options));
+  try {
+    const { raw, status } = await handle.describe();
+    const firstExecutionRunId = raw.workflowExecutionInfo?.firstRunId;
+    if (status.name !== "RUNNING") throw new SessionNotActiveError();
+    if (!firstExecutionRunId) throw new Error("Temporal did not return the first execution run ID.");
+    await handle.executeUpdate<void, [EmitDataInput]>(EMIT_DATA_UPDATE, {
+      args: [{ data, firstExecutionRunId, ...(options.auth !== undefined && { auth: options.auth }) }],
+    });
+  } catch (error) {
+    if (error instanceof WorkflowNotFoundError ||
+        (error instanceof WorkflowUpdateFailedError && error.cause instanceof ApplicationFailure && error.cause.type === "SessionNotActive")) {
+      throw new SessionNotActiveError();
+    }
+    throw refusal(error);
+  }
 }
 
 /** Lists open interactions without using a Temporal Update slot. */

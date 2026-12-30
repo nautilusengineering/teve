@@ -28,7 +28,7 @@ import { APPROVAL_ID_PREFIX, APPROVAL_OPTIONS, APPROVAL_TIMEOUT_MS, RELAY_ID_PRE
 import { KEEP_WARM_MAX_OUTPUT_TOKENS, keepWarmOptions, withoutLastAnswer } from "./keep-warm.js";
 import { canRunNativeCompaction, compactionHeadLength, hasNativeCompactionRecord, hasNativeCompactionTrigger, nativeCompactionProfileOf, nativeCompactionRecordIndex, prepareModelCompactionRequest, promptCaching, } from "./prompt-cache.js";
 import { invalidInput, schemaProblem } from "./json-schema.js";
-import { ANSWER_UPDATE, CACHE_TOPIC, CANCEL_UPDATE, CLEAR_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, WITHDRAW_UPDATE, CLAUDE_CALL_QUERY, CLAUDE_SESSION_QUERY, CLAUDE_TOOL_UPDATE, CLAUDE_TRANSCRIPT_LIMIT_BYTES, CLAUDE_TRANSCRIPT_SIGNAL, DYNAMIC_FRAME_QUERY, EVENTS_QUERY, EVENTS_TOPIC, MAX_TOOL_RESULT_CHARS, MESSAGE_SIGNAL, MESSAGE_UPDATE, MESSAGES_QUERY, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, OPEN_QUESTION_QUERY, MODEL_TOPIC, READ_FROM_QUERY, REPLY_TEXT_PLACEHOLDER, replyMessageId, SANDBOX_STATE_QUERY, SIGN_IN_UPDATE, STREAM_ITEMS_QUERY, turnIdOf, workflowIdOfSession, } from "./types.js";
+import { ANSWER_UPDATE, CACHE_TOPIC, CANCEL_UPDATE, CLEAR_UPDATE, EMIT_DATA_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, WITHDRAW_UPDATE, CLAUDE_CALL_QUERY, CLAUDE_SESSION_QUERY, CLAUDE_TOOL_UPDATE, CLAUDE_TRANSCRIPT_LIMIT_BYTES, CLAUDE_TRANSCRIPT_SIGNAL, DYNAMIC_FRAME_QUERY, EVENTS_QUERY, EVENTS_TOPIC, MAX_TOOL_RESULT_CHARS, MESSAGE_SIGNAL, MESSAGE_UPDATE, MESSAGES_QUERY, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, OPEN_QUESTION_QUERY, MODEL_TOPIC, READ_FROM_QUERY, REPLY_TEXT_PLACEHOLDER, replyMessageId, SANDBOX_STATE_QUERY, SIGN_IN_UPDATE, STREAM_ITEMS_QUERY, turnIdOf, workflowIdOfSession, } from "./types.js";
 import { catalogCallName, CALL_TOOL_NAME, SEARCH_TOOL_NAME } from "./connections/catalog-tools.js";
 import { WEB_SEARCH_TOOL_ID } from "./tools/provider-tool-id.js";
 import { defaultToolModelOutput } from "./vendor/eve/tools/model-output.js";
@@ -39,6 +39,7 @@ import { REPLY_TOOL_NAME } from "./vendor/eve/protocol/reply-tool.js";
 import { askQuestionBody } from "./vendor/eve/tools/provided/ask-question-body.js";
 import { toInterruptibleModelOutput } from "./vendor/eve/tools/provided/interrupted.js";
 import { frameUntrustedSubscriptionMessage } from "./subscriptions/events.js";
+import { sessionData } from "./session-data.js";
 import { sameSubscriptionCaller } from "./subscriptions/identity.js";
 import { createSubscriptionRouteWorkflow } from "./subscriptions/route-workflow.js";
 import { DEFAULT_DELIVERY_DEADLINE_MS, DELIVER_EVENT_UPDATE, SESSION_QUEUE_MAX_BYTES, SESSION_QUEUE_MAX_COUNT, SESSION_MAX_ACTIVE_SUBSCRIPTIONS, SESSION_MAX_ACTIVE_SUBSCRIPTION_BYTES, SESSION_RECEIPT_MAX_COUNT, SESSION_RECEIPT_MIN_TTL_MS, SUBSCRIPTION_LINEAGE_MISMATCH_ERROR, STOP_SUBSCRIPTION_TOOL_NAME, SUBSCRIPTION_CAPACITY_ERROR, SUBSCRIPTION_QUEUE_FULL_ERROR, SUBSCRIPTION_REGISTRATION_REJECTED, SUBSCRIPTION_REVOKED_ERROR, } from "./subscriptions/types.js";
@@ -1011,7 +1012,8 @@ export async function agentSession(input) {
     let hasSandbox = input.carried?.sandbox !== undefined;
     let ending = "failed";
     let continuing = false;
-    let acceptingSubscriptionEvents = true;
+    let acceptingEvents = true;
+    let emittedData = input.carried?.emittedData;
     // The harness of the session's first turn runs all its turns, because one loop cannot read the conversation
     // of the other. Null is teve's own loop. A run that an earlier version continued carried none.
     let harness = input.carried === undefined ? undefined : (input.carried.harness ?? null);
@@ -1417,7 +1419,7 @@ export async function agentSession(input) {
         ...(schedule !== undefined && { scheduled: true }),
         ...(child !== undefined && { parent: child.parent }),
     });
-    const publishHookData = (items) => {
+    const publishData = (items) => {
         if (items === undefined || items.length === 0)
             return;
         for (const item of items) {
@@ -1451,7 +1453,7 @@ export async function agentSession(input) {
             });
             if (result !== undefined) {
                 hookCursor = result.cursor;
-                publishHookData(result.emittedData);
+                publishData(result.emittedData);
                 if (result.end !== undefined)
                     hookEndSession ??= result.end;
             }
@@ -1465,7 +1467,7 @@ export async function agentSession(input) {
         try {
             const result = await active;
             hookCursor = result.cursor;
-            publishHookData(result.emittedData);
+            publishData(result.emittedData);
             return result;
         }
         catch (error) {
@@ -3080,6 +3082,7 @@ export async function agentSession(input) {
             ...(settled.size > 0 ? { settled: [...settled] } : {}),
             ...(withdrawals.size > 0 && { withdrawals: [...withdrawals] }),
             turnEnds,
+            ...(emittedData !== undefined && { emittedData }),
             ...(Object.keys(compaction).length > 0 ? { compaction } : {}),
             ...(dynamicCompactionProfile !== undefined && { dynamicCompactionProfile }),
             preparedCompaction: carriedCompaction(background, messages),
@@ -3124,11 +3127,33 @@ export async function agentSession(input) {
     // Register handlers after their state is initialized. Update-With-Start can invoke a handler
     // immediately.
     const unfinishedPolicy = HandlerUnfinishedPolicy.ABANDON;
+    wf.setHandler(wf.defineUpdate(EMIT_DATA_UPDATE), ({ data }) => {
+        emittedData ??= { count: 0, bytes: 0 };
+        emittedData.count++;
+        emittedData.bytes += utf8Length(JSON.stringify(data));
+        publishData([data]);
+    }, {
+        validator: (request) => {
+            if (!acceptingEvents || continuing || hookEndSession !== undefined || child !== undefined ||
+                request?.firstExecutionRunId !== info.firstExecutionRunId) {
+                throw wf.ApplicationFailure.nonRetryable("The session is not active.", "SessionNotActive");
+            }
+            if (request.auth !== undefined && !sameSubscriptionCaller(request.auth, initiator ?? null)) {
+                throw wf.ApplicationFailure.nonRetryable("Only the session owner can emit data.", "InteractionForbidden");
+            }
+            const data = sessionData(request.data);
+            if (Object.keys(request.data).some((key) => !Object.hasOwn(data, key)))
+                throw new Error("Unexpected emitData fields.");
+            if ((emittedData?.count ?? 0) >= 64 || (emittedData?.bytes ?? 0) + utf8Length(JSON.stringify(data)) > 128 * 1024) {
+                throw new Error("emitData allows up to 64 events and 128 KiB between settled turns.");
+            }
+        },
+    });
     wf.setHandler(wf.defineUpdate(DELIVER_EVENT_UPDATE), (delivery) => {
         if (child !== undefined || delivery?.firstExecutionRunId !== info.firstExecutionRunId) {
             throw wf.ApplicationFailure.nonRetryable("The subscription belongs to a different session lineage.", SUBSCRIPTION_LINEAGE_MISMATCH_ERROR);
         }
-        if (!acceptingSubscriptionEvents) {
+        if (!acceptingEvents) {
             throw wf.ApplicationFailure.nonRetryable("The subscribed session is ending.", SUBSCRIPTION_REVOKED_ERROR);
         }
         const now = Date.now();
@@ -4157,7 +4182,7 @@ export async function agentSession(input) {
                             });
                             applySandboxPatch(sandbox.record, opening.sandbox);
                             hookCursor = opening.cursor;
-                            publishHookData(opening.emittedData);
+                            publishData(opening.emittedData);
                             if (agent.hooks.sandbox && wf.CancellationScope.current().consideredCancelled) {
                                 await wf.CancellationScope.current().cancelRequested;
                             }
@@ -4829,6 +4854,7 @@ export async function agentSession(input) {
             }
             running = undefined;
             turnEnds.push(streamEnd());
+            emittedData = undefined;
             if (warm !== undefined)
                 warm.since = Date.now();
             const clearedIds = turn.clears.splice(0);
@@ -4958,7 +4984,7 @@ export async function agentSession(input) {
         throw error;
     }
     finally {
-        acceptingSubscriptionEvents = false;
+        acceptingEvents = false;
         if (!continuing && hookCursor !== undefined && hasSessionEndHooks(hookCursor.events)) {
             await wf.CancellationScope.nonCancellable(() => runHookLines({
                 ...hookContext(hookCursor),
