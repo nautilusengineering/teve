@@ -128,12 +128,17 @@ export function toSchema(input) {
     return jsonSchema(input);
 }
 export function checkEndsTurn(definition, label, harness) {
-    if (definition.endsTurn !== undefined && typeof definition.endsTurn !== "boolean") {
-        throw new Error(`${label}: "endsTurn" must be a boolean. teve does not take eve's function form.`);
+    if (definition.endsTurn !== undefined && typeof definition.endsTurn !== "boolean" && typeof definition.endsTurn !== "function") {
+        throw new Error(`${label}: "endsTurn" must be a boolean or a function.`);
     }
     if (definition.endsTurn && (harness === "claude-code" || definition.execute === undefined || workflowToolKind(definition))) {
         throw new Error(`${label}: "endsTurn" requires a tool that executes on the native harness.`);
     }
+}
+export function endsTurnMode(definition, applies) {
+    if (!applies || !definition.endsTurn)
+        return undefined;
+    return typeof definition.endsTurn === "function" ? "conditional" : true;
 }
 export const endsTurnDescription = (description, endsTurn) => endsTurn ? `${description}\n\n${ENDS_TURN_NOTE}` : description;
 function skillTool(skills, inSandbox) {
@@ -941,11 +946,12 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
         const deferredTargets = [];
         for (const { name, definition, schema, inputSchema, source } of compiledDeferred) {
             deferred.set(name, { definition, schema, inputSchema, source });
+            const endsTurn = endsTurnMode(definition, child === undefined);
             if (harness !== "claude-code")
                 deferredTargets.push({
                     name, source, timeout: definition.timeout ?? "5 minutes", retries: definition.retries ?? 0,
                     ...(isAuthoredWorkflowTool(definition) && { authoredWorkflow: true }),
-                    ...(definition.endsTurn && child === undefined && { endsTurn: true }),
+                    ...(endsTurn && { endsTurn }),
                     ...(definition.approval !== undefined && { approval: true }),
                     ...(definition.toModelOutput && { outputMode: "views-v1" }),
                     ...(definition.readOnly === true && { readOnly: true }),
@@ -1107,10 +1113,10 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
                         }
                         const { $schema: _dialect, ...inputSchema } = schema;
                         const program = programOptions(tool.definition);
-                        const endsTurn = tool.definition.endsTurn === true && child === undefined;
+                        const endsTurn = endsTurnMode(tool.definition, child === undefined);
                         return {
                             name,
-                            description: endsTurnDescription(tool.definition.description, endsTurn),
+                            description: endsTurnDescription(tool.definition.description, endsTurn === true),
                             inputSchema,
                             timeout: tool.definition.timeout ?? "5 minutes",
                             retries: tool.definition.retries ?? 0,
@@ -1121,7 +1127,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
                             ...(program !== undefined && { program }),
                             ...(isTaskRead(tool.definition) && { taskRead: true }),
                             ...(tool.definition.readOnly === true && { readOnly: true }),
-                            ...(endsTurn && { endsTurn: true }),
+                            ...(endsTurn && { endsTurn }),
                             ...(tool.definition.toModelOutput && { outputMode: "views-v1" }),
                         };
                     }))),

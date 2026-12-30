@@ -22,6 +22,7 @@ import { type CommitSubscriptionInput, type DeliverSubscriptionEventInput, type 
 import { type AgentManifest, type PreparedModelStep, type MessageInput, type SandboxPatch, type SandboxRecord, type ToolOutputMode, type ToolManifest, type ToolOfferingReference, type ToolResultViews, type ToolSessionRef, type TurnRef } from "./types.js";
 import type { Answer } from "./vendor/eve/shared/input.js";
 export interface RunToolInput {
+    conditionalEndsTurn?: true;
     connectionName?: string;
     connectionOperation?: {
         version: string;
@@ -84,6 +85,7 @@ export interface RunSandboxToolInput extends RunToolInput {
     sandboxSession: string;
 }
 export interface SandboxToolResult {
+    endsTurn?: boolean;
     inlineAuthResult?: "v2";
     output?: unknown;
     views?: ToolResultViews;

@@ -495,7 +495,7 @@ test.each([
 });
 
 test.each([
-  ["a value that is not a boolean", 'execute: () => "asked", endsTurn: "yes"', "", /"endsTurn" must be a boolean/],
+  ["a string", 'execute: () => "asked", endsTurn: "yes"', "", /"endsTurn" must be a boolean or a function/],
   ["a client tool", "outputSchema: {}, endsTurn: true", "", /"endsTurn" requires a tool that executes on the native harness/],
   ["Claude Code", 'execute: () => "asked", endsTurn: true', ', harness: "claude-code"', /"endsTurn" requires a tool that executes on the native harness/],
 ])("the loader rejects endsTurn on %s", async (_case, fields, harness, error) => {
@@ -511,6 +511,7 @@ test("endsTurn marks static and dynamic tools without making the agent dynamic o
   const tools = path.join(root, "agents/weather/agent/tools");
   const source = '({ description: "Ask.", inputSchema: {}, execute: () => "asked", endsTurn: true })';
   writeFileSync(path.join(tools, "ask.ts"), `export default ${source};`);
+  writeFileSync(path.join(tools, "maybe.ts"), `export default ${source.replace("true", "() => true")};`);
   writeFileSync(path.join(tools, "ask_later.ts"),
     `import { defineDynamic } from "@nautilusengineering/teve"; export default defineDynamic(() => ${source});`);
   const registry = new AgentRegistry(root);
@@ -519,6 +520,9 @@ test("endsTurn marks static and dynamic tools without making the agent dynamic o
   expect(fixed.dynamic).toBeUndefined();
   const ask = fixed.manifest.tools.find(({ name }) => name === "ask")!;
   const getTime = fixed.manifest.tools.find(({ name }) => name === "get_time")!;
+  const maybe = fixed.manifest.tools.find(({ name }) => name === "maybe")!;
+  expect(maybe).toMatchObject({ endsTurn: "conditional", description: "Ask." });
+  expect(callableInProgram(maybe)).toBe(false);
   expect(ask.endsTurn).toBe(true);
   expect(ask.description).toMatch(/^Ask\.\n\nCalling this tool ends your turn once it succeeds/);
   expect(getTime).not.toHaveProperty("endsTurn");

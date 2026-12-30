@@ -26,7 +26,7 @@ import { DYNAMIC_RESULT_BYTES, DYNAMIC_SNAPSHOT_LIMIT, DYNAMIC_SNAPSHOT_PAGED, s
 import { assertJsonBudget, digest, DynamicDefinitionError, dynamicMemos, MissingOfferingMemoError, offeringVersion, plainJson, readStepPreparation, } from "./dynamic-step.js";
 import { PROGRAM_LIMITS } from "./execution/code-mode/limits.js";
 import { callableInProgram } from "./execution/code-mode/catalog.js";
-import { checkEndsTurn, endsTurnDescription, toSchema } from "./loader.js";
+import { checkEndsTurn, endsTurnDescription, endsTurnMode, toSchema } from "./loader.js";
 import { runHookLinesSegment, runTurnHooksSegment, } from "./hooks/runtime.js";
 import { HOOK_ACTION_SIGNAL, } from "./hooks/types.js";
 import { memoryOperationId, qualifyMemoryTools, readRecall, recalledMessage, resolveMemoryScope, } from "./memory.js";
@@ -631,16 +631,16 @@ export function createActivities(registry, options = {}) {
         const tools = scoped ?? await memoryTools(agent, name, turn);
         const added = await Promise.all([...tools].map(async ([toolName, tool]) => {
             const { $schema: _dialect, ...inputSchema } = (await tool.schema.jsonSchema);
-            const endsTurn = tool.definition.endsTurn === true && agent.specialist === undefined;
+            const endsTurn = endsTurnMode(tool.definition, agent.specialist === undefined);
             return {
                 name: toolName,
-                description: endsTurnDescription(tool.definition.description, endsTurn),
+                description: endsTurnDescription(tool.definition.description, endsTurn === true),
                 inputSchema,
                 timeout: tool.definition.timeout ?? "5 minutes",
                 retries: tool.definition.retries ?? 0,
                 ...(tool.definition.approval !== undefined && { approval: true }),
                 ...(tool.definition.execute !== undefined && tool.definition.readOnly === true && { readOnly: true }),
-                ...(endsTurn && { endsTurn: true }),
+                ...(endsTurn && { endsTurn }),
                 ...(tool.definition.toModelOutput && { outputMode: "views-v1" }),
             };
         }));
@@ -754,6 +754,17 @@ export function createActivities(registry, options = {}) {
         if (Context.current().cancellationSignal.aborted)
             throw error;
         throw ApplicationFailure.nonRetryable("The tool approval policy could not be evaluated.", "ApprovalPolicyError");
+    }
+    async function evaluateEndsTurn(predicate, output, args) {
+        if (typeof predicate !== "function")
+            return false;
+        try {
+            return (await predicate(output)) === true;
+        }
+        catch {
+            log.warn("endsTurn threw. Continuing the turn.", { tool: args.tool, callId: args.callId });
+            return false;
+        }
     }
     async function execute(args, sandboxed) {
         let agent;
@@ -894,15 +905,18 @@ export function createActivities(registry, options = {}) {
                     if (args.programTool && !authorization.safeOutput(output)) {
                         return { ...auth, error: "The tool returned a credential in its result. Return data fetched with the credential instead." };
                     }
+                    const decision = args.conditionalEndsTurn
+                        ? { endsTurn: await evaluateEndsTurn(definition.endsTurn, rawOutput, args) }
+                        : undefined;
                     if (args.outputMode !== "views-v1")
-                        return { ...auth, output: output ?? null };
+                        return { ...auth, ...decision, output: output ?? null };
                     const target = await artifactTarget(msToNumber(agent.manifest.sessionTimeout));
                     const views = await withToolMedia(target !== undefined, () => projectStoredToolResult(tool.definition, output, {
                         callId: args.callId,
                         toolName: args.tool,
                         getSandbox: async () => (sandboxed ? await getSandbox() : undefined),
                     }, { target, signal: context.cancellationSignal, allowProjection: authorization.safeOutput }));
-                    return { ...auth, views };
+                    return { ...auth, ...decision, views };
                 }));
                 return { ...result, sandbox: await patch() };
             }, { enabled: Boolean(context.info.heartbeatTimeoutMs) });
@@ -1511,7 +1525,7 @@ export function createActivities(registry, options = {}) {
         },
         async runTool(args) {
             const result = await execute(args);
-            if (args.workflowTool !== undefined)
+            if (args.workflowTool !== undefined || args.conditionalEndsTurn)
                 return result;
             if (args.inlineAuthMode === "v2")
                 return { ...result, inlineAuthResult: "v2" };

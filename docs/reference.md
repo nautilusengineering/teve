@@ -67,7 +67,7 @@ A file in `tools/`, `skills/`, or `instructions/`, and `instructions.ts`, can de
 | `toModelOutput(output, ctx)` | None | Projects the tool result for the model. The client receives the original result in `tool.result`. |
 | `timeout` | `"5 minutes"` | The longest that one attempt runs. |
 | `retries` | `0` | How many times Temporal runs the tool again after a failure. |
-| `endsTurn` | `false` | On success, end silently after the step’s other calls finish. Applies to direct and deferred tools. Subagents ignore it. |
+| `endsTurn` | `false` | Direct and deferred tools can end the turn silently. Pass `true` or a sync or async predicate on the raw result. Subagents ignore it. |
 
 teve validates the input before `execute` runs, except a plain JSON Schema object, which has no validator. When `execute` throws, the model gets the error message as the call's result.
 
@@ -265,7 +265,7 @@ The input and output schemas accept objects, arrays, strings, numbers, integers,
 - When `defaultTools` is omitted, teve supplies the four sandbox tools only when the agent has a sandbox. Eve enables its optional defaults when the setting is omitted.
 - When a tool opts into projection, each result has a 768 KiB limit per view. A turn can use up to 2 MiB of inline client output and 1.5 MiB of model output, measured as UTF-8 JSON. If a result exceeds the client limits, `tool.result` carries a stored result descriptor when available. Otherwise it carries a `result-unavailable` marker. Large model text is shortened with the number of bytes omitted. Model results that exceed the remaining turn budget produce an error for that call. Later results can still use the remaining budget.
 - An invalid projection or a projector that throws gives the model an error after execution completes.
-- `endsTurn` is `true` or `false`. As with `no_reply`, its call fails while a task works, and a structured turn it ends fails. Claude Code refuses it.
+- `endsTurn(output)` ends the turn after all calls finish only if it returns `true`. If it throws, the turn continues. Only `endsTurn: true` adds a model hint. Calls fail while a task works. Ending a structured turn without an answer fails. Claude Code refuses it.
 
 - A delegated tool reads its parent from `ctx.session.parent`. Teve's tool session has no `predecessor` or `schedule` field.
 - eve starts a turn of its own for a message from another caller. In teve, such a message [joins the turn that runs](#a-message-during-a-turn). `session.auth.current` is the new sender from the moment that the message arrives. On turns that pin the requester for approvals, client tools, or tasks, tool calls keep the pinned identity. `session.turn.id` and `session.turn.sequence` stay the same.

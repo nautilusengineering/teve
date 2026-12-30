@@ -291,7 +291,7 @@ export interface ToolDefinition<INPUT = any, OUTPUT = unknown> {
    * non-interactive tools.
    */
   readOnly?: boolean;
-  endsTurn?: boolean;
+  endsTurn?: boolean | { decide(output: ToolResultOf<OUTPUT>): boolean | Promise<boolean> }["decide"];
   /** Longest one attempt may run. Default 5 minutes. */
   timeout?: Duration;
   /**
