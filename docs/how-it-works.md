@@ -325,7 +325,7 @@ The turn waits for a model call to stop before it ends. The model activity publi
 
 Temporal tells an activity of a cancel in the reply to a heartbeat. A worker sends at most one heartbeat in each throttle interval, which is 30 seconds by default for an activity with no heartbeat timeout. `createTeveWorker` sets the interval to 2 seconds. The model and tool activities send heartbeats. When a heartbeat delivers cancellation, `ctx.abortSignal` fires in the tool on either harness. Teve waits for the activity to settle. Tool code must observe the signal to stop early. Tool activities have a 15-second heartbeat timeout. If a tool blocks the event loop long enough to lose its heartbeat, Temporal can retry it under the tool's retry policy. `endSession` waits 30 seconds on cancellation before it terminates a session, which can prevent workflow cleanup.
 
-The model call has no heartbeat timeout. A timeout would end the wait for a call whose worker died, which sends no heartbeat and cannot confirm a cancel.
+A reply's model call has a 30-second heartbeat timeout, so a dead worker cannot hold the turn. A summary's call has none, because 0.4.9 workers send no heartbeat for it.
 
 After a cancel, teve keeps finished steps, including stopped tool calls with eve's cancellation result. The AI SDK discards an interrupted model call. The session tracks which step read each joined message so it can restore messages from unfinished steps. A step that starts after cancellation never calls the model. Its unread message returns to the inbox for the next turn. Histories without `patched("requeue-unread-steer-on-cancel")` replay the original behavior.
 
