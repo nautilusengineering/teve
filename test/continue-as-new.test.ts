@@ -50,6 +50,11 @@ beforeAll(async () => {
       `import { defineAgent } from "@nautilusengineering/teve";\n\nexport default defineAgent({ model: "mock", maxSteps: 3, eventHistoryBytes: ${bytes} });\n`
     );
   }
+  const compactor = path.join(root, "agents", "compactor");
+  cpSync(new URL("./fixtures/compaction/agents/compactor", import.meta.url), compactor, { recursive: true });
+  writeFileSync(path.join(compactor, "agent.ts"), `
+    export default { model: "mock", eventHistoryBytes: 200_000, compaction: { contextWindow: 4_000, threshold: 0.5 } };
+  `);
   mkdirSync(path.join(root, "agents/waiter/channels"), { recursive: true });
   writeFileSync(path.join(root, "agents/waiter/channels/gated.ts"), `
     import { defineChannel } from "@nautilusengineering/teve/channels";
@@ -330,6 +335,58 @@ test("a delayed turn reader cannot consume a later caller's reply across run rot
   }
   expect(JSON.stringify(received)).not.toContain("other caller");
   expect(received.at(-1)).toMatchObject({ type: "turn.end", text: expect.stringContaining("Stopped early") });
+});
+
+test("literal replies and custom data survive active compaction and Continue-As-New", async () => {
+  const agent = "compactor";
+  const sessions = sessionOperations({ client, agent, channel: "eve", taskQueue: DEFAULT_TASK_QUEUE });
+  const { sessionId: session } = await sessions.createSession({});
+  const server = sessions.attachSession(session);
+  await turn(agent, session, "first " + "word ".repeat(240));
+
+  const generate = mock.model.doGenerate;
+  const release = Promise.withResolvers<void>();
+  let summarizing = false;
+  mock.model.doGenerate = async (options) => {
+    summarizing = true;
+    await release.promise;
+    return await generate(options);
+  };
+  const active = turn(agent, session, 'call big {"size":4800}');
+  const initial = { idempotencyKey: "during-compaction" };
+  let before: string;
+  try {
+    await expect.poll(() => summarizing, { timeout: 10_000 }).toBe(true);
+    before = await runId(agent, session);
+    expect(await server.reply("Literal during compaction", initial)).toEqual({
+      sessionId: session, deliveryId: initial.idempotencyKey,
+    });
+    await server.emitData("phase", "compacting", { id: "job" });
+    expect((await getMessages(client, { agent, session })).some(({ content }) => content === "Literal during compaction")).toBe(false);
+  } finally {
+    mock.model.doGenerate = generate;
+    release.resolve();
+  }
+  expect(await active).toContainEqual(expect.objectContaining({ type: "context.settled", outcome: "completed" }));
+  await expect.poll(() => runId(agent, session), { timeout: 10_000 }).not.toBe(before);
+  const reply = (text: string) => ({ role: "assistant", content: text });
+  expect((await getMessages(client, { agent, session })).at(-1)).toEqual(reply("Literal during compaction"));
+
+  await server.reply("Duplicate must not post", initial);
+  await server.emitData("phase", "resumed", { id: "job" });
+  await server.reply("Literal after rollover", { idempotencyKey: "after-rollover" });
+  await expect.poll(async () => (await getMessages(client, { agent, session })).slice(-2)).toEqual([
+    reply("Literal during compaction"), reply("Literal after rollover"),
+  ]);
+  const { events } = await eventsFromStart(agent, session);
+  expect(events.flatMap(([, event]) => event.type === "message.reply" ? [event.id] : [])).toEqual([
+    "during-compaction", "after-rollover",
+  ]);
+  const data = events.flatMap(([, event]) => event.type === "data.emitted" ? [event] : []);
+  expect(data.map(({ kind, value, id, scope }) => ({ kind, value, id, scope }))).toEqual([
+    { kind: "phase", value: "compacting", id: "job", scope: undefined },
+    { kind: "phase", value: "resumed", id: "job", scope: undefined },
+  ]);
 });
 
 test.each(["with", "without"] as const)("a delayed streamTurn %s a delivery ID stays on its turn's run", async (kind) => {

@@ -1,13 +1,14 @@
 import * as wf from "@temporalio/workflow";
+import { MODEL_REASONING_LEVELS } from "../../define.js";
 import { PROGRAM_LIMITS } from "../code-mode/limits.js";
 import { ProgramTasks } from "../dynamic-workflow/program-tasks.js";
-import { utf8Length } from "../../shared.js";
+import { rootMessage, utf8Length } from "../../shared.js";
 import { sessionNameOfWorkflowId, taskWorkflowId } from "../../types.js";
 import { childStreamPath } from "./path.js";
 import { TASK_RESULTS_MAX_BYTES, TASK_RESULTS_MAX_LINES, renderStoppedTask, renderTaskResult, renderTasksNote, renderTooManyTasksError, renderUnknownCancelTaskError, taskReceipt, truncateTaskResult, } from "./render.js";
 import { MAX_WORKING_TASKS, sameChild, TaskTable, taskOwner } from "./table.js";
 import { CHILD_SETTLE, TASK_CALL_MS, TASK_IDLE_MS, } from "./types.js";
-const { admitChild, closeChild } = wf.proxyActivities({
+const { admitChild, closeChild, resolveChildModel } = wf.proxyActivities({
     startToCloseTimeout: "5 seconds",
     scheduleToCloseTimeout: "20 seconds",
     retry: { maximumAttempts: 3 },
@@ -160,11 +161,11 @@ export class TaskRuntime {
     listedWorking(identity) {
         return [...this.list(this.table.working(), identity), ...this.programs.listed(identity)];
     }
-    note(identity) {
+    note(identity, awaitingApproval) {
         const working = this.listedWorking(identity);
         const idle = this.list(this.table.idle().filter(({ binding }) => !this.hasQueuedResult(binding.taskId)), identity);
         if (working.length + idle.length > 0)
-            return { role: "user", content: renderTasksNote({ idle, working }) };
+            return { role: "user", content: renderTasksNote({ idle, working, awaitingApproval }) };
     }
     waitResult(identity, status) {
         const working = this.listedWorking(identity).map(({ id }) => id);
@@ -236,10 +237,72 @@ export class TaskRuntime {
             this.end(task, "cancelled", "idle expiry");
             throw new Error("UNKNOWN_TASK: the delegated session expired.");
         }
+        const permittedEffort = (effort) => MODEL_REASONING_LEVELS.some((level) => effort === level);
+        const { model, reasoning } = input;
+        const locked = typeof task.binding.model === "object" ? task.binding.model : undefined;
+        const openBinding = locked !== undefined && "open" in locked ? locked : undefined;
+        const lockedModel = openBinding?.requested ?? (locked && "key" in locked ? locked.key : undefined);
+        if (!started && ((model !== undefined && model !== lockedModel) ||
+            (reasoning !== undefined && reasoning !== openBinding?.reasoning))) {
+            const label = model !== undefined && model !== lockedModel ? "model" : "reasoning effort";
+            if (!wf.patched("lock-delegated-task-model")) {
+                throw new Error("A task keeps its starting model. Omit model to continue, or start a new task.");
+            }
+            const idle = task.calls.length === 0;
+            if (idle)
+                this.end(task, "cancelled", `The requested ${label} differs from the task's starting ${label}.`);
+            throw new Error(idle
+                ? `An agent task keeps the ${label} it started with. This task has ended; start a new task to use another ${label}.`
+                : `An agent task keeps the ${label} it started with. Wait for the task to finish or start a new task to use another ${label}.`);
+        }
+        const resolvesModel = started && target.openModels !== undefined && model !== undefined;
+        if (started && target.openModels !== undefined && (model !== undefined || reasoning !== undefined)) {
+            if (reasoning !== undefined && !permittedEffort(reasoning)) {
+                throw new Error(`Invalid reasoning effort ${JSON.stringify(reasoning)}. Expected one of ${MODEL_REASONING_LEVELS.map((level) => JSON.stringify(level)).join(", ")}.`);
+            }
+            if (resolvesModel)
+                this.callsThisTurn++;
+            const selection = model === undefined ? undefined : await resolveChildModel(target.agent, model, reasoning, request).catch((error) => {
+                if (wf.isCancellation(error))
+                    throw error;
+                throw new Error(rootMessage(error));
+            });
+            task.binding.model = {
+                open: true, ...(selection !== undefined && { selection }), ...(model !== undefined && { requested: model }),
+                ...(reasoning !== undefined && { reasoning }),
+                ...(model !== undefined && target.openModels === "resolver" && { resolver: true }),
+            };
+        }
+        else if (started) {
+            if (reasoning !== undefined)
+                throw new Error(`The "${target.name}" tool does not offer a reasoning effort input.`);
+            if (target.models !== undefined) {
+                if (model !== undefined) {
+                    const choice = target.models.find(({ key }) => key === model);
+                    if (!choice) {
+                        throw new Error(`The "${target.name}" tool has no model ${JSON.stringify(model)}. Use one of its agent({ models }) keys, or omit model to use the current model.`);
+                    }
+                    const { key, revision, selection } = choice;
+                    task.binding.model = { key, revision, ...(selection !== undefined && { selection }) };
+                }
+                else if (target.models.every(({ selection }) => selection === undefined)) {
+                    if (!request.delegatingModel)
+                        throw new Error("Missing the delegating model.");
+                    task.binding.model = request.delegatingModel;
+                }
+            }
+            else if (model !== undefined) {
+                if (!wf.patched("lock-delegated-task-model")) {
+                    throw new Error("A task keeps its starting model. Omit model to continue, or start a new task.");
+                }
+                throw new Error(`The "${target.name}" tool does not offer a model input.`);
+            }
+        }
         if (task.calls.length === 0)
             this.checkProgramCapacity();
         const call = this.table.admit(task, callId, Date.now() + TASK_CALL_MS);
-        this.callsThisTurn++;
+        if (!resolvesModel)
+            this.callsThisTurn++;
         if (started && !task.oneShot && request.startLabel !== undefined)
             task.label = request.startLabel;
         const { binding } = task;

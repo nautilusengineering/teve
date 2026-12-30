@@ -60,15 +60,15 @@ describe("when a session compacts", () => {
 
   test("the count starts from what the provider reported and adds an estimate of the messages since", () => {
     const messages = conversation();
-    expect(inputTokenCount(messages, {})).toBe(Math.ceil(estimateTokens(messages) * 1.6));
-    expect(inputTokenCount(messages, {}, 500)).toBe(Math.ceil((estimateTokens(messages) + 500) * 1.6));
+    expect(inputTokenCount(messages, {})).toBe(estimateTokens(messages));
+    expect(inputTokenCount(messages, {}, 500)).toBe(estimateTokens(messages) + 500);
 
     const prompt = messages.slice(0, 19);
     const measured = withMeasurement({}, { inputTokens: 9_000, prompt, overhead: 500 });
     const ratio = 9_000 / (estimateTokens(prompt) + 500);
     expect(measured).toMatchObject({ inputTokens: 9_000, promptMessages: 19, estimateRatio: ratio });
-    expect(inputTokenCount(messages, measured, 500)).toBe(9_000 + Math.ceil(estimateTokens(messages.slice(19)) * ratio));
-    expect(inputTokenCount(messages.slice(0, 5), measured)).toBe(Math.ceil(estimateTokens(messages.slice(0, 5)) * ratio));
+    expect(inputTokenCount(messages, measured, 500)).toBe(9_000 + Math.ceil(estimateTokens(messages.slice(19), 1.6)));
+    expect(inputTokenCount(messages.slice(0, 5), measured)).toBe(Math.ceil(estimateTokens(messages.slice(0, 5), 1.6)));
   });
 
   test("the ratio compares the provider's count with an estimate that has the instructions and the tools", () => {
@@ -148,6 +148,93 @@ describe("a compaction", () => {
     expect(second.messages.at(-1)).toEqual(user("next"));
   });
 
+  test("summarizes only older turns and preserves the active request, calls and exact tool outputs once", async () => {
+    const active: ModelMessage[] = [
+      user("publish the reviewed report"),
+      ...toolRound("publish", "receipt:" + "x".repeat(6_000) + ":end"),
+      {
+        role: "assistant",
+        content: [
+          { type: "reasoning", text: "checking", providerOptions: { anthropic: { signature: "active" } } },
+          { type: "tool-call", toolCallId: "verify", toolName: "verify", input: {} },
+        ],
+      },
+      {
+        role: "tool",
+        content: [{
+          type: "tool-result", toolCallId: "verify", toolName: "verify",
+          output: { type: "json", value: { receipt: "verified", count: 1 } },
+        }],
+      },
+    ];
+    const prompts: string[] = [];
+    const result = await compactMessages(
+      [...conversation().slice(0, 20), ...active],
+      { estimateRatio: 1 },
+      { threshold: 5_000, target: 1_000, summary: 8_000 },
+      async ({ prompt }) => {
+        prompts.push(prompt);
+        return { text: "Earlier work", finishReason: "stop" };
+      }
+    );
+
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("question 0");
+    expect(prompts[0]).not.toContain("publish");
+    expect(prompts[0]).not.toContain("receipt:");
+    expect(result.stage).toBe("tail");
+    expect(result.messages).toEqual([user(CHECKPOINT_MARKER), assistant("Earlier work"), ...active]);
+    for (const [index, message] of active.entries()) expect(result.messages[index + 2]).toBe(message);
+  });
+
+  test("keeps a fitting request beyond the tail budget even with a huge checkpoint", async () => {
+    const request = user("entire document " + words("contract", 10_000));
+    const result = await compactMessages(
+      [...conversation(), request],
+      { estimateRatio: 1 },
+      { threshold: 4_000, target: 2_000, summary: 8_000 },
+      async () => "summary ".repeat(4_000)
+    );
+    expect(result.messages.at(-1)).toBe(request);
+    expect(result.messages[1]?.content).toContain("chars omitted");
+    expect(shouldCompact(result.messages, { estimateRatio: 1 }, { ...limits, threshold: 4_000 })).toBe(false);
+  });
+
+  test("reserves space for another complete tool step including prompt overhead", async () => {
+    const settings = { threshold: 5_000, target: 500, summary: 8_000 };
+    const state = { estimateRatio: 1 };
+    const step = toolRound("second", words("receipt", 4_000));
+    const result = await compactMessages(
+      [...conversation(), user("process the next item"), ...toolRound("first", words("receipt", 4_000)), ...step],
+      state, settings, async () => "checkpoint ".repeat(4_000), 700
+    );
+    expect(result.messages.slice(-2)).toEqual(step);
+    expect(estimateTokens(result.messages.slice(0, 2))).toBeLessThanOrEqual((settings.threshold - 700) / 2);
+    expect(shouldCompact([...result.messages, ...step], state, settings, 700)).toBe(false);
+  });
+
+  test.each([
+    ["length", "some unfinished work", "incomplete summary"],
+    ["content-filter", "filtered output", "filtered"],
+    ["tool-calls", "calling a tool", "incomplete summary"],
+    ["error", "partial", "incomplete summary"],
+    ["unknown", "partial", "incomplete summary"],
+    ["stop", "  ", "empty summary"],
+  ])("rejects an invalid summary with finish reason %s", async (finishReason, text, error) => {
+    const messages = conversation();
+    const before = structuredClone(messages);
+    await expect(compactMessages(messages, {}, limits, async () => ({ text, finishReason }))).rejects.toThrow(error);
+    expect(messages).toEqual(before);
+  });
+
+  test("does not issue a completed tool request again after dropping the entire tail", async () => {
+    const messages = [...conversation(), user("publish it"), ...toolRound("publish", "already done")];
+    const result = await compactMessages(messages, { lastStage: "text-tail" }, limits, async () =>
+      ({ text: "Published.", finishReason: "other" })
+    );
+    expect(result.messages).toEqual([user(CHECKPOINT_MARKER), assistant("Published."), user(RESUMPTION_MESSAGE)]);
+  });
+
   test("never keeps a tool result without the call that it answers", async () => {
     const messages = [
       ...conversation().slice(0, 12),
@@ -192,8 +279,12 @@ describe("a compaction", () => {
     const result = await compactMessages([...conversation().slice(0, 8), question, ...rounds], {}, limits, summarize);
 
     expect(result.messages.filter((message) => message.content === question.content)).toHaveLength(1);
-    expect(result.messages.at(-1)).toBe(question);
-    expect(result.messages.at(-2)?.role).toBe("tool");
+    expect(result.messages[2]).toBe(question);
+    expect(result.messages.at(-1)?.role).toBe("tool");
+
+    const legacy = await compactMessages([...conversation().slice(0, 8), question, ...rounds], {}, limits, summarize, 0, { legacy: true });
+    expect(legacy.messages.at(-1)).toBe(question);
+    expect(legacy.messages.at(-2)?.role).toBe("tool");
   });
 
   test("ends with a request to continue when the conversation ends with the model's own message", async () => {
@@ -353,4 +444,73 @@ describe("a compaction", () => {
       user("thanks"),
     ]);
   });
+});
+
+test("provider options are invisible, even on nested parts, but tool payloads still count", () => {
+  const providerOptions = { anthropic: { signature: "a".repeat(40_000) } };
+  const message = (metadata: object) => [{
+    role: "tool", ...metadata, content: [{
+      type: "tool-result", ...metadata,
+      output: { type: "content", ...metadata, value: [{ type: "text", text: "ok", ...metadata }] },
+    }],
+  }];
+  const annotated = message({ providerOptions });
+  const before = JSON.stringify(annotated);
+  expect(estimateTokens(annotated)).toBe(estimateTokens(message({})));
+  expect(JSON.stringify(annotated)).toBe(before);
+  const payload = { type: "json", value: { providerOptions } };
+  expect(estimateTokens([{ role: "tool", content: [{ type: "tool-result", output: payload }] }])).toBeGreaterThan(10_000);
+  expect(estimateTokens([{ role: "assistant", content: [{ type: "text", text: "Done.", providerOptions }] }])).toBe(17);
+});
+
+test("dense tool results count more than prose and small values keep the original estimate", () => {
+  const ids = "a1b2c3d4".repeat(500);
+  expect(estimateTokens(toolRound("query", ids))).toBeGreaterThan(estimateTokens(toolRound("query", "a ".repeat(2000))) * 2);
+  expect(estimateTokens([user("0123456789")])).toBe(estimateTokens([user("abcdefghij")]));
+});
+
+test("uses image dimensions for inline bytes and tagged data, with a conservative remote estimate", () => {
+  const png = Buffer.from("89504e470d0a1a0a0000000d494844520000023000000118", "hex");
+  const pairs = [
+    [{ type: "image", image: new Uint8Array(png) }, { type: "image" }, 200],
+    [
+      { type: "file", mediaType: "image/png", data: { type: "data", data: png.toString("base64") } },
+      { type: "file", mediaType: "image/png" }, 200,
+    ],
+    [
+      { type: "file", mediaType: "image/png", data: new URL("https://example.invalid/screenshot.png") },
+      { type: "file", mediaType: "image/png" }, 4_784,
+    ],
+  ] as const;
+  for (const [part, shell, tokens] of pairs) {
+    const message = (value: unknown) => [{ role: "user", content: [value] }];
+    expect(estimateTokens(message(part))).toBe(estimateTokens(message(shell)) + tokens);
+  }
+});
+
+test("charges inline PDF bytes and known sandbox PDF pages", () => {
+  const shell = { type: "file", mediaType: "application/pdf" };
+  const inline = { ...shell, data: { type: "data", data: "QUJD".repeat(4_000) } };
+  const sandbox = { ...shell, data: "eve-sandbox://file?path=%2Freport.pdf&type=application%2Fpdf&size=12000&pages=2" };
+  expect(estimateTokens([inline])).toBe(estimateTokens([shell]) + 4_000);
+  expect(estimateTokens([sandbox])).toBe(estimateTokens([shell]) + 6_000);
+});
+
+test("counts density and filters message annotations inside a request envelope", () => {
+  const messages = [
+    { role: "user", content: "a1b2c3d4".repeat(500), providerOptions: { synthetic: "x".repeat(50_000) } },
+  ];
+  expect(estimateTokens({ messages, tools: [] }) - estimateTokens({ messages: [], tools: [] }))
+    .toBeCloseTo(estimateTokens(messages) - estimateTokens([]), 0);
+});
+
+test("bounds calibration for compaction checks and keeps the measured prefix", () => {
+  const prompt = [user("word ".repeat(400))];
+  const tail = [assistant("evidence and context ".repeat(60))];
+  const next = [...prompt, ...tail];
+  expect(inputTokenCount(prompt, {}, 50)).toBe(estimateTokens(prompt) + 50);
+  for (const [inputTokens, scale] of [[30, 1], [50_000, 1.6]] as const) {
+    const state = withMeasurement({}, { inputTokens, prompt, overhead: 50 });
+    expect(inputTokenCount(next, state, 50)).toBe(inputTokens + Math.ceil(estimateTokens(tail, scale)));
+  }
 });

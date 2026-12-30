@@ -241,6 +241,10 @@ describe("reloading", () => {
     ]);
     agent("{ promptCache: { openai: {} } }");
     expect(await registry.load()).toEqual(['echo: agents/echo/agent.ts: In "modelOptions.promptCache": Unknown key "openai".']);
+    agent('{ experimentalCacheAwareWaits: "true" }');
+    expect(await registry.load()).toEqual([
+      'echo: agents/echo/agent.ts: "modelOptions.experimentalCacheAwareWaits" must be a boolean.',
+    ]);
     agent('{ promptCache: "1h" }');
     expect(await registry.load()).toEqual(['echo: agents/echo/agent.ts: "modelOptions.promptCache" must be an object.']);
   });

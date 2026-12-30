@@ -32,7 +32,7 @@ export interface CompactionLimits {
     background?: number;
 }
 export declare function compactionLimits(settings: CompactionSettings): CompactionLimits;
-export declare function estimateTokens(value: unknown): number;
+export declare function estimateTokens(value: unknown, scale?: number): number;
 export declare function inputTokenCount(messages: readonly ModelMessage[], state: CompactionState, overhead?: number): number;
 export declare function shouldCompact(messages: readonly ModelMessage[], state: CompactionState, limits: CompactionLimits, overhead?: number): boolean;
 export declare function withMeasurement(state: CompactionState, call: {
@@ -42,7 +42,7 @@ export declare function withMeasurement(state: CompactionState, call: {
 }): CompactionState;
 /** The state after a compaction: the prompt changed, so the provider's count no longer applies. */
 export declare function afterCompaction(state: CompactionState, stage: CompactionStage): CompactionState;
-export declare const conversationTokens: (messages: readonly ModelMessage[], state: CompactionState, overhead?: number) => number;
+export declare function conversationTokens(messages: readonly ModelMessage[], state: CompactionState, overhead?: number): number;
 export declare function startsWithMessages(messages: readonly ModelMessage[], prefix: readonly ModelMessage[]): boolean;
 export interface PreparedCompaction {
     prefix: ModelMessage[];
@@ -58,15 +58,21 @@ export declare function carriedCompaction(prepared: PreparedCompaction | undefin
     profile: string;
     covers: number;
 } | undefined;
+type SummaryResponse = {
+    text: string;
+    finishReason: string;
+};
 export type Summarize = (prompt: {
     system: string;
     prompt: string;
-}) => Promise<string>;
+}) => Promise<string | SummaryResponse>;
 export declare class CompactionOverLimitError extends Error {
     name: string;
 }
 export declare function compactMessages(messages: readonly ModelMessage[], state: CompactionState, limits: CompactionLimits, summarize: Summarize, overhead?: number, options?: {
     idle?: boolean;
+    legacy?: boolean;
+    turnStart?: ModelMessage;
 }): Promise<{
     messages: ModelMessage[];
     stage: CompactionStage;
@@ -79,3 +85,4 @@ export declare function createCompactionPrompt(input: {
     system: string;
     prompt: string;
 };
+export {};

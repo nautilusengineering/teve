@@ -122,24 +122,27 @@ beforeAll(async () => {
       },
     });
   `);
-  writeFileSync(waiter + "/tools/read_step.ts", `
-    import { defineWorkflowTool } from "@nautilusengineering/teve";
-    let attempts = 0;
-    export default defineWorkflowTool({
-      description: "Read the model step before and after sleeping.",
-      inputSchema: { type: "object" },
-      retries: 1,
-      async execute(_input, ctx) {
-        const before = await ctx.step("read", async () => {
-          const messages = await ctx.messages();
-          if (++attempts === 1) throw new Error("Lost the read result.");
-          return messages;
-        });
-        const delay = await ctx.sleep("5 minutes");
-        return { before, after: await ctx.messages(), attempts, delay };
-      },
-    });
-  `);
+  for (const [name, endsTurn, seconds] of [["read_step", false, 5], ["read_step_foreground", true, 300]] as const) {
+    writeFileSync(waiter + "/tools/" + name + ".ts", `
+      import { defineWorkflowTool } from "@nautilusengineering/teve";
+      let attempts = 0;
+      export default defineWorkflowTool({
+        description: "Read the model step before and after sleeping.",
+        inputSchema: { type: "object" },
+        endsTurn: ${endsTurn},
+        retries: 1,
+        async execute(_input, ctx) {
+          const before = await ctx.step("read", async () => {
+            const messages = await ctx.messages();
+            if (++attempts === 1) throw new Error("Lost the read result.");
+            return messages;
+          });
+          const delay = await ctx.sleep("${seconds} seconds");
+          return { before, after: await ctx.messages(), attempts, delay };
+        },
+      });
+    `);
+  }
   registry = new AgentRegistry(root);
   expect(await registry.load()).toEqual([]);
   const cli = temporalCliPath();
@@ -480,15 +483,18 @@ test("ctx.messages reads a model step larger than 1 MiB through pages", async ()
   });
 });
 
-test("a retried workflow tool reads the same step after sleep and steering", async () => {
-  const session = "retained-tool-step";
-  const opening = "call read_step {}";
+test.each([
+  ["read_step", 5, true],
+  ["read_step_foreground", 300, false],
+] as const)("a retried %s reads the same step after sleep and steering", async (tool, seconds, detached) => {
+  const session = "retained-tool-step-" + tool;
+  const opening = "call " + tool + " {}";
   const turn = handoff(session, opening);
   const handle = client.workflow.getHandle(sessionWorkflowId({ agent: "waiter", session }));
   await expect.poll(async () => {
     try {
       return (await handle.fetchHistory()).events?.some((event) =>
-        Number(event.timerStartedEventAttributes?.startToFireTimeout?.seconds) === 300,
+        Number(event.timerStartedEventAttributes?.startToFireTimeout?.seconds) === seconds,
       );
     } catch (error) {
       if (error instanceof Error && error.name === "WorkflowNotFoundError") return false;
@@ -499,9 +505,23 @@ test("a retried workflow tool reads the same step after sleep and steering", asy
   const events = await turn;
   await later;
   const messages = [{ role: "user", content: opening }];
-  expect(events.find((event) => event.type === "tool.result")).toMatchObject({
-    output: { before: messages, after: messages, attempts: 2, delay: { interrupted: true } },
-  });
+  const call = events.find((event) => event.type === "tool.call");
+  const task = events.find((event) => event.type === "task.started");
+  if (detached) {
+    expect(task).toMatchObject({ kind: "tool", name: tool, startedBy: { callId: call!.callId } });
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "tool.result", callId: call!.callId, output: expect.stringContaining("Started task " + task!.taskId),
+    }));
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "call.settled", callId: call!.callId, taskId: task!.taskId, outcome: "completed",
+      output: { before: messages, after: messages, attempts: 2, delay: { waitedSeconds: seconds } },
+    }));
+  } else {
+    expect(task).toBeUndefined();
+    expect(events.find((event) => event.type === "tool.result")).toMatchObject({
+      output: { before: messages, after: messages, attempts: 2, delay: { interrupted: true } },
+    });
+  }
 });
 
 test("only the Temporal message payload counts against the handoff budget", async () => {

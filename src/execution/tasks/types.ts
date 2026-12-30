@@ -1,4 +1,5 @@
 import type { JSONValue } from "ai";
+import type { DynamicModelSelection, ModelReasoning } from "../../define.js";
 import type { FileRef, SessionSchedule, TurnOutcome } from "../../types.js";
 import type { PendingInteraction } from "../../interactions.js";
 import type { Answer } from "../../vendor/eve/protocol/session-events/families/response.js";
@@ -10,12 +11,21 @@ export interface TaskTarget {
   description: string;
   agent: string;
   exposed: boolean;
+  models?: (RecordedModelOption & { description: string })[];
+  openModels?: "any" | "resolver";
+}
+
+interface RecordedModelOption {
+  key: string;
+  revision: string;
+  selection?: DynamicModelSelection;
 }
 
 export interface TaskCatalog {
   version: 1;
   targets: TaskTarget[];
   historyBytes?: number;
+  dynamicModels?: true;
 }
 
 export interface ParentSession {
@@ -30,6 +40,15 @@ export interface ChildBinding {
   childId: string;
   workflowId: string;
   parentRunId: string;
+  model?: string | RecordedModelOption | OpenModelBinding;
+}
+
+export interface OpenModelBinding {
+  open: true;
+  requested?: string;
+  reasoning?: ModelReasoning;
+  selection?: DynamicModelSelection;
+  resolver?: true;
 }
 
 export interface ChildSteering {
@@ -100,7 +119,7 @@ export type TaskEvent =
   | { type: "call.started"; taskId: string; callId: string }
   | { type: "child.opened"; sessionId: string; name: string; stream: string; owner: { callId: string } }
   | ({ type: "call.settled"; taskId: string; callId: string } & (
-      | { outcome: "completed"; output: unknown } | { outcome: "completed"; outputOf: { callId: string } }
+      | { outcome: "completed"; output: unknown; label?: string } | { outcome: "completed"; outputOf: { callId: string } }
       | { outcome: "failed"; error: string }
       | { outcome: "interrupted" }
     ))

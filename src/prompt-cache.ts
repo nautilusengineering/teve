@@ -3,6 +3,7 @@
 import type { Duration } from "@temporalio/common";
 import type { JSONValue, LanguageModel, ModelMessage, SystemModelMessage, ToolSet } from "ai";
 import { CHECKPOINT_MARKER } from "./compaction.js";
+import { KEEP_WARM_INTERVAL_MS } from "./keep-warm.js";
 import { anthropicNativeCompaction, holdsAnthropicCompaction } from "./vendor/eve/execution/compaction/anthropic.js";
 import { openaiNativeCompaction } from "./vendor/eve/execution/compaction/openai.js";
 import {
@@ -27,6 +28,7 @@ import {
 export interface AgentModelOptionsDefinition {
   readonly providerOptions?: ModelProviderOptions;
   readonly promptCache?: AgentPromptCacheDefinition;
+  readonly experimentalCacheAwareWaits?: boolean;
   /** Reuses a direct Anthropic session's existing cache while it is idle. Disabled by default. */
   readonly promptCacheKeepWarm?: boolean | PromptCacheKeepWarmDefinition;
 }
@@ -197,6 +199,31 @@ export function modelCacheProfile(
 function systemMessage(parts: readonly string[]): SystemModelMessage | undefined {
   const content = parts.filter((part) => part !== "").join("\n\n");
   return content === "" ? undefined : { role: "system", content };
+}
+
+export const PROMPT_CACHE_ANNOUNCEMENT_KEY = "teve.promptCache";
+
+function waitHint(ttl: AnthropicPromptCacheTtl): string {
+  const seconds = KEEP_WARM_INTERVAL_MS[ttl] / 1000;
+  return `Prompt cache: prefix stays warm ~${ttl} from request start (waits/tools do not refresh it). For large contexts, keep waits, sleeps, or polls <=${seconds}s to hit cache; never shorten requested delays.`;
+}
+
+export function cacheAwareWaitHint(
+  agent: { experimentalCacheAwareWaits?: boolean; modelProfile?: ModelCacheProfile; providerOptions?: ModelProviderOptions },
+  previous?: string,
+): string | undefined {
+  const profile = agent.modelProfile;
+  if (agent.experimentalCacheAwareWaits && profile) {
+    if (profile.anthropicCache) return waitHint(profile.anthropicCache.ttl);
+    if (profile.gateway && profile.provider === "anthropic" &&
+        promptCaching(profile).providerOptions(agent.providerOptions)?.gateway?.caching === "auto") {
+      return waitHint("5m");
+    }
+  }
+  if (previous === undefined) return undefined;
+  const prior = ANTHROPIC_PROMPT_CACHE_TTLS.find((ttl) => previous === waitHint(ttl));
+  return prior === undefined ? undefined :
+    `Prompt cache: active model no longer uses the ${prior} wait budget; do not shorten waits or split sleeps.`;
 }
 
 export function promptCaching(profile: ModelCacheProfile | undefined) {

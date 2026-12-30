@@ -43,7 +43,7 @@ export declare class TaskRuntime {
     expired(binding: ChildBinding): void;
     private list;
     listedWorking(identity?: TurnIdentity): ListedTask[];
-    note(identity: TurnIdentity): {
+    note(identity: TurnIdentity, awaitingApproval?: ReadonlySet<string>): {
         role: "user";
         content: string;
     } | undefined;
@@ -65,6 +65,8 @@ export declare class TaskRuntime {
     admit(target: TaskTarget, callId: string, input: {
         message: string;
         taskId?: string;
+        model?: string;
+        reasoning?: string;
         files?: readonly FileRef[];
         outputSchema?: Record<string, unknown>;
     }, identity: TurnIdentity, request: RunToolInput, schedule?: SessionSchedule, oneShot?: AgentTask, startTask?: (taskId: string) => void, live?: ChildAdmission["live"], turnAuth?: () => ChildTurnAuth | undefined): Promise<string>;

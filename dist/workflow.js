@@ -1,12 +1,13 @@
 import { TURN_STATE_QUERY, TurnParticipants } from "./active-turn.js";
 import { approvalMemoryKey } from "./approval/evaluation.js";
 import { assertWorkflowToolBudget, workflowToolJournalBytes } from "./workflow-tool.js";
-import { FINAL_REPLY_TASK_SYSTEM_BLOCK, renderTaskWaitResult, TASK_SYSTEM_BLOCK } from "./execution/tasks/render.js";
+import { FINAL_REPLY_TASK_SYSTEM_BLOCK, renderModelOutput, renderTaskWaitResult, TASK_APPROVAL_GUIDANCE, TASK_SYSTEM_BLOCK } from "./execution/tasks/render.js";
 import { callableInProgram } from "./execution/code-mode/catalog.js";
 import { executeProgramTool } from "./execution/dynamic-workflow/execute.js";
 import { TaskRuntime, reportChildOutcome } from "./execution/tasks/runtime.js";
+import { agentModelValidationSchema } from "./execution/tasks/schema.js";
 import { sameChild, sameTaskAuthScope, taskOwner } from "./execution/tasks/table.js";
-import { approvalExempt, isManagedTaskTool } from "./execution/tasks/tools.js";
+import { approvalExempt, isManagedTaskTool, taskTools } from "./execution/tasks/tools.js";
 import { validChildBinding } from "./execution/tasks/path.js";
 import { CHILD_ADMIT, CHILD_BINDING_QUERY, CHILD_CLOSE, CHILD_EXPIRED, CHILD_INTERACTION, CHILD_INTERACTION_CLOSE, CHILD_PARENT_STEERING_QUERY, CHILD_RESPONSE, CHILD_SETTLE, TASK_BINDING_QUERY, TASK_IDLE_MS, } from "./execution/tasks/types.js";
 import { INLINE_SIGN_IN_CALLBACK_NAME_REQUIRED, INLINE_SIGN_IN_NONCE_PREFIX, INLINE_SIGN_IN_REQUIRED, SIGN_IN_CALLBACK_BYTES, } from "./tool-auth-ref.js";
@@ -26,7 +27,7 @@ import { isObject } from "./vendor/eve/shared/guards.js";
 import { applyStepDelta, carriedDynamicMemos, dynamicPage, DYNAMIC_CARRY_BYTES, DYNAMIC_FRAME_BYTES, DYNAMIC_RUN_BYTES, DYNAMIC_SNAPSHOT_LIMIT, DYNAMIC_SNAPSHOT_PAGED, DYNAMIC_TURN_BYTES, } from "./dynamic-state.js";
 import { APPROVAL_ID_PREFIX, APPROVAL_OPTIONS, APPROVAL_TIMEOUT_MS, RELAY_ID_PREFIX, identified, Interactions, samePrincipal, CLIENT_TOOL_TIMEOUT_MS, } from "./interactions.js";
 import { KEEP_WARM_MAX_OUTPUT_TOKENS, keepWarmOptions, withoutLastAnswer } from "./keep-warm.js";
-import { canRunNativeCompaction, compactionHeadLength, hasNativeCompactionRecord, hasNativeCompactionTrigger, nativeCompactionProfileOf, nativeCompactionRecordIndex, prepareModelCompactionRequest, promptCaching, } from "./prompt-cache.js";
+import { cacheAwareWaitHint, canRunNativeCompaction, compactionHeadLength, hasNativeCompactionRecord, hasNativeCompactionTrigger, nativeCompactionProfileOf, nativeCompactionRecordIndex, prepareModelCompactionRequest, PROMPT_CACHE_ANNOUNCEMENT_KEY, promptCaching, } from "./prompt-cache.js";
 import { invalidInput, schemaProblem } from "./json-schema.js";
 import { ANSWER_UPDATE, CACHE_TOPIC, CANCEL_UPDATE, CLEAR_UPDATE, EMIT_DATA_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, WITHDRAW_UPDATE, CLAUDE_CALL_QUERY, CLAUDE_SESSION_QUERY, CLAUDE_TOOL_UPDATE, CLAUDE_TRANSCRIPT_LIMIT_BYTES, CLAUDE_TRANSCRIPT_SIGNAL, DYNAMIC_FRAME_QUERY, EVENTS_QUERY, EVENTS_TOPIC, MAX_TOOL_RESULT_CHARS, MESSAGE_SIGNAL, MESSAGE_UPDATE, MESSAGES_QUERY, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, OPEN_QUESTION_QUERY, MODEL_TOPIC, READ_FROM_QUERY, REPLY_TEXT_PLACEHOLDER, REPLY_UPDATE, replyMessageId, SANDBOX_STATE_QUERY, SIGN_IN_UPDATE, STREAM_ITEMS_QUERY, turnIdOf, workflowIdOfSession, } from "./types.js";
 import { catalogCallName, CALL_TOOL_NAME, SEARCH_TOOL_NAME } from "./connections/catalog-tools.js";
@@ -282,8 +283,12 @@ function settleApprovalFailure(events, callId, error, cancelled) {
  * Sleep is adapted from tools/provided/sleep-workflow.ts in vercel/eve@08034cde67d2.
  * Copyright 2026 Vercel, Inc., Apache-2.0; see src/vendor/eve/LICENSE.
  */
-async function runWorkflowTool(manifest, input, callId, session, request, startTask, programTools, program) {
-    const problem = schemaProblem(manifest.inputSchema, input, "input");
+async function runWorkflowTool(manifest, input, callId, session, request, startTask, programTools, program, offeredTasks) {
+    const schema = manifest.workflow === "agent" && (offeredTasks?.dynamicModels ||
+        (manifest.name === "agent" && "model" in (manifest.inputSchema.properties ?? {}) &&
+            wf.patched("validate-delegated-model-at-admission")))
+        ? agentModelValidationSchema(manifest.inputSchema) : manifest.inputSchema;
+    const problem = schemaProblem(schema, input, "input");
     if (problem !== undefined)
         throw invalidInput(problem);
     switch (manifest.workflow) {
@@ -297,7 +302,7 @@ async function runWorkflowTool(manifest, input, callId, session, request, startT
         case "task-wait":
         case "task-cancel":
             if (session.runTaskTool !== undefined)
-                return await session.runTaskTool(manifest, request, startTask, programTools);
+                return await session.runTaskTool(manifest, request, startTask, programTools, offeredTasks);
             throw new Error("Managed tasks are unavailable in this turn.");
         case "no_reply":
             if (session.workingTasks?.())
@@ -409,6 +414,17 @@ function repairDeferredToolCall(route, authored, schedules) {
 }
 function toolRuns(agent, events, sandbox, session, turn) {
     const budget = toolResultBudget();
+    const clientView = (raw, views, fullResult = raw.fullResult) => {
+        if (!raw.attachments?.length && !fullResult)
+            return views.clientOutput;
+        session.retainToolArtifacts();
+        return {
+            type: "tool-artifact-result",
+            result: views.clientOutput,
+            ...(raw.attachments?.length && { attachments: raw.attachments }),
+            ...(fullResult && { fullResult }),
+        };
+    };
     const hasToolProgram = agent.tools.some(({ program }) => program?.tools === true);
     const catalog = hasToolProgram ? agent.tools.filter(callableInProgram) : [];
     const programCatalog = catalog.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
@@ -459,7 +475,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
             sandbox.toolQueue = pending.then(() => undefined, () => undefined);
             return pending;
         };
-        const runAuthoredWorkflowTool = async (request, call) => {
+        const runAuthoredWorkflowTool = async (request, call, detached) => {
             const entries = [];
             let askIndex = 0;
             let cumulativeBytes = 0;
@@ -492,7 +508,8 @@ function toolRuns(agent, events, sandbox, session, turn) {
                     entries.push({ kind: "ask", answer });
                 }
                 else {
-                    const interrupted = session.hasMessage() || (await wf.condition(session.hasMessage, suspend.ms));
+                    const interrupt = () => !detached() && session.hasMessage();
+                    const interrupted = interrupt() || (await wf.condition(interrupt, suspend.ms));
                     entries.push({
                         kind: "sleep",
                         result: interrupted ? { interrupted: true } : { waitedSeconds: suspend.ms / 1_000 },
@@ -548,7 +565,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
                 }
             });
         };
-        const run = async (input, callId, programOwner, stepSnapshotId) => {
+        const run = async (input, callId, programOwner, stepSnapshotId, programTaskId) => {
             const target = deferredTarget(manifest, input);
             const name = catalogCallName(input);
             const connection = target ? undefined : manifest.protectedConnections?.find((prefix) => name?.startsWith(`${prefix}__`));
@@ -563,7 +580,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
                     ...(target ?? { name: name, connection: true, timeout: manifest.timeout, retries: 0 }),
                     description: "", inputSchema: {}, offering: manifest.offering,
                 }, { deferredSource: target?.source, connectionName: connection, error });
-                return resolved(input.input ?? {}, callId, programOwner, stepSnapshotId);
+                return resolved(input.input ?? {}, callId, programOwner, stepSnapshotId, programTaskId);
             }
             const clientSchema = manifest.clientOutputSchema;
             const gated = connectionName !== undefined || (!approvalExempt(manifest) && (agent.approval || (manifest.approval && !manifest.connection)) &&
@@ -601,7 +618,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
                         type: "call.settled", callId, outcome: "completed", output: output, ...presentation,
                     });
                 if (gated || !interactive || taskStarted || programOwner !== undefined) {
-                    events.publish({ type: "tool.result", ...call, output, ...presentation }, interactive ? true : undefined);
+                    events.publish({ type: "tool.result", ...call, output, ...presentation }, interactive || taskStarted ? true : undefined);
                 }
             };
             const delegated = manifest.workflow === "agent" || manifest.program?.mode === "task";
@@ -616,6 +633,8 @@ function toolRuns(agent, events, sandbox, session, turn) {
                     agent: agent.name,
                     tool: manifest.name,
                     input,
+                    ...(agent.tasks?.targets.some((target) => target.models) &&
+                        (manifest.workflow === "agent" || manifest.workflow === "program") && { delegatingModel: agent.model }),
                     callId: call.callId,
                     turn,
                     ...(manifest.outputMode && { outputMode: manifest.outputMode }),
@@ -673,7 +692,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
                     }
                     const clearance = await session.approve({
                         ...request, session: session.toolSession(), ...(projectStartLabel && { projectStartLabel: true }),
-                    }, requested);
+                    }, requested, programTaskId);
                     if (session.cancelled())
                         throw new Error(CANCELLED_CALL_RESULT);
                     request.approval = clearance.approval;
@@ -696,9 +715,14 @@ function toolRuns(agent, events, sandbox, session, turn) {
                     request.startLabel = startLabel;
                 const channel = session.toolChannel();
                 const step = channel === undefined ? request : { ...request, channel };
+                const foreground = programOwner === undefined && !manifest.endsTurn &&
+                    (manifest.program?.mode === "execute" || manifest.authoredWorkflow || manifest.builtinBash)
+                    ? session.foregroundTasks?.() : undefined;
+                if (foreground !== undefined)
+                    startTask = () => { taskStarted = true; };
                 const programTools = manifest.program?.tools === true ? {
                     catalog: programCatalog,
-                    async call(target, value, nestedId) {
+                    async call(target, value, nestedId, taskId) {
                         const offered = callable.get(target);
                         const run = runs.get(target);
                         if (offered === undefined || run === undefined)
@@ -706,7 +730,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
                         const problem = schemaProblem(offered.inputSchema, value, "input");
                         if (problem !== undefined)
                             throw invalidInput(problem);
-                        return (await run(value, nestedId, callId, stepSnapshotId) ?? null);
+                        return (await run(value, nestedId, callId, stepSnapshotId, taskId) ?? null);
                     },
                 } : undefined;
                 // Opted-in turns read their frozen requester even if another person submitted a message or response.
@@ -714,12 +738,25 @@ function toolRuns(agent, events, sandbox, session, turn) {
                     ? { ...call, program: true } : call;
                 if (manifest.endsTurn && session.workingTasks?.())
                     throw new Error("Wait for working tasks before ending the turn.");
+                const authored = () => manifest.authoredWorkflow
+                    ? runAuthoredWorkflowTool(step, promptCall, () => taskStarted)
+                    : runAuthoredTool(step, promptCall);
+                const runForeground = async (work) => {
+                    work.runtime.checkProgramCapacity();
+                    const release = session.pinToolWork?.(step);
+                    return await work.runtime.programs.run(manifest.name, callId, work.identity, { mode: "tool", label: startLabel }, () => authored().finally(() => release?.()), startTask, ({ views: raw, output, label }) => {
+                        if (manifest.outputMode !== "views-v1" || raw === undefined)
+                            return { client: raw ?? output, model: raw ?? output, label };
+                        const views = budget(raw);
+                        return { client: clientView(raw, views), model: renderModelOutput(views.modelOutput), label };
+                    });
+                };
                 let output;
                 let label;
                 if (manifest.subscription)
                     output = await session.runSubscriptionTool(request);
                 else if (manifest.workflow) {
-                    output = await runWorkflowTool(manifest, input, call.callId, session, request, startTask, programTools, promptCall.program);
+                    output = await runWorkflowTool(manifest, input, call.callId, session, request, startTask, programTools, promptCall.program, agent.tasks?.dynamicModels ? agent.tasks : undefined);
                 }
                 else if (manifest.connection) {
                     output = await session.callConnection(promptCall, (extra) => runConnectionTool({
@@ -729,11 +766,13 @@ function toolRuns(agent, events, sandbox, session, turn) {
                     }), { turn: request.turn, offering: request.offering });
                 }
                 else {
-                    const result = manifest.authoredWorkflow
-                        ? await runAuthoredWorkflowTool(step, promptCall)
-                        : await runAuthoredTool(step, promptCall);
-                    output = result.views ?? result.output;
-                    label = result.label;
+                    const result = foreground === undefined ? await authored() : await runForeground(foreground);
+                    if (typeof result === "object" && result !== null) {
+                        output = result.views ?? result.output;
+                        label = result.label;
+                    }
+                    else
+                        output = result;
                 }
                 if (manifest.outputMode === "views-v1" && isToolResultViews(output)) {
                     const raw = output;
@@ -746,15 +785,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
                             return undefined;
                         });
                     }
-                    if (raw.attachments?.length || fullResult)
-                        session.retainToolArtifacts();
-                    const client = raw.attachments?.length || fullResult ? {
-                        type: "tool-artifact-result",
-                        result: views.clientOutput,
-                        ...(raw.attachments?.length && { attachments: raw.attachments }),
-                        ...(fullResult && { fullResult }),
-                    } : views.clientOutput;
-                    completed(client, label);
+                    completed(clientView(raw, views, fullResult), label);
                     return programOwner === undefined ? views : raw.clientOutput;
                 }
                 completed(output, label);
@@ -934,6 +965,12 @@ export async function agentSession(input) {
         return entries.length === 0 ? {} : { announcedInstructions: Object.fromEntries(entries) };
     };
     const userMessageTexts = (list) => new Set(list.flatMap((message) => (message.role === "user" && typeof message.content === "string" ? [message.content] : [])));
+    const turnInstructions = (agent) => {
+        const own = agent.userInstructions ?? [];
+        const key = PROMPT_CACHE_ANNOUNCEMENT_KEY;
+        const content = cacheAwareWaitHint(agent, announcedInstructions.get(key));
+        return content === undefined ? own : [...own, { key, content }];
+    };
     const pendingUserInstructions = (list, existing) => (list ?? [])
         .filter(({ key, content }) => existing !== undefined ? !existing.has(content) : announcedInstructions.get(key) !== content)
         .map(({ key, content }) => ({ key, content, message: { role: "user", content } }));
@@ -1005,6 +1042,7 @@ export async function agentSession(input) {
     };
     let tasks = input.carried?.tasks === undefined ? undefined : new TaskRuntime(input.carried.tasks, info, publishTask);
     let taskIdentity;
+    let beginForeground;
     let taskCatalog;
     let taskSchedule;
     let taskTransport;
@@ -1192,6 +1230,8 @@ export async function agentSession(input) {
                         held.messageEpoch++;
                     interactions.withdrawApprovals();
                 }
+                if (beginForeground !== undefined)
+                    steerWork();
                 childSteers.set(message, admission);
                 steered++;
                 void steering.steer(message, { id: admission.callId }).finally(() => { steered--; });
@@ -1803,8 +1843,14 @@ export async function agentSession(input) {
                 signingIn = false;
         }
     };
+    const approvalTask = (interactionId, includeForeground = false) => {
+        const taskId = interactions.approvalProgram(interactionId);
+        const state = taskId === undefined ? undefined : tasks?.programs.approvalState(taskId);
+        return state === "background" || (includeForeground && state === "detachable") ? taskId : undefined;
+    };
+    const detachedApproval = (interactionId) => approvalTask(interactionId) !== undefined;
     const pauseForInteractions = () => {
-        const pending = interactions.pending();
+        const pending = interactions.pending().filter(({ interactionId }) => !detachedApproval(interactionId));
         if (pending.length === 0 || running === undefined || running.cancelledBy !== undefined)
             return;
         const awaiting = pending.map(({ interactionId }) => ({ interactionId }));
@@ -1863,7 +1909,7 @@ export async function agentSession(input) {
     const withdrawInteractions = () => interactions.closeAll("withdrawn", (route) => {
         if (wf.patched("withdraw-forwarded-interaction"))
             closeInteractionOnChild({ ...route, outcome: "withdrawn" });
-    });
+    }, detachedApproval);
     const watchRelayDeadline = (id, command, expiresAt) => {
         tasks?.pauseDeadline(command.admission, id);
         if (expiresAt === undefined) {
@@ -2179,7 +2225,13 @@ export async function agentSession(input) {
             }
         };
     };
-    const pinProgramOffering = (offering) => pinSnapshots(new Set([offering.snapshotId, offering.definitionSnapshotId ?? offering.snapshotId]));
+    const pinToolWork = ({ offering, stepSnapshotId }) => pinSnapshots(new Set([
+        ...(offering === undefined ? [] : [offering.snapshotId, offering.definitionSnapshotId ?? offering.snapshotId]),
+        ...(stepSnapshotId === undefined ? [] : [stepSnapshotId]),
+    ]));
+    const steerWork = () => tasks?.programs.steer(beginForeground !== undefined && asked === undefined &&
+        signIns.size === 0 && interactions.pending().every(({ interactionId }) => approvalTask(interactionId, true) !== undefined) &&
+        !running?.approval?.evaluating);
     let toolStepSequence = 0;
     const endingCalls = new Set();
     const tools = {
@@ -2198,8 +2250,20 @@ export async function agentSession(input) {
                 return null;
             return source;
         },
+        pinToolWork,
+        foregroundTasks() {
+            if (beginForeground === undefined)
+                return;
+            if (taskIdentity === undefined)
+                beginForeground();
+            if (tasks !== undefined && taskIdentity !== undefined)
+                return { runtime: tasks, identity: taskIdentity };
+        },
         workingTasks: () => tasks?.working() === true,
-        async runTaskTool(manifest, request, startTask, programTools) {
+        async runTaskTool(manifest, request, startTask, programTools, offeredTasks) {
+            const targets = offeredTasks?.targets ?? taskCatalog?.targets;
+            const offeredIdentity = offeredTasks?.dynamicModels ? taskIdentity : undefined;
+            const offeredSchedule = taskSchedule;
             const value = request.input;
             if (tasks === undefined || taskIdentity === undefined)
                 throw new Error("Managed tasks are unavailable in this turn.");
@@ -2220,7 +2284,7 @@ export async function agentSession(input) {
                     throw new Error("The program was interrupted by a steering message.");
                 }
                 return await executeProgramTool(manifest.program, value.js, request, {
-                    runtime: tasks, identity: taskIdentity, targets: taskCatalog?.targets ?? [], schedule: taskSchedule,
+                    runtime: tasks, identity: taskIdentity, targets: targets ?? [], schedule: taskSchedule,
                     ask: (call, question) => tools.ask({ ...call, ...(wf.patched("clean-up-program-prompts") && { program: true }) }, question, true),
                     publish: events.publish,
                     cancelled: () => running?.cancelledBy !== undefined,
@@ -2228,11 +2292,12 @@ export async function agentSession(input) {
                     liveDelegation,
                     childTurnAuth,
                     programTools,
-                    ...(manifest.program.mode === "task" && request.offering !== undefined &&
-                        wf.patched("retain-background-program-offering") && { pinOffering: pinProgramOffering }),
+                    ...((manifest.program.mode === "task"
+                        ? request.offering !== undefined && wf.patched("retain-background-program-offering")
+                        : beginForeground !== undefined) && { pinToolWork }),
                     ...(request.approval !== undefined && {
                         async callAgent(callId, host) {
-                            const target = taskCatalog?.targets.find(({ name }) => name === host.target);
+                            const target = targets?.find(({ name }) => name === host.target);
                             if (target === undefined)
                                 throw new Error("This subagent is unavailable.");
                             let started = false;
@@ -2251,7 +2316,7 @@ export async function agentSession(input) {
                                 }, announce);
                                 if (tools.cancelled())
                                     throw new Error(CANCELLED_CALL_RESULT);
-                                return await tasks.callProgramChild(target, callId, host.input, taskIdentity, { ...request, input: null }, taskSchedule, (taskId) => {
+                                return await tasks.callProgramChild(target, callId, host.input, offeredIdentity ?? taskIdentity, { ...request, input: null }, offeredIdentity === undefined ? taskSchedule : offeredSchedule, (taskId) => {
                                     started = true;
                                     events.publish({ type: "call.started", callId, taskId, ...(clearance.clearedBy && { clearedBy: clearance.clearedBy }) });
                                 }, liveDelegation(), childTurnAuth);
@@ -2268,7 +2333,7 @@ export async function agentSession(input) {
                     }),
                 });
             }
-            const target = taskCatalog?.targets.find(({ name, exposed }) => exposed && name === manifest.name);
+            const target = targets?.find(({ name, exposed }) => exposed && name === manifest.name);
             if (target === undefined)
                 throw new Error("This subagent was not offered for the turn.");
             return await tasks.admit(target, request.callId, value, taskIdentity, request, taskSchedule, undefined, startTask, liveDelegation(), childTurnAuth);
@@ -2365,7 +2430,7 @@ export async function agentSession(input) {
             }
         },
         protocolTurnId: () => running?.id ?? turnId,
-        async approve(call, requested) {
+        async approve(call, requested, programTaskId) {
             const turn = running;
             const held = turn?.approval;
             if (turn === undefined || held === undefined)
@@ -2429,6 +2494,8 @@ export async function agentSession(input) {
                 id: interactionId, call, evaluation: result, requester,
                 generation: held.unreadSteering?.size ? -1 : generation, turnId: turn.id,
                 ...(expiresAt !== undefined && { expiresAt }),
+                ...(programTaskId !== undefined && child === undefined && beginForeground !== undefined &&
+                    wf.patched("preserve-code-mode-approval-on-steer") && { programTaskId }),
             });
             pauseForInteractions();
             try {
@@ -2841,6 +2908,7 @@ export async function agentSession(input) {
                 wf.log.warn("Native compaction failed, falling back to text compaction", { error: rootMessage(error) });
             }
         }
+        const fidelity = wf.patched("preserve-active-turn-compaction");
         const summarize = async ({ system, prompt }) => {
             const summaryReasoning = agent.compaction?.reasoning ??
                 (agent.compaction?.model === undefined ? agent.reasoning : undefined);
@@ -2854,11 +2922,13 @@ export async function agentSession(input) {
                 ...(summaryReasoning !== undefined && { reasoning: summaryReasoning }),
                 ...(agent.compaction?.maxOutputTokens !== undefined && { maxOutputTokens: agent.compaction.maxOutputTokens }),
             });
+            if (fidelity)
+                return { text: summary.text, finishReason: summary.finishReason };
             if (summary.text.trim() === "")
                 throw new Error("The model returned an empty summary of the conversation.");
             return summary.text;
         };
-        const compactOptions = options?.idle ? { idle: true } : undefined;
+        const compactOptions = { idle: options?.idle, legacy: !fidelity, turnStart: during.input[0] };
         const recordAt = nativeCompactionRecordIndex(agent.modelProfile, conversation);
         let result;
         if (recordAt !== -1 && recordAt + 1 < conversation.length) {
@@ -3402,9 +3472,11 @@ export async function agentSession(input) {
             }
             if (requester && !message.schedule && (message.interactionTransport !== undefined ||
                 (forwarded && message.channel === undefined && matchesTaskCaller(message)))) {
-                if (held !== undefined)
+                const foregroundApproval = (held?.evaluating ?? 0) > 0 ||
+                    pending.some(({ interactionId }) => !detachedApproval(interactionId));
+                if (held !== undefined && foregroundApproval)
                     held.messageEpoch += 1;
-                forceSteer = !explicitTurn;
+                forceSteer = !explicitTurn && foregroundApproval;
             }
             else {
                 inbox.push(message);
@@ -3429,7 +3501,7 @@ export async function agentSession(input) {
             if (running !== waitingTurn || running?.cancelledBy !== undefined)
                 queueUnsteered({ ...message, text, received: true });
             else {
-                tasks?.programs.stopForeground();
+                steerWork();
                 if (forceSteer)
                     withdrawInteractions();
                 const steeredMessage = { role: "user", content: userContent([...(message.context ?? []), text], message.files) };
@@ -3474,7 +3546,8 @@ export async function agentSession(input) {
         }
         steered += 1;
         let detached = false;
-        tasks?.programs.stopForeground();
+        if (running === acceptedTurn || beginForeground === undefined)
+            steerWork();
         try {
             const content = userContent([...(message.context ?? []), text], message.files);
             const steeredMessage = { role: "user", content };
@@ -4129,16 +4202,23 @@ export async function agentSession(input) {
                             throw new Error("Managed subagents require the native harness.");
                         }
                     }
-                    if (!directReply && (hasProgram || tasks !== undefined || agent.tasks?.targets.some(({ exposed }) => exposed)) &&
-                        new Set(batchCallers.map(taskOwner)).size <= 1) {
+                    const beginTasks = (identity = turnIdentity(messageCaller(batch[batch.length - 1]))) => {
                         tasks ??= new TaskRuntime(undefined, info, publishTask);
-                        taskIdentity = turnIdentity(messageCaller(batch[batch.length - 1]));
+                        taskIdentity = identity;
                         taskCatalog = agent.tasks;
                         taskSchedule = schedule;
                         taskTransport = child === undefined ? batch.at(-1)?.interactionTransport : undefined;
                         strictBatching = true;
                         retainTaskResults = wf.patched("keep-unread-task-results");
                         tasks.beginTurn(agent.tasks?.historyBytes, retainTaskResults);
+                    };
+                    if (!directReply && new Set(batchCallers.map(taskOwner)).size <= 1) {
+                        if (hasProgram || tasks !== undefined || agent.tasks?.dynamicModels || agent.tasks?.targets.some(({ exposed }) => exposed))
+                            beginTasks();
+                        const canDetach = hasProgram || agent.dynamicDefinitions?.perStep || agent.tools.some((tool) => tool.authoredWorkflow || tool.builtinBash || tool.deferredTargets?.some((target) => target.authoredWorkflow));
+                        if (canDetach && harness !== "claude-code" && agent.harness !== "claude-code" && wf.patched("background-on-steer")) {
+                            beginForeground = () => beginTasks(pinnedIdentity() ?? turnIdentity());
+                        }
                     }
                     if (clientDeclarations !== undefined) {
                         warm = undefined;
@@ -4312,7 +4392,7 @@ export async function agentSession(input) {
                         return;
                     }
                     const openingAnnouncements = [
-                        ...pendingUserInstructions(agent.userInstructions),
+                        ...pendingUserInstructions(descriptor?.perStep ? agent.userInstructions : turnInstructions(agent)),
                         ...pendingUserInstructions(projectInstructions ? [projectInstructions] : undefined, userMessageTexts(messages)),
                     ];
                     const announced = openingAnnouncements.map(({ message }) => message);
@@ -4426,11 +4506,13 @@ export async function agentSession(input) {
                     const cacheKeepWarm = clientDeclarations === undefined ? agent.cacheKeepWarm : undefined;
                     let calledAt = 0;
                     let activeTaskNote;
-                    const taskSystemNote = () => taskIdentity === undefined || tasks?.hasStarted !== true
-                        ? undefined
-                        : asker === undefined && outputSchema === undefined
-                            ? TASK_SYSTEM_BLOCK
-                            : FINAL_REPLY_TASK_SYSTEM_BLOCK;
+                    const taskSystemNote = () => {
+                        if (taskIdentity === undefined || tasks?.hasStarted !== true)
+                            return;
+                        const guidance = asker === undefined && outputSchema === undefined ? TASK_SYSTEM_BLOCK : FINAL_REPLY_TASK_SYSTEM_BLOCK;
+                        return interactions.pending().some(({ interactionId }) => detachedApproval(interactionId))
+                            ? `${guidance}\n${TASK_APPROVAL_GUIDANCE}` : guidance;
+                    };
                     const injected = new Map();
                     const pendingAnnouncements = new Map();
                     const capturedSegments = [];
@@ -4553,7 +4635,14 @@ export async function agentSession(input) {
                                         })),
                                     };
                                     protect(effective);
-                                    const stepAnnouncements = pendingUserInstructions(effective.userInstructions);
+                                    const stepAnnouncements = pendingUserInstructions(turnInstructions(effective));
+                                    if (stepNumber === 0 && stepAnnouncements.at(-1)?.key === PROMPT_CACHE_ANNOUNCEMENT_KEY) {
+                                        const hint = stepAnnouncements.pop();
+                                        next = [...next.slice(0, heard), hint.message, ...next.slice(heard)];
+                                        messages.splice(heard, 0, hint.message);
+                                        recallAt++;
+                                        commitUserInstructions([hint]);
+                                    }
                                     if (stepAnnouncements.length > 0) {
                                         const stepMessages = stepAnnouncements.map(({ message }) => message);
                                         const existing = injected.get(stepNumber) ?? [];
@@ -4614,13 +4703,22 @@ export async function agentSession(input) {
                                         settings = { instructions: caching.system(agent.systemBlocks ?? agent.instructions, activeTaskNote) };
                                     }
                                 }
+                                if (activeTaskNote !== undefined && beginForeground !== undefined && directive?.activeTools === undefined && directive?.toolChoice !== "none") {
+                                    const controls = taskTools({ version: 1, targets: [] }, true).filter(({ name }) => !Object.hasOwn(call.tools, name));
+                                    if (controls.length > 0)
+                                        Object.assign(call.tools, buildTools({ ...agent, tools: controls }, events, sandbox, tools, ref, false));
+                                }
                                 prompt = next;
                                 // The breakpoints go on the messages of this call only. The session keeps none of them.
                                 const append = [
                                     ...(directive?.appendMessages?.map(({ content }) => ({ role: "user", content })) ?? []),
                                     ...(turn.ephemeralContext ?? []),
                                 ];
-                                const taskNote = taskIdentity === undefined ? undefined : tasks?.note(taskIdentity);
+                                const awaitingApproval = new Set(interactions.pending().flatMap(({ interactionId }) => {
+                                    const taskId = approvalTask(interactionId);
+                                    return taskId === undefined ? [] : [taskId];
+                                }));
+                                const taskNote = taskIdentity === undefined ? undefined : tasks?.note(taskIdentity, awaitingApproval);
                                 if (taskNote !== undefined)
                                     append.push(taskNote);
                                 suffix = new Set(append);
@@ -4705,7 +4803,7 @@ export async function agentSession(input) {
                                     caching,
                                 });
                                 const headLength = compactionHeadLength(base);
-                                const activeUserInstructions = effective.userInstructions ?? [];
+                                const activeUserInstructions = turnInstructions(effective);
                                 const reannounced = pendingUserInstructions(activeUserInstructions, userMessageTexts(base));
                                 const rebasedBase = reannounced.length === 0
                                     ? base
@@ -4950,6 +5048,7 @@ export async function agentSession(input) {
                 steeringIdentities.clear();
                 stepIdentity = undefined;
                 taskIdentity = undefined;
+                beginForeground = undefined;
                 taskCatalog = undefined;
                 taskSchedule = undefined;
                 taskTransport = undefined;
@@ -5036,7 +5135,7 @@ export async function agentSession(input) {
                                 step: bg.step,
                             }, bg.turnCall, { idle: true, thresholdShare: bgSettings.afterTurnThreshold });
                             const headLength = compactionHeadLength(base);
-                            const activeUserInstructions = bg.agent.userInstructions ?? [];
+                            const activeUserInstructions = turnInstructions(bg.agent);
                             const reannounced = pendingUserInstructions(activeUserInstructions, userMessageTexts(base));
                             const nextMessages = reannounced.length === 0
                                 ? base

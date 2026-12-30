@@ -66,7 +66,7 @@ export function dynamicPage(values: readonly unknown[], cursor: DynamicPageCurso
 
 const settings = [
   "model", "instructions", "systemBlocks", "userInstructions", "sandbox", "reasoning", "maxOutputTokens", "inlineToolAuth",
-  "compaction", "modelProfile", "providerOptions", "summaryProviderOptions", "approvalTimeoutMs",
+  "compaction", "modelProfile", "experimentalCacheAwareWaits", "providerOptions", "summaryProviderOptions", "approvalTimeoutMs",
 ] as const satisfies readonly (keyof DynamicStepSettings)[];
 
 const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -93,6 +93,9 @@ export function stepDelta(previous: AgentManifest, next: AgentManifest): Dynamic
   const channel = next.dynamicDefinitions?.channel;
   return {
     ...(revisionChanged && { revision }),
+    ...(next.tasks?.dynamicModels && !equal(previous.tasks?.targets, next.tasks.targets) && {
+      modelTaskTargets: next.tasks.targets,
+    }),
     ...(set.length > 0 && { settings: Object.fromEntries(set.map((key) => [key, next[key]])) }),
     ...(clear.length > 0 && { clearSettings: clear }),
     ...((tools.length > 0 || remove.length > 0 || order !== undefined) && {
@@ -118,6 +121,9 @@ export function applyStepDelta(previous: AgentManifest, snapshotId: string, delt
 
   const revision = delta.revision ?? descriptor.revision;
   const next = { ...previous, ...delta.settings };
+  if (next.tasks?.dynamicModels && delta.modelTaskTargets) {
+    next.tasks = { ...next.tasks, targets: delta.modelTaskTargets };
+  }
   for (const key of delta.clearSettings ?? []) Reflect.deleteProperty(next, key);
   const tools = new Map(previous.tools.map((tool) => [tool.name, tool]));
   for (const tool of delta.tools?.set ?? []) tools.set(tool.name, tool);

@@ -23,6 +23,7 @@ import { type AgentManifest, type PreparedModelStep, type MessageInput, type San
 import type { Answer } from "./vendor/eve/shared/input.js";
 export interface RunToolInput {
     conditionalEndsTurn?: true;
+    delegatingModel?: string;
     connectionName?: string;
     connectionOperation?: {
         version: string;
@@ -154,6 +155,7 @@ export type ScheduleOccurrenceActivityInput = OccurrenceInput & {
     agent: string;
 };
 export declare function createActivities(registry: AgentRegistry, options?: ActivityOptions): {
+    resolveChildModel(agent: string, model: string, reasoning: import("./define.js").ModelReasoning | undefined, request: RunToolInput): Promise<import("./define.js").DynamicModelSelection>;
     admitChild(agent: string, admission: import("./execution/tasks/types.js").ChildAdmission, request: RunToolInput): Promise<void>;
     readParentSteering(call: import("./execution/tasks/types.js").ChildCall, after: number): Promise<import("./execution/tasks/types.js").ChildSteering>;
     closeChild(binding: ChildBinding): Promise<void>;

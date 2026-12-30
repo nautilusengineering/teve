@@ -1,4 +1,4 @@
-import { utf8Length } from "../../shared.js";
+import { canonicalJson, utf8Length } from "../../shared.js";
 import { principalIdentity } from "../../vendor/eve/shared/principal-identity.js";
 import { renderTooManyTasksError } from "./render.js";
 export const MAX_WORKING_TASKS = 32;
@@ -21,7 +21,8 @@ export function taskOwner(auth) {
 }
 export function sameChild(a, b) {
     return a.version === b?.version && a.parent.sessionId === b.parent?.sessionId && a.parent.callId === b.parent?.callId &&
-        a.parentRunId === b.parentRunId && a.taskId === b.taskId && a.childId === b.childId && a.workflowId === b.workflowId;
+        a.parentRunId === b.parentRunId && a.taskId === b.taskId && a.childId === b.childId && a.workflowId === b.workflowId &&
+        canonicalJson(a.model ?? null) === canonicalJson(b.model ?? null);
 }
 export class TaskTable {
     tasks;

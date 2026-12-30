@@ -114,7 +114,7 @@ test("a tool result that fills the window is compacted before the next model cal
   await turn("tools", long("first"));
   const summariesBefore = mock.model.doGenerateCalls.length;
 
-  const outputs = await turn("tools", 'call big {"size":6000}');
+  const outputs = await turn("tools", 'call big {"size":9000}');
   expect(types(outputs)).toEqual([
     "message.user",
     "tool.call",
@@ -136,6 +136,48 @@ test("a tool result that fills the window is compacted before the next model cal
 
   expect((await turn("tools", "and now?")).at(-1)).toEqual({ type: "turn.end", text: "You said: and now?" });
   expectPairedTools(await conversation("tools"));
+});
+
+test("compacting an active turn preserves the exact result and runs the tool once", async () => {
+  await turn("fitting", long("first"));
+  const outputs = await turn("fitting", 'call big {"size":4800}');
+  expect(types(outputs)).toEqual([
+    "message.user",
+    "tool.call",
+    "tool.result",
+    "context.started",
+    "context.settled",
+    "turn.end",
+  ]);
+  expect(summaryRequest()).not.toContain("call big");
+  const messages = await conversation("fitting");
+  expect(messages.map(({ role }) => role)).toEqual(["user", "assistant", "user", "assistant", "tool", "assistant"]);
+  const tool = messages.at(-2);
+  expect(tool?.role === "tool" && tool.content[0]).toMatchObject({
+    type: "tool-result",
+    output: { type: "text", value: "y".repeat(4_800) },
+  });
+  expect(textOf(messages.at(-1))).toContain("y".repeat(4_800));
+});
+
+test("a truncated summary with text leaves the previous conversation intact", async () => {
+  for (const label of ["one", "two", "three"]) await turn("partial", long(label));
+  const before = await conversation("partial");
+  const generate = mock.model.doGenerate;
+  mock.model.doGenerate = async (options) => ({
+    ...(await generate(options)),
+    finishReason: { unified: "length", raw: undefined },
+  });
+  try {
+    const outputs = await turn("partial", "the fourth message");
+    expect(outputs.at(-1)).toMatchObject({ type: "turn.error", message: expect.stringContaining("incomplete summary") });
+    const after = await conversation("partial");
+    expect(after.slice(0, before.length)).toEqual(before);
+    expect(after).toHaveLength(before.length + 1);
+    expect(after.some((message) => message.content === CHECKPOINT_MARKER)).toBe(false);
+  } finally {
+    mock.model.doGenerate = generate;
+  }
 });
 
 test("a summary that fails fails the turn and leaves the conversation as it was", async () => {
@@ -232,4 +274,12 @@ test("a failed post-turn compaction does not fail the already-settled turn", asy
   const after = await conversation("after-turn-fail", "after-turn");
   expect(after).toHaveLength(6);
   expect(after.some((message) => message.content === CHECKPOINT_MARKER)).toBe(false);
+});
+
+test("dense identifiers trigger compaction earlier than prose of the same size", async () => {
+  const prose = await turn("prose-usage", "word ".repeat(520));
+  const dense = await turn("dense-usage", "ab34c".repeat(520));
+  expect(types(prose)).not.toContain("context.started");
+  expect(types(dense)).toContain("context.started");
+  expect(dense.at(-1)?.type).toBe("turn.end");
 });

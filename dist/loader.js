@@ -11,7 +11,7 @@ import { build, formatMessages } from "esbuild";
 import { COMPACTION_STRATEGIES, DEFAULT_COMPACTION_THRESHOLD } from "./compaction.js";
 import { isAuthoredWorkflowTool, isDisabledTool, isDynamic, MODEL_REASONING_LEVELS, } from "./define.js";
 import { clearConnectionRuntimeCaches } from "./connections/runtime.js";
-import { checkDynamicDefinition, digest, DynamicDefinitionError, plainJson } from "./dynamic-step.js";
+import { assertJsonBudget, checkDynamicDefinition, digest, DynamicDefinitionError, plainJson } from "./dynamic-step.js";
 import { CACHE_TTL_MS, KEEP_WARM_INTERVAL_MS, KEEP_WARM_MAX_IDLE_MS } from "./keep-warm.js";
 import { findProject } from "./project.js";
 import { ANTHROPIC_PROMPT_CACHE_TTLS, } from "./prompt-cache.js";
@@ -29,10 +29,12 @@ import { defaultWebSearch, isWebSearchToolDefinition, WEB_SEARCH_TOOL_DESCRIPTIO
 import { WEB_SEARCH_FALLBACK_PROVIDERS, WEB_SEARCH_PROVIDERS } from "./vendor/eve/shared/web-search.js";
 import webFetch from "./tools/web_fetch.js";
 import { sessionNameOfWorkflowId, STRUCTURED_OUTPUTS } from "./types.js";
-import rootAgentTool from "./tools/agent.js";
+import rootAgentTool, {} from "./tools/agent.js";
 import { internalAgentName, isInternalAgent, requireNativeTasks, specialistDirectories } from "./subagents/discovery.js";
 import { readProgramSigningKeys } from "./execution/code-mode/signing-keys.js";
 import { programOptions } from "./execution/code-mode/tool.js";
+import { agentModels } from "./execution/tasks/schema.js";
+import { taskOwner } from "./execution/tasks/table.js";
 import { isTaskRead, taskTools } from "./execution/tasks/tools.js";
 import { TASK_CANCEL, TASK_WAIT } from "./execution/tasks/types.js";
 import { assertNotConnectionOwned, assertStaticConnectionOwnership, connectionToolName, } from "./vendor/eve/shared/connection-ownership.js";
@@ -382,11 +384,16 @@ function readModelOptions(logicalPath, config) {
         return {};
     const message = `${logicalPath}:`;
     const record = expectObjectRecord(config.modelOptions, `${message} "modelOptions" must be an object.`);
-    expectOnlyKnownKeys(record, ["promptCache", "promptCacheKeepWarm", "providerOptions"], `${message} In "modelOptions":`);
+    expectOnlyKnownKeys(record, ["promptCache", "promptCacheKeepWarm", "providerOptions", "experimentalCacheAwareWaits"], `${message} In "modelOptions":`);
+    const { experimentalCacheAwareWaits } = record;
+    if (experimentalCacheAwareWaits !== undefined && typeof experimentalCacheAwareWaits !== "boolean") {
+        throw new Error(`${message} "modelOptions.experimentalCacheAwareWaits" must be a boolean.`);
+    }
     const promptCache = record.promptCache === undefined ? undefined : normalizeAgentPromptCache(record.promptCache, message);
     const keepWarm = readKeepWarm(record.promptCacheKeepWarm, promptCache?.anthropic?.ttl ?? "5m", message);
     return {
         ...(promptCache !== undefined && { promptCache }),
+        ...(experimentalCacheAwareWaits !== undefined && { experimentalCacheAwareWaits }),
         ...(record.providerOptions !== undefined && { providerOptions: expectProviderOptions(record.providerOptions, message) }),
         ...(keepWarm !== undefined && { keepWarm }),
     };
@@ -587,7 +594,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
         return { description, exposed: config.tool !== false };
     })() : undefined;
     const compaction = readCompaction(`${relative}/${agentFile}`, config);
-    const { promptCache, providerOptions, keepWarm: configuredKeepWarm } = readModelOptions(`${relative}/${agentFile}`, config);
+    const { promptCache, providerOptions, experimentalCacheAwareWaits, keepWarm: configuredKeepWarm } = readModelOptions(`${relative}/${agentFile}`, config);
     const keepWarm = child === "copy" ? undefined : configuredKeepWarm;
     const structuredOutput = readStructuredOutput(`${relative}/${agentFile}`, config);
     const { approval, defaultTools, harness, dynamicDefinitions, prepareStep, stopWhen } = config;
@@ -813,9 +820,36 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
             return undefined;
         return sourceDigests?.get(source) ?? hashToolSource(entry.file);
     };
+    const dynamicCopy = child === "specialist" ? undefined : toolFiles.find(({ slug, exported, prefix }) => slug === "agent" && prefix === "" && isDynamic(exported));
+    if (dynamicCopy && dynamicDefinitions === undefined) {
+        throw new Error(`${dynamicCopy.logicalPath}: a dynamic agent tool requires "dynamicDefinitions".`);
+    }
     const disabled = new Set();
     let explicitSearch;
     let rootCopyDescription;
+    let rootCopyModels = {};
+    let copyResolver;
+    const selections = new Map();
+    const copyModels = (definition, logicalPath, record) => {
+        const configured = agentModels(definition);
+        if (configured === undefined)
+            return {};
+        if (configured === "*")
+            return { openModels: "any" };
+        if (typeof configured === "function") {
+            if (record)
+                throw new Error(`${logicalPath}: export an open model resolver directly or return a model list from defineDynamic().`);
+            copyResolver = configured;
+            return { openModels: "resolver" };
+        }
+        return { models: configured.map(({ key, description, selection }) => {
+                const validated = readSelection(selection, `${logicalPath} model "${key}"`, harness);
+                assertJsonBudget(validated, 8 * 1024, "A delegated model selection");
+                if (!record)
+                    selections.set(key, validated);
+                return { key, description, revision: digest(canonicalJson(validated)), selection: validated };
+            }) };
+    };
     const childCanUse = (definition) => child === undefined || (definition.execute !== undefined && workflowToolKind(definition) !== "agent" && programOptions(definition) === undefined && definition.availableInSubagents !== false);
     const authored = toolFiles.flatMap(({ slug: name, logicalPath, exported, prefix, shadowed }) => {
         if (isDisabledTool(exported)) {
@@ -840,6 +874,9 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
         if (!isDynamic(exported)) {
             const entry = readTool(logicalPath, name, exported, staticSkills.length > 0);
             if (workflowToolKind(entry[1]) === "agent") {
+                if (child === "specialist")
+                    return [];
+                rootCopyModels = copyModels(entry[1], logicalPath, false);
                 if (child !== undefined)
                     return [];
                 if (name !== "agent")
@@ -852,16 +889,21 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
         }
         if (!NAME.test(name))
             throw new Error(`Tool name "${name}" must be letters, digits, "_" or "-".`);
-        dynamicTools.push({ file: logicalPath, slug: name, prefix, shadowed, dynamic: exported });
+        if (child === undefined || logicalPath !== dynamicCopy?.logicalPath) {
+            dynamicTools.push({ file: logicalPath, slug: name, prefix, shadowed, dynamic: exported });
+        }
         return [];
     });
     const inheritedPolicy = approval === undefined ? undefined : { approval, revision: approvalRevisionOf };
     const children = new Map();
     const targets = [];
-    if (rootCopyDescription !== undefined) {
-        const agent = internalAgentName(location.name, "agent");
-        children.set(agent, await loadAgent(root, { ...location, name: agent }, log, "copy"));
-        targets.push({ name: "agent", description: rootCopyDescription, agent, exposed: true });
+    const copyAgent = internalAgentName(location.name, "agent");
+    const hasDynamicCopy = child === undefined && Boolean(dynamicCopy);
+    if (rootCopyDescription !== undefined || hasDynamicCopy) {
+        children.set(copyAgent, await loadAgent(root, { ...location, name: copyAgent }, log, "copy"));
+        if (rootCopyDescription !== undefined) {
+            targets.push({ name: "agent", description: rootCopyDescription, agent: copyAgent, exposed: true, ...rootCopyModels });
+        }
     }
     for (const specialistEntry of specialists) {
         const { slug: target, file } = specialistEntry;
@@ -884,7 +926,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
     const hasProgram = authored.some(([, definition]) => programOptions(definition) !== undefined);
     if (hasProgram)
         readProgramSigningKeys();
-    const hasTaskControls = hasProgram || targets.some(({ exposed }) => exposed);
+    const hasTaskControls = hasProgram || hasDynamicCopy || targets.some(({ exposed }) => exposed);
     if (hasTaskControls) {
         for (const name of [TASK_WAIT, TASK_CANCEL]) {
             readTool(relative, name, rootAgentTool, staticSkills.length > 0);
@@ -931,6 +973,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
     };
     const assemble = async (parts) => {
         const { skills, connections } = parts;
+        const taskTargets = parts.copyTarget === undefined ? targets : [parts.copyTarget, ...targets];
         const check = parts.check ?? ((fn) => fn());
         const protectedConnections = check(() => validateConnections(connections));
         const resolvedConnectionNames = connections.map((connection) => connection.connectionName);
@@ -1078,7 +1121,13 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
                 ...((approval !== undefined || parentPolicy !== undefined) && connections.length > 0 && {
                     approvalExemptSignIns: connections.map(({ connectionName }) => connectionName),
                 }),
-                ...((hasProgram || targets.length > 0) && { tasks: { version: 1, targets } }),
+                ...((hasProgram || targets.length > 0 || hasDynamicCopy) && {
+                    tasks: {
+                        version: 1,
+                        targets: taskTargets,
+                        ...(hasDynamicCopy && { dynamicModels: true }),
+                    },
+                }),
                 model: parts.model,
                 instructions: instructionsText,
                 ...(systemBlocks !== undefined && { systemBlocks }),
@@ -1088,7 +1137,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
                 ...(config.eventHistoryBytes !== undefined &&
                     config.eventHistoryBytes > 0 && { eventHistoryBytes: config.eventHistoryBytes }),
                 tools: [
-                    ...taskTools({ version: 1, targets }, hasProgram),
+                    ...taskTools({ version: 1, targets: taskTargets }, hasProgram),
                     // A call can wait for the connection for five minutes, and it runs once: a retry could repeat what the first attempt did.
                     ...catalog.map((tool) => ({
                         ...tool,
@@ -1143,6 +1192,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
                             ...(tool.source === subscriptionToolSource(name) && { subscription: true }),
                             ...(workflow ? { workflow } : {}),
                             ...(isAuthoredWorkflowTool(tool.definition) && { authoredWorkflow: true }),
+                            ...(name === "bash" && tool.builtin && { builtinBash: true }),
                             ...(tool.definition.approval !== undefined && { approval: true }),
                             ...(program !== undefined && { program }),
                             ...(isTaskRead(tool.definition) && { taskRead: true }),
@@ -1157,6 +1207,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
                 ...(compaction !== undefined ? { compaction } : {}),
                 ...(harness !== undefined ? { harness } : {}),
                 ...(providerOptions !== undefined && { providerOptions }),
+                ...((parts.experimentalCacheAwareWaits ?? experimentalCacheAwareWaits) && { experimentalCacheAwareWaits: true }),
                 ...(dynamicDefinitions !== undefined && compaction?.model !== undefined && providerOptions !== undefined && {
                     summaryProviderOptions: providerOptions,
                 }),
@@ -1177,6 +1228,42 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
     };
     const isStaticInstruction = (source) => !("dynamic" in source);
     const { model } = config;
+    const delegatedSelection = async (delegated, turn) => {
+        if (child !== "copy")
+            throw new Error("The delegated model is no longer available.");
+        if (typeof delegated === "object" && "open" in delegated) {
+            const { selection, resolver } = delegated;
+            if (!resolver || selection === undefined)
+                return selection;
+            if (copyResolver === undefined)
+                throw new Error("The delegated model resolver is no longer available.");
+            const result = await copyResolver({
+                model: selection.model,
+                reasoning: selection.reasoning ?? "provider-default",
+                ...(selection.modelContextWindowTokens !== undefined && { modelContextWindowTokens: selection.modelContextWindowTokens }),
+            }, { ...turn.context, memo: turn.memo(`${relative}/tools/agent`) });
+            if (typeof result === "string")
+                return { ...selection, model: result };
+            if (result == null)
+                return selection;
+            return {
+                ...selection,
+                ...result,
+                reasoning: result.reasoning ?? selection.reasoning ?? "provider-default",
+                ...(result.modelContextWindowTokens === undefined && selection.modelContextWindowTokens !== undefined && {
+                    modelContextWindowTokens: selection.modelContextWindowTokens,
+                }),
+            };
+        }
+        if (typeof delegated === "object" && delegated.selection !== undefined)
+            return delegated.selection;
+        if (typeof delegated === "string" && (rootCopyModels.models || dynamicCopy))
+            return delegated;
+        const option = typeof delegated === "object" && rootCopyModels.models?.find(({ key }) => key === delegated.key);
+        if (typeof delegated !== "object" || !option || option.revision !== delegated.revision)
+            throw new Error("The delegated model changed. Start a new task.");
+        return selections.get(option.key);
+    };
     const dynamicInstructions = instructionSources.some((source) => !isStaticInstruction(source));
     const hasDynamic = typeof model !== "string" ||
         dynamicInstructions ||
@@ -1186,11 +1273,12 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
     if (hasDynamic && dynamicDefinitions === undefined && (prepareStep !== undefined || stopWhen !== undefined)) {
         throw new Error(`${relative}/${agentFile}: step callbacks on a dynamic agent require explicit "dynamicDefinitions".`);
     }
-    const dynamic = dynamicDefinitions === undefined && prepareStep === undefined && stopWhen === undefined ? undefined : {
-        cadence: dynamicDefinitions ?? "turn",
+    const childResolver = child === "copy" && copyResolver !== undefined;
+    const dynamic = dynamicDefinitions === undefined && prepareStep === undefined && stopWhen === undefined && !childResolver ? undefined : {
+        cadence: childResolver ? "step" : dynamicDefinitions ?? "turn",
         ...(prepareStep !== undefined && { prepare: true }),
         ...(stopWhen !== undefined && { stop: true }),
-        ...(dynamicDefinitions === "step" && hasDynamic && { perStep: true }),
+        ...((childResolver || (dynamicDefinitions === "step" && hasDynamic)) && { perStep: true }),
         revision: digest(JSON.stringify([
             ...bundledFiles,
             instructionSources.filter(isStaticInstruction),
@@ -1206,7 +1294,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
         connections: staticConnections,
         tools: authored,
     });
-    if (!hasDynamic) {
+    if (!hasDynamic && !(child === "copy" && (dynamicCopy || rootCopyModels.models || rootCopyModels.openModels))) {
         return { ...fixed, dynamic, prepareStep, stopWhen };
     }
     return {
@@ -1215,7 +1303,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
         dynamic,
         prepareStep,
         stopWhen,
-        async resolve(turn) {
+        async resolve(turn, delegated) {
             const agentPath = `${relative}/${agentFile}`;
             const { restore } = turn;
             const choose = async () => {
@@ -1228,13 +1316,19 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
                         } });
                 return await model.resolve(context);
             };
-            const chosen = restore?.model ?? await choose();
+            const override = restore === undefined && delegated !== undefined ? await delegatedSelection(delegated, turn) : undefined;
+            const chosen = restore?.model ?? override ?? await choose();
             const validate = (check) => checkDynamicDefinition(turn.optedIn, check);
             const selection = validate(() => readSelection(chosen, agentPath, harness));
+            if (restore === undefined && typeof delegated === "object" && "open" in delegated &&
+                delegated.selection === undefined && delegated.reasoning !== undefined) {
+                selection.reasoning = delegated.reasoning;
+            }
             const context = (file) => ({
                 ...turn.context,
                 model: { id: selection.model },
-                memo: turn.memo(file),
+                memo: turn.memo(hasDynamicCopy && file === dynamicCopy?.logicalPath
+                    ? canonicalJson([file, taskOwner(turn.context.session.auth.current)]) : file),
             });
             const restoreCatalog = restore === undefined ||
                 restore.source === `connection:${SEARCH_TOOL_NAME}` ||
@@ -1303,10 +1397,17 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
                     skills.push(skill);
             }
             const tools = [...authored];
+            let copyTarget;
             for (const { source, entries } of toolResults) {
                 for (const [name, definition] of entries) {
                     if (!childCanUse(definition))
                         continue;
+                    if (hasDynamicCopy && source.file === dynamicCopy?.logicalPath &&
+                        name === "agent" && workflowToolKind(definition) === "agent") {
+                        const options = validate(() => copyModels(definition, source.file, true));
+                        copyTarget = { name, agent: copyAgent, exposed: true, description: definition.description, ...options };
+                        continue;
+                    }
                     if (workflowToolKind(definition) === "agent" || programOptions(definition) !== undefined ||
                         targets.some((target) => target.exposed && target.name === name) ||
                         (hasTaskControls && (name === TASK_WAIT || name === TASK_CANCEL))) {
@@ -1327,7 +1428,10 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
                 validate(() => {
                     throw new Error(`${agentPath}: a tool has the name of the built-in ${SKILL_TOOL} tool.`);
                 });
-            const built = await assemble({ model: selection.model, instructions, skills, connections, tools, restoreSandbox: restore?.sandbox, check: validate });
+            const built = await assemble({
+                model: selection.model, experimentalCacheAwareWaits: selection.modelOptions?.experimentalCacheAwareWaits,
+                instructions, skills, connections, tools, restoreSandbox: restore?.sandbox, check: validate, copyTarget,
+            });
             const { modelOptions, reasoning, maxOutputTokens, modelContextWindowTokens } = selection;
             const selectedCache = modelOptions?.promptCache;
             const effectiveCache = selectedCache === undefined ? promptCache : {
@@ -1406,7 +1510,7 @@ function readSelection(value, file, harness) {
     if (record.modelOptions === undefined)
         return record;
     const options = expectObjectRecord(record.modelOptions, `${label}: "modelOptions" must be an object.`);
-    expectOnlyKnownKeys(options, ["promptCache", "providerOptions"], label);
+    expectOnlyKnownKeys(options, ["promptCache", "providerOptions", "experimentalCacheAwareWaits"], label);
     return {
         ...record,
         modelOptions: readModelOptions(file, { model: record.model, modelOptions: options }),
@@ -1472,8 +1576,11 @@ export class AgentRegistry {
     }
     async resolve(name, at) {
         const agent = at.loaded?.name === name ? at.loaded.agent : this.get(name);
-        if (agent.resolve === undefined)
+        if (agent.resolve === undefined) {
+            if (at.child?.model !== undefined)
+                throw new Error("The delegated model is no longer available.");
             return agent;
+        }
         // The functions build the agent from its files. A registry whose `get` returns a changed agent
         // would lose its changes here without a word, so it has to build the turn's agent itself.
         const validate = (built) => {
@@ -1484,7 +1591,7 @@ export class AgentRegistry {
         };
         // Each snapshot has its own context and memo bank. A later attempt can rebuild it.
         if (at.dynamic !== undefined)
-            return validate(await agent.resolve(at.dynamic));
+            return validate(await agent.resolve(at.dynamic, at.child?.model));
         const key = canonicalJson([name, at.sessionId, at.turn.id]);
         const cached = this.resolved.get(key);
         if (cached !== undefined)
@@ -1505,7 +1612,7 @@ export class AgentRegistry {
             },
             memo: (file) => this.memo(canonicalJson([name, at.sessionId, file]), at.abortSignal),
             log: (message) => this.log(message),
-        });
+        }, at.child?.model);
         const building = build.then(validate);
         this.resolved.set(key, building);
         trim(this.resolved, RESOLVED_KEPT);

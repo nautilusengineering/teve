@@ -13,6 +13,10 @@ export interface ToolMediaPart {
         reference: {
             teve: string;
         };
+        size?: number;
+        width?: number;
+        height?: number;
+        pages?: number;
     };
     mediaType: string;
     filename?: string;

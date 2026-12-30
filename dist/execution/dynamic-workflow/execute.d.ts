@@ -7,7 +7,7 @@ import type { TaskRuntime } from "../tasks/runtime.js";
 import type { ChildTurnAuth, TaskTarget } from "../tasks/types.js";
 export interface ProgramTools {
     catalog: import("../code-mode/types.js").ProgramToolCatalog;
-    call(target: string, input: JSONValue, callId: string): Promise<JSONValue>;
+    call(target: string, input: JSONValue, callId: string, taskId: string): Promise<JSONValue>;
 }
 interface ProgramTurn {
     runtime: TaskRuntime;
@@ -18,7 +18,7 @@ interface ProgramTurn {
     publish(event: SessionEvent): void;
     cancelled(): boolean;
     programTools?: ProgramTools;
-    pinOffering?: (offering: NonNullable<RunToolInput["offering"]>) => () => void;
+    pinToolWork?: (request: RunToolInput) => () => void;
     childTurnAuth?: () => ChildTurnAuth | undefined;
     liveDelegation?: () => import("../tasks/types.js").ChildAdmission["live"];
     startTask?: (taskId: string) => void;
@@ -26,5 +26,5 @@ interface ProgramTurn {
         kind: "agent";
     }>) => Promise<JSONValue>;
 }
-export declare function executeProgramTool(options: ProgramOptions, js: string, request: RunToolInput, { runtime, identity, targets, schedule, ask, publish, cancelled, startTask, callAgent, liveDelegation, childTurnAuth, programTools, pinOffering }: ProgramTurn): Promise<JSONValue>;
+export declare function executeProgramTool(options: ProgramOptions, js: string, request: RunToolInput, { runtime, identity, targets, schedule, ask, publish, cancelled, startTask, callAgent, liveDelegation, childTurnAuth, programTools, pinToolWork }: ProgramTurn): Promise<JSONValue>;
 export {};

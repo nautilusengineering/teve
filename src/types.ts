@@ -414,7 +414,7 @@ export interface DynamicDefinitionsManifest {
 
 export type DynamicStepSettings = Pick<AgentManifest,
   "model" | "instructions" | "systemBlocks" | "userInstructions" | "sandbox" | "reasoning" | "maxOutputTokens" | "inlineToolAuth" |
-  "compaction" | "modelProfile" | "providerOptions" | "summaryProviderOptions" | "approvalTimeoutMs">;
+  "compaction" | "modelProfile" | "experimentalCacheAwareWaits" | "providerOptions" | "summaryProviderOptions" | "approvalTimeoutMs">;
 
 export interface DynamicStepDelta {
   revision?: string;
@@ -423,6 +423,7 @@ export interface DynamicStepDelta {
   tools?: { set?: ToolManifest[]; remove?: string[]; order?: string[] };
   memos?: { set?: Record<string, JSONValue>; remove?: string[] };
   channel?: DynamicChannel;
+  modelTaskTargets?: TaskCatalog["targets"];
 }
 
 export interface PreparedModelStep {
@@ -471,6 +472,7 @@ export interface ToolManifest {
   providerTool?: WebSearchSelection;
   workflow?: WorkflowToolKind;
   authoredWorkflow?: true;
+  builtinBash?: true;
   program?: ProgramOptions;
   taskRead?: true;
   /** Hints that the tool is read-only and safe for Claude Code to run concurrently with other read-only calls. */
@@ -518,6 +520,7 @@ export interface AgentManifest {
   hooks?: HookManifest;
   /** Older loadAgent results omit this field. Replay must keep the original cache behavior. */
   modelProfile?: ModelCacheProfile;
+  experimentalCacheAwareWaits?: boolean;
   /**
    * What `agent.ts` says in `modelOptions.providerOptions`. Every model call
    * of the agent gets them. A session that an earlier version of teve loaded
