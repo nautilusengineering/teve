@@ -108,6 +108,13 @@ const endsTurnModel = new MockLanguageModelV4({
     if (prompt.at(-1)?.role === "tool") {
       return streamOf(textParts(last.includes("Write the question.") ? "I could not ask." : "continued after the call"), "stop");
     }
+    const conditional = last.match(/conditional (direct|deferred) (\w+)/);
+    if (conditional) {
+      const input = { choice: conditional[2] };
+      return streamOf([conditional[1] === "direct"
+        ? callPart("decide", input, "decision")
+        : callPart("teve__tool", { name: "decide_later", input }, "decision")], "tool-calls");
+    }
     if (last.includes("ask deferred")) {
       const question = last.includes("badly") ? "" : "Which repo?";
       return streamOf([callPart("teve__tool", { name: "ask_later", input: { question } }, "deferred-ask")], "tool-calls");
@@ -615,6 +622,31 @@ test("a deferred endsTurn tool stops only after success", async () => {
   expect(endsTurnModel.doStreamCalls.length - before).toBe(1);
   const failed = await turn("bad-deferred-ask", "ask deferred badly", "ends-turn");
   expect(failed.at(-1)).toEqual({ type: "turn.end", text: "I could not ask." });
+});
+
+test.each([
+  ["direct", "stop", true],
+  ["direct", "continue", false],
+  ["direct", "reject", false],
+  ["deferred", "stop", true],
+  ["deferred", "continue", false],
+  ["deferred", "fail", false],
+] as const)("conditional endsTurn uses the successful raw result once for %s %s", async (route, choice, stop) => {
+  const state = globalThis as { decisionLog?: string[] };
+  state.decisionLog = [];
+  const before = endsTurnModel.doStreamCalls.length;
+  const outputs = await turn(`conditional-${route}-${choice}`, `conditional ${route} ${choice}`, "ends-turn");
+  expect(state.decisionLog).toEqual(choice === "fail" ? ["execute"] : ["execute", choice]);
+  delete state.decisionLog;
+  expect(outputs.at(-1)).toEqual({ type: "turn.end", text: stop ? "" : "continued after the call" });
+  const calls = endsTurnModel.doStreamCalls.slice(before);
+  expect(calls).toHaveLength(stop ? 1 : 2);
+  if (choice === "fail") {
+    expect(outputs).toContainEqual(expect.objectContaining({ type: "tool.error", tool: "decide_later" }));
+  } else {
+    expect(outputs).toContainEqual(expect.objectContaining({ type: "tool.result", output: { choice, endsTurn: true } }));
+    if (!stop && route === "direct") expect(JSON.stringify(calls[1]?.prompt.at(-1))).toContain("projected");
+  }
 });
 
 test("a failed endsTurn call leaves the turn running", async () => {

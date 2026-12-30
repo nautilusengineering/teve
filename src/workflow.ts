@@ -602,11 +602,13 @@ function providerAnswer(schema: JsonSchema, text: string | undefined): { input: 
 }
 
 const endsWithoutReply =
-  (agent: AgentManifest): StopCondition<ToolSet> =>
+  (agent: AgentManifest, endingCalls: ReadonlySet<string>): StopCondition<ToolSet> =>
   ({ steps }) => {
     return steps.at(-1)?.toolResults.some((result) => {
       const tool = agent.tools.find(({ name }) => name === result.toolName);
-      return tool !== undefined && (tool.workflow === "no_reply" || tool.endsTurn || deferredTarget(tool, result.input)?.endsTurn);
+      if (tool === undefined) return false;
+      const mode = tool.endsTurn ?? deferredTarget(tool, result.input)?.endsTurn;
+      return tool.workflow === "no_reply" || mode === true || (mode === "conditional" && endingCalls.has(result.toolCallId));
     }) ?? false;
   };
 
@@ -746,7 +748,7 @@ function toolRuns(
         const caller = session.toolSession();
         const invoke = !agent.sandbox && wf.patched("ws4-tool-heartbeats") ? runHeartbeatingTool : runTool;
         const rawResults = wf.patched("raw-inline-tool-results");
-        if (!rawResults && !agent.inlineToolAuth) {
+        if (!rawResults && !agent.inlineToolAuth && !request.conditionalEndsTurn) {
           const args = { ...request, session: caller };
           if (!agent.sandbox) return await invoke(args);
           const result = await runInSandbox(args);
@@ -766,6 +768,7 @@ function toolRuns(
           try {
             const activity = phase === undefined ? invoke : legacyMode === undefined ? runOnceWithoutSandbox : runToolOnce;
             const result = await activity(args);
+            if (request.conditionalEndsTurn) return result as SandboxToolResult;
             if (phase !== undefined || legacyMode !== undefined) {
               if (isInlineToolResult(result, legacyMode !== "v2")) return result;
             }
@@ -837,6 +840,7 @@ function toolRuns(
             callId: call.callId,
             turn,
             ...(manifest.outputMode && { outputMode: manifest.outputMode }),
+            ...(manifest.endsTurn === "conditional" && { conditionalEndsTurn: true }),
             ...(manifest.offering && { offering: manifest.offering }),
             ...(deferredSource && { deferredSource }),
             ...(programOwner !== undefined && { programTool: true }),
@@ -2355,6 +2359,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     };
   };
 
+  const endingCalls = new Set<string>();
   const tools: SessionTools = {
     workingTasks: () => tasks?.working() === true,
     async runTaskTool(manifest, request, startTask, programTools) {
@@ -2741,6 +2746,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         }
       }
       if (result.error !== undefined) throw new Error(result.error);
+      if (result.endsTurn === true) endingCalls.add(call.callId);
       return result;
     },
     async callInlineTool(call, caller, run) {
@@ -4525,6 +4531,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
               ...(call.output !== undefined && { output: call.output }),
               ...(!perStep && call.providerOptions !== undefined && { providerOptions: call.providerOptions }),
               prepareStep: async ({ messages: given, steps: done, stepNumber: localStep, experimental_steeringMessages }) => {
+                endingCalls.clear();
                 const stepNumber = stepBase + localStep;
                 const unread = (turn.approval ?? turn.prospectiveApproval)?.unreadSteering;
                 const readSteers: ModelMessage[] = [...(experimental_steeringMessages ?? [])];
@@ -4783,7 +4790,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
               },
               stopWhen: descriptor?.stop === true && outputSchema === undefined && asker === undefined
                 ? async (options) => {
-                    if (childInteractionError !== undefined || stepCountIs(agent.maxSteps - stepBase)(options) || await endsWithoutReply(offered)(options)) return true;
+                    if (childInteractionError !== undefined || stepCountIs(agent.maxSteps - stepBase)(options) || await endsWithoutReply(offered, endingCalls)(options)) return true;
                     const last = options.steps.at(-1);
                     if (last === undefined || last.finishReason === "error" || last.content.some(({ type }) => type === "tool-error")) {
                       return false;
@@ -4806,7 +4813,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 : [
                     stepCountIs(agent.maxSteps - stepBase),
                     ...(child === undefined ? [] : [() => childInteractionError !== undefined]),
-                    perStep ? (options) => endsWithoutReply(offered)(options) : endsWithoutReply(agent),
+                    perStep ? (options) => endsWithoutReply(offered, endingCalls)(options) : endsWithoutReply(agent, endingCalls),
                     ...(replies ? [endsWithReply] : []),
                   ],
               onStepEnd: (step) => {
@@ -4911,7 +4918,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
               return steps.length;
             }
             awaitingTasks = false;
-            const silent = await endsWithoutReply(offered)({ steps });
+            const silent = await endsWithoutReply(offered, endingCalls)({ steps });
             const text = silent || reply !== undefined ? "" : (steps.at(-1)?.text ?? "");
             const answer = reply === undefined ? {} : { data: reply.input as unknown };
             events.publish({ type: "turn.end", text, ...answer });
