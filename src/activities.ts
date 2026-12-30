@@ -1268,7 +1268,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       return runWorkflowProgramStep(input, Context.current().cancellationSignal);
     },
 
-    async receiveFromChannel({ agent, ...args }: ReceiveFromChannelInput): Promise<{ state: unknown; message?: string }> {
+    async receiveFromChannel({ agent, ...args }: ReceiveFromChannelInput): Promise<{ state: unknown; message?: string; requestInput?: true }> {
       return await receiveDelivery(channelOf(agent, args.channel.name), args);
     },
 

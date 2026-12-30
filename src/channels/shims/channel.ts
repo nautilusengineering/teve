@@ -148,6 +148,7 @@ export interface SessionReceipt {
 
 /** Options for `Session.send`. */
 export interface SessionSendOptions {
+  readonly capabilities?: RunInput["capabilities"];
   readonly clientTools?: MessageInput["clientTools"];
   readonly clientToolsAllowedByChannel?: true;
   readonly interactionTransport?: "http";

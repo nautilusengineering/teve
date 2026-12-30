@@ -256,7 +256,7 @@ test("an identified Eve HTTP session can approve, and the stream shows a single 
     const pattern = base + (sessionId === undefined ? "" : "/:sessionId") + suffix;
     const path = base + (sessionId === undefined ? "" : "/" + sessionId) + suffix;
     const handler = channel.routes.find((route) => route.path === pattern && route.method === method)!.handler;
-    const host = { client: environment.client, taskQueue: DEFAULT_TASK_QUEUE, channel: "eve", agent, runtimeInteractions: true };
+    const host = { client: environment.client, taskQueue: DEFAULT_TASK_QUEUE, channel: "eve", agent };
     const operations = sessionOperations(host);
     const args = attachRouteSessionCreator({
       attachSession: operations.attachSession, params: { sessionId },

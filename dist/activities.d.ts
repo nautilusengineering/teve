@@ -154,6 +154,7 @@ export declare function createActivities(registry: AgentRegistry, options?: Acti
     receiveFromChannel({ agent, ...args }: ReceiveFromChannelInput): Promise<{
         state: unknown;
         message?: string;
+        requestInput?: true;
     }>;
     prepareSubscription(input: PrepareSubscriptionInput): Promise<import("./subscriptions/types.js").PreparedSubscription>;
     commitSubscription({ prepared, ...registration }: CommitSubscriptionInput): Promise<import("./subscriptions/types.js").RegisterSubscriptionResult>;

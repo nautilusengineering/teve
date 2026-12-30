@@ -136,8 +136,13 @@ and join the same turn after approval. Stop cancels the turn, and the next
 message can ask again. Use `onExceed: "fail"` to end the session with
 `SESSION_USAGE_LIMIT_REACHED`. Sessions without a response transport, including
 unattended schedules, also end with that error. Direct clients opt in with
-`approvals: true` and verified `auth`. An authored budget enables responses on
-the Eve HTTP channel for identified callers.
+`approvals: true` and verified `auth`. Identified Eve HTTP callers can also
+respond. A push channel can ask if it handles interactions or pauses and
+supplies verified requester and responder identities. With Chat SDK, pass
+`auth` to `send` and configure `resolveInputAuth` to verify button clicks.
+Anonymous sessions, channels without a prompt handler, unattended scheduled
+runs, and delegated children without input proxying receive the terminal
+failure. Clearing conversation context leaves the usage window intact.
 
 Subagents inherit the root policy unless they set one. Child settlements add
 their usage to the parent even when the model has yet to read the result. An

@@ -1322,6 +1322,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         clears: string[];
         approval?: TurnApproval;
         budgetRequester?: SessionAuthContext;
+        budgetAnswerFrom?: ChannelInput;
         budgetMessages?: Set<Queued>;
         prospectiveApproval?: TurnApproval;
         approvalTimeoutMs?: number | null;
@@ -1813,6 +1814,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         auth: channel.auth,
       });
       channel.state = received.state;
+      channel.requestInput = received.requestInput;
       // The activity that delivers the turn has a copy of the state from before this delivery.
       // Keep what the delivery changed, to put it back when that activity returns its copy.
       if (delivering !== undefined) {
@@ -2100,7 +2102,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
     failure: SessionUsageError,
   ) => {
     const requester = ref.auth;
-    const acceptsResponse = transport !== undefined && schedule === undefined && channel === undefined &&
+    const acceptsResponse = schedule?.instance === undefined &&
+      (channel === undefined ? transport !== undefined : channel.requestInput === true) &&
       (child === undefined || activeChild?.live?.interactions === true);
     if (!acceptsResponse || !identified(requester) || (agent.sessionUsage && agent.sessionUsage.onExceed === "fail")) {
       throw wf.ApplicationFailure.nonRetryable(failure.message, failure.code, failure.details);
@@ -2115,12 +2118,18 @@ export async function agentSession(input: SessionInput): Promise<void> {
     pauseForInteractions();
     try {
       if (child !== undefined) await openChildInteraction(row.pending);
+      if (channel !== undefined) await finishDelivery();
       await wf.condition(() => row.resolution !== undefined);
+      if (turn.budgetAnswerFrom !== undefined && row.resolution?.decision !== undefined) {
+        await receive(turn.budgetAnswerFrom, { answers: [{ interactionId, optionId: row.resolution.decision.response.decision }] });
+      }
     } catch (error) {
       interactions.settle(row, "interrupted");
       throw error;
     } finally {
+      if (channel !== undefined && delivering === undefined) startDelivery();
       delete turn.budgetRequester;
+      delete turn.budgetAnswerFrom;
       if (child !== undefined) {
         const declinedUsage = row.resolution?.outcome === "declined" && usage !== reportedChildUsage
           ? usageSince(usage, reportedChildUsage) : undefined;
@@ -3604,13 +3613,16 @@ export async function agentSession(input: SessionInput): Promise<void> {
       if (budgetPrompt !== undefined && running !== undefined) {
         const budgetTurn = running;
         const budgetRequester = budgetTurn.budgetRequester ?? taskIdentity?.current;
-        const fromRequester = identified(auth) && samePrincipal(auth, budgetRequester);
+        const sameChannel = channel !== undefined && message.channel?.name === channel.name;
+        const fromRequester = identified(auth) && samePrincipal(auth, budgetRequester) &&
+          (channel === undefined || sameChannel);
         if (fromRequester && !explicitTurn && !message.schedule && message.turnPolicy !== "idle" &&
-            message.interactionTransport !== undefined) {
+            (message.interactionTransport !== undefined || message.capabilities?.requestInput === true || sameChannel)) {
           const typed = budgetPrompt.request.kind === "budget"
             ? answerFromText(message.text, { interactionId: budgetPrompt.interactionId, request: budgetPrompt.request })
             : undefined;
           if (typed?.optionId !== undefined) {
+            budgetTurn.budgetAnswerFrom = message.channel;
             if (!message.admissionOnly) waiting.push(id);
             try {
               await recordResponse({ deliveryId: id, answers: [typed], auth });
@@ -3910,13 +3922,36 @@ export async function agentSession(input: SessionInput): Promise<void> {
   // An answer has no ID of its own, so the ID of its update names it. A second
   // answer to the same question is another update, and the session refuses it.
   const answerKey = () => `answer:${wf.currentUpdateInfo()?.id}`;
+  const channelBudgetResponse = (input: AnswerInput): RespondInput => {
+    if (input.channel === undefined || input.channel.name !== channel?.name || !identified(input.channel.auth)) {
+      throw wf.ApplicationFailure.nonRetryable("Only the requester can approve more session usage.", "InteractionForbidden");
+    }
+    return {
+      deliveryId: answerKey(), auth: input.channel.auth,
+      answers: [{ interactionId: input.callId, optionId: input.answer }],
+    };
+  };
 
   wf.setHandler(
     wf.defineUpdate<TurnOutcome, [AnswerInput]>(ANSWER_UPDATE),
-    async ({ answer, channel: from, id, admissionOnly, ephemeralContext }) => {
+    async (input) => {
+      const { answer, channel: from, id, admissionOnly, ephemeralContext } = input;
       const key = answerKey();
       const earlier = settled.get(key);
       if (earlier !== undefined) return earlier;
+      if (isBudgetInteraction(input.callId)) {
+        const response = channelBudgetResponse(input);
+        if (running !== undefined) running.budgetAnswerFrom = from;
+        waiting.push(key);
+        try {
+          await recordResponse(response);
+        } catch (error) {
+          const index = waiting.indexOf(key);
+          if (index !== -1) waiting.splice(index, 1);
+          throw error;
+        }
+        return await outcomeOf(key);
+      }
       Object.assign(asked as Asked, { answer }, from !== undefined && { from }, id !== undefined && { answerId: id });
       appendEphemeralContext(running, ephemeralContext);
       if (admissionOnly) {
@@ -3944,6 +3979,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
           throw wf.ApplicationFailure.nonRetryable("The question belongs to a different principal.", "InteractionForbidden");
         }
         if (settled.has(answerKey())) return;
+        if (isBudgetInteraction(input.callId)) {
+          interactions.validate(channelBudgetResponse(input), Date.now());
+          return;
+        }
         if (input.channel !== undefined && !matchesTaskCaller({ channel: input.channel })) {
           throw wf.ApplicationFailure.nonRetryable("The question belongs to a different principal.", "InteractionForbidden");
         }
@@ -4361,6 +4400,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
         if (message.id !== undefined && !message.admissionOnly) waiting.push(message.id);
       }
       if (ids.length > 0) startDelivery(ids);
+      const lastMessage = batch.at(-1);
+      const budgetTransport = lastMessage?.interactionTransport ?? (lastMessage?.capabilities?.requestInput === true ? "http" : undefined);
       const outputSchema = batch.findLast((message) => message.outputSchema !== undefined)?.outputSchema;
       const asker = batch.findLast((message) => message.replyTo !== undefined && message.id !== undefined);
       let ended: TurnEnding | undefined;
@@ -4599,7 +4640,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
             if (outputSchema !== undefined) {
               throw new Error("An agent on the Claude Code harness cannot answer a message that has an `outputSchema`.");
             }
-            const budget = enforceBudget(agent, turn, ref, batch.at(-1)?.interactionTransport);
+            const budget = enforceBudget(agent, turn, ref, budgetTransport);
             if (budget !== undefined) await budget;
             for (const queued of turn.budgetMessages === undefined ? [] : await takeBudgetMessages(turn)) {
               messages.push(queued.content);
@@ -4610,7 +4651,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
             const prompt = [...announcedParts, ...ephemeralParts, ...said];
             if (legacyBudget) charge([agent, prompt], "The Claude Code turn request");
             const reply = await runInClaudeCode(
-              agent, ref, turn.scope, prompt, messages.length - (heard - announced.length), turn, batch.at(-1)?.interactionTransport,
+              agent, ref, turn.scope, prompt, messages.length - (heard - announced.length), turn, budgetTransport,
             );
             const text = reply.silent ? "" : reply.text;
             if (text !== "") messages.push({ role: "assistant", content: text });
@@ -4722,7 +4763,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
               ...(!perStep && call.providerOptions !== undefined && { providerOptions: call.providerOptions }),
               prepareStep: async ({ messages: given, steps: done, stepNumber: localStep, experimental_steeringMessages }) => {
                 const stepNumber = stepBase + localStep;
-                const budget = enforceBudget(agent, turn, ref, batch.at(-1)?.interactionTransport);
+                const budget = enforceBudget(agent, turn, ref, budgetTransport);
                 if (budget !== undefined) await budget;
                 const budgetMessages = turn.budgetMessages === undefined ? [] :
                   (await takeBudgetMessages(turn)).map(({ content }) => content);
@@ -4972,7 +5013,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 const headLength = compactionHeadLength(base);
                 const activeUserInstructions = effective.userInstructions ?? [];
                 if (usage !== beforeCompactionUsage) {
-                  const budget = enforceBudget(offered, turn, ref, batch.at(-1)?.interactionTransport);
+                  const budget = enforceBudget(offered, turn, ref, budgetTransport);
                   if (budget !== undefined) await budget;
                   if (turn.budgetMessages !== undefined) {
                     const additions = (await takeBudgetMessages(turn)).map(({ content }) => content);

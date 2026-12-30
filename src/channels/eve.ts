@@ -336,13 +336,13 @@ function sessionRoutes(input: EveChannelConfig) {
     }
   };
 
-  const deliveryTransport = (body: Record<string, unknown>) => {
+  const deliveryTransport = (body: Record<string, unknown>, auth: SessionAuthContext | null) => {
     const host = currentSessionHost();
     if (body.clientTools !== undefined || host.protectedInteractions) return { interactionTransport: "http" as const };
     // These opted-in agents can introduce interactions during the turn. Let
     // them relay responses while keeping the acceptance-only HTTP reply.
     if (host.runtimeInteractions) return { interactionTransport: "http" as const, admissionOnly: false as const };
-    return {};
+    return identified(auth) ? { capabilities: { requestInput: true } } : {};
   };
 
   const fulfill = (operation: "claim" | "result") => forSession(async (sessionId, request, args, auth) => {
@@ -437,7 +437,7 @@ function sessionRoutes(input: EveChannelConfig) {
     const created = await createSession({
       auth: prepared.auth,
       ...(body.message !== undefined && {
-        ...deliveryTransport(body),
+        ...deliveryTransport(body, prepared.auth),
         input: {
           message: body.message as MessageContent,
           ...clientTools,
@@ -460,7 +460,7 @@ function sessionRoutes(input: EveChannelConfig) {
       const sent = await session.send(body.message as MessageContent, {
         ...clientTools,
         auth: prepared.auth,
-        ...deliveryTransport(body),
+        ...deliveryTransport(body, prepared.auth),
         ...(ephemeralContext !== undefined && { ephemeralContext }),
         ...(typeof body.idempotencyKey === "string" && { idempotencyKey: body.idempotencyKey }),
         ...(turnPolicy !== undefined && { turnPolicy }),
