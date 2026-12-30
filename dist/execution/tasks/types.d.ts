@@ -9,6 +9,11 @@ export interface TaskTarget {
     description: string;
     agent: string;
     exposed: boolean;
+    models?: {
+        key: string;
+        description: string;
+        revision: string;
+    }[];
 }
 export interface TaskCatalog {
     version: 1;
@@ -26,6 +31,10 @@ export interface ChildBinding {
     childId: string;
     workflowId: string;
     parentRunId: string;
+    model?: string | {
+        key: string;
+        revision: string;
+    };
 }
 export interface ChildSteering {
     generation: number;

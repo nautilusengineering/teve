@@ -21,7 +21,9 @@ export function taskOwner(auth) {
 }
 export function sameChild(a, b) {
     return a.version === b?.version && a.parent.sessionId === b.parent?.sessionId && a.parent.callId === b.parent?.callId &&
-        a.parentRunId === b.parentRunId && a.taskId === b.taskId && a.childId === b.childId && a.workflowId === b.workflowId;
+        a.parentRunId === b.parentRunId && a.taskId === b.taskId && a.childId === b.childId && a.workflowId === b.workflowId &&
+        (a.model === b.model || (typeof a.model === "object" && typeof b.model === "object" &&
+            a.model?.key === b.model?.key && a.model?.revision === b.model?.revision));
 }
 export class TaskTable {
     tasks;

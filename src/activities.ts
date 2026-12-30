@@ -161,6 +161,7 @@ import { withModelCall } from "./vendor/eve/connections/runtime/identity-hold.js
 import type { Answer } from "./vendor/eve/shared/input.js";
 
 export interface RunToolInput {
+  delegatingModel?: string;
   connectionName?: string;
   connectionOperation?: { version: string; annotations?: ConnectionToolAnnotations };
   deferredSource?: string;

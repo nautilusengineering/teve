@@ -556,6 +556,8 @@ function toolRuns(agent, events, sandbox, session, turn) {
                     agent: agent.name,
                     tool: manifest.name,
                     input,
+                    ...(agent.tasks?.targets.some((target) => target.models) &&
+                        (manifest.workflow === "agent" || manifest.workflow === "program") && { delegatingModel: agent.model }),
                     callId: call.callId,
                     turn,
                     ...(manifest.outputMode && { outputMode: manifest.outputMode }),

@@ -834,6 +834,8 @@ function toolRuns(
             agent: agent.name,
             tool: manifest.name,
             input,
+            ...(agent.tasks?.targets.some((target) => target.models) &&
+              (manifest.workflow === "agent" || manifest.workflow === "program") && { delegatingModel: agent.model }),
             callId: call.callId,
             turn,
             ...(manifest.outputMode && { outputMode: manifest.outputMode }),
@@ -2416,7 +2418,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       }
       const target = taskCatalog?.targets.find(({ name, exposed }) => exposed && name === manifest.name);
       if (target === undefined) throw new Error("This subagent was not offered for the turn.");
-      return await tasks.admit(target, request.callId, value as { message: string; taskId?: string }, taskIdentity, request, taskSchedule, undefined, startTask, liveDelegation(), childTurnAuth);
+      return await tasks.admit(target, request.callId, value as { message: string; taskId?: string; model?: string }, taskIdentity, request, taskSchedule, undefined, startTask, liveDelegation(), childTurnAuth);
     },
     retainToolArtifacts: () => { hasToolArtifacts = true; },
     cancelled: () => running?.cancelledBy !== undefined,

@@ -15,9 +15,16 @@ export function delegatedActivities(registry, checkedOffering) {
             }
             const parent = request.offering === undefined ? registry.get(request.agent) : await checkedOffering(request);
             const program = parent.manifest.tools.find(({ name, workflow, program }) => request.tool === name && workflow === "program" && program?.version === 1);
-            if (!parent.manifest.tasks?.targets.some((target) => target.agent === agent &&
-                (program !== undefined || (target.exposed && target.name === request.tool)))) {
+            const target = parent.manifest.tasks?.targets.find((candidate) => candidate.agent === agent &&
+                (program !== undefined || (candidate.exposed && candidate.name === request.tool)));
+            if (!target) {
                 throw ApplicationFailure.nonRetryable("This subagent is no longer available.");
+            }
+            const { model } = binding;
+            if (model !== undefined && (!target.models || (typeof model === "string"
+                ? sequence === 1 && model !== request.delegatingModel
+                : !target.models.some(({ key, revision }) => key === model.key && revision === model.revision)))) {
+                throw ApplicationFailure.nonRetryable("The selected model is no longer available for delegation.");
             }
             requireNativeTasks(parent.manifest.harness);
             requireNativeTasks(registry.get(agent).manifest.harness);

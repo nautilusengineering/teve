@@ -236,6 +236,22 @@ export class TaskRuntime {
             this.end(task, "cancelled", "idle expiry");
             throw new Error("UNKNOWN_TASK: the delegated session expired.");
         }
+        if (started && target.models !== undefined) {
+            if (input.model === undefined) {
+                if (!request.delegatingModel)
+                    throw new Error("Missing the delegating model.");
+                task.binding.model = request.delegatingModel;
+            }
+            else {
+                const choice = target.models.find(({ key }) => key === input.model);
+                if (!choice)
+                    throw new Error("This model was not offered for delegation.");
+                task.binding.model = { key: choice.key, revision: choice.revision };
+            }
+        }
+        else if (input.model !== undefined && (typeof task.binding.model !== "object" || input.model !== task.binding.model.key)) {
+            throw new Error("A task keeps its starting model. Omit model to continue, or start a new task.");
+        }
         if (task.calls.length === 0)
             this.checkProgramCapacity();
         const call = this.table.admit(task, callId, Date.now() + TASK_CALL_MS);

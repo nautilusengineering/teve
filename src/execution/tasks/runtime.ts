@@ -253,7 +253,7 @@ export class TaskRuntime {
 
   async admit(
     target: TaskTarget, callId: string,
-    input: { message: string; taskId?: string; files?: readonly FileRef[]; outputSchema?: Record<string, unknown> },
+    input: { message: string; taskId?: string; model?: string; files?: readonly FileRef[]; outputSchema?: Record<string, unknown> },
     identity: TurnIdentity, request: RunToolInput, schedule?: SessionSchedule, oneShot?: AgentTask,
     startTask?: (taskId: string) => void,
     live?: ChildAdmission["live"],
@@ -276,6 +276,18 @@ export class TaskRuntime {
     if (!started && this.idleExpired(task)) {
       this.end(task, "cancelled", "idle expiry");
       throw new Error("UNKNOWN_TASK: the delegated session expired.");
+    }
+    if (started && target.models !== undefined) {
+      if (input.model === undefined) {
+        if (!request.delegatingModel) throw new Error("Missing the delegating model.");
+        task.binding.model = request.delegatingModel;
+      } else {
+        const choice = target.models.find(({ key }) => key === input.model);
+        if (!choice) throw new Error("This model was not offered for delegation.");
+        task.binding.model = { key: choice.key, revision: choice.revision };
+      }
+    } else if (input.model !== undefined && (typeof task.binding.model !== "object" || input.model !== task.binding.model.key)) {
+      throw new Error("A task keeps its starting model. Omit model to continue, or start a new task.");
     }
     if (task.calls.length === 0) this.checkProgramCapacity();
     const call = this.table.admit(task, callId, Date.now() + TASK_CALL_MS);
