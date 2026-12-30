@@ -175,7 +175,7 @@ export declare function createActivities(registry: AgentRegistry, options?: Acti
     deliverToChannel({ agent, ...args }: DeliverToChannelInput): Promise<SegmentResult>;
     runConnectionTool(args: RunConnectionToolInput): Promise<ConnectionToolResult>;
     startSignIn(args: StartSignInInput): Promise<StartedSignIn>;
-    loadAgent(name: string, turn?: TurnRef, snapshot?: string, historyBytes?: number, options?: true | ChildBinding): Promise<AgentManifest>;
+    loadAgent(name: string, turn?: TurnRef | "reply", snapshot?: string, historyBytes?: number, options?: true | ChildBinding): Promise<AgentManifest>;
     resolveModelStep(name: string, _revision: string, snapshot: string, previous: string, needsReply?: boolean): Promise<PreparedModelStep>;
     stopModelStep(name: string, _revision: string, snapshot: string): Promise<boolean>;
     recallMemory({ agent: name, turn, sequence, input }: RecallMemoryInput): Promise<ModelMessage[]>;

@@ -9,7 +9,7 @@ export const textOf = (message) => typeof message === "string"
     : (message ?? []).flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
 const sessionOf = (input, auth) => ({
     id: input.sessionId,
-    auth: { current: auth, initiator: auth },
+    auth: { current: auth, initiator: input.reply === undefined ? auth : input.reply.initiator },
     turn: { id: input.turnId, sequence: 0 },
 });
 /** eve's tables use objects with no prototype. JSON gives them one back, so this takes it away again. */
@@ -285,6 +285,10 @@ export function translator(input, tables, options) {
         // with no stream-start or event between them.
         const ended = part?.type === "error" ? [] : endStep();
         const next = part === undefined ? eventLines(item.data) : modelLines(part);
+        if (next.ends && input.reply !== undefined) {
+            const outcome = item.data.type === "turn.error" ? "failed" : "handled";
+            next.lines.push(commit({ type: "delivery.settled", data: { deliveryId: turnId, turnId, outcome } }));
+        }
         return ended.length === 0 ? next : { lines: [...ended, ...next.lines], ends: next.ends };
     };
     const modelLines = (part) => {
@@ -320,7 +324,8 @@ export function translator(input, tables, options) {
     };
     const eventLines = (event) => {
         if (!begun) {
-            if (event.type !== "message.user" || event.id === undefined || !input.begins?.includes(event.id)) {
+            if ((event.type !== "message.user" && event.type !== "message.reply") ||
+                event.id === undefined || !input.begins?.includes(event.id)) {
                 return { lines: [], ends: false };
             }
             begun = true;
@@ -329,6 +334,13 @@ export function translator(input, tables, options) {
                 scope,
                 data: { turnId, cause: { deliveryId: event.id }, follows: null },
             };
+            if (event.type === "message.reply") {
+                const deliveryId = event.id;
+                return {
+                    lines: [commit({ type: "delivery.admitted", data: { deliveryId, source: { channel: input.channel.name }, reply: true } }, started, { type: "delivery.consumed", scope, data: { deliveryId, turnId, parts: [] } })],
+                    ends: false,
+                };
+            }
             return { lines: [commit(started)], ends: false };
         }
         const taskId = event.type === "child.opened" ? startedTasks.get(event.owner.callId) : undefined;

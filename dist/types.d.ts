@@ -35,6 +35,7 @@ export declare const FIXED_SCHEDULE_WORKFLOW = "fixedSchedule";
 /** Older clients send a message with this signal. `sendMessage` uses `MESSAGE_UPDATE`. */
 export declare const MESSAGE_SIGNAL = "message";
 export declare const MESSAGE_UPDATE = "sendMessage";
+export declare const REPLY_UPDATE = "postReply";
 export declare const ANSWER_UPDATE = "answerQuestion";
 export declare const RESPOND_UPDATE = "respond";
 export declare const PENDING_INTERACTIONS_QUERY = "pendingInteractions";
@@ -134,6 +135,7 @@ export declare const TASK_WORKFLOW_PREFIX = "teve:task:";
 export declare const taskWorkflowId: (parentRunId: string, childId: string) => string;
 export declare const isDelegatedWorkflowId: (workflowId: string | undefined) => boolean;
 export declare const replyMessageId: (id: string) => string;
+export type ReplyInput = Pick<MessageInput, "id" | "text" | "auth">;
 export type { SessionHistoryMessage, SessionSchedule };
 /**
  * How a message meets a turn that runs. `steer` joins the turn. `queue` waits
@@ -600,6 +602,9 @@ export type InteractionEvent = ({
     type: "turn.paused";
 } & TurnPausedData);
 export type SessionEvent = InteractionEvent | {
+    type: "message.reply";
+    id: string;
+} | {
     type: "message.user";
     text: string;
     id?: string;
@@ -764,6 +769,7 @@ export interface CarriedState {
      * continued has none, and it then runs on teve's own loop.
      */
     harness?: Harness | null;
+    claudeRepliesFrom?: number;
     claude?: {
         id: string;
         batches: ClaudeTranscriptBatch[];

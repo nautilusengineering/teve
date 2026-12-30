@@ -390,7 +390,7 @@ export async function* sendMessage(client: Client, options: SendMessageOptions<b
   });
   let begun = false;
   const mine = (event: SessionEvent) =>
-    (event.type === "message.user" && event.id === message.id) ||
+    ((event.type === "message.user" || event.type === "message.reply") && event.id === message.id) ||
     (event.type === "response.submitted" && event.deliveryId === message.id);
   const begins = (event: SessionEvent) => (begun ||= mine(event));
   const readFrom = (from: number): TurnReader => (signal) =>
@@ -431,7 +431,7 @@ export async function* streamTurn(
   client: Client, ref: SessionRef, offset: number, deliveryId?: string, options: SourceOptions<boolean> = {},
 ): AsyncGenerator<SessionOutput<boolean>> {
   const begins = deliveryId === undefined ? undefined : (event: SessionEvent) =>
-    (event.type === "message.user" && event.id === deliveryId) ||
+    ((event.type === "message.user" || event.type === "message.reply") && event.id === deliveryId) ||
     (event.type === "response.submitted" && event.deliveryId === deliveryId);
   options.signal?.throwIfAborted();
   yield* readTurn(client, sessionWorkflowId(ref), offset, begins, options, options.signal, deliveryId);

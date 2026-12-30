@@ -200,7 +200,7 @@ export async function* sendMessage(client, options) {
         return { offset, update: await startMessage(client, workflowId, options, message) };
     });
     let begun = false;
-    const mine = (event) => (event.type === "message.user" && event.id === message.id) ||
+    const mine = (event) => ((event.type === "message.user" || event.type === "message.reply") && event.id === message.id) ||
         (event.type === "response.submitted" && event.deliveryId === message.id);
     const begins = (event) => (begun ||= mine(event));
     const readFrom = (from) => (signal) => readTurn(client, workflowId, from, begins, options, signal, message.id, update.workflowRunId);
@@ -230,7 +230,7 @@ export async function submitMessage(client, options) {
     return { deliveryId: message.id };
 }
 export async function* streamTurn(client, ref, offset, deliveryId, options = {}) {
-    const begins = deliveryId === undefined ? undefined : (event) => (event.type === "message.user" && event.id === deliveryId) ||
+    const begins = deliveryId === undefined ? undefined : (event) => ((event.type === "message.user" || event.type === "message.reply") && event.id === deliveryId) ||
         (event.type === "response.submitted" && event.deliveryId === deliveryId);
     options.signal?.throwIfAborted();
     yield* readTurn(client, sessionWorkflowId(ref), offset, begins, options, options.signal, deliveryId);

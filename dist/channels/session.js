@@ -4,7 +4,7 @@ import { ApplicationFailure } from "@temporalio/common";
 import { emitData, endSession, getTurnState, respond, sessionWorkflowId } from "../client.js";
 import { identified, usesRespondUpdate } from "../interactions.js";
 import { channelFileUrl } from "../file-ref.js";
-import { ANSWER_UPDATE, CANCEL_UPDATE, CLEAR_UPDATE, MESSAGE_UPDATE, OPEN_QUESTION_QUERY, SESSION_WORKFLOW, } from "../types.js";
+import { ANSWER_UPDATE, CANCEL_UPDATE, CLEAR_UPDATE, MESSAGE_UPDATE, OPEN_QUESTION_QUERY, REPLY_UPDATE, SESSION_WORKFLOW, } from "../types.js";
 import { contextScopeValue, withContextScopeValue } from "../sandbox/shims/context.js";
 import { buildInvocationAttributes } from "../vendor/eve/execution/invocation/metadata.js";
 import { textOf } from "./deliver.js";
@@ -93,6 +93,20 @@ export function sessionOperations(host) {
                 if (input.admissionOnly)
                     await update.result();
                 return { sessionId, deliveryId: input.id };
+            }),
+            reply: (text, { auth, idempotencyKey } = {}) => active(async () => {
+                if (idempotencyKey !== undefined &&
+                    (typeof idempotencyKey !== "string" || !idempotencyKey || idempotencyKey.length > 256)) {
+                    throw new Error("idempotencyKey must be a nonempty string of at most 256 characters.");
+                }
+                if (typeof text !== "string" || !text.trim())
+                    throw new Error("reply() requires nonempty text.");
+                const id = idempotencyKey ?? `delivery_${randomUUID()}`;
+                await handle.executeUpdate(REPLY_UPDATE, {
+                    args: [{ id, text, auth }],
+                    updateId: id,
+                });
+                return { sessionId, deliveryId: id };
             }),
             respond: (answers, options = {}) => active(async () => {
                 const [answer] = answers;

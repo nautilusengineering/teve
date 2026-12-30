@@ -16,6 +16,8 @@ import {
   MESSAGE_UPDATE,
   type MessageInput,
   OPEN_QUESTION_QUERY,
+  REPLY_UPDATE,
+  type ReplyInput,
   SESSION_WORKFLOW,
   type SessionInput,
   type TurnOutcome,
@@ -146,6 +148,20 @@ export function sessionOperations(host: SessionHost): SessionOperations {
           });
           if (input.admissionOnly) await update.result();
           return { sessionId, deliveryId: input.id };
+        }),
+      reply: (text, { auth, idempotencyKey } = {}) =>
+        active(async () => {
+          if (idempotencyKey !== undefined &&
+              (typeof idempotencyKey !== "string" || !idempotencyKey || idempotencyKey.length > 256)) {
+            throw new Error("idempotencyKey must be a nonempty string of at most 256 characters.");
+          }
+          if (typeof text !== "string" || !text.trim()) throw new Error("reply() requires nonempty text.");
+          const id = idempotencyKey ?? `delivery_${randomUUID()}`;
+          await handle.executeUpdate<TurnOutcome, [ReplyInput]>(REPLY_UPDATE, {
+            args: [{ id, text, auth }],
+            updateId: id,
+          });
+          return { sessionId, deliveryId: id };
         }),
       respond: (answers, options = {}) =>
         active(async () => {

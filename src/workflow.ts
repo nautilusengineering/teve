@@ -177,6 +177,8 @@ import {
   READ_FROM_QUERY,
   type ReadFrom,
   REPLY_TEXT_PLACEHOLDER,
+  REPLY_UPDATE,
+  type ReplyInput,
   replyMessageId,
   type SandboxPatch,
   type SandboxRecord,
@@ -1148,6 +1150,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
   type Queued = Partial<MessageInput> & {
     text: string;
     received?: boolean;
+    reply?: true;
     deferredBySubscription?: true;
     hookContinuation?: true;
     hookSlugs?: readonly string[];
@@ -1294,6 +1297,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
   // The harness of the session's first turn runs all its turns, because one loop cannot read the conversation
   // of the other. Null is teve's own loop. A run that an earlier version continued carried none.
   let harness: Harness | null | undefined = input.carried === undefined ? undefined : (input.carried.harness ?? null);
+  let claudeRepliesFrom = input.carried?.claudeRepliesFrom;
   let measuresClaude = false;
   const knowsClaude = () => {
     measuresClaude = wf.patched("claude-transcript-limit");
@@ -1477,8 +1481,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
     taskIdentity === undefined || taskOwner(messageCaller(message)) === taskOwner(taskIdentity.current);
   const hasMessage = () => {
     const steers = claudeTurn?.steers;
-    if (taskIdentity !== undefined) return inbox.some(matchesTaskCaller) || heldSteers.length > 0 || steered > 0;
-    return inbox.length > 0 || steered > 0 || (steers !== undefined && steers.waiting.length + steers.handed.size > 0);
+    if (steered > 0 || inbox.some((entry) => !entry.reply && matchesTaskCaller(entry))) return true;
+    if (taskIdentity !== undefined) return heldSteers.length > 0;
+    return steers !== undefined && steers.waiting.length + steers.handed.size > 0;
   };
 
   wf.setHandler(wf.defineSignal<[string]>(MESSAGE_SIGNAL), (text) => {
@@ -1895,7 +1900,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     }
   };
 
-  const startDelivery = (begins?: string[]) => {
+  const startDelivery = (begins?: string[], replyInitiator?: SessionAuthContext | null) => {
     if (channel === undefined) return;
     const stretch = {
       agent: input.agent, sessionId: info.workflowId, turnId,
@@ -1903,6 +1908,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         ? { ...channel, auth: currentTurnAuth() }
         : channel,
       ...(begins !== undefined && { begins }),
+      ...(replyInitiator !== undefined && { reply: { initiator: replyInitiator } }),
     };
     // A delivery tells the channel how its turn ended, also when a cancel ended it. So it runs in
     // the session's scope, where a cancel of the turn does not reach it.
@@ -3420,6 +3426,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       ...carrySubscriptions(),
       ...(child !== undefined && { childSequence }),
       harness: harness ?? null,
+      ...(claudeRepliesFrom !== undefined && { claudeRepliesFrom }),
       ...(claude !== undefined
         ? {
             claude: {
@@ -3560,27 +3567,59 @@ export async function agentSession(input: SessionInput): Promise<void> {
     }
   };
 
+  const validSender = (auth: MessageInput["auth"]) =>
+    auth == null ||
+    (typeof auth.principalId === "string" && typeof auth.principalType === "string" && typeof auth.authenticator === "string");
+
+  const priorOutcome = (id: string): TurnOutcome | undefined => {
+    if (withdrawals.size > 0) {
+      pruneWithdrawals();
+      if (withdrawals.has(id)) return { type: "cancelled", withdrawn: true };
+    }
+    return settled.get(id);
+  };
+  const admitted = (id: string) => {
+    const receipt = { type: "admitted" } as const;
+    settled.set(id, receipt);
+    for (const oldest of [...settled.keys()].slice(0, -SETTLED_KEPT)) settled.delete(oldest);
+    return receipt;
+  };
+
+  wf.setHandler(wf.defineUpdate<TurnOutcome, [ReplyInput]>(REPLY_UPDATE), ({ id, text, auth }) => {
+    const earlier = priorOutcome(id);
+    if (earlier !== undefined) return earlier;
+    if (continuing || !acceptingEvents || hookEndSession !== undefined) {
+      throw wf.ApplicationFailure.nonRetryable("The session is closing.", "SessionNotActive");
+    }
+    const reply = { id, text, auth, reply: true, admissionOnly: true } as const;
+    const replies = inbox.filter((entry) => entry.reply);
+    if (replies.length >= SESSION_QUEUE_MAX_COUNT || utf8Length(JSON.stringify([...replies, reply])) > SESSION_QUEUE_MAX_BYTES) {
+      throw wf.ApplicationFailure.nonRetryable("Too many replies are queued.", "InteractionConflict");
+    }
+    inbox.push(reply);
+    return admitted(id);
+  }, {
+    unfinishedPolicy,
+    validator: (reply) => {
+      if (child !== undefined) throw new Error("Send messages to a delegated session through its parent task.");
+      if (typeof reply?.id !== "string" || !reply.id || reply.id.length > 256 || !validSender(reply.auth)) {
+        throw new Error("A reply needs a valid delivery ID and sender.");
+      }
+      if (typeof reply.text !== "string" || !reply.text.trim()) throw new Error("reply() requires nonempty text.");
+    },
+  });
+
   wf.setHandler(
     wf.defineUpdate<TurnOutcome, [MessageInput]>(MESSAGE_UPDATE),
     async (message) => {
       const { id } = message;
-      if (withdrawals.size > 0) {
-        pruneWithdrawals();
-        if (withdrawals.has(id)) return { type: "cancelled", withdrawn: true };
-      }
-      const earlier = settled.get(id);
+      const earlier = priorOutcome(id);
       if (earlier !== undefined) return earlier;
       if (message.clientTools !== undefined) {
         checkDeclarationQueue();
         message = { ...message, clientTools: parseDeclarations(message) };
       }
-      const admitted = () => {
-        const receipt = { type: "admitted" } as const;
-        settled.set(id, receipt);
-        for (const oldest of [...settled.keys()].slice(0, -SETTLED_KEPT)) settled.delete(oldest);
-        return receipt;
-      };
-      const wait = () => message.admissionOnly ? admitted() : outcomeOf(id);
+      const wait = () => message.admissionOnly ? admitted(id) : outcomeOf(id);
       const auth = message.channel === undefined ? message.auth : message.channel.auth;
       if (running?.subscriptionEvent !== undefined &&
           !sameSubscriptionCaller(auth ?? null, running.subscriptionEvent.auth)) {
@@ -3745,7 +3784,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         const read = (outcome: Awaited<typeof delivery>) =>
           (outcome.type === "delivered" || outcome.reason === "removed-by-prepare-step") &&
           (acceptedTurn?.cancelledBy === undefined || !wf.patched("requeue-unread-steer-on-cancel"));
-        const receipt = message.admissionOnly ? admitted() : undefined;
+        const receipt = message.admissionOnly ? admitted(id) : undefined;
         if (receipt !== undefined) {
           detached = true;
           void delivery.then((outcome) => {
@@ -3795,10 +3834,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         if (message.outputSchema !== undefined && (typeof message.outputSchema !== "object" || message.outputSchema === null)) {
           throw new Error("The `outputSchema` of a message is a JSON Schema object.");
         }
-        const names = (auth: MessageInput["auth"]) =>
-          auth == null ||
-          (typeof auth.principalId === "string" && typeof auth.principalType === "string" && typeof auth.authenticator === "string");
-        if (!names(message.auth)) {
+        if (!validSender(message.auth)) {
           throw new Error("The `auth` of a message needs a `principalId`, a `principalType`, and an `authenticator`.");
         }
         if (message.clientTools !== undefined) {
@@ -3822,7 +3858,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         if (replyTo.context !== undefined && !strings(replyTo.context)) {
           throw new Error("The `context` of a `replyTo` is a list of strings.");
         }
-        if (!names(replyTo.auth)) {
+        if (!validSender(replyTo.auth)) {
           throw new Error("The `auth` of a `replyTo` needs a `principalId`, a `principalType`, and an `authenticator`.");
         }
         const text: unknown = replyTo.text;
@@ -3903,12 +3939,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       running?.participants.join(from === undefined ? auth : from.auth, "question-answer");
       Object.assign(asked as Asked, { answer }, from !== undefined && { from }, id !== undefined && { answerId: id });
       appendEphemeralContext(running, ephemeralContext);
-      if (admissionOnly) {
-        const receipt = { type: "admitted" } as const;
-        settled.set(key, receipt);
-        for (const oldest of [...settled.keys()].slice(0, -SETTLED_KEPT)) settled.delete(oldest);
-        return receipt;
-      }
+      if (admissionOnly) return admitted(key);
       waiting.push(key);
       return await outcomeOf(key);
     },
@@ -4180,6 +4211,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     compaction = {};
     dropBackgroundCompaction();
     claude = undefined;
+    claudeRepliesFrom = undefined;
     warm = undefined;
     events.publish({ type: "context.settled", changeId: id, kind: "clear", outcome: "completed" });
   };
@@ -4247,8 +4279,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
         childInteractionError = undefined;
       } else if (inbox.length > 0 || deferred.length > 0) {
         hookContinuation = undefined;
-        const firstDeclaration = inbox.findIndex((message) => message.clientTools !== undefined);
-        const count = strictBatching ? 1 : firstDeclaration < 0 ? inbox.length : Math.max(1, firstDeclaration);
+        const separate = inbox.findIndex((message) => message.reply || message.clientTools !== undefined);
+        const count = strictBatching ? 1 : separate < 0 ? inbox.length : Math.max(1, separate);
         batch = inbox.length > 0 ? inbox.splice(0, count) : deferred.splice(0, 1);
       } else if (subscriptionQueue.length > 0) {
         hookContinuation = undefined;
@@ -4268,6 +4300,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       } else {
         continue;
       }
+      const directReply = batch[0]?.reply ? batch[0] : undefined;
       const declarationMessage = batch[0]?.clientTools === undefined ? undefined : batch[0];
       const clientDeclarations = declarationMessage?.clientTools;
       const ids = batch.flatMap((message) => (message.id === undefined ? [] : [message.id]));
@@ -4288,7 +4321,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         joined: [],
         clears: [],
         ...(subscriptionEvent !== undefined && { subscriptionEvent }),
-        ...(batch[0]?.deferredBySubscription && { deferredCaller: { auth: messageCaller(batch[0]) } }),
+        ...((batch[0]?.deferredBySubscription || batch[0]?.reply) && { deferredCaller: { auth: messageCaller(batch[0]) } }),
       };
       running = turn;
       interactions.resetTurn();
@@ -4299,6 +4332,13 @@ export async function agentSession(input: SessionInput): Promise<void> {
       const batchCallers: (SessionAuthContext | null)[] = [];
       const hookDeliveries: HookDelivery[] = [];
       for (const message of batch) {
+        if (message.reply && message.id !== undefined) {
+          schedule = undefined;
+          if (initiator === undefined) initiator = currentTurnAuth();
+          hookDeliveries.push({ id: message.id, text: "", auth: currentTurnAuth(), reply: true });
+          events.publish({ type: "message.reply", id: message.id });
+          continue;
+        }
         const text = subscriptionEvent === undefined ? await accept(message) : message.text;
         if (initiator === undefined) initiator = admission?.turnAuth === undefined ? currentTurnAuth() : admission.turnAuth.initiator;
         if (batch.length > 1) batchCallers.push(messageCaller(message));
@@ -4331,7 +4371,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         events.publish({ type: "message.user", text: message.text, ...(message.id !== undefined && { id: message.id }) });
         if (message.id !== undefined && !message.admissionOnly) waiting.push(message.id);
       }
-      if (ids.length > 0) startDelivery(ids);
+      if (ids.length > 0) startDelivery(ids, directReply ? initiator : undefined);
       const outputSchema = batch.findLast((message) => message.outputSchema !== undefined)?.outputSchema;
       const asker = batch.findLast((message) => message.replyTo !== undefined && message.id !== undefined);
       let ended: TurnEnding | undefined;
@@ -4364,9 +4404,11 @@ export async function agentSession(input: SessionInput): Promise<void> {
           });
           const historySize = wf.workflowInfo().historySize;
           // Temporal does not compare activity inputs on replay. test/replay.test.ts covers histories recorded on e8a05a9.
-          const agent = child === undefined && clientDeclarations === undefined
-            ? await loadAgent(input.agent, ref, openingId, historySize)
-            : await loadAgent(input.agent, ref, openingId, historySize, child ?? true);
+          const agent = directReply !== undefined
+            ? await loadAgent(input.agent, "reply")
+            : child === undefined && clientDeclarations === undefined
+              ? await loadAgent(input.agent, ref, openingId, historySize)
+              : await loadAgent(input.agent, ref, openingId, historySize, child ?? true);
           const hasProgram = agent.tools.some(({ workflow, program }) => workflow === "program" && program?.version === 1);
           if (hasProgram && (harness === "claude-code" || agent.harness === "claude-code")) {
             throw new Error("workflow() requires the native harness.");
@@ -4376,7 +4418,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
               throw new Error("Managed subagents require the native harness.");
             }
           }
-          if ((hasProgram || tasks !== undefined || agent.tasks?.targets.some(({ exposed }) => exposed)) &&
+          if (!directReply && (hasProgram || tasks !== undefined || agent.tasks?.targets.some(({ exposed }) => exposed)) &&
               new Set(batchCallers.map(taskOwner)).size <= 1) {
             tasks ??= new TaskRuntime(undefined, info, publishTask);
             taskIdentity = turnIdentity(messageCaller(batch[batch.length - 1]!));
@@ -4527,6 +4569,20 @@ export async function agentSession(input: SessionInput): Promise<void> {
               startTurnHooks(hookDeliveries);
             }
           }
+          if (directReply !== undefined) {
+            if (turn.scope.consideredCancelled) await turn.scope.cancelRequested;
+            const { text } = directReply;
+            if (harness === undefined && agent.harness === "claude-code") {
+              harness = agent.harness;
+              knowsClaude();
+            }
+            if (harness === "claude-code") claudeRepliesFrom ??= messages.length;
+            messages.push({ role: "assistant", content: text });
+            events.publish({ type: "turn.end", text });
+            ended = { type: "reply", text };
+            settle(ended);
+            return;
+          }
           const openingAnnouncements = [
             ...pendingUserInstructions(agent.userInstructions),
             ...pendingUserInstructions(projectInstructions ? [projectInstructions] : undefined, userMessageTexts(messages)),
@@ -4561,6 +4617,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
             // Native turns can resume from the session's messages after Claude Code exits. Claude Code requires its
             // own transcript to resume.
             harness = null;
+            claudeRepliesFrom = undefined;
             releaseClaudeImages(claude);
             claude = undefined;
           }
@@ -4571,9 +4628,15 @@ export async function agentSession(input: SessionInput): Promise<void> {
             }
             const announcedParts = announced.map((message) => ({ type: "text" as const, text: String(message.content) }));
             const ephemeralParts = turnEphemeral.map((message) => ({ type: "text" as const, text: String(message.content) }));
-            const prompt = [...announcedParts, ...ephemeralParts, ...said];
+            const priorReplies = claudeRepliesFrom === undefined ? [] : messages
+              .slice(claudeRepliesFrom, heard - announced.length)
+              .flatMap((message) => message.role === "assistant" && typeof message.content === "string"
+                ? [{ type: "text" as const, text: `Earlier in the conversation, the assistant said:\n${message.content}` }]
+                : []);
+            const prompt = [...announcedParts, ...ephemeralParts, ...priorReplies, ...said];
             if (legacyBudget) charge([agent, prompt], "The Claude Code turn request");
             const reply = await runInClaudeCode(agent, ref, turn.scope, prompt, messages.length - (heard - announced.length));
+            claudeRepliesFrom = undefined;
             const text = reply.silent ? "" : reply.text;
             if (text !== "") messages.push({ role: "assistant", content: text });
             if (measuresClaude && claude !== undefined && reply.contextTokens !== undefined) {

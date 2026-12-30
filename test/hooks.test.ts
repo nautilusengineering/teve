@@ -3,8 +3,9 @@ import path from "node:path";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { sessionOperations } from "../src/channels/session.js";
 import { sessionLineTranslator } from "../src/channels/session-lines.js";
-import { cancelTurn, sendMessage, sessionWorkflowId } from "../src/client.js";
+import { cancelTurn, getMessages, sendMessage, sessionWorkflowId, streamTurn } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
 import {
   compactCursor,
@@ -14,7 +15,7 @@ import {
   runHookLinesSegment,
   runTurnHooksSegment,
 } from "../src/hooks/runtime.js";
-import { CLEAR_UPDATE, EVENTS_TOPIC, MODEL_RESTART, MODEL_TOPIC, READ_FROM_QUERY, type ReadFrom } from "../src/types.js";
+import { CLEAR_UPDATE, DEFAULT_TASK_QUEUE, EVENTS_QUERY, type EventsPage, EVENTS_TOPIC, MODEL_RESTART, MODEL_TOPIC, READ_FROM_QUERY, type ReadFrom } from "../src/types.js";
 import { conversationOf } from "../src/vendor/eve/client/index.js";
 import type { SessionStreamEvent } from "../src/vendor/eve/protocol/session-event.js";
 import { createStreamChecker, data as dataRows, latestData, reply as replyParts, type StoredLine } from "../src/vendor/eve/public/events/index.js";
@@ -991,6 +992,25 @@ describe("hooks Temporal integration", () => {
       `,
     });
 
+    writeAgent("reply-gate", {
+      guard: `
+        import { defineHook } from "@nautilusengineering/teve/hooks";
+        export default defineHook({
+          events: {
+            "delivery.admitted": ({ data }, ctx) => {
+              if (!data.reply) return;
+              const logs = (globalThis as any).__teveHookTestLogs;
+              (logs[ctx.session.id] ??= []).push({ principal: data.principal, ...ctx.session.auth });
+              if (data.deliveryId === "blocked") ctx.cancel("withdrawn");
+            },
+            "delivery.consumed": ({ data }) => {
+              if (data.deliveryId === "failed") throw new Error("audit unavailable");
+            },
+          },
+        });
+      `,
+    });
+
     writeAgent("redirector", {
       guard: `
         import { defineHook } from "@nautilusengineering/teve/hooks";
@@ -1289,6 +1309,47 @@ describe("hooks Temporal integration", () => {
     expect(facts()[stopped]?.outcome).toBe("cancelled");
     expect(consumed).toEqual([expect.objectContaining({ turnId: "turn_1" })]);
     expect(facts().indexOf(consumed[0] as Fact)).toBeGreaterThan(stopped);
+  }, 60_000);
+
+  test("Session.reply attributes the delivery and respects opening hooks before committing text", async () => {
+    const { client } = environment;
+    const agent = "reply-gate";
+    const sessions = sessionOperations({ client, agent, channel: "eve", taskQueue: DEFAULT_TASK_QUEUE });
+    const { sessionId } = await sessions.createSession({});
+    const session = sessions.attachSession(sessionId);
+    const ref = { agent, session: sessionId };
+    const workflowId = sessionWorkflowId(ref);
+    await runTurn({ ...ref, text: "hello", auth: ALICE });
+    const before = mock.model.doStreamCalls.length;
+    const post = async (id: string) => {
+      await session.reply(`  ${id}  `, { idempotencyKey: id, auth: BOB });
+      let last;
+      for await (const event of streamTurn(client, ref, 0, id)) last = event;
+      return last;
+    };
+    expect(await post("blocked")).toMatchObject({ type: "turn.cancelled" });
+    expect(await post("failed")).toMatchObject({ type: "turn.error", message: "audit unavailable" });
+    expect(await post("posted")).toEqual({ type: "turn.end", text: "  posted  " });
+    expect(logs[workflowId]).toEqual(Array(3).fill({
+      principal: { id: "bob", type: "user", issuer: "test" }, current: BOB, initiator: ALICE,
+    }));
+    expect((await getMessages(client, ref)).slice(2)).toEqual([{ role: "assistant", content: "  posted  " }]);
+    expect(mock.model.doStreamCalls).toHaveLength(before);
+
+    const page = await client.workflow.getHandle(workflowId).query<EventsPage, [number]>(EVENTS_QUERY, 0);
+    const translate = sessionLineTranslator(workflowId, 0, { modelEvents: true });
+    const facts = page.events.flatMap(([offset, data]) => {
+      const line = translate({ topic: EVENTS_TOPIC, offset, data });
+      return line && "facts" in line ? line.facts : [];
+    });
+    expect(facts.slice(-6)).toMatchObject([
+      { type: "delivery.admitted", data: { deliveryId: "posted", reply: true } },
+      { type: "turn.started", data: { cause: { deliveryId: "posted" } } },
+      { type: "delivery.consumed", data: { parts: [] } },
+      { type: "content.completed", data: { kind: "text", phase: "reply", value: "  posted  " } },
+      { type: "turn.settled", data: { outcome: "completed" } },
+      { type: "delivery.settled", data: { outcome: "handled" } },
+    ]);
   }, 60_000);
 
   test("opening ctx.cancel stops before model call and lets only the cancelling hook redirect with ctx.continue", async () => {

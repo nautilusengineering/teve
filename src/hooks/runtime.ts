@@ -289,7 +289,10 @@ export function createHookLineTranslator(options: HookTranslatorOptions) {
       for (const [index, slug] of slugs.entries()) {
         const deliveryId = index === 0 ? delivery.id : `${delivery.id}:${slug}`;
         const source: DeliverySource = slug === undefined ? { channel: channelSource } : { channel: channelSource, hook: slug };
-        facts.push({ type: "delivery.admitted", data: { deliveryId, source, ...(principal !== undefined && { principal }) } });
+        facts.push({
+          type: "delivery.admitted",
+          data: { deliveryId, source, ...(principal !== undefined && { principal }), ...(delivery.reply && { reply: true }) },
+        });
         if (!turnOpen) {
           const follows = turns > 0 && !cleared ? turnIdOf(turns - 1) : null;
           cleared = false;
@@ -299,7 +302,7 @@ export function createHookLineTranslator(options: HookTranslatorOptions) {
         facts.push({
           type: "delivery.consumed",
           scope,
-          data: { deliveryId, turnId, parts: [{ kind: "text", text: delivery.text }] },
+          data: { deliveryId, turnId, parts: delivery.reply ? [] : [{ kind: "text", text: delivery.text }] },
         });
         openDeliveries.push(deliveryId);
       }
@@ -338,6 +341,10 @@ export function createHookLineTranslator(options: HookTranslatorOptions) {
         )],
         ended: false,
       };
+    }
+    if (event.type === "message.reply") {
+      const delivery = { id: event.id, text: "", auth: options.auth.current, reply: true as const };
+      return { lines: openingLinesForDeliveries([delivery], atMs ?? Date.now()), ended: false };
     }
     if (event.type === "message.user") {
       const deliveryId = event.id ?? `message_${item.offset}`;
