@@ -101,6 +101,8 @@ export function sessionLineTranslator(
           { type: "delivery.settled", data: { deliveryId: changeId, outcome: "applied" } }
         );
       }
+    } else if (event.type === "call.progress") {
+      return turn?.lines(item).lines[0];
     } else if (turn !== undefined) {
       if (
         event.type === "tool.result" &&
