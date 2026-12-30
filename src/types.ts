@@ -438,9 +438,10 @@ export type ToolOutputMode = "views-v1";
 
 /** What the workflow knows about a tool. The `execute` function stays in the worker. */
 export type DeferredTarget = Pick<ToolManifest,
-  "name" | "timeout" | "retries" | "approval" | "authoredWorkflow" | "outputMode" | "readOnly" | "endsTurn"> & { source: string };
+  "name" | "timeout" | "retries" | "approval" | "authoredWorkflow" | "outputMode" | "readOnly" | "endsTurn" | "activityLabel"> & { source: string };
 
 export interface ToolManifest {
+  activityLabel?: "dynamic" | "hidden";
   deferredTargets?: DeferredTarget[];
   protectedConnections?: string[];
   subscription?: true;
@@ -609,8 +610,8 @@ export type SessionEvent =
   | ({ type: "question.asked" } & AskedQuestion)
   | ({ type: "signin.asked" } & AskedSignIn)
   | { type: "signin.settled"; attemptId: string; name: string; outcome: SignInEnding; reason?: string }
-  | { type: "tool.call"; callId: string; tool: string; input: unknown; delegated?: true }
-  | { type: "tool.result"; callId: string; tool: string; output: unknown }
+  | { type: "tool.call"; callId: string; tool: string; input: unknown; delegated?: true; hidden?: true }
+  | { type: "tool.result"; callId: string; tool: string; output: unknown; label?: string }
   | { type: "tool.error"; callId: string; tool: string; message: string }
   | { type: "turn.end"; text: string; data?: unknown }
   | { type: "turn.error"; message: string }

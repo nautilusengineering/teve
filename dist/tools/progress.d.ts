@@ -1,5 +1,6 @@
 export interface ProgressPublisher {
-    publish(update: unknown): void;
+    start(label: string): void;
+    publish(update: unknown, label?: string): void;
     close(): Promise<void>;
 }
 export declare function callProgress(callId: string, signal: AbortSignal, warn: (message: string) => void): ProgressPublisher;

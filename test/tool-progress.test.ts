@@ -7,6 +7,7 @@ import type { Client } from "@temporalio/client";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { afterAll, beforeAll, expect, expectTypeOf, test } from "vitest";
+import { z } from "zod";
 import { createChannelHandler } from "../src/channels/host.js";
 import { serveChannels } from "../src/channels/server.js";
 import { cancelTurn, sendMessage, streamTurn, type SessionOutput } from "../src/client.js";
@@ -14,6 +15,7 @@ import { temporalCliPath } from "../src/connect.js";
 import { defineTool } from "../src/define.js";
 import { adapt } from "../src/sandbox/builtin-tools.js";
 import { toolOutput } from "../src/tools/index.js";
+import { toolLabels } from "../src/tools/labels.js";
 import { toolOutputOf } from "../src/tools/progress.js";
 import { Client as EveClient, SessionStore } from "../src/vendor/eve/client/index.js";
 import { callPreview, calls, callState } from "../src/vendor/eve/public/events/index.js";
@@ -42,6 +44,38 @@ const tool = (body: string, extra = "") => `
   };`;
 
 const TOOLS: Record<string, string> = {
+  labeled: tool(`async *execute({ project }) {
+    yield { phase: "collecting" };
+    return { project, rows: 3 };
+  }`, `label: {
+    start: ({ project }) => "  Build\\n" + project,
+    delta: ({ project }, { phase }) => project + " is " + phase,
+    complete: ({ project }, { rows }) => "Built " + project + " with " + rows + " rows",
+  },
+  toModelOutput: ({ rows }) => ({ type: "text", value: "Rows " + rows }),`),
+  bad_label: tool(`async *execute({ file }) {
+    appendFileSync(file, "ran");
+    yield { phase: "working" };
+    return { output: "original", inlineAuthResult: "v2", error: "data" };
+  }`, `retries: 2, label: {
+    start(input) { input.file = "wrong"; throw new Error("bad start"); },
+    delta(_input, update) { const text = update.phase; update.phase = "changed"; return text; },
+    complete(_input, result) { result.output = "wrong"; throw new Error("bad completion"); },
+  },`),
+  label_secret: tool(`async *execute(_input, ctx) {
+    await ctx.getToken({ getToken: async () => ({ token: ${JSON.stringify(SECRET)} }) });
+    yield "safe";
+    return "done";
+  }`, `label: {
+    start: () => "Fetching",
+    delta: () => ${JSON.stringify(SECRET)},
+    complete: () => ${JSON.stringify(Buffer.from(SECRET).toString("base64"))},
+  },`),
+  quiet: tool(`execute() { return "ok"; }`, "label: false,"),
+  failed_label: tool(`execute() { throw new Error("failed"); }`, `label: {
+    start: () => "  ",
+    complete: ({ file }) => appendFileSync(file, "completed"),
+  },`),
   steps: tool(`async *execute({ steps, pause = 0, result }) {
     for (const step of steps) { yield step; await setTimeout(pause); }
     if (result !== undefined) return result;
@@ -133,6 +167,55 @@ const progressOf = (outputs: SessionOutput[]) =>
 
 const resultOf = (outputs: SessionOutput[]) =>
   outputs.find((output) => output.type === "tool.result" || output.type === "tool.error");
+
+test.each(["fetcher", "coder"])("agent %s streams activity text separately from output", async (agent) => {
+  const outputs = await run("labels", "labeled", { project: "Atlas" }, agent);
+  expect(outputs.filter((event) => event.type === "call.progress")).toMatchObject([
+    { output: null, label: "Build Atlas" },
+    { output: { phase: "collecting" }, label: "Atlas is collecting" },
+  ]);
+  expect(resultOf(outputs)).toMatchObject({
+    type: "tool.result", label: "Built Atlas with 3 rows", output: { project: "Atlas", rows: 3 },
+  });
+  const prompt = JSON.stringify(mock.model.doStreamCalls.at(-1)?.prompt);
+  expect(prompt).toContain("Rows 3");
+  expect(prompt).not.toMatch(/Built Atlas|Build Atlas|collecting/);
+});
+
+test("throwing label callbacks cannot mutate data or repeat an effect", async () => {
+  const file = path.join(root, "label-effects");
+  const outputs = await run("bad-label", "bad_label", { file });
+  expect(readFileSync(file, "utf8")).toBe("ran");
+  expect(progressOf(outputs)).toEqual([{ phase: "working" }]);
+  expect(resultOf(outputs)).toMatchObject({
+    type: "tool.result", label: "working", output: { output: "original", inlineAuthResult: "v2", error: "data" },
+  });
+});
+
+test("credential labels retain the last safe text without failing the call", async () => {
+  const outputs = await run("label-secret", "label_secret");
+  expect(JSON.stringify(outputs)).not.toContain(SECRET);
+  expect(JSON.stringify(outputs)).not.toContain(Buffer.from(SECRET).toString("base64"));
+  expect(outputs.filter((event) => event.type === "call.progress").map((event) => event.label)).toEqual(["Fetching", "Fetching"]);
+  expect(resultOf(outputs)).toMatchObject({ type: "tool.result", label: "Fetching", output: "done" });
+});
+
+test("no completion callback runs on failure and empty starts publish nothing", async () => {
+  const file = path.join(root, "failed-label");
+  const outputs = await run("failed-label", "failed_label", { file });
+  expect(progressOf(outputs)).toEqual([]);
+  expect(resultOf(outputs)?.type).toBe("tool.error");
+  expect(existsSync(file)).toBe(false);
+});
+
+test.each([["labeled", "Built Atlas with 3 rows"], ["quiet", undefined]])("eve projects %s activity", async (name, label) => {
+  const { session } = await eve.sessions.create({ message: `call ${name} ${JSON.stringify({ project: "Atlas" })}` });
+  const store = new SessionStore({ session });
+  void store.resume().catch(() => undefined);
+  const current = () => calls(store.snapshot.view)[0];
+  await expect.poll(() => current()?.state, { timeout: 15_000 }).toBe("completed");
+  expect(current()).toMatchObject(label === undefined ? { hidden: true, name } : { label, name });
+}, 20_000);
 
 test.each(["fetcher", "coder"])("agent %s streams each step before the result", async (agent) => {
   const outputs = await run("steps", "steps", { steps: ["one", { step: "two" }, 3], pause: 1_100, result: "all done" }, agent);
@@ -299,4 +382,27 @@ test("toModelOutput is typed by what the tool settles with", () => {
     async *execute() { yield { step: 1 }; },
     toModelOutput: (output) => { expectTypeOf(output).toEqualTypeOf<{ step: number }>(); return toolOutput.text(""); },
   });
+});
+
+test("activity callbacks infer generator snapshots and the final return separately", () => {
+  defineTool({
+    description: "Report", inputSchema: z.object({ project: z.string() }),
+    async *execute({ project }) { yield { phase: project }; return { rows: 3 }; },
+    label: {
+      start: ({ project }) => project.toUpperCase(),
+      delta: (_input, partial) => partial.phase,
+      complete: (_input, output) => String(output.rows),
+    },
+  });
+});
+
+test("activity text is bounded and invalid replacements retain the prior label", () => {
+  const project = toolLabels({ label: {
+    start: () => "X".repeat(520),
+    delta: () => " \n\t",
+    complete: () => Promise.reject(new Error("invalid async callback")) as never,
+  } }, {}, () => true);
+  expect(project("start")).toBe("X".repeat(500));
+  expect(project("delta", {})).toBe("X".repeat(500));
+  expect(project("complete", {})).toBe("X".repeat(500));
 });

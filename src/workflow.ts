@@ -482,10 +482,6 @@ interface SessionTools {
     call: PromptCall, caller: ToolSessionRef,
     run: (phase?: InlineAuthPhase) => Promise<SandboxToolResult>,
   ): Promise<SandboxToolResult>;
-  callInlineTool(
-    call: PromptCall, caller: ToolSessionRef,
-    run: (phase?: InlineAuthPhase) => Promise<SandboxToolResult>,
-  ): Promise<unknown>;
 }
 
 function isInlineToolResult(result: unknown, expectsLegacyEnvelope: boolean): result is SandboxToolResult {
@@ -723,7 +719,7 @@ function toolRuns(
             const activity = phase === undefined ? invoke : runOnceWithoutSandbox;
             return (await activity(args)) as SandboxToolResult;
           });
-          if (result.workflowSuspend === undefined) return result.views ?? result.output;
+          if (result.workflowSuspend === undefined) return result;
           const { suspend, entries: added } = result.workflowSuspend;
           entries.push(...added);
           assertWorkflowToolBudget(entries, cumulativeBytes);
@@ -742,32 +738,33 @@ function toolRuns(
         }
       };
 
-      const runAuthoredTool = async (request: RunToolInput, call: PromptCall) => {
+      const runAuthoredTool = async (request: RunToolInput, call: PromptCall): Promise<SandboxToolResult> => {
         const caller = session.toolSession();
         const invoke = !agent.sandbox && wf.patched("ws4-tool-heartbeats") ? runHeartbeatingTool : runTool;
         const rawResults = wf.patched("raw-inline-tool-results");
         if (!rawResults && !agent.inlineToolAuth) {
           const args = { ...request, session: caller };
-          if (!agent.sandbox) return await invoke(args);
+          if (!agent.sandbox) return { output: await invoke(args) };
           const result = await runInSandbox(args);
           if (result.error !== undefined) throw new Error(result.error);
-          return result.views ?? result.output;
+          return result;
         }
 
         // Already dispatched calls from the earlier protocol can still return their recorded envelopes.
         const legacyMode = rawResults ? undefined : agent.inlineToolAuth === "v2" ? "v2" : "v1";
-        return await session.callInlineTool(call, caller, async (phase) => {
+        return await session.runInlineStep(call, caller, async (phase) => {
+          const envelope = manifest.activityLabel === "dynamic" && phase === undefined && !agent.sandbox ? "v2" : legacyMode;
           const args = {
             ...request, session: caller,
-            ...(legacyMode !== undefined && { inlineAuthMode: legacyMode }),
+            ...(envelope !== undefined && { inlineAuthMode: envelope }),
             ...(phase !== undefined && { inlineAuthPhase: phase }),
           } satisfies RunToolInput;
           if (agent.sandbox) return await runInSandbox(args);
           try {
             const activity = phase === undefined ? invoke : legacyMode === undefined ? runOnceWithoutSandbox : runToolOnce;
             const result = await activity(args);
-            if (phase !== undefined || legacyMode !== undefined) {
-              if (isInlineToolResult(result, legacyMode !== "v2")) return result;
+            if (phase !== undefined || envelope !== undefined) {
+              if (isInlineToolResult(result, envelope !== "v2")) return result;
             }
             return { output: result };
           } catch (error) {
@@ -805,6 +802,7 @@ function toolRuns(
             !agent.approvalExemptSignIns?.includes(name ?? ""))));
         const interactive = gated || clientSchema !== undefined || programOwner !== undefined;
         const call = { callId, tool: manifest.name };
+        const visibility = manifest.activityLabel === "hidden" ? { hidden: true as const } : {};
         let announced = false;
         let taskStarted = false;
         const requested = (value?: JSONValue) => {
@@ -814,19 +812,25 @@ function toolRuns(
           events.publish({
             type: "call.requested", callId, owner: programOwner === undefined ? { turnId: session.protocolTurnId() } : { callId: programOwner },
             capability: {
+              ...visibility,
               kind: manifest.workflow === "agent" ? "agent" : manifest.name === "load_skill" ? "skill" : "tool",
               name: manifest.name === "load_skill" ? catalogCallName(value) ?? manifest.name : manifest.name,
             },
             ...(value !== undefined && { input: value as ProtocolJson }),
           });
         };
-        const completed = (output: unknown) => {
-          if (interactive && !taskStarted) events.publish({ type: "call.settled", callId, outcome: "completed", output: output as ProtocolJson });
-          if (gated || !interactive || taskStarted || programOwner !== undefined) events.publish({ type: "tool.result", ...call, output }, interactive ? true : undefined);
+        const completed = (output: unknown, label?: string) => {
+          const presentation = label === undefined ? {} : { label };
+          if (interactive && !taskStarted) events.publish({
+            type: "call.settled", callId, outcome: "completed", output: output as ProtocolJson, ...presentation,
+          });
+          if (gated || !interactive || taskStarted || programOwner !== undefined) {
+            events.publish({ type: "tool.result", ...call, output, ...presentation }, interactive ? true : undefined);
+          }
         };
         const delegated = manifest.workflow === "agent" || manifest.program?.mode === "task";
         if (gated || !interactive || programOwner !== undefined) {
-          events.publish({ type: "tool.call", ...call, input, ...(delegated && { delegated: true }) }, interactive ? true : undefined);
+          events.publish({ type: "tool.call", ...call, ...visibility, input, ...(delegated && { delegated: true }) }, interactive ? true : undefined);
         }
         try {
           if (resolution?.error) throw resolution.error;
@@ -908,19 +912,24 @@ function toolRuns(
           const promptCall: PromptCall = programOwner !== undefined && wf.patched("clean-up-program-prompts")
             ? { ...call, program: true } : call;
           if (manifest.endsTurn && session.workingTasks?.()) throw new Error("Wait for working tasks before ending the turn.");
-          const output = manifest.subscription
-            ? await session.runSubscriptionTool(request)
-            : manifest.workflow
-              ? await runWorkflowTool(manifest, input, call.callId, session, request, startTask, programTools, promptCall.program)
-              : manifest.connection
-                ? await session.callConnection(
-                    promptCall,
-                    (extra) => runConnectionTool({ ...request, ...extra }),
-                    { turn: request.turn, offering: request.offering },
-                  )
-                : manifest.authoredWorkflow
-                  ? await runAuthoredWorkflowTool(request, promptCall)
-                  : await runAuthoredTool(request, promptCall);
+          let output: unknown;
+          let label: string | undefined;
+          if (manifest.subscription) output = await session.runSubscriptionTool(request);
+          else if (manifest.workflow) {
+            output = await runWorkflowTool(manifest, input, call.callId, session, request, startTask, programTools, promptCall.program);
+          } else if (manifest.connection) {
+            output = await session.callConnection(
+              promptCall,
+              (extra) => runConnectionTool({ ...request, ...extra }),
+              { turn: request.turn, offering: request.offering },
+            );
+          } else {
+            const result = manifest.authoredWorkflow
+              ? await runAuthoredWorkflowTool(request, promptCall)
+              : await runAuthoredTool(request, promptCall);
+            output = result.views ?? result.output;
+            label = result.label;
+          }
           if (manifest.outputMode === "views-v1" && isToolResultViews(output)) {
             const raw = output;
             const views = budget(raw, !wf.patched("tool-result-budget-v2"));
@@ -938,10 +947,10 @@ function toolRuns(
               ...(raw.attachments?.length && { attachments: raw.attachments }),
               ...(fullResult && { fullResult }),
             } : views.clientOutput;
-            completed(client);
+            completed(client, label);
             return programOwner === undefined ? views : raw.clientOutput;
           }
-          completed(output);
+          completed(output, label);
           return output;
         } catch (error) {
           const cancelled = session.cancelled() || wf.isCancellation(error);
@@ -2742,10 +2751,6 @@ export async function agentSession(input: SessionInput): Promise<void> {
       }
       if (result.error !== undefined) throw new Error(result.error);
       return result;
-    },
-    async callInlineTool(call, caller, run) {
-      const result = await tools.runInlineStep(call, caller, run);
-      return result.views ?? result.output;
     },
     async ask({ program, ...call }, question, exclusive) {
       if (child !== undefined) forwardChildInteraction("question");

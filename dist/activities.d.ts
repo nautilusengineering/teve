@@ -84,6 +84,7 @@ export interface RunSandboxToolInput extends RunToolInput {
     sandboxSession: string;
 }
 export interface SandboxToolResult {
+    label?: string;
     inlineAuthResult?: "v2";
     output?: unknown;
     views?: ToolResultViews;

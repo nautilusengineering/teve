@@ -70,7 +70,7 @@ import {
 import { PROGRAM_LIMITS } from "./execution/code-mode/limits.js";
 import { callableInProgram } from "./execution/code-mode/catalog.js";
 import type { ProgramStepInput } from "./execution/code-mode/types.js";
-import { type AgentRegistry, type LoadedAgent, type LoadedTool, type DynamicTurn, checkEndsTurn, endsTurnDescription, toSchema } from "./loader.js";
+import { type AgentRegistry, type LoadedAgent, type LoadedTool, type DynamicTurn, activityLabelOf, checkEndsTurn, endsTurnDescription, toSchema } from "./loader.js";
 import {
   type HookCheckpoint,
   runHookLinesSegment,
@@ -115,6 +115,7 @@ import { msToNumber } from "@temporalio/common/lib/time.js";
 import { artifactScope, releaseToolArtifactMedia, toolArtifactTarget, updateToolArtifactLease, type ToolArtifactStorage } from "./tool-artifacts.js";
 import { archiveToolClientResult, projectStoredToolResult } from "./tools/media-result.js";
 import { withToolMedia } from "./tools/read-file-media.js";
+import { toolLabels } from "./tools/labels.js";
 import { callProgress, toolOutputOf } from "./tools/progress.js";
 import type { ScheduleHost } from "./schedules/shims/eve.js";
 import { readSessionStream } from "./session-stream.js";
@@ -216,6 +217,7 @@ export interface RunSandboxToolInput extends RunToolInput {
 }
 
 export interface SandboxToolResult {
+  label?: string;
   inlineAuthResult?: "v2";
   output?: unknown;
   views?: ToolResultViews;
@@ -951,6 +953,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
           ...(tool.definition.approval !== undefined && { approval: true as const }),
           ...(tool.definition.execute !== undefined && tool.definition.readOnly === true && { readOnly: true as const }),
           ...(endsTurn && { endsTurn: true as const }),
+          ...activityLabelOf(tool.definition),
           ...(tool.definition.toModelOutput && { outputMode: "views-v1" as const }),
         };
       })
@@ -1187,30 +1190,35 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
             requireAuth: authorization.requireAuth,
           };
           const definition = tool.definition;
+          const label = toolLabels(definition, value, authorization.safeOutput);
+          const progress = args.programTool
+            ? undefined
+            : callProgress(args.callId, context.cancellationSignal, (message) => log.warn(message, { tool: args.tool }));
           let rawOutput: unknown;
-          if (isAuthoredWorkflowTool(definition)) {
-            const outcome = await runWorkflowToolExecution(
-              definition, value, baseCtx, args.workflowTool!.entries, context.cancellationSignal,
-            );
-            if (outcome.kind === "suspend") return { workflowSuspend: outcome.workflowSuspend };
-            rawOutput = outcome.output;
-          } else {
-            const progress = args.programTool
-              ? undefined
-              : callProgress(args.callId, context.cancellationSignal, (message) => log.warn(message, { tool: args.tool }));
-            try {
+          try {
+            if (progress && !args.inlineAuthPhase && !args.workflowTool?.entries.length) {
+              const start = label("start");
+              if (start) progress.start(start);
+            }
+            if (isAuthoredWorkflowTool(definition)) {
+              const outcome = await runWorkflowToolExecution(
+                definition, value, baseCtx, args.workflowTool!.entries, context.cancellationSignal,
+              );
+              if (outcome.kind === "suspend") return { workflowSuspend: outcome.workflowSuspend };
+              rawOutput = outcome.output;
+            } else {
               rawOutput = await toolOutputOf(
                 (executeTool as (input: unknown, ctx: ToolContext) => unknown).call(definition, value, baseCtx),
                 (update) => {
                   if (!authorization.safeOutput(update)) {
                     throw new Error("The tool put a credential in a progress update. Yield a status without it instead.");
                   }
-                  progress?.publish(update);
+                  progress?.publish(update, label("delta", update));
                 },
               );
-            } finally {
-              await progress?.close();
             }
+          } finally {
+            await progress?.close();
           }
           const auth = await authorization.interrupted();
           if (auth.error !== undefined || auth.inlineAuth?.request || auth.inlineAuth?.started) return auth;
@@ -1221,7 +1229,9 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
           if (args.programTool && !authorization.safeOutput(output)) {
             return { ...auth, error: "The tool returned a credential in its result. Return data fetched with the credential instead." };
           }
-          if (args.outputMode !== "views-v1") return { ...auth, output: output ?? null };
+          const completed = context.cancellationSignal.aborted ? undefined : label("complete", output);
+          const presentation = completed === undefined ? {} : { label: completed };
+          if (args.outputMode !== "views-v1") return { ...auth, ...presentation, output: output ?? null };
           const target = await artifactTarget(msToNumber(agent.manifest.sessionTimeout));
           const views = await withToolMedia(target !== undefined, () =>
             projectStoredToolResult(tool.definition, output, {
@@ -1230,7 +1240,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
               getSandbox: async () => (sandboxed ? await getSandbox() : undefined),
             }, { target, signal: context.cancellationSignal, allowProjection: authorization.safeOutput })
           );
-          return { ...auth, views };
+          return { ...auth, ...presentation, views };
         }));
         return { ...result, sandbox: await patch() };
       }, { enabled: Boolean(context.info.heartbeatTimeoutMs) });

@@ -11,17 +11,32 @@ export function callProgress(callId, signal, warn) {
     let sentAt = 0;
     let sent;
     let warned = false;
+    const emit = (output, label) => {
+        if (signal.aborted)
+            return;
+        try {
+            stream ??= WorkflowStreamClient.fromWithinActivity({ batchInterval: "100 milliseconds" });
+            stream.topic(EVENTS_TOPIC).publish({
+                type: "call.progress", callId, output, ...(label !== undefined && { label }), at: Date.now(),
+            });
+        }
+        catch {
+            warn("A progress update was not published.");
+        }
+    };
     const send = () => {
         timer = undefined;
         if (pending === undefined || signal.aborted)
             return;
-        stream ??= WorkflowStreamClient.fromWithinActivity({ batchInterval: "100 milliseconds" });
-        stream.topic(EVENTS_TOPIC).publish({ type: "call.progress", callId, output: pending.output, at: Date.now() });
+        emit(pending.output, pending.label);
         pending = undefined;
         sentAt = Date.now();
     };
     return {
-        publish(update) {
+        start(label) {
+            emit(null, label);
+        },
+        publish(update, label) {
             const json = JSON.stringify(update);
             if (json === undefined || json === sent)
                 return;
@@ -32,7 +47,7 @@ export function callProgress(callId, signal, warn) {
                 return;
             }
             sent = json;
-            pending = { output: JSON.parse(json) };
+            pending = { output: JSON.parse(json), label };
             if (timer !== undefined)
                 return;
             const wait = sentAt + PROGRESS_INTERVAL_MS - Date.now();

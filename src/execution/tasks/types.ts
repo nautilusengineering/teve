@@ -96,7 +96,7 @@ export interface ChildInteractionClose {
 
 export type TaskEvent =
   | { type: "task.started"; taskId: string; name: string; kind: "agent" | "tool"; startedBy: { callId: string } }
-  | { type: "call.progress"; callId: string; taskId?: string; output: JSONValue }
+  | { type: "call.progress"; callId: string; taskId?: string; output: JSONValue; label?: string }
   | { type: "call.started"; taskId: string; callId: string }
   | { type: "child.opened"; sessionId: string; name: string; stream: string; owner: { callId: string } }
   | ({ type: "call.settled"; taskId: string; callId: string } & (
