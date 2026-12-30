@@ -14,13 +14,14 @@ import { defineSearchAttributeKey, HandlerUnfinishedPolicy } from "@temporalio/c
 import { msToNumber } from "@temporalio/common/lib/time.js";
 import * as wf from "@temporalio/workflow";
 import { decodePayloadWire, encodePayloadWire, WorkflowStream, } from "@temporalio/workflow-streams/workflow";
-import { experimental_createSteering, generateText, jsonSchema, Output, stepCountIs, streamText, tool, } from "ai";
+import { experimental_createSteering, generateText, jsonSchema, NoSuchToolError, Output, stepCountIs, streamText, tool, } from "ai";
 import { afterCompaction, CHECKPOINT_MARKER, CompactionOverLimitError, compactionLimits, carriedCompaction, compactMessages, conversationTokens, DEFAULT_COMPACTION_THRESHOLD, estimateTokens, HANDOFF_REQUEST, inputTokenCount, shouldCompact, startsWithMessages, withMeasurement, } from "./compaction.js";
 import { EPHEMERAL_CONTEXT_MAX_BYTES, EPHEMERAL_CONTEXT_MAX_ITEMS, rootMessage, utf8Length, validateEphemeralContext, } from "./shared.js";
 import { clientToolDeclarations, clientToolValue } from "./client-tool-schema.js";
 import { withClientTools } from "./client-tool-turn.js";
 import { activityModels } from "./workflow-model.js";
 import { hasClearHooks, hasOpeningHooks, hasSessionEndHooks, HOOK_ACTION_SIGNAL, } from "./hooks/types.js";
+import { isObject } from "./vendor/eve/shared/guards.js";
 import { applyStepDelta, carriedDynamicMemos, dynamicPage, DYNAMIC_CARRY_BYTES, DYNAMIC_FRAME_BYTES, DYNAMIC_RUN_BYTES, DYNAMIC_SNAPSHOT_LIMIT, DYNAMIC_SNAPSHOT_PAGED, DYNAMIC_TURN_BYTES, } from "./dynamic-state.js";
 import { APPROVAL_ID_PREFIX, APPROVAL_OPTIONS, APPROVAL_TIMEOUT_MS, RELAY_ID_PREFIX, identified, Interactions, samePrincipal, CLIENT_TOOL_TIMEOUT_MS, } from "./interactions.js";
 import { KEEP_WARM_MAX_OUTPUT_TOKENS, keepWarmOptions, withoutLastAnswer } from "./keep-warm.js";
@@ -361,6 +362,30 @@ function completedStep(step) {
     };
 }
 const deferredTarget = (manifest, input) => manifest.deferredTargets?.find((target) => target.name === catalogCallName(input));
+function deferredRoute(agent, choice) {
+    if (choice === "none" || (typeof choice === "object" && choice.toolName !== CALL_TOOL_NAME))
+        return;
+    return agent.tools.find((tool) => tool.name === CALL_TOOL_NAME && tool.deferredTargets?.length);
+}
+function repairDeferredToolCall(route) {
+    return async ({ toolCall, tools, error }) => {
+        const { toolName: name, providerExecuted } = toolCall;
+        const catalog = route();
+        if (!catalog || !NoSuchToolError.isInstance(error) || providerExecuted || Object.hasOwn(tools, name) ||
+            !Object.hasOwn(tools, catalog.name) || !deferredTarget(catalog, { name }))
+            return null;
+        let input;
+        try {
+            input = toolCall.input.trim() === "" ? {} : JSON.parse(toolCall.input);
+        }
+        catch {
+            return null;
+        }
+        if (!isObject(input))
+            return null;
+        return { ...toolCall, toolName: catalog.name, input: JSON.stringify({ name, input }) };
+    };
+}
 function toolRuns(agent, events, sandbox, session, turn) {
     const budget = toolResultBudget();
     const hasToolProgram = agent.tools.some(({ program }) => program?.tools === true);
@@ -4143,6 +4168,7 @@ export async function agentSession(input) {
                     let lastModelSnapshot = openingId;
                     let effective = openingCatalog;
                     const perStep = descriptor?.perStep === true;
+                    const canRepair = perStep || openingCatalog.tools.some((tool) => tool.deferredTargets?.length);
                     const prepares = perStep || descriptor?.prepare === true;
                     if (descriptor !== undefined) {
                         const matchingProfile = !perStep && dynamicCompactionProfile === compactionProfileOf(agent);
@@ -4182,8 +4208,11 @@ export async function agentSession(input) {
                         suffix = new Set();
                         rebased = undefined;
                         steering = experimental_createSteering();
+                        let directive;
                         const result = streamText({
                             experimental_steering: steering,
+                            repairToolCall: canRepair && wf.patched("repair-deferred-tool-calls")
+                                ? repairDeferredToolCall(() => deferredRoute(effective, directive?.toolChoice)) : undefined,
                             // A workflow cannot download a file. The worker reads each file when it calls the model.
                             experimental_download: async (requests) => requests.map(() => null),
                             model: provider.languageModel(agent.model),
@@ -4234,7 +4263,6 @@ export async function agentSession(input) {
                                     compaction = withMeasurement(compaction, { inputTokens: previous.usage.inputTokens, prompt, overhead });
                                 }
                                 let settings;
-                                let directive;
                                 if (prepares && descriptor !== undefined) {
                                     for (const steer of experimental_steeringMessages ?? []) {
                                         stepIdentity = steeringIdentities.get(steer) ?? stepIdentity;

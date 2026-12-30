@@ -30,6 +30,7 @@ import {
   jsonSchema,
   type LogWarningsFunction,
   type ModelMessage,
+  NoSuchToolError,
   type PrepareStepResult,
   Output,
   type StopCondition,
@@ -37,6 +38,7 @@ import {
   stepCountIs,
   streamText,
   type SystemModelMessage,
+  type ToolCallRepairFunction,
   type ToolSet,
   tool,
 } from "ai";
@@ -90,6 +92,7 @@ import {
   type HookTurnResult,
 } from "./hooks/types.js";
 import type { ErrorInfo } from "./vendor/eve/protocol/session-events/envelope.js";
+import { isObject } from "./vendor/eve/shared/guards.js";
 import {
   applyStepDelta, carriedDynamicMemos, dynamicPage, type DynamicPageCursor,
   DYNAMIC_CARRY_BYTES, DYNAMIC_FRAME_BYTES, DYNAMIC_RUN_BYTES, DYNAMIC_SNAPSHOT_LIMIT, DYNAMIC_SNAPSHOT_PAGED,
@@ -637,6 +640,28 @@ type ToolRun = (input: unknown, callId: string, programOwner?: string) => Promis
 
 const deferredTarget = (manifest: ToolManifest, input: unknown) =>
   manifest.deferredTargets?.find((target) => target.name === catalogCallName(input));
+
+function deferredRoute(agent: AgentManifest, choice?: StepPreparation["toolChoice"]) {
+  if (choice === "none" || (typeof choice === "object" && choice.toolName !== CALL_TOOL_NAME)) return;
+  return agent.tools.find((tool) => tool.name === CALL_TOOL_NAME && tool.deferredTargets?.length);
+}
+
+function repairDeferredToolCall(route: () => ToolManifest | undefined): ToolCallRepairFunction<ToolSet> {
+  return async ({ toolCall, tools, error }) => {
+    const { toolName: name, providerExecuted } = toolCall;
+    const catalog = route();
+    if (!catalog || !NoSuchToolError.isInstance(error) || providerExecuted || Object.hasOwn(tools, name) ||
+        !Object.hasOwn(tools, catalog.name) || !deferredTarget(catalog, { name })) return null;
+    let input: unknown;
+    try {
+      input = toolCall.input.trim() === "" ? {} : JSON.parse(toolCall.input);
+    } catch {
+      return null;
+    }
+    if (!isObject(input)) return null;
+    return { ...toolCall, toolName: catalog.name, input: JSON.stringify({ name, input }) };
+  };
+}
 
 function toolRuns(
   agent: AgentManifest,
@@ -4468,6 +4493,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
           let lastModelSnapshot = openingId;
           let effective = openingCatalog;
           const perStep = descriptor?.perStep === true;
+          const canRepair = perStep || openingCatalog.tools.some((tool) => tool.deferredTargets?.length);
           const prepares = perStep || descriptor?.prepare === true;
           if (descriptor !== undefined) {
             const matchingProfile = !perStep && dynamicCompactionProfile === compactionProfileOf(agent);
@@ -4510,8 +4536,11 @@ export async function agentSession(input: SessionInput): Promise<void> {
             suffix = new Set();
             rebased = undefined;
             steering = experimental_createSteering();
+            let directive: StepPreparation | undefined;
             const result = streamText({
               experimental_steering: steering,
+              repairToolCall: canRepair && wf.patched("repair-deferred-tool-calls")
+                ? repairDeferredToolCall(() => deferredRoute(effective, directive?.toolChoice)) : undefined,
               // A workflow cannot download a file. The worker reads each file when it calls the model.
               experimental_download: async (requests) => requests.map(() => null),
               model: provider.languageModel(agent.model),
@@ -4559,7 +4588,6 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   compaction = withMeasurement(compaction, { inputTokens: previous.usage.inputTokens, prompt, overhead });
                 }
                 let settings: PrepareStepResult<ToolSet>;
-                let directive: StepPreparation | undefined;
                 if (prepares && descriptor !== undefined) {
                   for (const steer of experimental_steeringMessages ?? []) {
                     stepIdentity = steeringIdentities.get(steer) ?? stepIdentity;
