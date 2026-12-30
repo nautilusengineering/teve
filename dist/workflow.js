@@ -2652,7 +2652,7 @@ export async function agentSession(input) {
                             ? turnCall.system
                             : [turnCall.system];
                         const response = await generateText({
-                            model: provider.languageModel(agent.model),
+                            model: provider.languageModel(agent.model, turnCall.caller),
                             ...(systemPrompt !== "" && { system: systemPrompt }),
                             messages: requestMessages,
                             ...(declarationTools !== undefined &&
@@ -2683,7 +2683,7 @@ export async function agentSession(input) {
             const summaryReasoning = agent.compaction?.reasoning ??
                 (agent.compaction?.model === undefined ? agent.reasoning : undefined);
             const summary = await generateText({
-                model: provider.languageModel(agent.compaction?.model ?? agent.model),
+                model: provider.languageModel(agent.compaction?.model ?? agent.model, turnCall?.caller),
                 system,
                 messages: [{ role: "user", content: prompt }],
                 ...((agent.dynamicDefinitions !== undefined && agent.compaction?.model !== undefined)
@@ -3864,6 +3864,7 @@ export async function agentSession(input) {
                         ...(schedule !== undefined && { schedule }),
                         ...(child !== undefined && { parent: child.parent }),
                     };
+                    const caller = batch.every((message) => taskOwner(messageCaller(message)) === taskOwner(ref.auth)) ? ref.auth : null;
                     const openingId = `${ref.id}:opening`;
                     dynamicFrames.set(openingId, {
                         frame: { turn: ref, identity: turnIdentity(), input: openingParts, messages: messages.slice(), stepNumber: 0 },
@@ -4186,7 +4187,7 @@ export async function agentSession(input) {
                             experimental_steering: steering,
                             // A workflow cannot download a file. The worker reads each file when it calls the model.
                             experimental_download: async (requests) => requests.map(() => null),
-                            model: provider.languageModel(agent.model),
+                            model: provider.languageModel(agent.model, caller),
                             ...(!perStep && agent.reasoning !== undefined && { reasoning: agent.reasoning }),
                             ...(!perStep && agent.maxOutputTokens !== undefined && { maxOutputTokens: agent.maxOutputTokens }),
                             system: call.system,
@@ -4322,7 +4323,7 @@ export async function agentSession(input) {
                                         delete call.tools[name];
                                     Object.assign(call.tools, current.tools);
                                     settings = {
-                                        model: provider.languageModel(resolved.model),
+                                        model: provider.languageModel(resolved.model, caller),
                                         instructions: current.system,
                                         providerOptions: current.providerOptions,
                                         maxOutputTokens: resolved.maxOutputTokens,
@@ -4348,6 +4349,7 @@ export async function agentSession(input) {
                                 suffix = new Set(append);
                                 const baseStepProviderOptions = (settings?.providerOptions ?? call.providerOptions);
                                 lastCompactionTurnCall = {
+                                    caller,
                                     system: settings?.instructions ?? call.system,
                                     tools: call.tools,
                                     providerOptions: baseStepProviderOptions,
@@ -4420,12 +4422,7 @@ export async function agentSession(input) {
                                     sequence,
                                     input: turnInput,
                                     step: stepNumber,
-                                }, {
-                                    system: settings?.instructions ?? call.system,
-                                    tools: call.tools,
-                                    providerOptions: baseStepProviderOptions,
-                                    caching,
-                                });
+                                }, lastCompactionTurnCall);
                                 const headLength = compactionHeadLength(base);
                                 const activeUserInstructions = effective.userInstructions ?? [];
                                 const reannounced = pendingUserInstructions(activeUserInstructions, userMessageTexts(base));
@@ -4590,6 +4587,7 @@ export async function agentSession(input) {
                                 turn: ref,
                                 step: stepBase + steps.length,
                                 turnCall: lastCompactionTurnCall ?? {
+                                    caller,
                                     system: call.system,
                                     tools: call.tools,
                                     providerOptions: call.providerOptions,

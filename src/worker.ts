@@ -13,12 +13,13 @@ import {
   Worker,
   type WorkerOptions,
 } from "@temporalio/worker";
-import { gateway, wrapProvider } from "ai";
+import { gateway, wrapLanguageModel, wrapProvider } from "ai";
 import { type ActivityOptions, createActivities } from "./activities.js";
 import { closeIdleMcpClients } from "./connections/runtime.js";
 import { fileMiddleware } from "./files.js";
 import { AgentRegistry, loadConfig } from "./loader.js";
 import { createModelActivities, type Model, type ModelProvider, workflowBundlerOptions } from "./model-activity.js";
+import { credentialModels, type DefinedModel } from "./model-credentials.js";
 import { gatewayContextWindow } from "./model-catalog.js";
 import { modelCacheProfile } from "./prompt-cache.js";
 import { setLogSink } from "./sandbox/shims/logging.js";
@@ -37,6 +38,7 @@ export { serveChannels } from "./channels/server.js";
 export { connectionIndex } from "./connections/catalog.js";
 export { createConnectionCallbackRoutes } from "./connections/callback-route.js";
 export { AgentRegistry, loadConfig } from "./loader.js";
+export { defineModel, type DefinedModel, type ModelDefinition } from "./model-credentials.js";
 export { workflowBundlerOptions } from "./model-activity.js";
 export { checkClaudeCredential } from "./claude-code/check.js";
 export type {
@@ -90,6 +92,7 @@ export interface TeveWorkerOptions {
   taskQueue?: string;
   /** Overrides `provider` from `teve.config.ts`. */
   provider?: ModelProvider;
+  modelCredentials?: readonly DefinedModel[];
   /**
    * Models of the worker's own, by ID, such as a model that a ChatGPT plan pays for. An ID that it returns
    * nothing for goes to `provider`, or to the AI Gateway.
@@ -209,6 +212,15 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
         reason,
       })
     );
+  const credentials = credentialModels(options.modelCredentials);
+  const middleware = [
+    fileMiddleware(registry),
+    toolMediaMiddleware(toolArtifacts),
+    providerToolMiddleware(),
+    refusalMiddleware(),
+    thinkingBindingMiddleware(),
+    requestBodyMiddleware(),
+  ];
   const worker = await Worker.create({
     connection: options.connection,
     namespace: options.namespace ?? "default",
@@ -229,6 +241,7 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
       ...createActivities(registry, {
         ...(toolArtifacts !== undefined && { toolArtifacts }),
         modelProfile: (modelId, promptCache) => {
+          if (credentials.has(modelId)) return undefined;
           let model: ReturnType<NonNullable<typeof provider>["languageModel"]>;
           try {
             model = models.languageModel(modelId);
@@ -238,6 +251,7 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
           return modelCacheProfile(model, promptCache);
         },
         keepsWarm: (modelId) => {
+          if (credentials.has(modelId)) return false;
           try {
             return takesKeepWarm(models.languageModel(modelId));
           } catch {
@@ -256,17 +270,9 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
       }),
       ...createModelActivities(
         // Hydrate files before choosing provider tools. Request-body middleware must be closest to the provider.
-        wrapProvider({
-          provider: models,
-          languageModelMiddleware: [
-            fileMiddleware(registry),
-            toolMediaMiddleware(toolArtifacts),
-            providerToolMiddleware(),
-            refusalMiddleware(),
-            thinkingBindingMiddleware(),
-            requestBodyMiddleware(),
-          ],
-        })
+        wrapProvider({ provider: models, languageModelMiddleware: middleware }),
+        credentials,
+        (model) => wrapLanguageModel({ model, middleware }),
       ),
     },
   });

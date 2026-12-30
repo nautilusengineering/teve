@@ -116,3 +116,15 @@ test("a generated call with no result fails as a call that Temporal does not ret
   expect(failure).toBeInstanceOf(ApplicationFailure);
   expect(failure).toMatchObject({ nonRetryable: true });
 });
+
+test("the workflow passes the verified caller separately from model options on both paths", async () => {
+  const caller = { principalType: "user", principalId: "person", authenticator: "test", attributes: { tenant: "one" } };
+  const model = activityModels({ streamingTopic: "model", startToCloseTimeout: "2 minutes" }).languageModel("mock", Object.assign({ extra: "not-forwarded" }, caller));
+  const result = { content: [], finishReason: { unified: "stop" }, usage, warnings: [] };
+  temporal.activities.invokeModel.mockResolvedValue(result);
+  temporal.activities.invokeModelStreaming.mockResolvedValue(result);
+  await model.doGenerate(options);
+  await model.doStream(options);
+  expect(temporal.activities.invokeModel).toHaveBeenCalledWith({ modelId: "mock", options, caller });
+  expect(temporal.activities.invokeModelStreaming).toHaveBeenCalledWith({ modelId: "mock", options, caller, streamingTopic: "model" });
+});

@@ -6,6 +6,7 @@ import { decodePayloadWire } from "@temporalio/workflow-streams/workflow";
 import { convertArrayToReadableStream, MockLanguageModelV4, MockProviderV4 } from "ai/test";
 import { afterEach, expect, test, vi } from "vitest";
 import { createModelActivities, type ModelCall, type ModelPart, type ModelResult } from "../src/model-activity.js";
+import { credentialModels, defineModel, type DefinedModel } from "../src/model-credentials.js";
 
 const usage = {
   inputTokens: { total: 3, noCache: 3, cacheRead: 0, cacheWrite: 0 },
@@ -16,7 +17,7 @@ const finish: ModelPart = { type: "finish", finishReason: { unified: "stop", raw
 const options = { prompt: [], abortSignal: {} } as unknown as ModelCall;
 const call = { modelId: "mock", options, streamingTopic: "model" };
 
-function setup(model: MockLanguageModelV4) {
+function setup(model: MockLanguageModelV4, definitions?: DefinedModel[]) {
   const published: { topic: string; part: unknown }[] = [];
   const client = {
     withAbortSignal: (_signal: AbortSignal, run: () => unknown) => run(),
@@ -32,7 +33,7 @@ function setup(model: MockLanguageModelV4) {
     },
   } as unknown as Client;
   const environment = new MockActivityEnvironment({}, { logger: new DefaultLogger("ERROR"), client });
-  const activities = createModelActivities(new MockProviderV4({ languageModels: { mock: model } }));
+  const activities = createModelActivities(new MockProviderV4({ languageModels: { mock: model } }), credentialModels(definitions));
   return { activities, environment, published };
 }
 
@@ -166,4 +167,107 @@ test.each([
   expect(failure).toBeInstanceOf(ApplicationFailure);
   expect(failure).toMatchObject({ message, nonRetryable: false });
   expect(published).toHaveLength(parts.length);
+});
+
+const user = { authenticator: "test", principalType: "user", principalId: "same", issuer: "issuer", subject: "subject", attributes: { tenant: "a" } };
+const key = { id: "mock", authKey: "account" };
+
+test("one worker resolves a fresh model per user, tenant and attempt without returning provider credentials", async () => {
+  let calls = 0;
+  const definition = defineModel({
+    ...key,
+    auth: {
+      async getToken({ caller, principal, authKey, modelId }) {
+        expect(caller).toMatchObject({ authenticator: "test", subject: "subject" });
+        expect(principal).toMatchObject({ type: "user", id: caller.principalId, issuer: caller.issuer, attributes: caller.attributes });
+        expect([authKey, modelId]).toEqual(["account", "mock"]);
+        return { token: `test-key-${caller.attributes.tenant}-${++calls}` };
+      },
+    },
+    create: ({ token }) => new MockLanguageModelV4({
+      doGenerate: async () => ({
+        content: [{ type: "text", text: token.slice("test-key-".length) }],
+        usage, finishReason: { unified: "stop", raw: undefined }, warnings: [],
+        request: { body: { token } }, response: { id: "ok", headers: { authorization: token } },
+      }),
+    }),
+  });
+  const fallback = streaming(finish);
+  const { activities, environment } = setup(fallback, [definition]);
+  const generate = (tenant: string): Promise<ModelResult> => environment.run(activities.invokeModel, {
+    modelId: "mock", options, caller: { ...user, attributes: { tenant } },
+  });
+  const results = await Promise.all([generate("a"), generate("b")]);
+  results.push(await generate("a"));
+  expect(results.map(result => result.content)).toEqual(["a-1", "b-2", "a-3"].map(text => [{ type: "text", text }]));
+  expect(JSON.stringify(results)).not.toContain("test-key-");
+  expect(fallback.doGenerateCalls).toHaveLength(0);
+});
+
+test("credentialed streams omit raw payloads and transport metadata and reject secret-bearing events", async () => {
+  const token = "fake-test-secret";
+  const parts: ModelPart[] = [{ type: "raw", rawValue: token }, { type: "text-start", id: "a" },
+    { type: "text-delta", id: "a", delta: "hello" }, { type: "text-end", id: "a" }, finish];
+  const definition = defineModel({
+    ...key,
+    auth: { getToken: async () => ({ token }) },
+    create: () => new MockLanguageModelV4({
+      doStream: async () => ({
+        stream: convertArrayToReadableStream(parts),
+        request: { body: token }, response: { headers: { authorization: token } },
+      }),
+    }),
+  });
+  const { environment, activities, published } = setup(streaming(finish), [definition]);
+  const run = (): Promise<ModelResult> => environment.run(activities.invokeModelStreaming, { ...call, caller: user });
+  const result = await run();
+  expect(result.content).toEqual([{ type: "text", text: "hello" }]);
+  expect(JSON.stringify(result)).not.toContain(token);
+  for (const part of [{ type: "error", error: token }, { type: "text-delta", id: "a", delta: token }] as const) {
+    parts.splice(0, parts.length, part);
+    await expect(run()).rejects.toMatchObject({ message: "The credentialed model call failed." });
+  }
+  expect(JSON.stringify(published)).not.toContain(token);
+});
+
+test("a protected ID never falls back to worker credentials for an absent, invalid or unauthorized user", async () => {
+  const fallback = streaming(finish);
+  const getToken = vi.fn(async () => ({ token: "" }));
+  const create = vi.fn(() => fallback);
+  const definition = defineModel({ ...key, auth: { getToken }, create });
+  const { environment, activities } = setup(fallback, [definition]);
+  for (const caller of [undefined, { ...user, principalType: "app" }, { ...user, principalId: " " }]) {
+    await expect(environment.run(activities.invokeModelStreaming, { ...call, caller })).rejects.toMatchObject({
+      nonRetryable: true, type: "ModelPrincipalRequired",
+    });
+  }
+  expect(getToken).not.toHaveBeenCalled();
+  const denied = () => expect(environment.run(activities.invokeModel, { modelId: "mock", caller: user, options }))
+    .rejects.toMatchObject({ nonRetryable: true, message: "Could not authorize this model for the caller." });
+  await denied();
+  getToken.mockRejectedValueOnce(new Error("fake-test-secret"));
+  await denied();
+  const expired = { token: "fake-test-secret", expiresAt: 0 };
+  getToken.mockResolvedValueOnce(expired);
+  await denied();
+  expect(create).not.toHaveBeenCalled();
+  getToken.mockResolvedValueOnce({ token: "fake-test-secret" });
+  create.mockImplementationOnce(() => { throw new Error("fake-test-secret"); });
+  await denied();
+  getToken.mockResolvedValueOnce({ token: "fake-test-secret" });
+  create.mockImplementationOnce(() => new MockLanguageModelV4({
+    doGenerate: async () => { throw new Error("fake-test-secret"); },
+  }));
+  await expect(environment.run(activities.invokeModel, { modelId: "mock", caller: user, options }))
+    .rejects.toMatchObject({ message: "The credentialed model call failed." });
+  expect(fallback.doGenerateCalls).toHaveLength(0);
+  expect(fallback.doStreamCalls).toHaveLength(0);
+});
+
+test("model registration rejects invalid or conflicting definitions", () => {
+  const input = { ...key, auth: { getToken: async () => ({ token: "fake" }) }, create: () => streaming(finish) };
+  expect(() => defineModel({ ...input, id: " " })).toThrow();
+  expect(() => defineModel({ ...input, authKey: "bad key" })).toThrow();
+  expect(() => credentialModels([input as unknown as DefinedModel])).toThrow();
+  expect(() => credentialModels([defineModel(input), defineModel(input)])).toThrow();
 });

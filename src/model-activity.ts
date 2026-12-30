@@ -5,6 +5,8 @@ import { ApplicationFailure } from "@temporalio/common";
 import type { WorkerOptions } from "@temporalio/worker";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import type { wrapProvider } from "ai";
+import type { SessionAuthContext } from "./channels/shims/channel.js";
+import { type DefinedModel, resolveModelCredential } from "./model-credentials.js";
 import { MODEL_RESTART } from "./types.js";
 
 /** An AI SDK provider. It resolves a model ID to a model. */
@@ -22,8 +24,8 @@ type ProviderMetadata = NonNullable<Extract<ModelPart, { type: "reasoning-end" }
  * another. Keep the names, the argument shapes, and the result shape.
  */
 export interface ModelActivities {
-  invokeModel(args: { modelId: string; options: ModelCall }): Promise<ModelResult>;
-  invokeModelStreaming(args: { modelId: string; options: ModelCall; streamingTopic: string }): Promise<ModelResult>;
+  invokeModel(args: { modelId: string; caller?: SessionAuthContext; options: ModelCall }): Promise<ModelResult>;
+  invokeModelStreaming(args: { modelId: string; caller?: SessionAuthContext; options: ModelCall; streamingTopic: string }): Promise<ModelResult>;
 }
 
 const HEARTBEAT_INTERVAL_MS = 2_000;
@@ -38,25 +40,55 @@ function mergeMetadata(existing: ProviderMetadata | undefined, incoming: Provide
 }
 
 /** The activities that run a workflow's model calls on `provider`. */
-export function createModelActivities(provider: ModelProvider): ModelActivities {
+export function createModelActivities(
+  provider: ModelProvider,
+  credentials: ReadonlyMap<string, DefinedModel> = new Map(),
+  wrap: (model: Model) => Model = (model) => model,
+): ModelActivities {
+  const failed = () => {
+    Context.current().cancellationSignal.throwIfAborted();
+    return ApplicationFailure.retryable("The credentialed model call failed.", "ModelCallFailed");
+  };
   return {
-    async invokeModel({ modelId, options }) {
+    async invokeModel({ modelId, caller, options }) {
+      const definition = credentials.get(modelId);
+      if (definition) {
+        const { model, check } = await resolveModelCredential(definition, caller, wrap);
+        try {
+          const { content, structuredOutputText, finishReason, usage, warnings, providerMetadata, response } =
+            await model.doGenerate({ ...options, abortSignal: Context.current().cancellationSignal });
+          const result = {
+            content, structuredOutputText, finishReason, usage, warnings, providerMetadata,
+            ...(response && { response: { id: response.id, timestamp: response.timestamp, modelId: response.modelId } }),
+          };
+          check(JSON.stringify(result));
+          return result;
+        } catch {
+          throw failed();
+        }
+      }
       // The workflow's abort signal does not survive the activity boundary. Temporal's cancellation stands in.
       return await provider.languageModel(modelId).doGenerate({ ...options, abortSignal: Context.current().cancellationSignal });
     },
 
     /** Publishes each part of the stream to the workflow's stream, and returns the assembled result. */
-    async invokeModelStreaming({ modelId, options, streamingTopic }) {
+    async invokeModelStreaming({ modelId, caller, options, streamingTopic }) {
+      const definition = credentials.get(modelId);
+      let scoped: Awaited<ReturnType<typeof resolveModelCredential>> | undefined;
       const context = Context.current();
       // Temporal delivers cancellation with the reply to a heartbeat. A heartbeat per part alone would not see
       // a stop while the provider still processes the prompt.
       const heartbeat = setInterval(() => context.heartbeat(), HEARTBEAT_INTERVAL_MS);
       try {
+        if (definition) {
+          scoped = await resolveModelCredential(definition, caller, wrap);
+          context.cancellationSignal.throwIfAborted();
+        }
         await using stream = WorkflowStreamClient.fromWithinActivity({ batchInterval: "100 milliseconds" });
         const events = stream.topic(streamingTopic);
         // A retry streams the step again from its start. Readers drop what the earlier attempts streamed.
         if (context.info.attempt > 1) events.publish(encoder.encode(JSON.stringify({ type: MODEL_RESTART })));
-        const streamed = await provider.languageModel(modelId).doStream({ ...options, abortSignal: context.cancellationSignal });
+        const streamed = await (scoped ? scoped.model : provider.languageModel(modelId)).doStream({ ...options, abortSignal: context.cancellationSignal });
 
         const content: ModelResult["content"] = [];
         const warnings: ModelResult["warnings"] = [];
@@ -82,7 +114,11 @@ export function createModelActivities(provider: ModelProvider): ModelActivities 
 
         for await (const part of streamed.stream) {
           context.heartbeat();
-          events.publish(encoder.encode(JSON.stringify(part)));
+          if (scoped && part.type === "error") throw new Error();
+          if (scoped && part.type === "raw") continue;
+          const json = JSON.stringify(part);
+          scoped?.check(json);
+          events.publish(encoder.encode(json));
 
           switch (part.type) {
             case "stream-start":
@@ -156,6 +192,11 @@ export function createModelActivities(provider: ModelProvider): ModelActivities 
           );
         }
 
+        if (scoped) {
+          const result = { content, finishReason, usage, warnings, response };
+          scoped.check(JSON.stringify(result));
+          return result;
+        }
         return {
           content,
           finishReason,
@@ -164,6 +205,9 @@ export function createModelActivities(provider: ModelProvider): ModelActivities 
           request: streamed.request,
           response: response ? { ...response, ...streamed.response } : streamed.response,
         };
+      } catch (error) {
+        if (scoped) throw failed();
+        throw error;
       } finally {
         clearInterval(heartbeat);
       }

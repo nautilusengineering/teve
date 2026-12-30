@@ -55,6 +55,7 @@ import { fileURLToPath } from "node:url";
 import { Context } from "@temporalio/activity";
 import { ApplicationFailure } from "@temporalio/common";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
+import { resolveModelCredential } from "./model-credentials.js";
 import { MODEL_RESTART } from "./types.js";
 const HEARTBEAT_INTERVAL_MS = 2_000;
 const encoder = new TextEncoder();
@@ -67,14 +68,36 @@ function mergeMetadata(existing, incoming) {
     return merged;
 }
 /** The activities that run a workflow's model calls on `provider`. */
-export function createModelActivities(provider) {
+export function createModelActivities(provider, credentials = new Map(), wrap = (model) => model) {
+    const failed = () => {
+        Context.current().cancellationSignal.throwIfAborted();
+        return ApplicationFailure.retryable("The credentialed model call failed.", "ModelCallFailed");
+    };
     return {
-        async invokeModel({ modelId, options }) {
+        async invokeModel({ modelId, caller, options }) {
+            const definition = credentials.get(modelId);
+            if (definition) {
+                const { model, check } = await resolveModelCredential(definition, caller, wrap);
+                try {
+                    const { content, structuredOutputText, finishReason, usage, warnings, providerMetadata, response } = await model.doGenerate({ ...options, abortSignal: Context.current().cancellationSignal });
+                    const result = {
+                        content, structuredOutputText, finishReason, usage, warnings, providerMetadata,
+                        ...(response && { response: { id: response.id, timestamp: response.timestamp, modelId: response.modelId } }),
+                    };
+                    check(JSON.stringify(result));
+                    return result;
+                }
+                catch {
+                    throw failed();
+                }
+            }
             // The workflow's abort signal does not survive the activity boundary. Temporal's cancellation stands in.
             return await provider.languageModel(modelId).doGenerate({ ...options, abortSignal: Context.current().cancellationSignal });
         },
         /** Publishes each part of the stream to the workflow's stream, and returns the assembled result. */
-        async invokeModelStreaming({ modelId, options, streamingTopic }) {
+        async invokeModelStreaming({ modelId, caller, options, streamingTopic }) {
+            const definition = credentials.get(modelId);
+            let scoped;
             const context = Context.current();
             // Temporal delivers cancellation with the reply to a heartbeat. A heartbeat per part alone would not see
             // a stop while the provider still processes the prompt.
@@ -82,12 +105,16 @@ export function createModelActivities(provider) {
             try {
                 const env_1 = { stack: [], error: void 0, hasError: false };
                 try {
+                    if (definition) {
+                        scoped = await resolveModelCredential(definition, caller, wrap);
+                        context.cancellationSignal.throwIfAborted();
+                    }
                     const stream = __addDisposableResource(env_1, WorkflowStreamClient.fromWithinActivity({ batchInterval: "100 milliseconds" }), true);
                     const events = stream.topic(streamingTopic);
                     // A retry streams the step again from its start. Readers drop what the earlier attempts streamed.
                     if (context.info.attempt > 1)
                         events.publish(encoder.encode(JSON.stringify({ type: MODEL_RESTART })));
-                    const streamed = await provider.languageModel(modelId).doStream({ ...options, abortSignal: context.cancellationSignal });
+                    const streamed = await (scoped ? scoped.model : provider.languageModel(modelId)).doStream({ ...options, abortSignal: context.cancellationSignal });
                     const content = [];
                     const warnings = [];
                     let finishReason = { unified: "other", raw: undefined };
@@ -109,7 +136,13 @@ export function createModelActivities(provider) {
                     const noteReasoning = (part) => reasoningMetadata.set(part.id, mergeMetadata(reasoningMetadata.get(part.id), part.providerMetadata));
                     for await (const part of streamed.stream) {
                         context.heartbeat();
-                        events.publish(encoder.encode(JSON.stringify(part)));
+                        if (scoped && part.type === "error")
+                            throw new Error();
+                        if (scoped && part.type === "raw")
+                            continue;
+                        const json = JSON.stringify(part);
+                        scoped?.check(json);
+                        events.publish(encoder.encode(json));
                         switch (part.type) {
                             case "stream-start":
                                 warnings.push(...part.warnings);
@@ -178,6 +211,11 @@ export function createModelActivities(provider) {
                     if (failure !== undefined) {
                         throw ApplicationFailure.retryable(`Model stream emitted an error part${finished ? "" : " and ended without a finish part"}: ${failure.error}`);
                     }
+                    if (scoped) {
+                        const result = { content, finishReason, usage, warnings, response };
+                        scoped.check(JSON.stringify(result));
+                        return result;
+                    }
                     return {
                         content,
                         finishReason,
@@ -196,6 +234,11 @@ export function createModelActivities(provider) {
                     if (result_1)
                         await result_1;
                 }
+            }
+            catch (error) {
+                if (scoped)
+                    throw failed();
+                throw error;
             }
             finally {
                 clearInterval(heartbeat);

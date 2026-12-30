@@ -2,17 +2,23 @@
 // Adapted from `src/provider.ts` of `@temporalio/ai-sdk` 1.24.0 (MIT, see NOTICE).
 import { ApplicationFailure } from "@temporalio/common";
 import * as wf from "@temporalio/workflow";
+function modelCaller(auth) {
+    if (auth?.principalType !== "user")
+        return {};
+    const { attributes, authenticator, issuer, principalId, principalType, subject } = auth;
+    return { caller: { attributes, authenticator, issuer, principalId, principalType, subject } };
+}
 /** Models whose calls run in the `invokeModel` and `invokeModelStreaming` activities, with these options. */
 export function activityModels({ streamingTopic, ...options }) {
     const activities = wf.proxyActivities(options);
     return {
-        languageModel: (modelId) => ({
+        languageModel: (modelId, caller) => ({
             specificationVersion: "v4",
             provider: "temporal",
             modelId,
             supportedUrls: {},
             async doGenerate(options) {
-                const result = await activities.invokeModel({ modelId, options });
+                const result = await activities.invokeModel({ modelId, options, ...modelCaller(caller) });
                 // The result is the provider's own. Without this check, a provider that returns nothing fails the
                 // workflow task, and Temporal retries the task without end.
                 if (result == null)
@@ -29,7 +35,7 @@ export function activityModels({ streamingTopic, ...options }) {
                 if (streamingTopic === undefined) {
                     throw ApplicationFailure.nonRetryable("This model cannot stream. Pass `streamingTopic` to `activityModels`.");
                 }
-                const result = await activities.invokeModelStreaming({ modelId, options, streamingTopic });
+                const result = await activities.invokeModelStreaming({ modelId, options, streamingTopic, ...modelCaller(caller) });
                 // The activity published the parts as they arrived. This stream gives the AI SDK the finished content.
                 const stream = new ReadableStream({
                     start(controller) {

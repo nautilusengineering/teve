@@ -3,6 +3,7 @@ import { type Logger, type NativeConnection, Worker, type WorkerOptions } from "
 import { type ActivityOptions } from "./activities.js";
 import { AgentRegistry } from "./loader.js";
 import { type Model, type ModelProvider } from "./model-activity.js";
+import { type DefinedModel } from "./model-credentials.js";
 export { type ChannelHandler, type ChannelHandlerOptions, createChannelHandler } from "./channels/host.js";
 export { emitToSubscriptionRoute } from "./subscriptions/client.js";
 export { SessionLineageMismatchError, SubscriptionCapacityError, SubscriptionRevokedError } from "./subscriptions/types.js";
@@ -10,6 +11,7 @@ export { serveChannels } from "./channels/server.js";
 export { connectionIndex } from "./connections/catalog.js";
 export { createConnectionCallbackRoutes } from "./connections/callback-route.js";
 export { AgentRegistry, loadConfig } from "./loader.js";
+export { defineModel, type DefinedModel, type ModelDefinition } from "./model-credentials.js";
 export { workflowBundlerOptions } from "./model-activity.js";
 export { checkClaudeCredential } from "./claude-code/check.js";
 export type { ClaudeApiCredential, ClaudeCredential, ClaudeCredentialCheck, ClaudeCredentialRequest, ClaudeCredentials, ClaudeLimitReport, ClaudeLimitWindow, ClaudePlanCredential, } from "./claude-code/credentials.js";
@@ -27,6 +29,7 @@ export interface TeveWorkerOptions {
     taskQueue?: string;
     /** Overrides `provider` from `teve.config.ts`. */
     provider?: ModelProvider;
+    modelCredentials?: readonly DefinedModel[];
     /**
      * Models of the worker's own, by ID, such as a model that a ChatGPT plan pays for. An ID that it returns
      * nothing for goes to `provider`, or to the AI Gateway.
