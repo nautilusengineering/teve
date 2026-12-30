@@ -1212,6 +1212,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
   let hasSandbox = input.carried?.sandbox !== undefined;
   let ending: "completed" | "expired" | "failed" = "failed";
   let continuing = false;
+  let accepting = 0;
   let acceptingSubscriptionEvents = true;
 
   // The harness of the session's first turn runs all its turns, because one loop cannot read the conversation
@@ -1776,7 +1777,12 @@ export async function agentSession(input: SessionInput): Promise<void> {
       return message.text;
     }
     if (message.received) return message.text;
-    return (await receive(message.channel, { message: message.text })) ?? message.text;
+    accepting += 1;
+    try {
+      return (await receive(message.channel, { message: message.text })) ?? message.text;
+    } finally {
+      accepting -= 1;
+    }
   };
 
   const receive = async (
@@ -3325,7 +3331,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
     (continueForDynamicBudget || background === undefined || background.outcome !== undefined) &&
     !interactions.busy && childInbox.length === 0 && (tasks === undefined || tasks.canCarry(boundAddedCarry())) &&
     (!usesDynamicCarry || pagedDynamicBudgets() || boundAddedCarry() ||
-      utf8Length(JSON.stringify(carry(stream.getState(), false))) <= DYNAMIC_CARRY_BYTES);
+      utf8Length(JSON.stringify(carry(stream.getState(), false))) <= DYNAMIC_CARRY_BYTES) &&
+    (accepting === 0 || !wf.patched("deliver-message-before-continue-as-new"));
 
   const continueAsNew = async (): Promise<void> => {
     continuing = true;
