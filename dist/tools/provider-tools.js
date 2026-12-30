@@ -32,9 +32,10 @@ async function withSearch(model, params) {
         return undefined;
     const search = await providerSearch(model, requested.args);
     const tools = params.tools?.filter((tool) => tool !== requested);
-    const toolChoice = params.toolChoice?.type === "tool" && params.toolChoice.toolName === requested.name
+    const forced = params.toolChoice?.type === "tool" && params.toolChoice.toolName === requested.name;
+    const toolChoice = forced || (params.toolChoice?.type === "required" && !tools?.length)
         ? { type: "auto" } : params.toolChoice;
-    const without = { ...params, tools, toolChoice };
+    const without = { tools, toolChoice };
     if (!search)
         return { without };
     return {
@@ -51,7 +52,7 @@ async function withSearch(model, params) {
     };
 }
 const searchTypes = new Set([
-    "web_search", "web_search_20250305", "web_search_call.action.sources",
+    "web_search", "web_search_20250305", "web_search_tool_result", "web_search_call.action.sources",
     "google_search", "parallel_search", "exa_search", "browserbase_search", "tako_search",
 ]);
 const rejectedTypes = [
@@ -59,41 +60,156 @@ const rejectedTypes = [
     /input tag ['"]([\w.-]+)['"] found using ['"]type['"] does not match/i,
     /invalid value: ['"]([\w.-]+)['"]/i,
 ];
-const rejectsSearchInText = (text) => /web search is not supported for this request/i.test(text) ||
+const rejectsSearchInText = (text) => /web search is not supported for this request|invalid encrypted_content in (?:web_)?search_result block/i.test(text) ||
     rejectedTypes.some((pattern) => searchTypes.has(pattern.exec(text)?.[1]?.toLowerCase() ?? ""));
-function searchRejected(error) {
+const rejectedImage = /image\s+dimensions?\s+exceed|at\s+most\s+\d+\s+image\s+blocks?|too\s+many\s+images?\b|maximum\s+(?:number\s+of\s+)?images?\b|image\s+exceeds\s+\d+(?:\.\d+)?\s*(?:[KM]i?B|bytes?)\s+maximum|could\s+not\s+process\s+image|image\s+is\s+corrupt|invalid[\s_]image|unsupported[\s_]image|image_too_large|image_parse_error/i;
+const outputLimit = /\b(?:max_tokens|max_completion_tokens|max_output_tokens|maxOutputTokens|output tokens?)\b["'\s:]*(?:[\d,]+\s*)?(?:(?:must be\s+)?(?:<=|>|at most|less than or equal to)|(?:exceeds (?:the )?)?maximum(?:\s+of)?|limit(?:\s+of)?|cannot exceed|max(?:imum)?\s+value\s+is|up to)\s*(\d{1,3}(?:,\d{3})+|\d+)(?!\w|[.,]\d)/i;
+function rejection(error) {
     const seen = new Set();
-    const matchesData = (value, depth) => {
-        if (typeof value === "string")
-            return rejectsSearchInText(value);
+    const messages = [];
+    const statuses = new Set();
+    const scan = (value, depth) => {
+        if (typeof value === "string") {
+            messages.push(value);
+            return;
+        }
         if (typeof value !== "object" || value === null || depth > 10 || seen.has(value))
-            return false;
+            return;
         seen.add(value);
-        return Object.values(value).some((entry) => matchesData(entry, depth + 1));
-    };
-    for (let current = error; current !== null && current !== undefined;) {
-        if (typeof current === "string")
-            return rejectsSearchInText(current);
-        if (typeof current !== "object" || seen.has(current))
-            return false;
-        seen.add(current);
-        const { message, cause, data, responseBody, error } = current;
-        let body = responseBody;
-        if (typeof responseBody === "string") {
+        if (Array.isArray(value)) {
+            for (const item of value)
+                scan(item, depth + 1);
+            return;
+        }
+        const record = value;
+        const code = record.statusCode ?? record.status;
+        if (typeof code === "number")
+            statuses.add(code);
+        for (const key of ["message", "code", "type", "error", "data", "errors", "detail", "cause"]) {
+            scan(record[key], depth + 1);
+        }
+        let body = record.responseBody;
+        if (typeof body === "string") {
             try {
-                body = JSON.parse(responseBody);
+                body = JSON.parse(body);
             }
             catch {
             }
         }
-        if ([message, data, body, error].some((value) => matchesData(value, 0)))
-            return true;
-        current = cause;
-    }
-    return false;
+        scan(body, depth + 1);
+    };
+    scan(error, 0);
+    const [status] = statuses;
+    if (statuses.size > 1 || (status !== undefined && status !== 400 && status !== 413 && status !== 422))
+        return;
+    const text = messages.join("\n");
+    if (/context_length_exceeded|context (?:window|limit|length)|prompt is too long|content_filter|invalid_prompt|authentication_error|rate_limit_exceeded/i.test(text))
+        return;
+    const search = rejectsSearchInText(text);
+    const image = rejectedImage.test(text);
+    const limit = outputLimit.exec(text)?.[1];
+    if ((search && image) || (limit !== undefined && (search || image)))
+        return;
+    if (search)
+        return "search";
+    if (status === undefined)
+        return;
+    if (image)
+        return "image";
+    if (status === 413 || limit === undefined)
+        return;
+    const tokens = Number(limit.replaceAll(",", ""));
+    if (Number.isSafeInteger(tokens) && tokens >= 256)
+        return tokens;
 }
-const searchFailure = () => ApplicationFailure.nonRetryable("The model provider rejected web search after it began streaming.", "ProviderWebSearchRejected");
-function replayStream(reader, prefix, reject, failure) {
+function withoutImages(params) {
+    let removed = false;
+    const omit = (part) => {
+        if (part.type !== "file" || !/^image(?:\/|$)/i.test(part.mediaType ?? ""))
+            return part;
+        removed = true;
+        return { type: "text", text: "Omitted image rejected by the model provider." };
+    };
+    const prompt = params.prompt.map((message) => {
+        if (message.role === "system")
+            return message;
+        const content = message.content.map((part) => {
+            if (part.type !== "tool-result" || part.output.type !== "content")
+                return omit(part);
+            return { ...part, output: { ...part.output, value: part.output.value.map(omit) } };
+        });
+        return { ...message, content };
+    });
+    return removed ? { ...params, prompt } : undefined;
+}
+function withoutSearchHistory(prompt) {
+    const next = [
+        { role: "system", content: "The web_search tool is unavailable on this model. Use the remaining tools." },
+    ];
+    for (const message of prompt) {
+        if (message.role === "assistant") {
+            const content = message.content.map((part) => {
+                if (part.type === "tool-call" && part.toolName === "web_search") {
+                    return { type: "text", text: "[web_search call] " + JSON.stringify(part.input) };
+                }
+                if (part.type === "tool-result" && part.toolName === "web_search") {
+                    return { type: "text", text: "[Previous web_search result omitted.]" };
+                }
+                return part;
+            });
+            next.push({ ...message, content });
+        }
+        else if (message.role === "tool") {
+            const content = message.content.filter((part) => part.type !== "tool-result" || part.toolName !== "web_search");
+            if (content.length)
+                next.push({ ...message, content });
+        }
+        else
+            next.push(message);
+    }
+    return next;
+}
+function rejected(reason) {
+    return reason === "search"
+        ? ApplicationFailure.nonRetryable("The model provider rejected web search.", "ProviderWebSearchRejected")
+        : ApplicationFailure.nonRetryable(reason === "image" ? "The model provider rejected image input." : "The model provider rejected the output token limit.", "ProviderRequestRejected");
+}
+async function withRecovery(model, params, invoke) {
+    const search = await withSearch(model, params);
+    const initial = search?.with ?? (search ? { ...params, ...search.without } : params);
+    let current = initial;
+    let canDropSearch = search?.with !== undefined;
+    let lowered = false;
+    for (;;) {
+        try {
+            return await invoke(current, current !== initial);
+        }
+        catch (error) {
+            if (params.abortSignal?.aborted || error instanceof ApplicationFailure)
+                throw error;
+            const reason = rejection(error);
+            if (reason === undefined)
+                throw error;
+            if (reason === "image") {
+                const stripped = withoutImages(current);
+                if (!stripped)
+                    throw rejected(reason);
+                current = stripped;
+            }
+            else if (reason === "search" && search && canDropSearch) {
+                current = { ...current, ...search.without, prompt: withoutSearchHistory(current.prompt) };
+                canDropSearch = false;
+            }
+            else if (typeof reason === "number" && !lowered && current.maxOutputTokens !== undefined && reason < current.maxOutputTokens) {
+                current = { ...current, maxOutputTokens: reason };
+                lowered = true;
+            }
+            else
+                throw rejected(reason);
+        }
+    }
+}
+function replayStream(reader, prefix, retried) {
     return new ReadableStream({
         start(controller) {
             for (const part of prefix)
@@ -107,14 +223,15 @@ function replayStream(reader, prefix, reject, failure) {
                     controller.close();
                     return;
                 }
-                if (next.value.type === "error" && reject(next.value.error))
+                if (next.value.type === "error" && (retried || rejection(next.value.error) !== undefined))
                     throw next.value.error;
                 controller.enqueue(next.value);
             }
             catch (error) {
                 await reader.cancel().catch(() => undefined);
                 reader.releaseLock();
-                controller.error(failure(error));
+                const reason = rejection(error);
+                controller.error(reason !== undefined ? rejected(reason) : retried ? fallbackError(error) : error);
             }
         },
         async cancel(reason) {
@@ -127,7 +244,13 @@ function replayStream(reader, prefix, reject, failure) {
         },
     });
 }
-async function streamWithSearch(result) {
+function fallbackError(error) {
+    if (error instanceof Error)
+        return error;
+    const message = error !== null && typeof error === "object" && "message" in error ? error.message : error;
+    return new Error(String(message), { cause: error });
+}
+async function recoverStream(result, retried) {
     const reader = result.stream.getReader();
     const prefix = [];
     try {
@@ -136,7 +259,7 @@ async function streamWithSearch(result) {
             if (next.done)
                 break;
             const part = next.value;
-            if (part.type === "error" && searchRejected(part.error))
+            if (part.type === "error" && (retried || rejection(part.error) !== undefined))
                 throw part.error;
             prefix.push(part);
             if (part.type !== "stream-start" && part.type !== "response-metadata" &&
@@ -147,55 +270,18 @@ async function streamWithSearch(result) {
     catch (error) {
         await reader.cancel().catch(() => undefined);
         reader.releaseLock();
-        throw error;
+        throw retried ? fallbackError(error) : error;
     }
-    // Once the activity can publish content, an unsupported-tool error must stop
-    // the stream without restarting the request and repeating that content.
-    const stream = replayStream(reader, prefix, searchRejected, (error) => searchRejected(error) ? searchFailure() : error);
-    return { ...result, stream };
+    return { ...result, stream: replayStream(reader, prefix, retried) };
 }
 export function providerToolMiddleware() {
     return {
         specificationVersion: "v4",
         async wrapStream({ model, params, doStream }) {
-            const request = await withSearch(model, params);
-            if (!request)
-                return await doStream();
-            if (!request.with)
-                return await model.doStream(request.without);
-            try {
-                return await streamWithSearch(await model.doStream(request.with));
-            }
-            catch (error) {
-                if (!searchRejected(error) || params.abortSignal?.aborted)
-                    throw error;
-                const result = await model.doStream(request.without);
-                return {
-                    ...result,
-                    stream: replayStream(result.stream.getReader(), [], () => true, (reason) => {
-                        if (reason instanceof Error)
-                            return reason;
-                        const message = reason !== null && typeof reason === "object" && "message" in reason
-                            ? reason.message : reason;
-                        return new Error(String(message), { cause: reason });
-                    }),
-                };
-            }
+            return withRecovery(model, params, async (current, retried) => recoverStream(await (current === params ? doStream() : model.doStream(current)), retried));
         },
         async wrapGenerate({ model, params, doGenerate }) {
-            const request = await withSearch(model, params);
-            if (!request)
-                return await doGenerate();
-            if (!request.with)
-                return await model.doGenerate(request.without);
-            try {
-                return await model.doGenerate(request.with);
-            }
-            catch (error) {
-                if (!searchRejected(error) || params.abortSignal?.aborted)
-                    throw error;
-                return await model.doGenerate(request.without);
-            }
+            return withRecovery(model, params, (current) => current === params ? doGenerate() : model.doGenerate(current));
         },
     };
 }
