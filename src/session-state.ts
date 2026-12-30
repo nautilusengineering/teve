@@ -7,8 +7,36 @@ export type StateSnapshot = Readonly<Record<string, StateSlot>>;
 export interface StateChange {
   readonly read: Readonly<Record<string, number>>;
   readonly write: Readonly<Record<string, JSONValue>>;
+  readonly initialize?: true;
 }
 
+export interface StateReadResult {
+  readonly teveStateRead: string;
+  readonly output: unknown;
+  readonly stateChange?: StateChange;
+}
+
+export function stateReadResult(result: unknown, runId: string, operation: number): result is StateReadResult {
+  return typeof result === "object" && result !== null && "teveStateRead" in result &&
+    result.teveStateRead === `${runId}:${operation}` && Object.hasOwn(result, "output");
+}
+
+export interface StateCommit {
+  readonly runId: string;
+  readonly operation: number;
+  readonly part: number;
+  readonly change: StateChange;
+}
+
+export type StateCommitResult =
+  | { status: "committed" | "stale"; slots: StateSnapshot }
+  | { status: "closed" }
+  | { status: "rejected"; message: string };
+
+export const STATE_COMMIT_UPDATE = "teve.state.commit.v1";
+export const STATE_MAX_REBASES = 24;
+export const STATE_MAX_ACTIVE_OPERATIONS = 256;
+export const STATE_MAX_COMMIT_PARTS = 128;
 export const STATE_TOOL_FAILURE = "TeveToolFailureWithState";
 export const SESSION_STATE_MAX_SLOTS = 64;
 export const SESSION_STATE_MAX_BYTES = 64 * 1024;
@@ -46,7 +74,24 @@ export class SessionState {
     )) {
       throw new Error("Invalid authored session state change.");
     }
-    this.commit(change);
+    if (change?.initialize === true) {
+      const write = Object.fromEntries(Object.entries(change.write).filter(([name]) => !Object.hasOwn(this.state, name)));
+      this.commit({ read: Object.fromEntries(Object.keys(write).map((name) => [name, 0])), write });
+    } else this.commit(change);
+  }
+
+  select(names: readonly string[]): StateSnapshot {
+    return Object.fromEntries(names.flatMap((name) => Object.hasOwn(this.state, name) ? [[name, this.state[name]!]] : []));
+  }
+
+  tryCommit(change: StateChange): StateCommitResult {
+    const names = Object.keys(change.write);
+    const stale = names.filter((name) =>
+      (Object.hasOwn(this.state, name) ? this.state[name]![0] : 0) !== change.read[name],
+    );
+    if (stale.length > 0) return { status: "stale", slots: this.select(stale) };
+    this.commitAuthored(change);
+    return { status: "committed", slots: this.select(names) };
   }
 
   private commit(change?: StateChange): void {

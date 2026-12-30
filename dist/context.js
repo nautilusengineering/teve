@@ -7,9 +7,6 @@ export function defineState(name, initial) {
     }
     return {
         get: () => activeActivityState().get(name, initial),
-        update(fn) {
-            const state = activeActivityState();
-            state.set(name, fn(state.get(name, initial)));
-        },
+        update: (fn) => activeActivityState().update(name, initial, fn),
     };
 }

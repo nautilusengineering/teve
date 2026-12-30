@@ -68,5 +68,5 @@ export declare function translator(input: SegmentInput, tables: Tables, options?
     };
 };
 export declare function sessionEvents(input: SegmentInput, items: AsyncIterable<StreamItem>): AsyncGenerator<EveEvent>;
-export declare function deliverSegment(definition: AnyDefinition, input: SegmentInput, items: AsyncIterable<StreamItem>, checkpoint?: (reached: SegmentCheckpoint) => void): Promise<SegmentResult>;
+export declare function deliverSegment(definition: AnyDefinition, input: SegmentInput, items: AsyncIterable<StreamItem>, checkpoint?: (reached: SegmentCheckpoint) => void | Promise<void>): Promise<SegmentResult>;
 export {};

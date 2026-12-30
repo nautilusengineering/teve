@@ -13,9 +13,6 @@ export function defineState<T>(name: string, initial: () => T): StateHandle<T> {
   }
   return {
     get: () => activeActivityState().get(name, initial),
-    update(fn) {
-      const state = activeActivityState();
-      state.set(name, fn(state.get(name, initial)));
-    },
+    update: (fn) => activeActivityState().update(name, initial, fn),
   };
 }

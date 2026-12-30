@@ -3,7 +3,7 @@ import { ActivityState } from "../src/activity-state.js";
 import { defineState } from "../src/context.js";
 import { SessionState, SESSION_STATE_MAX_SLOTS } from "../src/session-state.js";
 
-test("module-scope handles initialize lazily in an active context and reserve framework prefixes", () => {
+test("module-scope handles initialize lazily in an active context and reserve framework prefixes", async () => {
   let initializations = 0;
   const first = defineState("__proto__", () => ({ count: ++initializations }));
   const second = defineState("__proto__", () => ({ count: 0 }));
@@ -20,11 +20,11 @@ test("module-scope handles initialize lazily in an active context and reserve fr
   });
   expect(initializations).toBe(1);
   const session = new SessionState();
-  session.commitAuthored(activity.change());
+  session.commitAuthored(await activity.finish());
   expect(session.get("__proto__")).toEqual({ count: 5 });
 });
 
-test("state rejects UTF-8 byte and slot overflows without applying any writes", () => {
+test("state rejects UTF-8 byte and slot overflows without applying any writes", async () => {
   const state = new SessionState();
   for (let i = 0; i < SESSION_STATE_MAX_SLOTS - 1; i++) state.set(`teve.test.${i}`, i);
   const activity = new ActivityState(state.snapshot());
@@ -32,13 +32,16 @@ test("state rejects UTF-8 byte and slot overflows without applying any writes", 
     defineState("first", () => 0).update((x) => x + 1);
     defineState("second", () => 0).update((x) => x + 1);
   });
-  expect(() => activity.change()).toThrow(/64 slots/);
+  for (let i = 0; i < SESSION_STATE_MAX_SLOTS; i++) {
+    activity.run(() => defineState(`extra.${i}`, () => i).update((n) => n + 1));
+  }
+  await expect(activity.finish()).rejects.toThrow(/64 slots/);
   expect(state.get("first")).toBeUndefined();
   expect(() => state.set("teve.bytes", "🫧".repeat(16_384))).toThrow(/64 KiB/);
   expect(state.get("teve.bytes")).toBeUndefined();
 });
 
-test("stale reads reject all writes and heartbeat checkpoints resume against the original snapshot", () => {
+test("a stale read of an unwritten slot does not prevent another slot committing", async () => {
   const shared = defineState("shared", () => 0);
   const result = defineState("result", () => 0);
   const state = new SessionState();
@@ -46,10 +49,7 @@ test("stale reads reject all writes and heartbeat checkpoints resume against the
   const base = state.snapshot();
   const activity = new ActivityState(base);
   activity.run(() => result.update(() => shared.get() + 1));
-  const resumed = new ActivityState(base, activity.change());
-  resumed.run(() => result.update((n) => n + 1));
-  expect(resumed.change()?.write).toEqual({ result: 3 });
   state.set("shared", 9);
-  expect(() => state.commitAuthored(resumed.change())).toThrow(/Session state conflict/);
-  expect(state.get("result")).toBeUndefined();
+  expect(state.tryCommit((await activity.finish())!)).toMatchObject({ status: "committed" });
+  expect(state.get("result")).toBe(2);
 });

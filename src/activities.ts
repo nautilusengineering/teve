@@ -1,5 +1,5 @@
 import { ActivityState, withActivityState, withoutWorkflowStepState, WorkflowStepStateError } from "./activity-state.js";
-import { STATE_TOOL_FAILURE, type StateChange, type StateSnapshot } from "./session-state.js";
+import { STATE_TOOL_FAILURE, stateReadResult, type StateChange, type StateReadResult, type StateSnapshot } from "./session-state.js";
 import { readProjectInstructions } from "./extensions.js";
 import { clientToolValue } from "./client-tool-schema.js";
 import type { Approval, ApprovalContext, ApprovalResponse, ApprovalResponseDecision, ConnectionToolAnnotations } from "./approval/definition.js";
@@ -164,6 +164,7 @@ import type { Answer } from "./vendor/eve/shared/input.js";
 
 export interface RunToolInput {
   sessionState?: StateSnapshot;
+  stateOperation?: number;
   connectionName?: string;
   connectionOperation?: { version: string; annotations?: ConnectionToolAnnotations };
   deferredSource?: string;
@@ -265,6 +266,7 @@ export interface EndSandboxInput extends StopIdleSandboxInput {
 
 export interface ReceiveFromChannelInput {
   sessionState?: StateSnapshot;
+  stateOperation?: number;
   agent: string;
   sessionId: string;
   turnId: string;
@@ -273,7 +275,7 @@ export interface ReceiveFromChannelInput {
   auth: SessionAuthContext | null;
 }
 
-export type DeliverToChannelInput = SegmentInput & { agent: string; sessionState?: StateSnapshot };
+export type DeliverToChannelInput = SegmentInput & { agent: string; sessionState?: StateSnapshot; stateOperation?: number };
 
 export interface SendToSessionInput {
   agent: string;
@@ -1178,13 +1180,17 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
 
     const patch = async (): Promise<SandboxPatch | undefined> => await tracker?.patch();
     const state = args.sessionState === undefined ? undefined : new ActivityState(args.sessionState);
-    const stateChange = () => {
-      if (context.cancellationSignal.aborted) return undefined;
-      const change = state?.change();
-      if (!authorization.safeOutput(change)) {
-        throw ApplicationFailure.nonRetryable("The tool put a credential in session state. Store data fetched with the credential instead.");
+    let committingState = false;
+    const stateChange = async () => {
+      if (state === undefined || context.cancellationSignal.aborted) return undefined;
+      committingState = true;
+      try {
+        const change = await state.finish(args.stateOperation, 0, authorization.safeOutput);
+        committingState = false;
+        return change;
+      } catch (error) {
+        throw authorization.redactError(error);
       }
-      return change;
     };
 
     // Temporal delivers cancellation with the reply to a heartbeat. Calls
@@ -1253,10 +1259,11 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
         const result = await (state === undefined ? run() : state.run(run));
         const change = result.error === undefined && result.workflowSuspend === undefined &&
             !result.inlineAuth?.request && !result.inlineAuth?.started &&
-            result.inlineAuth?.signedIn?.ok !== false ? stateChange() : undefined;
+            result.inlineAuth?.signedIn?.ok !== false ? await stateChange() : undefined;
         return { ...result, sandbox: await patch(), ...(change !== undefined && { stateChange: change }) };
       }, { enabled: Boolean(context.info.heartbeatTimeoutMs) });
     } catch (error) {
+      if (committingState) throw error;
       // A sandboxed call that a cancel stopped still reports what it changed in the sandbox. The cancel can be for
       // the turn alone, and the session then goes on with the sandbox.
       const stopped = sandboxed !== undefined && context.cancellationSignal.aborted;
@@ -1265,10 +1272,13 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
         return { ...auth, sandbox: await patch() };
       }
       const safe = authorization.redactError(error);
-      const change = auth.inlineAuth?.signedIn?.ok === false ? undefined : stateChange();
       if (!stopped && (!sandboxed || !tool.builtin) && auth.inlineAuth === undefined) {
-        if (change === undefined) throw safe;
         const failure = ApplicationFailure.fromError(safe);
+        const attempts = context.info.retryPolicy?.maximumAttempts ?? ((tool.definition.retries ?? 0) + 1);
+        if (args.stateOperation !== undefined && !failure.nonRetryable &&
+            (attempts === 0 || context.info.attempt < attempts)) throw safe;
+        const change = await stateChange();
+        if (change === undefined) throw safe;
         throw ApplicationFailure.create({
           message: failure.message,
           type: STATE_TOOL_FAILURE,
@@ -1278,6 +1288,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
           details: [change],
         });
       }
+      const change = auth.inlineAuth?.signedIn?.ok === false ? undefined : await stateChange();
       return {
         ...auth, error: safe instanceof Error ? safe.message : String(safe), sandbox: await patch(),
         ...(change !== undefined && { stateChange: change }),
@@ -1298,7 +1309,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
     return definition;
   };
 
-  async function loadAgent(name: string, turn?: TurnRef, snapshot?: string, historyBytes?: number, options?: true | ChildBinding, state?: StateSnapshot): Promise<AgentManifest> {
+  async function loadAgent(name: string, turn?: TurnRef, snapshot?: string, historyBytes?: number, options?: true | ChildBinding, state?: StateSnapshot, stateOperation?: number): Promise<AgentManifest> {
     const child = options === true ? undefined : options;
     const clientTools = options === true;
     if (isInternalAgent(name)) {
@@ -1312,7 +1323,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
         { ...agent, tasks: { ...agent.tasks, historyBytes } };
     const fixed = registry.get(name);
     const durableState = fixed.resolve !== undefined && fixed.dynamic === undefined ? undefined : state;
-    return await withActivityState(durableState, async () => {
+    return await withActivityState(durableState, stateOperation, async () => {
       const catalogFor = (loaded: LoadedAgent) => clientTools ? {
         deferred: [...loaded.deferred.keys()],
         connectionPrefixes: loaded.connections.map(({ connectionName }) => `${connectionName}__`),
@@ -1358,8 +1369,8 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       return runWorkflowProgramStep(input, Context.current().cancellationSignal);
     },
 
-    async receiveFromChannel({ agent, sessionState, ...args }: ReceiveFromChannelInput) {
-      return await withActivityState(sessionState, () => receiveDelivery(channelOf(agent, args.channel.name), args));
+    async receiveFromChannel({ agent, sessionState, stateOperation, ...args }: ReceiveFromChannelInput) {
+      return await withActivityState(sessionState, stateOperation, () => receiveDelivery(channelOf(agent, args.channel.name), args));
     },
 
     async prepareSubscription(input: PrepareSubscriptionInput) {
@@ -1473,10 +1484,10 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
     },
 
     /** Heartbeat the last delivered stream position so an Activity retry resumes without posting twice. */
-    async deliverToChannel({ agent, sessionState, ...args }: DeliverToChannelInput): Promise<SegmentResult & { stateChange?: StateChange }> {
+    async deliverToChannel({ agent, sessionState, stateOperation, ...args }: DeliverToChannelInput): Promise<SegmentResult & { stateChange?: StateChange }> {
       const context = Context.current();
       const definition = channelOf(agent, args.channel.name);
-      const reached = context.info.heartbeatDetails as (SegmentCheckpoint & { stateChange?: StateChange }) | undefined;
+      const reached = context.info.heartbeatDetails as (SegmentCheckpoint & { stateChange?: StateChange; stateSnapshot?: StateSnapshot }) | undefined;
       const input: SegmentInput =
         reached === undefined
           ? args
@@ -1486,7 +1497,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
               ...(reached.begun && { begins: undefined }),
             };
       let latest = reached;
-      return await withActivityState(sessionState, (state) => withHeartbeat(
+      return await withActivityState(reached?.stateSnapshot ?? sessionState, stateOperation, (state) => withHeartbeat(
         () =>
           Promise.race([
             deliverSegment(
@@ -1495,9 +1506,16 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
               readSessionStream(
                 context.client, args.sessionId, [EVENTS_TOPIC, MODEL_TOPIC], input.channel.offset, context.cancellationSignal,
               ),
-              (checkpoint) => {
-                const stateChange = state();
-                latest = { ...checkpoint, ...(stateChange !== undefined && { stateChange }) };
+              async (checkpoint) => {
+                if (stateOperation !== undefined && state !== undefined) {
+                  await state.finish(stateOperation, checkpoint.offset);
+                  const saved = state.checkpoint();
+                  if (saved === undefined) return;
+                  latest = { ...checkpoint, ...saved };
+                } else {
+                  const stateChange = await state?.finish();
+                  latest = { ...checkpoint, ...(stateChange !== undefined && { stateChange }) };
+                }
                 context.heartbeat(latest);
               }
             ),
@@ -1667,14 +1685,14 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       );
     },
 
-    async loadAgent(name: string, turn?: TurnRef, snapshot?: string, historyBytes?: number, options?: true | ChildBinding, state?: StateSnapshot): Promise<AgentManifest> {
-      return { ...await loadAgent(name, turn, snapshot, historyBytes, options, state), sessionStateProtocol: true };
+    async loadAgent(name: string, turn?: TurnRef, snapshot?: string, historyBytes?: number, options?: true | ChildBinding, state?: StateSnapshot, stateOperation?: number): Promise<AgentManifest> {
+      return { ...await loadAgent(name, turn, snapshot, historyBytes, options, state, stateOperation), sessionStateProtocol: "update-v1" };
     },
 
     async resolveModelStep(
-      name: string, _revision: string, snapshot: string, previous: string, needsReply = false, state?: StateSnapshot,
+      name: string, _revision: string, snapshot: string, previous: string, needsReply = false, state?: StateSnapshot, stateOperation?: number,
     ): Promise<PreparedModelStep> {
-      return await withActivityState(state, () => withHeartbeat(async (context) => {
+      return await withActivityState(state, stateOperation, () => withHeartbeat(async (context) => {
         try {
           const fixed = registry.get(name);
           const recorded = await readSnapshotValue<AgentManifest>(previous, "recorded");
@@ -1723,8 +1741,8 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       }));
     },
 
-    async stopModelStep(name: string, _revision: string, snapshot: string, state?: StateSnapshot): Promise<boolean | { stop: boolean; stateChange?: StateChange }> {
-      const result = await withActivityState(state, () => withHeartbeat(async (context) => {
+    async stopModelStep(name: string, _revision: string, snapshot: string, state?: StateSnapshot, stateOperation?: number): Promise<boolean | { stop: boolean; stateChange?: StateChange }> {
+      const result = await withActivityState(state, stateOperation, () => withHeartbeat(async (context) => {
         try {
           const fixed = registry.get(name);
           if (fixed.stopWhen === undefined) return { stop: false };
@@ -1913,7 +1931,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
 
     async runTool(args: RunToolInput): Promise<unknown> {
       const result = await execute(args);
-      if (args.workflowTool !== undefined || args.sessionState !== undefined) return result;
+      if (args.workflowTool !== undefined || (args.sessionState !== undefined && args.stateOperation === undefined)) return result;
       if (args.inlineAuthMode === "v2") return { ...result, inlineAuthResult: "v2" };
       if (args.inlineAuthMode === "v1") return result;
       if (args.inlineAuthPhase !== undefined) return result;
@@ -1923,7 +1941,17 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
           "The tool needs authorization.", INLINE_SIGN_IN_REQUIRED, result.inlineAuth.request,
         );
       }
-      return result.views ?? result.output;
+      const output = result.views ?? result.output;
+      const runId = Context.current().info.workflowExecution?.runId;
+      if (runId !== undefined && args.stateOperation !== undefined &&
+          (result.stateChange !== undefined || stateReadResult(output, runId, args.stateOperation))) {
+        return {
+          teveStateRead: `${runId}:${args.stateOperation}`,
+          output,
+          ...(result.stateChange !== undefined && { stateChange: result.stateChange }),
+        } satisfies StateReadResult;
+      }
+      return output;
     },
 
     async runClaudeCodeTurn(args: ClaudeTurnInput): Promise<ClaudeTurnResult> {
@@ -1999,8 +2027,8 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       await sandboxOf(args.agent, args.session)?.end(args.sandboxSession, args.session, args.reason);
     },
 
-    async runHookLines(args: HookLinesInput & { sessionState?: StateSnapshot }): Promise<HookLinesResult & { stateChange?: StateChange }> {
-      return await withActivityState(args.sessionState, () => withHeartbeat(async (context) => {
+    async runHookLines(args: HookLinesInput & { sessionState?: StateSnapshot; stateOperation?: number }): Promise<HookLinesResult & { stateChange?: StateChange }> {
+      return await withActivityState(args.sessionState, args.stateOperation, () => withHeartbeat(async (context) => {
         const loaded = registry.get(args.agent);
         const sessionId = context.info.workflowExecution?.workflowId ?? "";
         const sandbox = loaded.sandbox;
@@ -2043,11 +2071,11 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       }));
     },
 
-    async runTurnHooks(args: HookTurnInput & { sessionState?: StateSnapshot }): Promise<HookTurnResult & { stateChange?: StateChange }> {
+    async runTurnHooks(args: HookTurnInput & { sessionState?: StateSnapshot; stateOperation?: number }): Promise<HookTurnResult & { stateChange?: StateChange }> {
       const context = Context.current();
       const loaded = registry.get(args.agent);
       const sessionId = context.info.workflowExecution?.workflowId ?? "";
-      const prior = context.info.heartbeatDetails as (HookCheckpoint & { stateChange?: StateChange }) | undefined;
+      const prior = context.info.heartbeatDetails as (HookCheckpoint & { stateChange?: StateChange; stateSnapshot?: StateSnapshot }) | undefined;
       const startOffset = prior?.cursor.offset ?? args.cursor.offset;
       const subscription = readSessionStream(
         context.client,
@@ -2058,7 +2086,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       );
       let latest = prior;
       try {
-        return await withActivityState(args.sessionState, (delta) => withHeartbeat(
+        return await withActivityState(prior?.stateSnapshot ?? args.sessionState, args.stateOperation, (state) => withHeartbeat(
           () =>
             Promise.race([
               runTurnHooksSegment(loaded.hooks, sessionId, hookChannelOf(loaded, args), args, subscription, {
@@ -2070,9 +2098,16 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
                     .signal(HOOK_ACTION_SIGNAL, action)
                     .catch(() => undefined);
                 },
-                checkpoint: (state) => {
-                  const stateChange = delta();
-                  latest = { ...state, ...(stateChange !== undefined && { stateChange }) };
+                checkpoint: async (checkpoint) => {
+                  if (args.stateOperation !== undefined && state !== undefined) {
+                    await state.finish(args.stateOperation, checkpoint.cursor.offset);
+                    const saved = state.checkpoint();
+                    if (saved === undefined) return;
+                    latest = { ...checkpoint, ...saved };
+                  } else {
+                    const stateChange = await state?.finish();
+                    latest = { ...checkpoint, ...(stateChange !== undefined && { stateChange }) };
+                  }
                   context.heartbeat(latest);
                 },
               }),

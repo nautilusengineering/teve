@@ -738,7 +738,7 @@ export async function runTurnHooksSegment(hooks, sessionId, channel, input, item
             break;
         offset = item.offset + 1;
         ended = result.ended;
-        options.checkpoint?.({
+        await options.checkpoint?.({
             cursor: snapshotCursor(offset, !ended),
             ...(runner.cancel !== undefined && { cancel: runner.cancel }),
             ...(runner.end !== undefined && { end: runner.end }),

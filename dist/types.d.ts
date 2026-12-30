@@ -459,7 +459,7 @@ export interface ToolManifest {
  * next message without changing workflow code.
  */
 export interface AgentManifest {
-    sessionStateProtocol?: true;
+    sessionStateProtocol?: true | "update-v1";
     stateChange?: StateChange;
     allowClientTools?: true;
     clientToolCatalog?: {

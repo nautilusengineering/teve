@@ -1,12 +1,16 @@
 import { rmSync } from "node:fs";
 import { setTimeout } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { Context } from "@temporalio/activity";
 import { Client, WithStartWorkflowOperation } from "@temporalio/client";
 import type { Workflow } from "@temporalio/common";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
-import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
-import { afterAll, beforeAll, expect, test } from "vitest";
+import { DefaultLogger, Runtime, Worker } from "@temporalio/worker";
+import { afterAll, beforeAll, expect, test, vi } from "vitest";
 import { cancelTurn, clearSession, getMessages, type SessionOutput, sendMessage, sessionStreamOffset, sessionWorkflowId, streamTurn, submitMessage } from "../src/client.js";
+import * as activityModule from "../src/activities.js";
+import { STATE_COMMIT_UPDATE } from "../src/session-state.js";
 import { temporalCliPath } from "../src/connect.js";
 import type { ToolSession } from "../src/define.js";
 import { DEFAULT_TASK_QUEUE, EVENTS_QUERY, MESSAGE_UPDATE, SESSION_WORKFLOW, type MessageInput, type TurnOutcome } from "../src/types.js";
@@ -21,9 +25,12 @@ let environment: TestWorkflowEnvironment;
 let client: Client;
 let worker: Worker;
 let running: Promise<void>;
+const committedBeforeCancel = Promise.withResolvers<void>();
+const parallelActivityAttempts: number[] = [];
 
 beforeAll(async () => {
   Runtime.install({ logger: new DefaultLogger("ERROR") });
+  vi.stubEnv("TEVE_CODE_MODE_SIGNING_KEY", "test-state-code-mode-signing-key-0123456789");
   root = copyFixture("session-context");
   registry = new AgentRegistry(root);
   expect(await registry.load()).toEqual([]);
@@ -35,6 +42,32 @@ beforeAll(async () => {
     },
   });
   client = environment.client;
+  const createActivities = activityModule.createActivities;
+  vi.spyOn(activityModule, "createActivities").mockImplementation((...args) => {
+    const activities = createActivities(...args);
+    return {
+      ...activities,
+      async runTool(input) {
+        const context = Context.current();
+        if (input.tool === "counter" && context.info.workflowExecution?.workflowId === "teve:state:parallel-state") {
+          parallelActivityAttempts.push(context.info.attempt);
+        }
+        const result = await activities.runTool(input);
+        if (input.tool !== "counter") return result;
+        const operation = (input.input as { operation?: string }).operation;
+        if (operation === "crash" && context.info.attempt === 1) {
+          throw new Error("Worker lost the activity result after committing state.");
+        }
+        if (operation === "cancel-after") {
+          committedBeforeCancel.resolve();
+          if (!context.cancellationSignal.aborted) {
+            await new Promise<void>((resolve) => context.cancellationSignal.addEventListener("abort", () => resolve(), { once: true }));
+          }
+        }
+        return result;
+      },
+    };
+  });
   worker = await createTeveWorker({ root, registry, connection: environment.nativeConnection, provider: mock.provider });
   running = worker.run();
 });
@@ -44,6 +77,8 @@ afterAll(async () => {
   await running;
   await environment?.teardown();
   if (root !== undefined) rmSync(root, { recursive: true, force: true });
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 const user = (principalId: string) => ({ attributes: {}, authenticator: "test", principalId, principalType: "user" });
@@ -282,16 +317,15 @@ test("authored state survives Continue-As-New and clear, and a new session start
   expect(countsIn(await send(ref.agent, "fresh", { text: 'call counter {"operation":"read"}' }))).toEqual([0]);
 });
 
-test("parallel state writes preserve independent slots and surface conflicts on a shared slot", async () => {
+test("parallel tools increment the same slot without failing after executing", async () => {
   const ref = { agent: "state", session: "parallel-state" };
-  const both = (a: string, b: string) => send(ref.agent, ref.session, {
-    text: "parallel " + JSON.stringify([["counter", { operation: a }], ["counter", { operation: b }]]),
+  const operations = [ "add", "other", "add", "add", "add", "add" ];
+  const outputs = await send(ref.agent, ref.session, {
+    text: "parallel " + JSON.stringify(operations.map((operation) => ["counter", { operation }])),
   });
-  expect(countsIn(await both("add", "other"))).toEqual([1, 1]);
-  const conflict = await both("add", "add");
-  expect(JSON.stringify(conflict)).toContain("Session state conflict");
-  expect(countsIn(conflict).filter((output) => output === 2)).toEqual([2]);
-  expect(countsIn(await send(ref.agent, ref.session, { text: 'call counter {"operation":"read"}' }))).toEqual([2]);
+  expect(countsIn(outputs)).toHaveLength(operations.length);
+  expect(parallelActivityAttempts).toEqual(operations.map(() => 1));
+  expect(countsIn(await send(ref.agent, ref.session, { text: 'call counter {"operation":"read"}' }))).toEqual([5]);
 });
 
 test("a terminal tool error preserves its state", async () => {
@@ -364,9 +398,18 @@ test("a delegated copy starts fresh and cannot change the parent's state", async
   expect(countsIn(await parent('call counter {"operation":"read"}'))).toEqual([2]);
 });
 
-test("a fresh worker restores the same session state from Temporal history", async () => {
+test("a fresh worker restores state and the original run with live state Updates replays", async () => {
   const ref = { agent: "state", session: "restart-state" };
+  const workflowId = sessionWorkflowId(ref);
+  const initial = await client.workflow.start(SESSION_WORKFLOW, {
+    workflowId, taskQueue: DEFAULT_TASK_QUEUE, args: [{ agent: ref.agent }],
+  });
   expect(countsIn(await send(ref.agent, ref.session, { text: 'call counter {"operation":"add"}' }))).toEqual([1]);
+  const history = await client.workflow.getHandle(workflowId, initial.firstExecutionRunId).fetchHistory();
+  expect(history.events?.some((event) =>
+    event.workflowExecutionUpdateAcceptedEventAttributes?.acceptedRequest?.input?.name === STATE_COMMIT_UPDATE,
+  )).toBe(true);
+  await Worker.runReplayHistory({ workflowsPath: fileURLToPath(new URL("../src/workflow.ts", import.meta.url)) }, history, workflowId);
   worker.shutdown();
   await running;
   registry = new AgentRegistry(root);
@@ -374,4 +417,62 @@ test("a fresh worker restores the same session state from Temporal history", asy
   worker = await createTeveWorker({ root, registry, connection: environment.nativeConnection, provider: mock.provider });
   running = worker.run();
   expect(countsIn(await send(ref.agent, ref.session, { text: 'call counter {"operation":"read"}' }))).toEqual([1]);
+});
+
+test("a retry after committing preserves one update, even when the activity result was lost", async () => {
+  const ref = { agent: "state", session: "lost-result" };
+  const output = await send(ref.agent, ref.session, { text: 'call counter {"operation":"crash"}' });
+  expect(countsIn(output)).toEqual([{ count: 1, attempt: 2 }]);
+  expect(countsIn(await send(ref.agent, ref.session, { text: 'call counter {"operation":"read"}' }))).toEqual([1]);
+});
+
+test("cancelling after commit retains the state even if the tool result is abandoned", async () => {
+  const ref = { agent: "state", session: "cancel-after-commit" };
+  const inFlight = send(ref.agent, ref.session, { text: 'call counter {"operation":"cancel-after"}' });
+  await committedBeforeCancel.promise;
+  await cancelTurn(client, ref);
+  await inFlight;
+  expect(countsIn(await send(ref.agent, ref.session, { text: 'call counter {"operation":"read"}' }))).toEqual([1]);
+});
+
+test("a concurrent write to a read-only slot does not reject a write to another slot", async () => {
+  const ref = { agent: "state", session: "independent-reads" };
+  const outputs = await send(ref.agent, ref.session, {
+    text: 'parallel [["counter",{"operation":"copy"}],["counter",{"operation":"add"}]]',
+  });
+  expect(countsIn(outputs)).toEqual(expect.arrayContaining([{ observed: 0 }, 1]));
+});
+
+test("parallel tools rebase a value near the serialized session state limit", async () => {
+  const ref = { agent: "state", session: "large-parallel-state" };
+  const outputs = await send(ref.agent, ref.session, {
+    text: "parallel " + JSON.stringify(Array.from({ length: 4 }, () => ["counter", { operation: "large" }])),
+  });
+  expect(countsIn(outputs)).toHaveLength(4);
+  expect(countsIn(await send(ref.agent, ref.session, { text: 'call counter {"operation":"large-read"}' }))).toEqual([4]);
+});
+
+test("reading a new slot emits no session state Update", async () => {
+  const ref = { agent: "caller", session: "read-only-state" };
+  const workflowId = sessionWorkflowId(ref);
+  const initial = await client.workflow.start(SESSION_WORKFLOW, {
+    workflowId, taskQueue: DEFAULT_TASK_QUEUE, args: [{ agent: ref.agent }],
+  });
+  const outputs = await send(ref.agent, ref.session, { text: "call read_state {}" });
+  expect(outputs).toContainEqual(expect.objectContaining({ type: "tool.result", tool: "read_state", output: "hello" }));
+  const history = await client.workflow.getHandle(workflowId, initial.firstExecutionRunId).fetchHistory();
+  expect(history.events?.some((event) => event.activityTaskScheduledEventAttributes?.activityType?.name === "runTool")).toBe(true);
+  expect(history.events?.some((event) =>
+    event.workflowExecutionUpdateAcceptedEventAttributes?.acceptedRequest?.input?.name === STATE_COMMIT_UPDATE,
+  )).toBe(false);
+});
+
+test("Code Mode nested calls can commit concurrent updates while the program waits", async () => {
+  const ref = { agent: "state", session: "program-state" };
+  const js = 'return await Promise.all([tools.counter({operation: "add"}), tools.counter({operation: "add"})]);';
+  const outputs = await send(ref.agent, ref.session, { text: "call toolbox " + JSON.stringify({ js }), auth: alice, approvals: true });
+  expect(outputs).toContainEqual(expect.objectContaining({
+    type: "tool.result", tool: "toolbox", output: [expect.any(Number), expect.any(Number)],
+  }));
+  expect(countsIn(await send(ref.agent, ref.session, { text: 'call counter {"operation":"read"}', auth: alice }))).toEqual([2]);
 });
