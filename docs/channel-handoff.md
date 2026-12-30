@@ -25,7 +25,8 @@ Use `ctx.step()` to send from a workflow tool. Pass
 `${ctx.session.id}:${ctx.callId}` as the idempotency key and have the receiver
 derive new addresses from it when a retry needs the same thread. Each attempt
 can run the channel's `receive()` code. Temporal deduplicates accepted updates
-at the same workflow ID. The serialized update payload has a 1 MiB limit.
+at the same workflow ID. If the destination session ends before a retry, the retry
+starts a new session and delivers the message again. The serialized update payload has a 1 MiB limit.
 
 Native tools can call `await ctx.messages()` to read the input of the model
 step that invoked them, including context and prior tool results. System
