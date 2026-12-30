@@ -11,7 +11,9 @@ import {
   type EmptyResponseNudge, type ModelAdjustment, type ModelRetryReason, type ModelRetryState,
 } from "./model-retry.js";
 import { providerAttempt, providerRejection, withoutImages } from "./tools/provider-tools.js";
+import { readHttpStatus } from "./vendor/eve/shared/error-status.js";
 import { isObject } from "./vendor/eve/shared/guards.js";
+import type { SessionAuthContext } from "./channels/shims/channel.js";
 import { MODEL_RESTART } from "./types.js";
 
 /** An AI SDK provider. It resolves a model ID to a model. */
@@ -30,6 +32,7 @@ type ProviderMetadata = NonNullable<Extract<ModelPart, { type: "reasoning-end" }
  */
 interface ModelActivityInput {
   modelId: string;
+  caller?: SessionAuthContext;
   options: ModelCall;
   adjustment?: ModelAdjustment;
   retryState?: ModelRetryState;
@@ -45,11 +48,66 @@ export interface ModelActivities {
   invokeModelStreaming(args: ModelActivityInput & { streamingTopic: string; allowEmptyStop?: boolean }): Promise<ModelActivityResult>;
 }
 
-const HEARTBEAT_INTERVAL_MS = 2_000;
+export const MODEL_HEARTBEAT_INTERVAL_MS = 2_000;
 const FIRST_CHUNK_TIMEOUT_MS = 4 * 60_000;
 const OUTPUT_TIMEOUT_MS = 6 * 60_000;
 const STALL_MESSAGE = "The model stopped responding. Please try again.";
 const encoder = new TextEncoder();
+
+interface CredentialStreamGuard {
+  safeOutput(value: unknown): boolean;
+  pendingSecretSuffix(text: string): number;
+  restart?: true;
+}
+
+export class CredentialModelExpired extends Error {
+  constructor(readonly state: ModelRetryState) {
+    super("The model credential expired.");
+  }
+}
+
+function modelStreamGuard(credential: CredentialStreamGuard | undefined, publish: (part: ModelPart) => unknown) {
+  const check = (value: unknown) => {
+    if (credential !== undefined && !credential.safeOutput(value)) {
+      throw ApplicationFailure.nonRetryable("Unsafe credentialed model output.", "UnsafeModelOutput");
+    }
+  };
+  type Delta = Extract<ModelPart, { type: "text-delta" | "reasoning-delta" | "tool-input-delta" }>;
+  const withheld = new Map<string, Delta>();
+  const visible = (part: ModelPart) => {
+    if (credential === undefined) return publish(part);
+    check(part);
+    switch (part.type) {
+      case "text-delta":
+      case "reasoning-delta":
+      case "tool-input-delta": {
+        const key = `${part.type}:${part.id}`;
+        const previous = withheld.get(key);
+        const joined = (previous?.delta ?? "") + part.delta;
+        check(joined);
+        const length = credential.pendingSecretSuffix(joined);
+        const delta = length === 0 ? joined : joined.slice(0, -length);
+        if (length === 0) withheld.delete(key);
+        else withheld.set(key, { type: part.type, id: part.id, delta: joined.slice(-length) });
+        if (delta !== "" || part.delta === "") publish({ ...part, delta });
+        return;
+      }
+      case "text-end":
+      case "reasoning-end":
+      case "tool-input-end": {
+        const key = `${part.type.slice(0, -3)}delta:${part.id}`;
+        const pending = withheld.get(key);
+        if (pending !== undefined) {
+          publish(pending);
+          withheld.delete(key);
+        }
+        break;
+      }
+    }
+    publish(part);
+  };
+  return { check, visible, flush: () => { for (const pending of withheld.values()) publish(pending); } };
+}
 
 function retryEmptyResponse(options: ModelCall, nudge: EmptyResponseNudge | undefined): ModelCall {
   if (nudge === undefined) return options;
@@ -136,6 +194,7 @@ async function runModelAttempt(
     state: ModelRetryState,
     progress: { providerTool: boolean; output: boolean; reset: boolean },
   ) => PromiseLike<ModelResult>,
+  credential?: CredentialStreamGuard,
 ): Promise<ModelActivityResult> {
   const context = Context.current();
   const { attempt, heartbeatDetails } = context.info;
@@ -151,7 +210,7 @@ async function runModelAttempt(
   };
   const progress = { providerTool: false, output: false, reset: resumed?.reset ?? false };
   const scoped: NonNullable<ReturnType<typeof providerAttempt.getStore>> = { state, initial: args.adjustment };
-  const heartbeat = setInterval(() => context.heartbeat(heartbeatDetails), HEARTBEAT_INTERVAL_MS);
+  const heartbeat = setInterval(() => context.heartbeat(heartbeatDetails), MODEL_HEARTBEAT_INTERVAL_MS);
   const cap = state.adjustment?.maxOutputTokens;
   const options = retryEmptyResponse(cap === undefined ? args.options : {
     ...args.options,
@@ -170,9 +229,24 @@ async function runModelAttempt(
     if (context.cancellationSignal.aborted) throw error;
     if (progress.output) state.sawOutput = true;
     const done = (message: string, type: string) => ApplicationFailure.nonRetryable(message, type, retryDetails(state));
+    const refused = () => {
+      const statusCode = readHttpStatus(error);
+      const errorClass = isObject(error) && typeof error.name === "string" &&
+        /^[A-Za-z][A-Za-z0-9_.$]{0,79}$/u.test(error.name) && credential?.safeOutput(error.name) ? error.name : undefined;
+      let retryAfterMs: number | undefined;
+      if (isObject(error) && isObject(error.responseHeaders)) {
+        const header = Object.entries(error.responseHeaders).find(([key]) => key.toLowerCase() === "retry-after")?.[1];
+        if (typeof header === "string" && header.trim() && Number.isFinite(Number(header))) {
+          retryAfterMs = Math.max(0, Math.min(30_000, Math.ceil(Number(header) * 1000)));
+        }
+      }
+      return ApplicationFailure.nonRetryable("The credentialed model call failed.", "MODEL_CALL_FAILED",
+        { statusCode, errorClass, retryAfterMs }, retryDetails(state));
+    };
     if (progress.providerTool) {
       throw done("The model stream failed after a provider tool may have run.", "IncompleteProviderTool");
     }
+    if (credential !== undefined && readHttpStatus(error) === 401) throw new CredentialModelExpired(state);
     if (isContextOverflow(error)) {
       throw done("The request exceeds the model's context window.",
         streaming && !state.sawOutput ? MODEL_CONTEXT_OVERFLOW : "ModelContextLimit");
@@ -205,12 +279,16 @@ async function runModelAttempt(
       }
     }
     const next = reason === undefined ? undefined : nextModelRetry(state, reason);
-    if (reason === undefined || next === undefined) throw done(message, type);
+    if (reason === undefined || next === undefined) {
+      throw credential === undefined ? done(message, type) : refused();
+    }
     clearInterval(heartbeat);
     const reset = reason.kind === "empty" || reason.kind === "transient";
     context.heartbeat({ attempt: attempt + 1, state: next, ...(!reset && { reset: false }) });
     throw ApplicationFailure.create({
-      message, type,
+      message: credential === undefined ? message : "The credentialed model call failed.",
+      type: credential === undefined ? type : "MODEL_CALL_FAILED",
+      ...(credential !== undefined && { details: [retryDetails(next)] }),
       nextRetryDelay: reason.kind === "transient" ? modelRetryDelay(error, next.transientRetries) : 1,
     });
   } finally {
@@ -226,12 +304,21 @@ function mergeMetadata(existing: ProviderMetadata | undefined, incoming: Provide
 }
 
 /** The activities that run a workflow's model calls on `provider`. */
-export function createModelActivities(provider: ModelProvider): ModelActivities {
+export function createModelActivities(provider: Pick<ModelProvider, "languageModel">, credential?: CredentialStreamGuard): ModelActivities {
   return {
     async invokeModel(args) {
       return runModelAttempt(args, false, (context, options) =>
-        provider.languageModel(args.modelId).doGenerate({ ...options, abortSignal: context.cancellationSignal })
-      );
+        Promise.resolve(provider.languageModel(args.modelId).doGenerate({ ...options, abortSignal: context.cancellationSignal })).then((result) => {
+          if (credential === undefined || result == null) return result;
+          const { content, structuredOutputText, finishReason, usage, warnings, providerMetadata, response } = result;
+          const safe = {
+            content, structuredOutputText, finishReason, usage, warnings, providerMetadata,
+            ...(response && { response: { id: response.id, timestamp: response.timestamp, modelId: response.modelId } }),
+          };
+          if (!credential.safeOutput(safe)) throw ApplicationFailure.nonRetryable("Unsafe credentialed model output.", "UnsafeModelOutput");
+          return safe;
+        }),
+      credential);
     },
 
     async invokeModelStreaming(args) {
@@ -240,7 +327,7 @@ export function createModelActivities(provider: ModelProvider): ModelActivities 
         await using stream = WorkflowStreamClient.fromWithinActivity({ batchInterval: "100 milliseconds" });
         const events = stream.topic(streamingTopic);
         // A retry streams the step again from its start. Readers drop what the earlier attempts streamed.
-        if (progress.reset) events.publish(encoder.encode(JSON.stringify({ type: MODEL_RESTART })));
+        if (progress.reset || credential?.restart) events.publish(encoder.encode(JSON.stringify({ type: MODEL_RESTART })));
 
         const content: ModelResult["content"] = [];
         const warnings: ModelResult["warnings"] = [];
@@ -267,8 +354,10 @@ export function createModelActivities(provider: ModelProvider): ModelActivities 
 
         const prefix: ModelPart[] = [];
         let publishing = false;
-        const publish = (part: ModelPart) => events.publish(encoder.encode(JSON.stringify(part)));
+        const { check, visible, flush } = modelStreamGuard(credential, (part) => events.publish(encoder.encode(JSON.stringify(part))));
         const streamed = await consumeModelStream(context, provider.languageModel(modelId), options, (part) => {
+          if (credential !== undefined && part.type === "error") throw part.error;
+          if (credential !== undefined && part.type === "raw") return;
           if (((part.type === "text-delta" || part.type === "reasoning-delta") && part.delta.trim() !== "") ||
               part.type === "file" || part.type === "source" || part.type === "tool-call") progress.output = true;
           if (part.type === "error" && (isContextOverflow(part.error) || providerRejection(part.error) !== undefined)) {
@@ -280,9 +369,9 @@ export function createModelActivities(provider: ModelProvider): ModelActivities 
           )) {
             prefix.push(part);
           } else {
-            for (const buffered of prefix.splice(0)) publish(buffered);
+            for (const buffered of prefix.splice(0)) visible(buffered);
             publishing = true;
-            publish(part);
+            visible(part);
           }
 
           switch (part.type) {
@@ -385,17 +474,159 @@ export function createModelActivities(provider: ModelProvider): ModelActivities 
           throw new EmptyModelResponse(message, nudge);
         }
 
-        return {
+        const result = {
           content,
           finishReason,
           usage,
           warnings,
-          request: retry.nudge === undefined && !retry.imageStripped && retry.adjustment === undefined ? streamed.request : undefined,
-          response: response ? { ...response, ...streamed.response } : streamed.response,
+          request: credential === undefined && retry.nudge === undefined && !retry.imageStripped && retry.adjustment === undefined ? streamed.request : undefined,
+          response: credential !== undefined ? response : response ? { ...response, ...streamed.response } : streamed.response,
         };
-      });
+        check(result);
+        flush();
+        return result;
+      }, credential);
     },
   };
+}
+
+export async function streamModel(
+  model: () => Model,
+  options: ModelCall,
+  streamingTopic: string,
+  credential?: {
+    safeOutput(value: unknown): boolean;
+    pendingSecretSuffix(text: string): number;
+    restart?: true;
+  },
+): Promise<ModelResult> {
+  const context = Context.current();
+  const heartbeat = credential === undefined ? setInterval(() => context.heartbeat(), MODEL_HEARTBEAT_INTERVAL_MS) : undefined;
+  try {
+    await using stream = WorkflowStreamClient.fromWithinActivity({ batchInterval: "100 milliseconds" });
+    const events = stream.topic(streamingTopic);
+    // A retry streams the step again from its start. Readers drop what the earlier attempts streamed.
+    if (context.info.attempt > 1 || credential?.restart) events.publish(encoder.encode(JSON.stringify({ type: MODEL_RESTART })));
+    const { visible, check, flush } = modelStreamGuard(credential, (part) => events.publish(encoder.encode(JSON.stringify(part))));
+    const streamed = await model().doStream({ ...options, abortSignal: context.cancellationSignal });
+
+    const content: ModelResult["content"] = [];
+    const warnings: ModelResult["warnings"] = [];
+    let finishReason: ModelResult["finishReason"] = { unified: "other", raw: undefined };
+    let usage: ModelResult["usage"] = {
+      inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
+      outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+    };
+    let response: Pick<NonNullable<ModelResult["response"]>, "id" | "timestamp" | "modelId"> | undefined;
+    let finished = false;
+    let failure: { error: unknown } | undefined;
+    const text = new Map<string, string>();
+    const textMetadata = new Map<string, ProviderMetadata | undefined>();
+    const noteText = (part: { id: string; providerMetadata?: ProviderMetadata }) =>
+      textMetadata.set(part.id, mergeMetadata(textMetadata.get(part.id), part.providerMetadata));
+    const reasoning = new Map<string, string>();
+    // A provider can put a reasoning block's metadata on any of its parts. Anthropic sends the thinking
+    // signature on a delta and redacted data on the start, and nothing on the end. The next call needs both
+    // to replay the block.
+    const reasoningMetadata = new Map<string, ProviderMetadata | undefined>();
+    const noteReasoning = (part: { id: string; providerMetadata?: ProviderMetadata }) =>
+      reasoningMetadata.set(part.id, mergeMetadata(reasoningMetadata.get(part.id), part.providerMetadata));
+
+    for await (const part of streamed.stream) {
+      context.heartbeat();
+      if (credential !== undefined && part.type === "error") throw part.error;
+      if (credential !== undefined && part.type === "raw") continue;
+      visible(part);
+
+      switch (part.type) {
+        case "stream-start":
+          warnings.push(...part.warnings);
+          break;
+        case "text-start":
+          text.set(part.id, "");
+          noteText(part);
+          break;
+        case "text-delta":
+          text.set(part.id, (text.get(part.id) ?? "") + part.delta);
+          noteText(part);
+          break;
+        case "text-end": {
+          noteText(part);
+          const providerMetadata = textMetadata.get(part.id);
+          content.push({
+            type: "text",
+            text: text.get(part.id) ?? "",
+            ...(providerMetadata !== undefined && { providerMetadata }),
+          });
+          text.delete(part.id);
+          textMetadata.delete(part.id);
+          break;
+        }
+        case "reasoning-start":
+          reasoning.set(part.id, "");
+          noteReasoning(part);
+          break;
+        case "reasoning-delta":
+          reasoning.set(part.id, (reasoning.get(part.id) ?? "") + part.delta);
+          noteReasoning(part);
+          break;
+        case "reasoning-end":
+          noteReasoning(part);
+          content.push({
+            type: "reasoning",
+            text: reasoning.get(part.id) ?? "",
+            providerMetadata: reasoningMetadata.get(part.id),
+          });
+          reasoning.delete(part.id);
+          reasoningMetadata.delete(part.id);
+          break;
+        case "response-metadata":
+          response = { id: part.id, timestamp: part.timestamp, modelId: part.modelId };
+          break;
+        case "finish":
+          finishReason = part.finishReason;
+          usage = part.usage;
+          finished = true;
+          break;
+        case "error":
+          failure = { error: part.error };
+          break;
+        case "tool-call":
+        case "tool-result":
+        case "file":
+        case "source":
+        case "reasoning-file":
+        case "custom":
+        case "tool-approval-request":
+          content.push(part);
+          break;
+      }
+    }
+
+    // The error is untyped, so the retry policy decides, as it does for an error that `doGenerate` throws.
+    if (failure !== undefined) {
+      throw ApplicationFailure.retryable(
+        `Model stream emitted an error part${finished ? "" : " and ended without a finish part"}: ${failure.error}`
+      );
+    }
+
+    if (credential !== undefined) {
+      const result = { content, finishReason, usage, warnings, response };
+      check(result);
+      flush();
+      return result;
+    }
+    return {
+      content,
+      finishReason,
+      usage,
+      warnings,
+      request: streamed.request,
+      response: response ? { ...response, ...streamed.response } : streamed.response,
+    };
+  } finally {
+    if (heartbeat !== undefined) clearInterval(heartbeat);
+  }
 }
 
 const polyfills = fileURLToPath(new URL(`./polyfills-workflow.${import.meta.url.endsWith(".ts") ? "ts" : "js"}`, import.meta.url));

@@ -47,7 +47,7 @@ export function retryDetails(state) {
     return { kind: MODEL_RECOVERY_STATE, state };
 }
 export function readRetryDetails(details) {
-    const value = details?.[0];
+    const value = details?.find((entry) => isObject(entry) && entry.kind === MODEL_RECOVERY_STATE);
     return isObject(value) && value.kind === MODEL_RECOVERY_STATE && isObject(value.state)
         ? value.state
         : undefined;
@@ -78,7 +78,7 @@ export function transientModelError(error) {
         if (cause.isRetryable === true || retryableStatus(cause.statusCode ?? cause.status) ||
             (typeof cause.code === "string" && /^(?:ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|UND_ERR_)/.test(cause.code)) ||
             (typeof cause.message === "string" &&
-                /^(?:fetch failed|socket hang up|terminated|overloaded|the connection reset\.|temporarily unavailable)$/i.test(cause.message.trim()))) {
+                /^(?:fetch failed|socket hang up|terminated|overloaded|connection reset|the connection reset\.|temporarily unavailable)$/i.test(cause.message.trim()))) {
             return { kind: "transient" };
         }
     }

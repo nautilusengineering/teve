@@ -249,6 +249,7 @@ export interface AskedQuestion {
  * the person back to `callbackUrl`.
  */
 export interface AskedSignIn {
+  turnId?: string;
   callId: string;
   tool: string;
   attemptId: string;
@@ -415,7 +416,7 @@ export interface DynamicDefinitionsManifest {
 }
 
 export type DynamicStepSettings = Pick<AgentManifest,
-  "model" | "instructions" | "systemBlocks" | "userInstructions" | "sandbox" | "reasoning" | "maxOutputTokens" | "inlineToolAuth" |
+  "model" | "modelCredential" | "instructions" | "systemBlocks" | "userInstructions" | "sandbox" | "reasoning" | "maxOutputTokens" | "inlineToolAuth" |
   "compaction" | "modelProfile" | "experimentalCacheAwareWaits" | "providerOptions" | "summaryProviderOptions" | "approvalTimeoutMs">;
 
 export interface DynamicStepDelta {
@@ -492,6 +493,7 @@ export interface ToolManifest {
 export interface AgentManifest {
   sessionStateProtocol?: "update-v1";
   stateChange?: StateChange;
+  modelCredential?: { name: string; revision: string };
   allowClientTools?: true;
   clientToolCatalog?: { deferred: string[]; connectionPrefixes: string[]; policyRevision?: string };
   approval?: true;

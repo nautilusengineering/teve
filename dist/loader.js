@@ -1,3 +1,4 @@
+import { isDefinedModel, modelSignInName } from "./model-credentials.js";
 import { discoverExtensions, importExtension, MODULE_FILE } from "./extensions.js";
 import { authoredClientSchema } from "./client-tool-schema.js";
 import { checkApprovalDefinition, parseApprovalTimeout } from "./approval/evaluation.js";
@@ -436,6 +437,9 @@ function readCompaction(logicalPath, config) {
     if (strategy !== undefined && !COMPACTION_STRATEGIES.includes(strategy)) {
         throw new Error(`${logicalPath}: \`compaction.strategy\` must be "auto", "native", or "text"; received ${JSON.stringify(strategy)}.`);
     }
+    if (model !== undefined && typeof model !== "string") {
+        throw new Error(`${logicalPath}: "compaction.model" takes a model ID.`);
+    }
     if (strategy === "native" && model !== undefined) {
         throw new Error(`${logicalPath}: \`compaction.strategy: "native"\` cannot be combined with \`compaction.model\`.`);
     }
@@ -577,7 +581,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
         throw new Error(`${relative}: two hooks have the same name. Rename the local hook or its extension mount.`);
     }
     const config = modules.get(path.join(location.dir, agentFile))?.exports.default;
-    if (typeof config?.model !== "string" && !isDynamic(config?.model)) {
+    if (typeof config?.model !== "string" && !isDefinedModel(config?.model) && !isDynamic(config?.model)) {
         throw new Error(`${relative}/${agentFile} must default-export defineAgent({ model }).`);
     }
     if (child === "specialist" && specialists.length > 0)
@@ -844,6 +848,8 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
         }
         return { models: configured.map(({ key, description, selection }) => {
                 const validated = readSelection(selection, `${logicalPath} model "${key}"`, harness);
+                if (typeof validated.model !== "string")
+                    throw new Error("A delegated model choice must name a model ID.");
                 assertJsonBudget(validated, 8 * 1024, "A delegated model selection");
                 if (!record)
                     selections.set(key, validated);
@@ -975,6 +981,10 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
         const { skills, connections } = parts;
         const taskTargets = parts.copyTarget === undefined ? targets : [parts.copyTarget, ...targets];
         const check = parts.check ?? ((fn) => fn());
+        const credentialedModel = typeof parts.model === "string" ? undefined : parts.model;
+        if (credentialedModel !== undefined && harness !== undefined) {
+            throw new Error("A credentialed model requires the native harness.");
+        }
         const protectedConnections = check(() => validateConnections(connections));
         const resolvedConnectionNames = connections.map((connection) => connection.connectionName);
         if (resolvedConnectionNames.length > 0) {
@@ -1090,6 +1100,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
             skills,
             tools,
             authRevision,
+            ...(credentialedModel !== undefined && { credentialedModel }),
             toolSourceDigest,
             toolBundleDigest,
             ...(policyDigest !== undefined && { approvalPolicyDigest: policyDigest }),
@@ -1128,7 +1139,10 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
                         ...(hasDynamicCopy && { dynamicModels: true }),
                     },
                 }),
-                model: parts.model,
+                model: typeof parts.model === "string" ? parts.model : parts.model.id,
+                ...(credentialedModel !== undefined && {
+                    modelCredential: { name: modelSignInName(credentialedModel), revision: authRevision },
+                }),
                 instructions: instructionsText,
                 ...(systemBlocks !== undefined && { systemBlocks }),
                 ...(userInstructions.length > 0 && { userInstructions }),
@@ -1238,7 +1252,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
             if (copyResolver === undefined)
                 throw new Error("The delegated model resolver is no longer available.");
             const result = await copyResolver({
-                model: selection.model,
+                model: typeof selection.model === "string" ? selection.model : selection.model.id,
                 reasoning: selection.reasoning ?? "provider-default",
                 ...(selection.modelContextWindowTokens !== undefined && { modelContextWindowTokens: selection.modelContextWindowTokens }),
             }, { ...turn.context, memo: turn.memo(`${relative}/tools/agent`) });
@@ -1265,7 +1279,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
         return selections.get(option.key);
     };
     const dynamicInstructions = instructionSources.some((source) => !isStaticInstruction(source));
-    const hasDynamic = typeof model !== "string" ||
+    const hasDynamic = isDynamic(model) ||
         dynamicInstructions ||
         dynamicSkills.length > 0 ||
         dynamicConnections.length > 0 ||
@@ -1288,7 +1302,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
         ])),
     };
     const fixed = await assemble({
-        model: typeof model === "string" ? model : DYNAMIC_MODEL,
+        model: isDynamic(model) ? DYNAMIC_MODEL : model,
         instructions: instructionSources.filter(isStaticInstruction),
         skills: staticSkills,
         connections: staticConnections,
@@ -1307,7 +1321,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
             const agentPath = `${relative}/${agentFile}`;
             const { restore } = turn;
             const choose = async () => {
-                if (typeof model === "string")
+                if (!isDynamic(model))
                     return model;
                 const context = { ...turn.context, memo: turn.memo(agentPath) };
                 if (turn.optedIn)
@@ -1326,7 +1340,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
             }
             const context = (file) => ({
                 ...turn.context,
-                model: { id: selection.model },
+                model: { id: typeof selection.model === "string" ? selection.model : selection.model.id },
                 memo: turn.memo(hasDynamicCopy && file === dynamicCopy?.logicalPath
                     ? canonicalJson([file, taskOwner(turn.context.session.auth.current)]) : file),
             });
@@ -1489,10 +1503,14 @@ function deploymentRevision(root, required = true) {
 }
 function readSelection(value, file, harness) {
     const label = `${file}: the function that chooses the model`;
-    const record = typeof value === "string" ? { model: value } :
-        expectObjectRecord(plainJson(value, label), `${label} must return a model ID or selection.`);
+    const raw = typeof value === "string" || isDefinedModel(value) ? { model: value } :
+        expectObjectRecord(value, `${label} must return a model ID or selection.`);
+    const model = raw.model;
+    const record = isDefinedModel(model)
+        ? { ...expectObjectRecord(plainJson({ ...raw, model: model.id }, label), label), model }
+        : expectObjectRecord(plainJson(raw, label), label);
     expectOnlyKnownKeys(record, ["model", "reasoning", "modelContextWindowTokens", "modelOptions", "maxOutputTokens"], label);
-    if (typeof record.model !== "string" || record.model.trim() === "") {
+    if (!isDefinedModel(record.model) && (typeof record.model !== "string" || record.model.trim() === "")) {
         throw new Error(`${label} must return a nonempty model ID.`);
     }
     const reasoning = record.reasoning;
@@ -1504,7 +1522,7 @@ function readSelection(value, file, harness) {
             throw new Error(`${label} must return a positive integer for "${key}".`);
         }
     }
-    if (harness === "claude-code" && Object.keys(record).length > 1) {
+    if (harness === "claude-code" && (typeof record.model !== "string" || Object.keys(record).length > 1)) {
         throw new Error(`${label} can only select a model ID on the Claude Code harness.`);
     }
     if (record.modelOptions === undefined)
@@ -1513,7 +1531,7 @@ function readSelection(value, file, harness) {
     expectOnlyKnownKeys(options, ["promptCache", "providerOptions", "experimentalCacheAwareWaits"], label);
     return {
         ...record,
-        modelOptions: readModelOptions(file, { model: record.model, modelOptions: options }),
+        modelOptions: readModelOptions(file, { model: typeof record.model === "string" ? record.model : record.model.id, modelOptions: options }),
     };
 }
 function trim(map, limit) {

@@ -65,7 +65,7 @@ export function dynamicPage(values: readonly unknown[], cursor: DynamicPageCurso
 }
 
 const settings = [
-  "model", "instructions", "systemBlocks", "userInstructions", "sandbox", "reasoning", "maxOutputTokens", "inlineToolAuth",
+  "model", "modelCredential", "instructions", "systemBlocks", "userInstructions", "sandbox", "reasoning", "maxOutputTokens", "inlineToolAuth",
   "compaction", "modelProfile", "experimentalCacheAwareWaits", "providerOptions", "summaryProviderOptions", "approvalTimeoutMs",
 ] as const satisfies readonly (keyof DynamicStepSettings)[];
 

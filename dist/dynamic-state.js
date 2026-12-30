@@ -50,7 +50,7 @@ export function dynamicPage(values, cursor = { index: 0, offset: 0 }) {
     return { json: chunks.join(""), ...(index < values.length && { next: { index, offset } }) };
 }
 const settings = [
-    "model", "instructions", "systemBlocks", "userInstructions", "sandbox", "reasoning", "maxOutputTokens", "inlineToolAuth",
+    "model", "modelCredential", "instructions", "systemBlocks", "userInstructions", "sandbox", "reasoning", "maxOutputTokens", "inlineToolAuth",
     "compaction", "modelProfile", "experimentalCacheAwareWaits", "providerOptions", "summaryProviderOptions", "approvalTimeoutMs",
 ];
 const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);

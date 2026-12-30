@@ -81,8 +81,9 @@ import {
 } from "./shared.js";
 import { clientToolDeclarations, clientToolValue } from "./client-tool-schema.js";
 import { withClientTools } from "./client-tool-turn.js";
+import type { CredentialedModelAttempt, CredentialedModelFailureDetails } from "./credentialed-model-activity.js";
 import { activityModels } from "./workflow-model.js";
-import { MAX_MODEL_STREAM_ATTEMPTS, MODEL_RECOVERY_STATE, type ModelAdjustment } from "./model-retry.js";
+import { MAX_MODEL_STREAM_ATTEMPTS, MODEL_RECOVERY_STATE, readRetryDetails, type ModelAdjustment } from "./model-retry.js";
 import type { ModelActivityResult } from "./model-activity.js";
 import type { CompletedSignIn, ConnectionToolResult } from "./connections/runtime.js";
 import type { ModelStepSummary, StepPreparation } from "./define.js";
@@ -423,6 +424,13 @@ function applySandboxPatch(record: SandboxRecord, patch?: SandboxPatch) {
   else if (patch.running !== undefined) record.running = patch.running;
 }
 
+const MODEL_ATTEMPTS = 3;
+const credentialedActivityOptions = {
+  startToCloseTimeout: "10 minutes",
+  heartbeatTimeout: "30 seconds",
+  cancellationType: wf.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+} as const;
+
 const modelOptions = {
   startToCloseTimeout: "10 minutes",
   cancellationType: wf.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
@@ -479,7 +487,7 @@ function carryStream(
 const CANCELLED_CALL_RESULT = "The turn was cancelled before this call finished.";
 const CANCELLED_TURN_NOTE = "[The turn was cancelled before it finished.]";
 
-type PromptCall = Pick<AskedQuestion, "callId" | "tool" | "interactionId"> & { program?: true };
+type PromptCall = Pick<AskedQuestion, "callId" | "tool" | "interactionId"> & { program?: true; turnId?: string };
 
 interface SignInContext {
   turn?: TurnRef;
@@ -1515,6 +1523,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
         subscriptionEvent?: SessionSubscriptionDelivery;
         deferredCaller?: { auth: SessionAuthContext | null };
         subscriptionSteeredBy?: SessionAuthContext | null;
+        modelCaller?: SessionAuthContext | null;
+        foreignModelSteering?: true;
       }
     | undefined;
 
@@ -2271,7 +2281,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         open.deadline ??= Math.min(Date.now() + SIGN_IN_TIMEOUT_MS, Number.isNaN(expires) ? Infinity : expires);
         const { callId: _call, tool: _tool, attemptId: _attempt, principalId: _principal, callbackUrl: _callback, ...publicChallenge } = sign;
         await openChildInteraction({
-          interactionId: sign.attemptId, subject: { callId: call.callId }, input: null,
+          interactionId: sign.attemptId, subject: call.turnId === undefined ? { callId: call.callId } : { turnId: call.turnId }, input: null,
           toolName: call.tool, turnId: running!.id, expiresAt: open.deadline,
           request: {
             kind: "sign-in", prompt: sign.instructions ?? `Authorization required for ${name}`,
@@ -2281,6 +2291,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
         });
       }
       events.publish({ type: "signin.asked", ...sign });
+      if (call.turnId !== undefined) {
+        events.publish({ type: "turn.paused", turnId: call.turnId, awaiting: [{ interactionId: sign.attemptId }] });
+      }
       settle({ type: "sign-in", ...sign });
       await finishDelivery();
 
@@ -2327,6 +2340,120 @@ export async function agentSession(input: SessionInput): Promise<void> {
     return state === "background" || (includeForeground && state === "detachable") ? taskId : undefined;
   };
   const detachedApproval = (interactionId: string) => approvalTask(interactionId) !== undefined;
+  const modelForStep = (
+    manifest: AgentManifest, caller: SessionAuthContext | null, turn: TurnRef, snapshot: string, step: number,
+    interactive = true, steered?: true,
+    compact?: Parameters<typeof turnProvider.languageModel>[1], onResult?: (result: ModelActivityResult) => void,
+    onStreaming?: (active: boolean) => void, streaming = true,
+  ) => {
+    const credential = manifest.modelCredential;
+    const modelProvider = streaming ? turnProvider : provider;
+    if (credential === undefined || !wf.patched("authored-model-sign-in")) {
+      return modelProvider.languageModel(manifest.model, compact, onResult, onStreaming, caller);
+    }
+    let renewed: true | undefined;
+    let afterSignIn: true | undefined;
+    return modelProvider.languageModel(manifest.model, compact, onResult, onStreaming, caller, async (options, streamingTopic, retryState, adjustment) => {
+      const denied = (message: string) => wf.ApplicationFailure.nonRetryable(message, "MODEL_AUTHORIZATION_FAILED");
+      const callId = `${turn.id}:${streamingTopic === undefined ? "summary" : "model"}:${step}`;
+      const retriesEnabled = wf.patched("credentialed-model-retries");
+      const counted = countedRecovery && retriesEnabled && wf.patched("count-credentialed-model-recovery");
+      const maximum = counted ? MAX_MODEL_STREAM_ATTEMPTS : MODEL_ATTEMPTS;
+      let remaining = maximum - (counted ? retryState?.calls ?? 0 : 0);
+      if (remaining < 1) throw wf.ApplicationFailure.nonRetryable("The model exhausted its retry allowance.", "MODEL_CALL_FAILED");
+      let restart: true | undefined;
+      const backoff = () => 1000 * 2 ** (maximum - remaining);
+      const run = async (phase?: InlineAuthPhase) => {
+        const { invokeCredentialedModel } = wf.proxyActivities<TeveActivities>({
+          ...credentialedActivityOptions,
+          retry: retriesEnabled && phase === undefined
+            ? { maximumAttempts: remaining, ...(counted ? { maximumInterval: "30 seconds" } : { initialInterval: backoff() }) }
+            : { maximumAttempts: 1 },
+        });
+        const attempt = await invokeCredentialedModel({
+          agent: input.agent, caller, credential, turn, snapshot, callId, modelId: manifest.model,
+          ...((steered || running?.foreignModelSteering) && { steered: true }),
+          ...(interactive && schedule === undefined && !afterSignIn && { interactive: true }),
+          ...(phase !== undefined && { phase }),
+          ...(phase?.type !== "start" && { modelCall: { options, streamingTopic } }),
+          ...(retriesEnabled && { retry: { renewed, afterSignIn, restart } }),
+          ...(counted && { counted: { retryState, adjustment, allowEmptyStop: child === undefined } }),
+        });
+        if (counted && attempt.retryState !== undefined) {
+          retryState = attempt.retryState;
+          remaining = maximum - retryState.calls;
+        } else remaining -= attempt.retries ?? 0;
+        if (attempt.retries) restart = true;
+        return attempt;
+      };
+      const check = ({ failure }: CredentialedModelAttempt) => {
+        if (failure !== undefined) throw wf.ApplicationFailure.nonRetryable(failure.message, failure.code);
+      };
+      let attempt = await run();
+      if (attempt.renew) {
+        renewed = true;
+        restart = true;
+        if (remaining < 1) throw wf.ApplicationFailure.nonRetryable("The model exhausted its retry allowance.", "MODEL_CALL_FAILED");
+        attempt = await run();
+      }
+      check(attempt);
+      const request = attempt.inlineAuth?.request;
+      if (request !== undefined) {
+        if (!interactive || schedule !== undefined) throw denied("This turn can't ask for model sign-in.");
+        const key = `inline:${request.name}`;
+        if (acceptedInline.has(key) || refused.has(key) || hasMessage()) {
+          throw denied("The turn got no usable model credential.");
+        }
+        if (child !== undefined) forwardChildInteraction("sign-in");
+        const sign = await signIn({ callId: turn.id, tool: manifest.model, turnId: turn.id }, request.name,
+          { turnId: turn.id, auth: caller }, {
+            key,
+            async start({ attemptId, nonce }) {
+              const started = await run({ type: "start", request, attemptId, nonce });
+              check(started);
+              if (started.inlineAuth?.started === undefined) throw denied("The model could not start sign-in.");
+              return started.inlineAuth.started;
+            },
+          }).catch((error: unknown) => {
+            if (wf.isCancellation(error) || error instanceof wf.ApplicationFailure) throw error;
+            throw denied("The model sign-in ended without a credential.");
+          });
+        try {
+          attempt = await run({ type: "resume", request, completed: sign.completed });
+        } catch (error) {
+          const cause = error instanceof wf.ActivityFailure ? error.cause : undefined;
+          const failure = cause instanceof wf.ApplicationFailure && (counted || cause.type === "MODEL_CALL_FAILED") ? cause : undefined;
+          const details = failure?.details?.find((entry) =>
+            typeof entry === "object" && entry !== null && "signInAccepted" in entry,
+          ) as CredentialedModelFailureDetails | undefined;
+          if (!retriesEnabled || details?.signInAccepted !== true) {
+            endSignIn(sign.open, wf.isCancellation(error) ? "withdrawn" : "failed");
+            if (wf.isCancellation(error)) throw error;
+            throw denied("The model sign-in could not be confirmed.");
+          }
+          endSignIn(sign.open, "accepted");
+          afterSignIn = true;
+          if (counted && failure !== undefined) {
+            retryState = readRetryDetails(failure.details);
+            remaining = maximum - (retryState?.calls ?? 0);
+          } else remaining--;
+          if (remaining < 1 || failure?.nonRetryable) throw error;
+          await wf.sleep(Math.max(1, failure?.nextRetryDelay === undefined ? details.retryAfterMs ?? backoff() : Number(failure.nextRetryDelay)));
+          restart = true;
+          attempt = await run();
+        }
+        if (sign.open.ending === undefined) {
+          const outcome = attempt.inlineAuth?.signedIn;
+          endSignIn(sign.open, outcome?.ok ? "accepted" : outcome?.reason === SIGN_IN_DECLINED ? "declined" : "failed",
+            outcome?.reason);
+        }
+        afterSignIn = true;
+        check(attempt);
+      }
+      if (attempt.result === undefined) throw denied("The turn got no usable model credential.");
+      return attempt.result;
+    });
+  };
 
   const pauseForInteractions = () => {
     const pending = interactions.pending().filter(({ interactionId }) => !detachedApproval(interactionId));
@@ -3235,10 +3362,13 @@ export async function agentSession(input: SessionInput): Promise<void> {
     ) as ToolSet;
 
   type CompactionTurnCall = {
+    caller: SessionAuthContext | null;
     system: string | SystemModelMessage | SystemModelMessage[];
     tools: ToolSet;
     providerOptions?: ModelProviderOptions;
     caching: ReturnType<typeof promptCaching>;
+    credentialSnapshot?: string;
+    credentialSteered?: true;
   };
 
   type CompactedConversation = { messages: ModelMessage[]; stage: CompactionStage };
@@ -3258,7 +3388,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     overhead: number,
     during: CompactionMoment,
     turnCall?: CompactionTurnCall,
-    options?: { idle?: boolean; thresholdShare?: number; overflow?: boolean },
+    options?: { idle?: boolean; thresholdShare?: number; overflow?: boolean; background?: true },
   ): Promise<CompactedConversation> => {
     const condensed = (list: ModelMessage[], stage: CompactionStage): CompactedConversation => ({
       messages: retainToolMedia(conversation, list, tracksMediaReferences() ? 8 : undefined),
@@ -3326,7 +3456,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   ? turnCall.system
                   : [turnCall.system];
               const response = await generateText({
-                model: provider.languageModel(agent.model),
+                model: provider.languageModel(agent.model, undefined, undefined, undefined, turnCall.caller),
                 ...(countedRecovery && { maxRetries: 0 }),
                 ...(systemPrompt !== "" && { system: systemPrompt }),
                 messages: requestMessages,
@@ -3358,8 +3488,13 @@ export async function agentSession(input: SessionInput): Promise<void> {
       const summaryReasoning =
         agent.compaction?.reasoning ??
         (agent.compaction?.model === undefined ? agent.reasoning : undefined);
+      const protectedSummary = agent.compaction?.model === undefined && agent.modelCredential !== undefined;
+      if (protectedSummary && turnCall?.credentialSnapshot === undefined) throw new Error("The summary requires the turn's model credential.");
       const summary = await generateText({
-        model: provider.languageModel(agent.compaction?.model ?? agent.model),
+        model: protectedSummary
+          ? modelForStep(agent, turnCall?.caller ?? null, during.turn, turnCall!.credentialSnapshot!, during.step,
+            !options?.idle && !options?.background, turnCall?.credentialSteered, undefined, undefined, undefined, false)
+          : provider.languageModel(agent.compaction?.model ?? agent.model, undefined, undefined, undefined, turnCall?.caller),
         ...(countedRecovery && { maxRetries: 0 }),
         system,
         messages: [{ role: "user", content: prompt }],
@@ -3411,7 +3546,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     const started: BackgroundCompaction = { prefix, profile: compactionProfileOf(agent), scope };
     background = started;
     started.settled = scope
-      .run(() => condense(agent, prefix, compaction, limits, overhead, during, { ...turnCall, tools: { ...turnCall.tools } }))
+      .run(() => condense(agent, prefix, compaction, limits, overhead, during, { ...turnCall, tools: { ...turnCall.tools } }, { background: true }))
       .then(
         (outcome) => {
           started.outcome = outcome;
@@ -3987,6 +4122,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
           if (waitingTurn !== undefined && waitingTurn.subscriptionSteeredBy === undefined) waitingTurn.subscriptionSteeredBy = auth ?? null;
           waitingTurn?.participants.join(auth, joinedKind);
           recordSteering(waitingTurn?.approval ?? waitingTurn?.prospectiveApproval, auth, steeredMessage);
+          if (waitingTurn !== undefined && taskOwner(auth ?? null) !== taskOwner(waitingTurn.modelCaller ?? null)) {
+            waitingTurn.foreignModelSteering = true;
+          }
           joinHeldTurn(steeredMessage);
           events.publish({ type: "message.user", text: message.text, id });
           if (!message.admissionOnly) waiting.push(id);
@@ -4027,6 +4165,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
           appendEphemeralContext(acceptedTurn, message.ephemeralContext);
           if (acceptedTurn !== undefined && acceptedTurn.subscriptionSteeredBy === undefined) acceptedTurn.subscriptionSteeredBy = auth ?? null;
           recordSteering(acceptedTurn?.approval ?? acceptedTurn?.prospectiveApproval, auth, steeredMessage);
+          if (acceptedTurn !== undefined && taskOwner(auth ?? null) !== taskOwner(acceptedTurn.modelCaller ?? null)) {
+            acceptedTurn.foreignModelSteering = true;
+          }
         }
         if (stepIdentity !== undefined && pinnedIdentity() === undefined) {
           const current = message.channel === undefined ? message.auth ?? null : message.channel.auth ?? null;
@@ -4663,6 +4804,11 @@ export async function agentSession(input: SessionInput): Promise<void> {
             ...(schedule !== undefined && { schedule }),
             ...(child !== undefined && { parent: child.parent }),
           };
+          const caller = batch.every((message) => taskOwner(messageCaller(message)) === taskOwner(ref.auth)) ? ref.auth : null;
+          turn.modelCaller = caller;
+          if (admission?.turnAuth?.steeredByUnidentified || admission?.turnAuth?.steeredBy.some(auth => taskOwner(auth) !== taskOwner(caller))) {
+            turn.foreignModelSteering = true;
+          }
           const openingId = `${ref.id}:opening`;
           dynamicFrames.set(openingId, {
             frame: { turn: ref, identity: turnIdentity(), input: openingParts, messages: messages.slice(), stepNumber: 0,
@@ -5032,7 +5178,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 : undefined,
               // A workflow cannot download a file. The worker reads each file when it calls the model.
               experimental_download: async (requests) => requests.map(() => null),
-              model: turnProvider.languageModel(agent.model, undefined, recordModelResult, onStreaming),
+              model: modelForStep(agent, caller, ref, openingId, stepBase, true, undefined, undefined, recordModelResult, onStreaming),
               maxRetries: 0,
               ...(!perStep && agent.reasoning !== undefined && { reasoning: agent.reasoning }),
               ...(!perStep && agent.maxOutputTokens !== undefined && { maxOutputTokens: agent.maxOutputTokens }),
@@ -5172,7 +5318,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   for (const name of Object.keys(call.tools)) delete call.tools[name];
                   Object.assign(call.tools, current.tools);
                   settings = {
-                    model: turnProvider.languageModel(resolved.model, undefined, recordModelResult, onStreaming),
+                    model: modelForStep(resolved, caller, ref, activeSnapshot, stepNumber, true, undefined, undefined, recordModelResult, onStreaming),
                     instructions: current.system,
                     providerOptions: current.providerOptions,
                     maxOutputTokens: resolved.maxOutputTokens,
@@ -5183,6 +5329,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   activeTaskNote = taskSystemNote();
                   if (activeTaskNote !== undefined) {
                     settings = { instructions: caching.system(agent.systemBlocks ?? agent.instructions, activeTaskNote) };
+                  }
+                  if (agent.modelCredential !== undefined) {
+                    settings = { ...settings, model: modelForStep(agent, caller, ref, openingId, stepNumber, true, undefined, undefined, recordModelResult, onStreaming) };
                   }
                 }
                 if (activeTaskNote !== undefined && beginForeground !== undefined && directive?.activeTools === undefined && directive?.toolChoice !== "none") {
@@ -5206,10 +5355,12 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   | ModelProviderOptions
                   | undefined;
                 const turnCall: CompactionTurnCall = {
+                  caller,
                   system: settings?.instructions ?? call.system,
                   tools: call.tools,
                   providerOptions: baseStepProviderOptions,
                   caching,
+                  ...(offered.modelCredential !== undefined && { credentialSnapshot: activeSnapshot }),
                 };
                 lastCompactionTurnCall = turnCall;
                 if (
@@ -5292,7 +5443,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 if (budget !== undefined && !skipStrictNative) {
                   settings = {
                     ...settings,
-                    model: turnProvider.languageModel(offered.model, async () => {
+                    model: modelForStep(offered, caller, ref, activeSnapshot, stepNumber, true, undefined, async () => {
                       if (cannotCompact()) return undefined;
                       const retry = await compactStep(budget, true);
                       recoveredPrompt = retry.messages;
@@ -5498,11 +5649,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 overhead,
                 turn: ref,
                 step: stepBase + steps.length,
-                turnCall: lastCompactionTurnCall ?? {
-                  system: call.system,
-                  tools: call.tools,
-                  providerOptions: call.providerOptions,
-                  caching,
+                turnCall: {
+                  ...(lastCompactionTurnCall ?? { caller, system: call.system, tools: call.tools, providerOptions: call.providerOptions, caching }),
+                  ...(turn.foreignModelSteering && { credentialSteered: true }),
                 },
               };
             }
@@ -5541,9 +5690,19 @@ export async function agentSession(input: SessionInput): Promise<void> {
             if (delivering === undefined) startDelivery();
           }
           const message = turn.hookFailure ?? rootMessage(error);
-          const code = turn.hookFailure === undefined && error instanceof MissingStructuredReplyError
+          let code: string | undefined = turn.hookFailure === undefined && error instanceof MissingStructuredReplyError
             ? OUTPUT_SCHEMA_NOT_FULFILLED.code
             : undefined;
+          if (code === undefined && turn.hookFailure === undefined) {
+            for (let failure = error; failure instanceof Error; failure = failure.cause) {
+              const type = failure instanceof wf.ApplicationFailure ? failure.type : undefined;
+              if (type === "MODEL_AUTHORIZATION_FAILED" || type === "MODEL_CREDENTIAL_FAILED" ||
+                  type === "MODEL_CREATE_FAILED" || type === "MODEL_CALL_FAILED") {
+                code = type;
+                break;
+              }
+            }
+          }
           const failure = { message, ...(code !== undefined && { code }) };
           events.publish({ type: "turn.error", ...failure });
           ended = { type: "error", ...failure };
