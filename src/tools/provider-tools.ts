@@ -1,5 +1,6 @@
-import { ApplicationFailure } from "@temporalio/common";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { gateway, type LanguageModelMiddleware } from "ai";
+import type { ModelRetryState } from "../model-retry.js";
 import type { WebSearchSelection } from "../vendor/eve/shared/web-search.js";
 import { WEB_SEARCH_TOOL_ID } from "./provider-tool-id.js";
 
@@ -7,7 +8,11 @@ type Generate = Parameters<NonNullable<LanguageModelMiddleware["wrapGenerate"]>>
 type Model = Generate["model"];
 type ModelParams = Generate["params"];
 type ProviderTool = Extract<NonNullable<ModelParams["tools"]>[number], { type: "provider" }>;
-type StreamResult = Awaited<ReturnType<Model["doStream"]>>;
+export const providerAttempt = new AsyncLocalStorage<{
+  state: ModelRetryState;
+  initial: ModelRetryState["adjustment"];
+  request?: ModelParams;
+}>();
 
 async function providerSearch(model: Pick<Model, "modelId" | "provider">, selection: WebSearchSelection) {
   const route = model.provider.toLowerCase();
@@ -77,9 +82,9 @@ const rejectsSearchInText = (text: string): boolean =>
 const rejectedImage = /image\s+dimensions?\s+exceed|at\s+most\s+\d+\s+image\s+blocks?|too\s+many\s+images?\b|maximum\s+(?:number\s+of\s+)?images?\b|image\s+exceeds\s+\d+(?:\.\d+)?\s*(?:[KM]i?B|bytes?)\s+maximum|could\s+not\s+process\s+image|image\s+is\s+corrupt|invalid[\s_]image|unsupported[\s_]image|image_too_large|image_parse_error/i;
 const outputLimit = /\b(?:max_tokens|max_completion_tokens|max_output_tokens|maxOutputTokens|output tokens?)\b["'\s:]*(?:[\d,]+\s*)?(?:(?:must be\s+)?(?:<=|>|at most|less than or equal to)|(?:exceeds (?:the )?)?maximum(?:\s+of)?|limit(?:\s+of)?|cannot exceed|max(?:imum)?\s+value\s+is|up to)\s*(\d{1,3}(?:,\d{3})+|\d+)(?!\w|[.,]\d)/i;
 
-type Rejection = "image" | "search" | number;
+export type ProviderRejection = "image" | "search" | number;
 
-function rejection(error: unknown): Rejection | undefined {
+export function providerRejection(error: unknown): ProviderRejection | undefined {
   const seen = new Set<unknown>();
   const messages: string[] = [];
   const statuses = new Set<number>();
@@ -126,7 +131,7 @@ function rejection(error: unknown): Rejection | undefined {
   if (Number.isSafeInteger(tokens) && tokens >= 256) return tokens;
 }
 
-function withoutImages(params: ModelParams): ModelParams | undefined {
+export function withoutImages(params: ModelParams): ModelParams | undefined {
   let removed = false;
   const omit = <T extends { type: string; mediaType?: string }>(part: T) => {
     if (part.type !== "file" || !/^image(?:\/|$)/i.test(part.mediaType ?? "")) return part;
@@ -144,10 +149,11 @@ function withoutImages(params: ModelParams): ModelParams | undefined {
   return removed ? { ...params, prompt } : undefined;
 }
 
-function withoutSearchHistory(prompt: ModelParams["prompt"]): ModelParams["prompt"] {
-  const next: ModelParams["prompt"] = [
-    { role: "system", content: "The web_search tool is unavailable on this model. Use the remaining tools." },
-  ];
+function withoutSearchHistory(prompt: ModelParams["prompt"], notify: boolean): ModelParams["prompt"] {
+  const next: ModelParams["prompt"] = notify ? [{
+    role: "system",
+    content: "The following tool is not available with the current model and has been removed: web_search. Proceed using the remaining tools or your training knowledge.",
+  }] : [];
   for (const message of prompt) {
     if (message.role === "assistant") {
       const content = message.content.map((part) => {
@@ -168,120 +174,24 @@ function withoutSearchHistory(prompt: ModelParams["prompt"]): ModelParams["promp
   return next;
 }
 
-function rejected(reason: Rejection) {
-  return reason === "search"
-    ? ApplicationFailure.nonRetryable("The model provider rejected web search.", "ProviderWebSearchRejected")
-    : ApplicationFailure.nonRetryable(
-        reason === "image" ? "The model provider rejected image input." : "The model provider rejected the output token limit.",
-        "ProviderRequestRejected"
-      );
-}
-
-async function withRecovery<T>(
-  model: Model, params: ModelParams, invoke: (current: ModelParams, retried: boolean) => PromiseLike<T>
-): Promise<T> {
-  const search = await withSearch(model, params);
-  const initial = search?.with ?? (search ? { ...params, ...search.without } : params);
-  let current = initial;
-  let canDropSearch = search?.with !== undefined;
-  let lowered = false;
-  for (;;) {
-    try {
-      return await invoke(current, current !== initial);
-    } catch (error) {
-      if (params.abortSignal?.aborted || error instanceof ApplicationFailure) throw error;
-      const reason = rejection(error);
-      if (reason === undefined) throw error;
-      if (reason === "image") {
-        const stripped = withoutImages(current);
-        if (!stripped) throw rejected(reason);
-        current = stripped;
-      } else if (reason === "search" && search && canDropSearch) {
-        current = { ...current, ...search.without, prompt: withoutSearchHistory(current.prompt) };
-        canDropSearch = false;
-      } else if (typeof reason === "number" && !lowered && current.maxOutputTokens !== undefined && reason < current.maxOutputTokens) {
-        current = { ...current, maxOutputTokens: reason };
-        lowered = true;
-      } else throw rejected(reason);
-    }
-  }
-}
-
-type StreamPart = StreamResult["stream"] extends ReadableStream<infer Part> ? Part : never;
-
-function replayStream(
-  reader: ReadableStreamDefaultReader<StreamPart>,
-  prefix: StreamPart[],
-  retried: boolean,
-): ReadableStream<StreamPart> {
-  return new ReadableStream({
-    start(controller) {
-      for (const part of prefix) controller.enqueue(part);
-    },
-    async pull(controller) {
-      try {
-        const next = await reader.read();
-        if (next.done) {
-          reader.releaseLock();
-          controller.close();
-          return;
-        }
-        if (next.value.type === "error" && (retried || rejection(next.value.error) !== undefined)) throw next.value.error;
-        controller.enqueue(next.value);
-      } catch (error) {
-        await reader.cancel().catch(() => undefined);
-        reader.releaseLock();
-        const reason = rejection(error);
-        controller.error(reason !== undefined ? rejected(reason) : retried ? fallbackError(error) : error);
-      }
-    },
-    async cancel(reason) {
-      try {
-        await reader.cancel(reason);
-      } finally {
-        reader.releaseLock();
-      }
-    },
-  });
-}
-
-function fallbackError(error: unknown) {
-  if (error instanceof Error) return error;
-  const message = error !== null && typeof error === "object" && "message" in error ? error.message : error;
-  return new Error(String(message), { cause: error });
-}
-
-async function recoverStream(result: StreamResult, retried: boolean): Promise<StreamResult> {
-  const reader = result.stream.getReader();
-  const prefix: StreamPart[] = [];
-  try {
-    while (prefix.length < 32) {
-      const next = await reader.read();
-      if (next.done) break;
-      const part = next.value;
-      if (part.type === "error" && (retried || rejection(part.error) !== undefined)) throw part.error;
-      prefix.push(part);
-      if (part.type !== "stream-start" && part.type !== "response-metadata" &&
-          part.type !== "text-start" && part.type !== "reasoning-start" && part.type !== "raw") break;
-    }
-  } catch (error) {
-    await reader.cancel().catch(() => undefined);
-    reader.releaseLock();
-    throw retried ? fallbackError(error) : error;
-  }
-  return { ...result, stream: replayStream(reader, prefix, retried) };
-}
-
 export function providerToolMiddleware(): LanguageModelMiddleware {
   return {
     specificationVersion: "v4",
-    async wrapStream({ model, params, doStream }) {
-      return withRecovery(model, params, async (current, retried) =>
-        recoverStream(await (current === params ? doStream() : model.doStream(current)), retried)
-      );
-    },
-    async wrapGenerate({ model, params, doGenerate }) {
-      return withRecovery(model, params, (current) => current === params ? doGenerate() : model.doGenerate(current));
+    async transformParams({ model, params }) {
+      const attempt = providerAttempt.getStore();
+      const state = attempt?.state;
+      const search = await withSearch(model, params);
+      let request = search?.with ?? (search ? { ...params, ...search.without } : params);
+      if (state?.adjustment?.disabledSearch) {
+        request = {
+          ...params,
+          ...search?.without,
+          prompt: withoutSearchHistory(params.prompt, !attempt?.initial?.disabledSearch),
+        };
+      }
+      if (state?.imageStripped) request = withoutImages(request) ?? request;
+      if (attempt !== undefined) attempt.request = request;
+      return request;
     },
   };
 }

@@ -172,7 +172,7 @@ test("transient failures leave all three empty-response retries available in a r
   let attempts = 0;
   mockStream.mockImplementation(async () => {
     attempts += 1;
-    if (attempts <= 3 || attempts === 5) throw new Error("Temporary provider failure.");
+    if (attempts <= 3 || attempts === 5) throw Object.assign(new Error("Temporary provider failure."), { statusCode: 503 });
     const parts: ModelPart[] = attempts <= 7 ? [] : [
       { type: "text-start", id: "answer" },
       { type: "text-delta", id: "answer", delta: "Recovered" },

@@ -67,6 +67,7 @@ test.each([
   );
 });
 
+let restartDelays = 0;
 const rejection = "tools.0: Input tag 'web_search_20250305' found using 'type' does not match any expected tags";
 const backend = new MockLanguageModelV4({
   provider: "gateway",
@@ -74,6 +75,23 @@ const backend = new MockLanguageModelV4({
   doStream: async (options) => {
     const hasSearch = options.tools?.some((tool) => tool.type === "provider" && tool.id === "anthropic.web_search_20250305");
     const user = JSON.stringify(options.prompt.at(-1));
+    const history = JSON.stringify(options.prompt);
+    if (user.includes("restart between attempts")) {
+      if (hasSearch) return parts({ type: "error", error: { message: rejection } });
+      if (restartDelays++ === 0) {
+        throw Object.assign(new Error("rate limited"), { statusCode: 429, responseHeaders: { "Retry-After": "5" } });
+      }
+      return parts(...reply("Recovered on a replacement worker."));
+    }
+    if (history.includes("cap then length") || user.includes("verify learned cap")) {
+      if ((options.maxOutputTokens ?? 0) > 8192) {
+        throw Object.assign(new Error("max_output_tokens must be less than or equal to 8192"), { statusCode: 400 });
+      }
+      if (user.includes("cap then length")) {
+        return parts(...reply("Part ").slice(0, -1), { ...finish, finishReason: { unified: "length", raw: undefined } });
+      }
+      return parts(...reply("two."));
+    }
     if (user.includes("ask with source")) {
       return parts(
         streamStart,
@@ -97,7 +115,7 @@ const backend = new MockLanguageModelV4({
       return hasSearch
         ? parts(streamStart, { type: "text-start", id: "discarded" }, { type: "error", error: { message: rejection } })
         : user.includes("twice")
-          ? parts(streamStart, { type: "error", error: { message: "The upstream request failed." } })
+          ? parts(streamStart, { type: "error", error: { message: "The upstream request failed.", statusCode: 503 } })
           : parts(streamStart, ...reply("Search unavailable."));
     }
     return parts(
@@ -115,6 +133,15 @@ let environment: TestWorkflowEnvironment;
 let client: Client;
 let worker: Worker;
 let running: Promise<void>;
+let registry: AgentRegistry;
+
+async function startWorker() {
+  worker = await createTeveWorker({
+    root, registry, connection: environment.nativeConnection,
+    provider: new MockProviderV4({ languageModels: { mock: backend } }),
+  });
+  running = worker.run();
+}
 
 beforeAll(async () => {
   Runtime.install({ logger: new DefaultLogger("ERROR") });
@@ -125,18 +152,24 @@ beforeAll(async () => {
     import { webSearch } from "@nautilusengineering/teve/tools/web_search";
     export default webSearch({ provider: "native" });
   `);
-  const registry = new AgentRegistry(root);
+  writeFileSync(path.join(root, "agents/echo/agent.ts"), `
+    import { defineAgent, defineDynamic } from "@nautilusengineering/teve";
+    export default defineAgent({
+      dynamicDefinitions: "turn",
+      model: defineDynamic(() => ({ model: "mock", maxOutputTokens: 16384 })),
+    });
+  `);
+  registry = new AgentRegistry(root);
   expect(await registry.load()).toEqual([]);
   const cli = temporalCliPath();
-  environment = await TestWorkflowEnvironment.createLocal(
-    cli ? { server: { executable: { type: "existing-path", path: cli } } } : undefined
-  );
-  client = environment.client;
-  worker = await createTeveWorker({
-    root, registry, connection: environment.nativeConnection,
-    provider: new MockProviderV4({ languageModels: { mock: backend } }),
+  environment = await TestWorkflowEnvironment.createLocal({
+    server: {
+      ...(cli && { executable: { type: "existing-path", path: cli } }),
+      extraArgs: ["--dynamic-config-value", "limit.historyCount.suggestContinueAsNew=75"],
+    },
   });
-  running = worker.run();
+  client = environment.client;
+  await startWorker();
 });
 
 afterAll(async () => {
@@ -213,7 +246,8 @@ test("a failed fallback keeps normal activity retries and the provider error", a
   expect(outputs.at(-1)).toMatchObject({
     type: "turn.error", message: "The upstream request failed.",
   });
-  expect(backend.doStreamCalls.slice(before)).toHaveLength(6);
+  const calls = backend.doStreamCalls.slice(before);
+  expect(calls.map(({ tools }) => tools?.length)).toEqual([1, 0, 0, 0, 0, 0]);
 });
 
 test("an explicit provider selector fails to load on the Claude Code harness", async () => {
@@ -223,4 +257,52 @@ test("an explicit provider selector fails to load on the Claude Code harness", a
   expect(await registry.load()).toEqual([
     expect.stringContaining("provider-managed web_search is unavailable on the Claude Code harness"),
   ]);
+});
+
+test("an unsupported tool is rejected once and stays disabled after Continue-As-New", async () => {
+  const session = "learned-search";
+  const handle = client.workflow.getHandle(sessionWorkflowId({ agent: "echo", session }));
+  const before = backend.doStreamCalls.length;
+  await search(session, "reject search first");
+  const firstRun = (await handle.describe()).runId;
+  await search(session, "reject search second");
+  for (let i = 0; i < 8 && (await handle.describe()).runId === firstRun; i++) {
+    await search(session, `reject search before rotation ${i}`);
+  }
+  expect((await handle.describe()).runId).not.toBe(firstRun);
+  const prior = backend.doStreamCalls.length;
+  const outputs = await search(session, "reject search after rotation");
+  expect(outputs.at(-1)).toEqual({ type: "turn.end", text: "Search unavailable." });
+  expect(backend.doStreamCalls).toHaveLength(prior + 1);
+  expect(backend.doStreamCalls.slice(before).map(({ tools }) => tools?.length)).toEqual([
+    1, ...Array(prior - before).fill(0),
+  ]);
+});
+
+test("a learned output cap survives visible length continuation and the next turn", async () => {
+  const session = "learned-output-cap";
+  const before = backend.doStreamCalls.length;
+  const initial = await search(session, "cap then length");
+  expect(initial.at(-1)).toEqual({ type: "turn.end", text: "Part two." });
+  const next = await search(session, "verify learned cap");
+  expect(next.at(-1)).toEqual({ type: "turn.end", text: "two." });
+  expect(backend.doStreamCalls.slice(before).map((call) => call.maxOutputTokens)).toEqual([16384, 8192, 8192, 8192]);
+});
+
+test("a replacement worker resumes the counted retry after Retry-After", async () => {
+  const session = "restart-after-rate-limit";
+  const handle = client.workflow.getHandle(sessionWorkflowId({ agent: "echo", session }));
+  const before = backend.doStreamCalls.length;
+  const turn = search(session, "restart between attempts");
+  await expect.poll(async () => {
+    const description = await handle.describe().catch(() => undefined);
+    return description?.raw.pendingActivities?.find((activity) =>
+      activity.activityType?.name === "invokeModelStreaming")?.lastFailure?.message;
+  }, { timeout: 4_000 }).toBe("rate limited");
+  expect(backend.doStreamCalls).toHaveLength(before + 2);
+  worker.shutdown();
+  await running;
+  await startWorker();
+  expect((await turn).at(-1)).toEqual({ type: "turn.end", text: "Recovered on a replacement worker." });
+  expect(backend.doStreamCalls.slice(before).map(({ tools }) => tools?.length)).toEqual([1, 0, 0]);
 });

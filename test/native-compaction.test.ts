@@ -1,12 +1,14 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
+import { historyToJSON } from "@temporalio/common/lib/proto-utils.js";
 import type { Client } from "@temporalio/client";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import type { ModelMessage } from "ai";
 import { convertArrayToReadableStream, MockLanguageModelV4, MockProviderV4 } from "ai/test";
 import { afterAll, afterEach, beforeAll, expect, test, vi } from "vitest";
-import { getMessages, type SessionOutput, sendMessage } from "../src/client.js";
+import { getMessages, type SessionOutput, sendMessage, sessionWorkflowId } from "../src/client.js";
 import { CHECKPOINT_MARKER } from "../src/compaction.js";
 import { temporalCliPath } from "../src/connect.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
@@ -24,7 +26,7 @@ const usageOf = (prompt: unknown) => {
   };
 };
 
-const streamParts = (parts: ModelPart[], prompt: unknown, reason: "stop" | "tool-calls" = "stop") => ({
+const streamParts = (parts: ModelPart[], prompt: unknown, reason: "stop" | "tool-calls" | "length" = "stop") => ({
   stream: convertArrayToReadableStream<ModelPart>([
     { type: "stream-start", warnings: [] },
     ...parts,
@@ -275,12 +277,13 @@ afterAll(async () => {
   rmSync(root, { recursive: true, force: true });
 });
 
-const runTurn = async (agent: string, session: string, text: string) => {
+const runTurn = async (agent: string, session: string, text: string, outputSchema?: { type: "object"; properties: Record<string, { type: "number" }> }) => {
   const outputs: SessionOutput[] = [];
   for await (const output of sendMessage(client, {
     agent,
     session,
     text,
+    outputSchema,
     taskQueue: "teve-native-compaction",
   })) {
     if (output.type !== "text.delta") outputs.push(output);
@@ -596,4 +599,54 @@ test("an overflow after a tool call part cannot execute or repeat that tool", as
   const events = await runTurn("compactor", "overflow-late-tool", "hello");
   expect(stream).toHaveBeenCalledTimes(1);
   expect(events.map((event) => event.type)).toEqual(["message.user", "turn.error"]);
+});
+
+test("overflow resubmission spends the same three empty-response retries", async () => {
+  const stream = vi.spyOn(plainModel, "doStream")
+    .mockImplementation(async () => ({ stream: convertArrayToReadableStream<ModelPart>([]) }))
+    .mockRejectedValueOnce(overflow);
+  const summary = vi.spyOn(plainModel, "doGenerate");
+  const events = await runTurn("compactor", "overflow-then-empty", "answer after compaction");
+  expect(summary).toHaveBeenCalledTimes(1);
+  expect(stream).toHaveBeenCalledTimes(5);
+  expect(events.at(-1)).toMatchObject({ type: "turn.error" });
+});
+
+test("an empty retry that overflows carries its spent nudge across compaction", async () => {
+  const stream = vi.spyOn(plainModel, "doStream")
+    .mockImplementation(async () => ({ stream: convertArrayToReadableStream<ModelPart>([]) }))
+    .mockImplementationOnce(async () => ({ stream: convertArrayToReadableStream<ModelPart>([]) }))
+    .mockRejectedValueOnce(overflow);
+  const summary = vi.spyOn(plainModel, "doGenerate");
+  const events = await runTurn("compactor", "empty-overflow-empty", "answer after compaction");
+  expect(summary).toHaveBeenCalledTimes(1);
+  expect(stream).toHaveBeenCalledTimes(5);
+  expect(events.at(-1)).toMatchObject({ type: "turn.error" });
+});
+
+test.each(["overflow", "length"] as const)("a correction that hits %s resumes with one workflow recovery", async (kind) => {
+  const stream = vi.spyOn(plainModel, "doStream")
+    .mockImplementationOnce(async () => textStream("Two", []));
+  if (kind === "overflow") stream.mockRejectedValueOnce(overflow);
+  else stream.mockImplementationOnce(async () => streamParts([
+    { type: "text-delta", id: "truncated", delta: "Part" }, { type: "text-end", id: "truncated" },
+  ], [], "length"));
+  stream.mockImplementationOnce(async () => streamParts([
+    { type: "tool-call", toolName: "eve__reply", toolCallId: "reply", input: '{"count":2}' },
+  ], [], "tool-calls"));
+  const summary = vi.spyOn(plainModel, "doGenerate");
+  const events = await runTurn("compactor", `structured-${kind}`, "give a structured answer", {
+    type: "object", properties: { count: { type: "number" } },
+  });
+  expect(events.at(-1)).toEqual({ type: "turn.end", text: "", data: { count: 2 } });
+  expect(stream).toHaveBeenCalledTimes(3);
+  expect(summary).toHaveBeenCalledTimes(kind === "overflow" ? 1 : 0);
+  const prompt = JSON.stringify(stream.mock.calls[2]?.[0].prompt);
+  expect(prompt.match(/Your reply wasn't delivered/g)).toHaveLength(1);
+  expect(prompt.includes("Your previous response reached")).toBe(kind === "length");
+  if (kind === "overflow" && process.env.TEVE_RECORD_MODEL_RECOVERY === "1") {
+    const id = sessionWorkflowId({ agent: "compactor", session: "structured-overflow" });
+    const history = await client.workflow.getHandle(id).fetchHistory();
+    writeFileSync(new URL("./fixtures/histories/structured-overflow-recovery.json.gz", import.meta.url), gzipSync(historyToJSON(history)));
+  }
 });

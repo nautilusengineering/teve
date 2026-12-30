@@ -1,9 +1,12 @@
+import { ApplicationFailure } from "@temporalio/common";
 import { wrapLanguageModel } from "ai";
 import { convertArrayToReadableStream, MockLanguageModelV4 } from "ai/test";
 import { expect, test } from "vitest";
-import type { ModelCall, ModelPart, ModelResult } from "../src/model-activity.js";
+import type { ModelActivityResult, ModelCall, ModelPart, ModelResult } from "../src/model-activity.js";
 import { WEB_SEARCH_TOOL_ID } from "../src/tools/provider-tool-id.js";
 import { providerToolMiddleware } from "../src/tools/provider-tools.js";
+
+import { setupModelActivity } from "./model-activity-harness.js";
 
 const done: ModelResult = {
   content: [{ type: "text", text: "Done" }],
@@ -30,7 +33,30 @@ const imageError = rejection("Could not process image: image exceeds 5 MB maximu
 const capError = rejection("max_output_tokens must be less than or equal to 8,192", 422);
 const searchError = { message: "Invalid encrypted_content in web_search_result block" };
 const wrapped = (model: MockLanguageModelV4) => wrapLanguageModel({ model, middleware: providerToolMiddleware() });
+const run = async (
+  model: ReturnType<typeof wrapped>, options: ModelCall, stream = false,
+  onPart?: (part: unknown) => void, signal?: AbortSignal,
+) => {
+  let heartbeatDetails: unknown;
+  for (let attempt = 1; ; attempt++) {
+    const { activities, environment, published } = setupModelActivity(model, { attempt, heartbeatDetails });
+    environment.on("heartbeat", (value) => { heartbeatDetails = value; });
+    const cancel = () => environment.cancel();
+    signal?.addEventListener("abort", cancel, { once: true });
+    try {
+      return await (stream
+        ? environment.run(activities.invokeModelStreaming, { modelId: "mock", options, streamingTopic: "model" })
+        : environment.run(activities.invokeModel, { modelId: "mock", options }));
+    } catch (error) {
+      if (!(error instanceof ApplicationFailure) || error.nonRetryable || heartbeatDetails === undefined) throw error;
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+      for (const { part } of published) onPart?.(part);
+    }
+  }
+};
 const parts = (...values: ModelPart[]) => ({ stream: convertArrayToReadableStream(values) });
+const finish: ModelPart = { type: "finish", finishReason: done.finishReason, usage: done.usage };
 const delta = { type: "text-delta", id: "t", delta: "Hello" } as const;
 
 test("generation strips rejected images from files and nested tool results without changing the original prompt", async () => {
@@ -40,7 +66,7 @@ test("generation strips rejected images from files and nested tool results witho
       return done;
     },
   });
-  await wrapped(backend).doGenerate({ prompt });
+  await run(wrapped(backend), { prompt });
   expect(backend.doGenerateCalls).toHaveLength(2);
   const omitted = { type: "text", text: expect.stringContaining("Omitted image") };
   expect(backend.doGenerateCalls[1]?.prompt).toEqual([
@@ -57,7 +83,7 @@ test("early stream rejections compose without losing earlier repairs or publishi
     provider: "gateway", modelId: "anthropic/claude-test",
     doStream: async () => {
       const error = [imageError, searchError, capError][backend.doStreamCalls.length - 1];
-      if (!error) return parts(delta);
+      if (!error) return parts(delta, { type: "text-end", id: "t" }, finish);
       return parts({ type: "text-start", id: "discard" }, { type: "error", error });
     },
   });
@@ -72,9 +98,10 @@ test("early stream rejections compose without losing earlier repairs or publishi
     maxOutputTokens: 16384,
   };
   const model = wrapped(backend);
-  const delivered = [];
-  for await (const part of (await model.doStream(call)).stream) delivered.push(part);
-  expect(delivered).toEqual([delta]);
+  const delivered: unknown[] = [];
+  const recovered = await run(model, call, true, (part) => delivered.push(part));
+  expect(delivered).toEqual([delta, { type: "text-end", id: "t" }, JSON.parse(JSON.stringify(finish))]);
+  expect((recovered as ModelActivityResult).adjustment).toEqual({ disabledSearch: true, maxOutputTokens: 8192 });
   expect(backend.doStreamCalls.map((c) => c.maxOutputTokens)).toEqual([16384, 16384, 16384, 8192]);
   expect(backend.doStreamCalls[1]?.tools?.[0]).toMatchObject({ id: "anthropic.web_search_20250305" });
   const last = backend.doStreamCalls[3]!;
@@ -82,15 +109,16 @@ test("early stream rejections compose without losing earlier repairs or publishi
   expect(last.toolChoice).toEqual({ type: "auto" });
   expect(JSON.stringify(last.prompt)).not.toMatch(/private|opaque/);
   expect(last.prompt).toContainEqual(prompt[2]);
-  await model.doStream(call);
+  await run(model, call, true);
   expect(backend.doStreamCalls[4]).toMatchObject({ maxOutputTokens: 16384, prompt: call.prompt });
 });
 
 test.each([imageError, capError, searchError])("a late provider rejection cannot repeat delivered content", async (error) => {
   const backend = new MockLanguageModelV4({ doStream: async () => parts(delta, { type: "error", error }) });
-  const reader = (await wrapped(backend).doStream({ prompt, maxOutputTokens: 16384 })).stream.getReader();
-  expect((await reader.read()).value).toEqual(delta);
-  await expect(reader.read()).rejects.toMatchObject({ nonRetryable: true });
+  const delivered: unknown[] = [];
+  await expect(run(wrapped(backend), { prompt, maxOutputTokens: 16384 }, true, (part) => delivered.push(part)))
+    .rejects.toMatchObject({ nonRetryable: true });
+  expect(delivered).toEqual([delta]);
   expect(backend.doStreamCalls).toHaveLength(1);
 });
 
@@ -104,9 +132,10 @@ test("a thrown stream failure after a tool call cannot reissue it", async () => 
       }),
     }),
   });
-  const reader = (await wrapped(backend).doStream({ prompt })).stream.getReader();
-  expect((await reader.read()).value).toEqual(tool);
-  await expect(reader.read()).rejects.toMatchObject({ nonRetryable: true });
+  const delivered: unknown[] = [];
+  await expect(run(wrapped(backend), { prompt }, true, (part) => delivered.push(part)))
+    .rejects.toMatchObject({ nonRetryable: true });
+  expect(delivered).toEqual([tool]);
   expect(backend.doStreamCalls).toHaveLength(1);
 });
 
@@ -119,7 +148,7 @@ test.each([
       throw { statusCode: 400, responseBody: JSON.stringify({ error: { message } }) };
     },
   });
-  await expect(wrapped(backend).doGenerate({ prompt, maxOutputTokens: 65536 })).rejects.toMatchObject({ nonRetryable: true });
+  await expect(run(wrapped(backend), { prompt, maxOutputTokens: 65536 })).rejects.toMatchObject({ nonRetryable: true });
   expect(backend.doGenerateCalls.map((c) => c.maxOutputTokens)).toEqual([65536, 16384]);
 });
 
@@ -137,13 +166,14 @@ test.each([
   new Error("invalid_image"),
 ])("unrelated or unsafe rejections cannot change the request", async (error) => {
   const backend = new MockLanguageModelV4({ doGenerate: async () => { throw error; } });
-  await expect(wrapped(backend).doGenerate({ prompt, maxOutputTokens: 16384 })).rejects.toBeDefined();
-  expect(backend.doGenerateCalls).toHaveLength(1);
+  await expect(run(wrapped(backend), { prompt, maxOutputTokens: 16384 })).rejects.toBeDefined();
+  expect(backend.doGenerateCalls).toHaveLength([429, 503].includes((error as { statusCode?: number }).statusCode ?? 0) ? 5 : 1);
+  for (const call of backend.doGenerateCalls) expect(call).toMatchObject({ prompt, maxOutputTokens: 16384 });
 });
 
 test.each([imageError, capError])("cannot retry with no corresponding request field", async (error) => {
   const backend = new MockLanguageModelV4({ doGenerate: async () => { throw error; } });
-  await expect(wrapped(backend).doGenerate({ prompt: [] })).rejects.toMatchObject({ nonRetryable: true });
+  await expect(run(wrapped(backend), { prompt: [] })).rejects.toMatchObject({ nonRetryable: true });
   expect(backend.doGenerateCalls).toHaveLength(1);
 });
 
@@ -155,7 +185,7 @@ test("cancellation stops recovery", async () => {
       throw imageError;
     },
   });
-  await expect(wrapped(backend).doStream({ prompt, abortSignal: abort.signal })).rejects.toBe(imageError);
+  await expect(run(wrapped(backend), { prompt }, true, undefined, abort.signal)).rejects.toMatchObject({ name: "CancelledFailure" });
   expect(backend.doStreamCalls).toHaveLength(1);
 });
 
@@ -167,14 +197,31 @@ test("a failed search fallback preserves the provider's unrelated error for the 
       error: { message: tools?.length ? "Invalid value: 'web_search_call.action.sources'" : "The upstream request failed." },
     }),
   });
-  await expect(wrapped(backend).doStream({
+  await expect(run(wrapped(backend), {
     prompt: [], tools: [{ type: "provider", name: "web_search", id: WEB_SEARCH_TOOL_ID, args: { provider: "native" } }],
-  })).rejects.toThrow("The upstream request failed.");
+  }, true)).rejects.toThrow("The upstream request failed.");
   expect(backend.doStreamCalls).toHaveLength(2);
 });
 
 test("a repeated image rejection stops after one repair", async () => {
   const backend = new MockLanguageModelV4({ doStream: async () => parts({ type: "error", error: imageError }) });
-  await expect(wrapped(backend).doStream({ prompt })).rejects.toMatchObject({ nonRetryable: true });
+  await expect(run(wrapped(backend), { prompt }, true)).rejects.toMatchObject({ nonRetryable: true });
   expect(backend.doStreamCalls).toHaveLength(2);
+});
+
+test("a transient gateway fallback does not poison the session's tool eligibility", async () => {
+  const error = Object.assign(new Error("tool type 'web_search_20250305' is not supported"), {
+    statusCode: 400,
+    data: { providerMetadata: { gateway: { routing: { modelAttempts: [{
+      providerAttempts: [{ statusCode: 503 }, { statusCode: 400 }],
+    }] } } } },
+  });
+  const backend = new MockLanguageModelV4({
+    provider: "gateway", modelId: "anthropic/claude",
+    doStream: async () => { throw error; },
+  });
+  await expect(run(wrapped(backend), {
+    prompt: [], tools: [{ type: "provider", name: "web_search", id: WEB_SEARCH_TOOL_ID, args: { provider: "native" } }],
+  }, true)).rejects.toMatchObject({ nonRetryable: true });
+  expect(backend.doStreamCalls.map(({ tools }) => tools?.length)).toEqual([1, 1, 1, 1, 1]);
 });

@@ -27,7 +27,7 @@ const recovery = new MockLanguageModelV4({
   doStream: async ({ prompt }) => {
     const last = prompt.at(-1);
     const texts = prompt.map(userText).filter((text) => text !== undefined);
-    const input = texts.findLast((text) => text !== correction);
+    const input = texts.findLast((text) => text !== correction && !text.startsWith("Your previous response reached"));
     const noticeCount = texts.filter((text) => text === correction).length;
     const correcting = userText(last) === correction;
     const previousTool = last?.role === "tool" ? last.content.find((part) => part.type === "tool-result")?.toolName : undefined;
@@ -192,7 +192,7 @@ test('with `structuredOutput: "provider"`, the model call asks the provider for 
 
   const messages = await getMessages(client, { agent: "native", session: "answer" });
   expect(messages.map((message) => message.role)).toEqual(["user", "assistant"]);
-  expect(await markers("native", "answer")).toEqual(["compaction"]);
+  expect(await markers("native", "answer")).toEqual(["compaction", "count-model-failure-recovery"]);
 });
 
 test("the provider's answer can follow a tool call of the same turn", async () => {
@@ -320,7 +320,9 @@ test("an invalid reply gets tool feedback and only a validated reply settles the
 test("a length finish does not trigger a missing reply correction", async () => {
   const before = recovery.doStreamCalls.length;
   expect(events(await turn("recovery", "length", "truncated", SCHEMA)).at(-1)).toEqual(missingReply);
-  expect(recovery.doStreamCalls.length - before).toBe(1);
+  const calls = recovery.doStreamCalls.slice(before);
+  expect(calls).toHaveLength(3);
+  expect(calls.map((call) => corrections(call).length)).toEqual([0, 0, 0]);
 });
 
 test("the request to Anthropic has the schema with its keys in the caller's order", async () => {

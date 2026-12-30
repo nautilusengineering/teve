@@ -21,7 +21,7 @@ import { EPHEMERAL_CONTEXT_MAX_BYTES, EPHEMERAL_CONTEXT_MAX_ITEMS, rootMessage, 
 import { clientToolDeclarations, clientToolValue } from "./client-tool-schema.js";
 import { withClientTools } from "./client-tool-turn.js";
 import { activityModels } from "./workflow-model.js";
-import { MAX_MODEL_STREAM_ATTEMPTS } from "./model-retry.js";
+import { MAX_MODEL_STREAM_ATTEMPTS, MODEL_RECOVERY_STATE } from "./model-retry.js";
 import { hasClearHooks, hasOpeningHooks, hasSessionEndHooks, HOOK_ACTION_SIGNAL, } from "./hooks/types.js";
 import { applyStepDelta, carriedDynamicMemos, dynamicPage, DYNAMIC_CARRY_BYTES, DYNAMIC_FRAME_BYTES, DYNAMIC_RUN_BYTES, DYNAMIC_SNAPSHOT_LIMIT, DYNAMIC_SNAPSHOT_PAGED, DYNAMIC_TURN_BYTES, } from "./dynamic-state.js";
 import { APPROVAL_ID_PREFIX, APPROVAL_OPTIONS, APPROVAL_TIMEOUT_MS, RELAY_ID_PREFIX, identified, Interactions, samePrincipal, CLIENT_TOOL_TIMEOUT_MS, } from "./interactions.js";
@@ -190,7 +190,6 @@ const modelOptions = {
     startToCloseTimeout: "10 minutes",
     cancellationType: wf.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
 };
-const provider = activityModels({ ...modelOptions, retry: { maximumAttempts: 3 } });
 /**
  * Keep retained event offsets stable across Continue-As-New and bound the carry to the Temporal payload
  * limit.
@@ -929,12 +928,6 @@ export async function agentSession(input) {
     const child = input.child;
     if (child !== undefined && !validChildBinding(child, info.workflowId))
         throw new Error("Invalid delegated session binding.");
-    const turnProvider = activityModels({
-        ...modelOptions,
-        streamingTopic: MODEL_TOPIC,
-        allowEmptyStop: child === undefined,
-        retry: { maximumAttempts: MAX_MODEL_STREAM_ATTEMPTS, maximumInterval: "8 seconds" },
-    });
     const publishTask = (event) => {
         if (event.type === "task.ended")
             interactions.closeRelays(event.taskId);
@@ -1363,6 +1356,42 @@ export async function agentSession(input) {
     let hookContinuation;
     let sessionEndError;
     const sessionState = new SessionState(input.carried?.sessionState);
+    const countedRecovery = wf.patched("count-model-failure-recovery");
+    const modelAdjustments = () => (sessionState.get(MODEL_RECOVERY_STATE) ?? []);
+    const recovery = countedRecovery ? {
+        get(modelId) {
+            return modelAdjustments().find(([id]) => id === modelId)?.[1];
+        },
+        set(modelId, adjustment) {
+            if (modelId.length > 256)
+                return;
+            const entries = modelAdjustments();
+            const previous = entries.find(([id]) => id === modelId)?.[1];
+            const cap = Math.min(previous?.maxOutputTokens ?? Infinity, adjustment.maxOutputTokens ?? Infinity);
+            const updated = {
+                ...((previous?.disabledSearch || adjustment.disabledSearch) && { disabledSearch: true }),
+                ...(Number.isFinite(cap) && { maxOutputTokens: cap }),
+            };
+            if (previous?.disabledSearch === updated.disabledSearch && previous?.maxOutputTokens === updated.maxOutputTokens)
+                return;
+            try {
+                sessionState.set(MODEL_RECOVERY_STATE, [[modelId, updated], ...entries.filter(([id]) => id !== modelId)].slice(0, 8));
+            }
+            catch (error) {
+                wf.log.warn("The session state budget is full; the model adjustment could not be saved.", { error: rootMessage(error) });
+            }
+        },
+    } : undefined;
+    const provider = activityModels({
+        ...modelOptions, recovery, retry: { maximumAttempts: countedRecovery ? MAX_MODEL_STREAM_ATTEMPTS : 3 },
+    });
+    const turnProvider = activityModels({
+        ...modelOptions,
+        streamingTopic: MODEL_TOPIC,
+        allowEmptyStop: child === undefined,
+        recovery,
+        retry: { maximumAttempts: MAX_MODEL_STREAM_ATTEMPTS, maximumInterval: "30 seconds" },
+    });
     const snapshotState = () => sessionState.snapshot();
     const commitState = (change) => sessionState.commitAuthored(change);
     const hookContext = (cursor) => ({
@@ -2700,6 +2729,7 @@ export async function agentSession(input) {
                             : [turnCall.system];
                         const response = await generateText({
                             model: provider.languageModel(agent.model),
+                            ...(countedRecovery && { maxRetries: 0 }),
                             ...(systemPrompt !== "" && { system: systemPrompt }),
                             messages: requestMessages,
                             ...(declarationTools !== undefined &&
@@ -2731,6 +2761,7 @@ export async function agentSession(input) {
                 (agent.compaction?.model === undefined ? agent.reasoning : undefined);
             const summary = await generateText({
                 model: provider.languageModel(agent.compaction?.model ?? agent.model),
+                ...(countedRecovery && { maxRetries: 0 }),
                 system,
                 messages: [{ role: "user", content: prompt }],
                 ...((agent.dynamicDefinitions !== undefined && agent.compaction?.model !== undefined)
@@ -2910,7 +2941,9 @@ export async function agentSession(input) {
             return;
         // An activity that starts late would send the request after the entry is gone, so the activity has the
         // rest of the entry's lifetime and no more.
-        const unstreamed = activityModels({ startToCloseTimeout: "2 minutes", scheduleToCloseTimeout: left, retry: { maximumAttempts: 3 } });
+        const unstreamed = activityModels({
+            startToCloseTimeout: "2 minutes", scheduleToCloseTimeout: left, retry: { maximumAttempts: 3 }, recovery,
+        });
         let settled = false;
         const scope = new wf.CancellationScope();
         const request = scope
@@ -4233,6 +4266,10 @@ export async function agentSession(input) {
                         let failure;
                         let compactedMedia;
                         let recoveredPrompt;
+                        let providerToolMayHaveRun = false;
+                        const recordModelResult = (result) => {
+                            providerToolMayHaveRun = result.providerToolMayHaveRun === true;
+                        };
                         let lastCompactionTurnCall;
                         segmentStepBase = stepBase;
                         awaitingTasks = false;
@@ -4243,7 +4280,7 @@ export async function agentSession(input) {
                             experimental_steering: steering,
                             // A workflow cannot download a file. The worker reads each file when it calls the model.
                             experimental_download: async (requests) => requests.map(() => null),
-                            model: turnProvider.languageModel(agent.model),
+                            model: turnProvider.languageModel(agent.model, undefined, recordModelResult),
                             maxRetries: 0,
                             ...(!perStep && agent.reasoning !== undefined && { reasoning: agent.reasoning }),
                             ...(!perStep && agent.maxOutputTokens !== undefined && { maxOutputTokens: agent.maxOutputTokens }),
@@ -4386,7 +4423,7 @@ export async function agentSession(input) {
                                         delete call.tools[name];
                                     Object.assign(call.tools, current.tools);
                                     settings = {
-                                        model: turnProvider.languageModel(resolved.model),
+                                        model: turnProvider.languageModel(resolved.model, undefined, recordModelResult),
                                         instructions: current.system,
                                         providerOptions: current.providerOptions,
                                         maxOutputTokens: resolved.maxOutputTokens,
@@ -4494,7 +4531,7 @@ export async function agentSession(input) {
                                             const retry = await compactStep(budget, true);
                                             recoveredPrompt = retry.messages;
                                             return { instructions: turnCall.system, messages: retry.messages, providerOptions: retry.providerOptions };
-                                        }),
+                                        }, recordModelResult),
                                     };
                                 }
                                 if (limits === undefined ||
@@ -4616,7 +4653,9 @@ export async function agentSession(input) {
                             partialReply = "";
                             lengthContinuations = 0;
                         }
-                        const resumeLength = !missingReply && !hold && !silent && reply === undefined && steps.at(-1)?.finishReason === "length" &&
+                        const safeToContinue = !countedRecovery || !providerToolMayHaveRun;
+                        const resumeLength = (!missingReply || (countedRecovery && !fromProvider)) && safeToContinue &&
+                            !hold && !silent && reply === undefined && last?.finishReason === "length" &&
                             stepBase + steps.length < agent.maxSteps && lengthContinuations < 2 && wf.patched("continue-length-limited-reply");
                         const taken = (step) => [
                             ...(step.experimental_steeringMessages ?? []), ...(injected.get(stepBase + step.stepNumber) ?? []),
@@ -4647,7 +4686,7 @@ export async function agentSession(input) {
                             }
                         }
                         const waiting = hold || holds();
-                        if (missingReply && !waiting && (last === undefined || last.finishReason === "length" ||
+                        if (missingReply && !waiting && !resumeLength && (!safeToContinue || last === undefined || last.finishReason === "length" ||
                             last.finishReason === "error" || last.finishReason === "content-filter" ||
                             replyRetries >= MAX_REPLY_RETRIES || stepBase + steps.length >= agent.maxSteps ||
                             await endsWithoutReply(offered)({ steps })))
@@ -4665,7 +4704,9 @@ export async function agentSession(input) {
                             if (resumeLength) {
                                 lengthContinuations++;
                                 partialReply += last?.text ?? "";
-                                messages.push({ role: "user", content: "Your previous response reached the single-step output length limit before finishing. Continue directly from where it stopped. Keep large writes in smaller steps. Do not repeat completed work or mention this notice." });
+                                messages.push({ role: "user", content: countedRecovery
+                                        ? "Your previous response reached the single-step output length limit before finishing. Continue directly from where it stopped, keep large writes split into smaller incremental steps or modular files, and take the next tool call or complete your reply. Do not repeat completed work and do not mention this notice."
+                                        : "Your previous response reached the single-step output length limit before finishing. Continue directly from where it stopped. Keep large writes in smaller steps. Do not repeat completed work or mention this notice." });
                             }
                             else if (!waiting) {
                                 replyRetries += 1;
