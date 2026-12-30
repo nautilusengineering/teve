@@ -4,6 +4,26 @@ import { decodeSandboxRef, inlinesSandboxRefAsBytes, SANDBOX_URL_SCHEME } from "
 import { isObject } from "./vendor/eve/shared/guards.js";
 const HEADER_BASE64_CHARS = 96 * 1024;
 const REMOTE_URL = /^https?:\/\//i;
+const BASE64_DIGITS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+function decodeBase64(value) {
+    const digits = value.replace(/=+$/, "").replace(/-/g, "+").replace(/_/g, "/");
+    const bytes = new Uint8Array(Math.floor(digits.length * 3 / 4));
+    let bits = 0;
+    let buffer = 0;
+    let length = 0;
+    for (const digit of digits) {
+        const code = BASE64_DIGITS.indexOf(digit);
+        if (code < 0)
+            throw new Error("Invalid base64 data.");
+        buffer = (buffer << 6 | code) & 0xffffff;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            bytes[length++] = buffer >> bits & 0xff;
+        }
+    }
+    return bytes;
+}
 export function estimateFilePartTokens(part) {
     const { data, image, mediaType, type } = part;
     if (type === "image" && image !== undefined) {
@@ -68,9 +88,8 @@ function estimateInlineTokens(data, mediaType) {
         if (!image)
             return estimateMediaTokens({ mediaType, size });
         try {
-            const decoder = Uint8Array;
-            const header = base64.slice(0, HEADER_BASE64_CHARS).replace(/-/g, "+").replace(/_/g, "/");
-            return estimateMediaTokens({ ...readImageDimensions(decoder.fromBase64(header)), mediaType, size });
+            const header = decodeBase64(base64.slice(0, HEADER_BASE64_CHARS));
+            return estimateMediaTokens({ ...readImageDimensions(header), mediaType, size });
         }
         catch {
             return estimateRemoteTokens(mediaType);
