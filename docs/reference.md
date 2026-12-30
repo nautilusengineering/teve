@@ -22,6 +22,7 @@ Paths are relative to the agent directory.
 | `instructions.md` | The system prompt. An agent needs this file, `instructions.ts`, or a file in `instructions/`. |
 | `instructions.ts` | The system prompt as a module, in place of `instructions.md`. Default-exports `defineInstructions({ content })`. |
 | `instructions/<name>.md`, `instructions/<name>.ts` | More parts of the system prompt. teve adds them after the file above, in the order of their names. |
+| `extensions/<name>.ts` | Mount a shared [extension](extensions.md) under the prefix `<name>__`. |
 | `tools/<name>.ts` | A tool named `<name>`. Default-exports `defineTool({ ... })`. |
 | `skills/<name>.md` | A skill named `<name>`. |
 | `skills/<name>/SKILL.md` | A skill named `<name>`, in its own directory. |
@@ -66,7 +67,7 @@ A file in `tools/`, `skills/`, or `instructions/`, and `instructions.ts`, can de
 | `toModelOutput(output, ctx)` | None | Projects the tool result for the model. The client receives the original result in `tool.result`. |
 | `timeout` | `"5 minutes"` | The longest that one attempt runs. |
 | `retries` | `0` | How many times Temporal runs the tool again after a failure. |
-| `endsTurn` | `false` | A successful call ends the turn with no reply after the step's other calls, and `description` gets eve's note on it. Subagents ignore it. |
+| `endsTurn` | `false` | On success, end silently after the step’s other calls finish. Applies to direct and deferred tools. Subagents ignore it. |
 
 teve validates the input before `execute` runs, except a plain JSON Schema object, which has no validator. When `execute` throws, the model gets the error message as the call's result.
 
@@ -115,7 +116,7 @@ export default defineTool({
 
 `toolOutputPart.fileUrl(url, options)` takes a public HTTPS URL. The worker validates the address and each redirect, then saves a snapshot. A result can declare up to four files. The worker verifies each file's signature and accepts images up to 3 MiB and 8,000 pixels per side, and PDFs up to 20 MiB. The session can keep up to 24 MiB of referenced media. When compaction drops messages, it carries forward the eight newest media references from those messages. Clear and compaction free quota when they drop an object's last reference.
 
-If the worker has no artifact store, an explicit file projection gives the model an error. Importing `readFile` from `@nautilusengineering/teve/tools/read_file` or setting `defaultTools: true` enables binary reads. Binary reads return metadata when a worker has no store. Claude Code returns a tool error for the model and keeps client descriptors when the worker has a store.
+If the worker has no artifact store, an explicit file projection gives the model an error. Both automatic and imported `read_file` return images and PDFs when the worker has an artifact store, and metadata when it has none. Claude Code receives images, and [a note for a PDF](tool-artifacts.md#claude-code).
 
 Supported Anthropic Messages and OpenAI Responses models receive media in the tool output. A supported [ChatGPT subscription model](#chatgpt-subscription-models) receives a PNG or JPEG image in the tool output, and a text note for any other file. OpenAI Chat and compatible image routes, Gemini, and supported Gateway routes receive files in a user message after the tool result group. Unsupported routes or file types receive a text note. For supported Anthropic Messages routes, the worker budgets 128 MB of base64-encoded tool media and up to 100 images per request on 200K-context models (600 on 1M-context models such as Sonnet/Opus 4.6+ and Claude 5), counting non-tool image attachments already in the prompt. The budget is 512 MB for OpenAI and 100 MB for Gemini, with a separate 50 MB limit on raw tool PDFs for OpenAI Responses and Gemini. Fixed Gateway routes use the matching provider's budget. Custom Chat-compatible endpoints apply their own input limits. If the budget is exceeded, newer tool media takes precedence and omitted files become text notes. Message attachments follow the normal attachment path and do not count against the byte budgets. The provider still enforces its own limits on the complete request and context.
 
@@ -125,7 +126,7 @@ See the [Anthropic request limits](https://platform.claude.com/docs/en/api/overv
 
 When a tool stores media or a large JSON result, `tool.result.output` carries a `tool-artifact-result` object with `result`, optional `attachments`, and optional `fullResult`. The eve channel uses the same object as `call.settled.data.output`. The descriptor has an opaque handle, MIME type, size, kind, and optional filename. A host can use `resolveToolArtifact` after its session access check.
 
-**Differences from eve.** teve snapshots HTTPS files into a private, shared store, which keeps them beyond compaction and across workflow runs. Oversized client JSON can refer to a stored result. Claude Code receives text and JSON projections and refuses tool media.
+**Differences from eve.** Private HTTPS snapshots survive compaction and workflow rotation. Large client results can use stored references. See [Claude Code media](tool-artifacts.md#claude-code).
 
 ### Authorize a tool call
 
@@ -225,13 +226,13 @@ A policy can return `true` or `"user-approval"` to ask, `false`, `undefined` or 
 
 The native harness runs approval policies. Claude Code rejects them when loading the agent or resolving a dynamic tool. Approval callbacks have a cancellation signal and session and tool context. Response authorizers receive requester and responder identities. Credential and sandbox access are unavailable to policies.
 
-An approval that asks a person stays open for 24 hours. An expired, denied, or withdrawn request produces an error for that call. Sibling calls can continue while the person decides. `once()` remembers decisions by tool kind, source, and name across turns and clears. Approving a tool declared for one message never clears an authored tool. The session keeps up to 128 decisions and carries at most 64 KiB of decisions and 128 KiB of response receipts, evicting the oldest entries first.
+An approval stays open for 24 hours by default, or use `approvalTimeout` on `defineAgent` and `approval.timeout` on a tool (`Duration` or `null` for no expiry). See [Workflow tools, approvals, and caching](./workflow-tools-and-caching.md). An expired, denied, or withdrawn request produces an error for that call. Sibling calls can continue while the person decides. `once()` remembers decisions by tool kind, source, and name across turns and clears. Approving a tool declared for one message never clears an authored tool. The session keeps up to 128 decisions and carries at most 64 KiB of decisions and 128 KiB of response receipts, evicting the oldest entries first.
 
 A direct stream keeps the usual `tool.call` and `tool.result` or `tool.error` for covered calls. `tool.call` carries the model's input. `call.requested` carries the validated input when available. Denied and expired calls publish `tool.error`. Use the interaction events to show approval state.
 
 The requester remains the tool's caller even when a separate reviewer approves the call. Use `ctx.approval.responder` to read the reviewer. If you define a `response` callback, it can authorize a different reviewer. `steered()` still requires the requester to respond when another person has steered the turn.
 
-Chat SDK, A2A, and scheduled turns return `APPROVAL_UNAVAILABLE` for calls that need a person. An agent-wide approval policy also refuses deferred catalog calls through `teve__tool` because the runtime cannot bind approval to the resolved target. Provider tools, framework controls, and explicit connection sign-in use their usual paths.
+Chat SDK, A2A, and scheduled turns return `APPROVAL_UNAVAILABLE` for calls that need a person. Deferred tools and [MCP operations](./connection-approvals.md) use the resolved name and policies. Provider tools, framework controls, and explicit sign-in keep their usual paths.
 
 ### Client tools
 
@@ -376,6 +377,8 @@ While a turn runs, the send button of teve's page is a stop button, which [cance
 
 ## HTTP channel
 
+For a Next.js app, [mount the session routes in the App Router](./next.md) with `@nautilusengineering/teve/next` and your Temporal client.
+
 The HTTP channel supports native tool approvals. `POST /eve/v1/session/:sessionId` takes an `answers` array. An approval answer has an `interactionId` and an `optionId` of `"approve"` or `"deny"`. A denial can include `text`. Use the `Idempotency-Key` header or `idempotencyKey` body field to retry a batch. The route takes identity from its authenticator.
 
 `GET /eve/v1/session/:sessionId/interactions` returns open approval requests and the caller's open client tools. The normal NDJSON stream records the call, approval, response, and settlement facts. Its `startIndex` cursor works after a pause. Message and response requests return after the workflow records them. The tool and the next model step can still be running when the response arrives.
@@ -438,7 +441,7 @@ To refuse a request with a status of your choice, a function of your own throws 
 
 The policy decides who may call the routes. It ties no session to its caller: a caller that the policy accepts can send a message to any session of the channel whose ID it knows.
 
-`eveChannel` also takes `turnPolicy`, which is `"steer"` or `"queue"` for every message. A request's own `turnPolicy` wins. [A message during a turn](#a-message-during-a-turn) describes both values.
+`eveChannel` accepts a default `turnPolicy`, plus [`clientContext` and `onMessage`](./workflow-tools-and-caching.md#http-client-context). A request can [steer or queue](#a-message-during-a-turn).
 
 ### Which agent has the channel
 
@@ -814,9 +817,9 @@ The last part of the URL names the session and carries a random value that the s
 
 - eve names the two catalog tools `eve__search` and `eve__tool`. teve names them `teve__search` and `teve__tool`.
 - teve has MCP connections only. eve's OpenAPI connections and dynamic connections are not in teve.
-- A connection file that sets `approval`, `experimental`, `forwardPrincipal`, `instanceKey`, or `toolCall` does not load.
+- A connection file that sets `experimental`, `forwardPrincipal`, `instanceKey`, or `toolCall` does not load.
 - eve announces an agent's connections in a message of their own. teve lists them in the system prompt.
-- eve's search also finds skills and tools that an agent defers. In teve, the search finds the tools of connections only.
+- teve searches connections, deferred tools and schedules. It does not search deferred skills.
 - eve checks a tool's input with a full JSON Schema validator. teve checks the types, the required fields, and the limits that its own validator knows, and the server checks the rest.
 - eve keeps a connection's client for a session. teve opens a client for each call and closes it after the call.
 - In eve, a second sign-in for the same grant waits on the first and shares its card. teve asks for one sign-in at a time. A second call that needs the same connection waits for the first sign-in.
@@ -927,7 +930,6 @@ Write a `/` in a name as `%2F`. An unknown name answers `404` with the names in 
 - Without a `timezone`, eve uses UTC on Vercel and the process timezone elsewhere. teve uses UTC.
 - In eve, a session that a handler started records which schedule started it. In teve, such a session has no record of the schedule unless the send has `session: "new"`.
 - eve's `ctx.session.schedule` is not on a teve tool's `ctx`.
-- An extension cannot add schedules, because teve has no extensions.
 
 ## Dynamic schedules
 
@@ -1220,6 +1222,7 @@ A session sends its conversation to the model on every model call. Before a mode
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `threshold` | `0.9` | The share of the context window at which the session compacts, above `0` and at most `1`. |
+| `backgroundThreshold` | Off | [Background compaction](./background-compaction.md). |
 | `model` | The model of the turn | The model that writes the summary. |
 | `contextWindow` | From the AI Gateway | The model's context window in tokens. |
 
@@ -1229,8 +1232,6 @@ export default defineAgent({
 	compaction: { threshold: 0.75 },
 });
 ```
-
-Set `compaction: false` to send every conversation whole.
 
 teve learns the context window from the AI Gateway's public list of models, when the Gateway resolves the agent's model. With a `provider` in the project config, or for a model that the Gateway does not list, set `contextWindow`. Without a context window, the session compacts at 100,000 tokens.
 
@@ -1243,7 +1244,7 @@ A compaction does these things:
 
 The request for a summary must fit the model that writes it. teve shortens long messages in the request, oldest first, and then leaves the oldest messages out with a note. With a `model` in `compaction`, teve looks up that model's context window too. A `model` that the Gateway does not list is taken to have the context window of the turn's model.
 
-When the instructions and the tools alone are over the threshold, the conversation has no room and the turn fails with a `turn.error`. Shorten the instructions, remove tools, or raise `threshold`.
+When the instructions and tools are over the threshold, the turn fails with a `turn.error`. Shorten the instructions, remove tools, or raise `threshold`.
 
 The compacted conversation starts with the user message `Summary of our conversation so far:` and the summary as the model's answer to it. `getMessages` returns the compacted conversation, so it no longer has the older messages. The session's stream still has the events of the last turn, and the `events` Query also returns [the events of earlier turns](#the-events-of-earlier-turns) that the agent keeps.
 
@@ -1283,7 +1284,7 @@ An agent on the [Claude Code harness](#claude-code-harness) gets none of these G
 ### Differences from eve
 
 - eve adds three options of its own to a model call: the sender as `anthropic.metadata.userId` or `openai.safetyIdentifier`, the session as the Gateway's session ID, and a prompt cache key for an OpenAI model. teve adds none of them.
-- In eve, a dynamic model returns its `modelOptions` with the model. In teve, `modelOptions` is in `agent.ts` and applies to every model that the agent chooses.
+- A dynamic `model` resolver can return `{ model, modelOptions, reasoning, maxOutputTokens, modelContextWindowTokens }` to override `agent.ts` per turn or step.
 
 ## A structured answer from the provider
 
@@ -1543,10 +1544,10 @@ export default defineDynamic(async (ctx) => {
 
 | Where | The function returns |
 | --- | --- |
-| `model` in `defineAgent` | A model ID. With explicit cadence, this may be a model selection object. |
-| `instructions.ts`, `instructions/<name>.ts` | `defineInstructions({ content })`, or `null` for no text. |
+| `model` in `defineAgent` | A model ID or a `DynamicModelSelection` object (`{ model, modelOptions?, reasoning?, maxOutputTokens?, modelContextWindowTokens? }`). |
+| `instructions.ts`, `instructions/<name>.ts` | `defineInstructions({ content, role?, cache? })`, or `null` for no text. |
 | `skills/<name>.ts` | `defineSkill(...)` for a skill named `<name>`, an object of skills by name, or `null`. |
-| `tools/<name>.ts` | `defineTool(...)` for a tool named `<name>`, an object of tools by name, or `null`. |
+| `tools/<name>.ts` | `defineTool(...)` or `defineWorkflowTool(...)` for a tool named `<name>`, an object of tools by name, or `null`. |
 
 Import `defineDynamic` from `teve`, or from `@nautilusengineering/teve/instructions`, `@nautilusengineering/teve/skills`, or `@nautilusengineering/teve/tools` together with the definition that the function returns.
 
@@ -1567,7 +1568,7 @@ The function receives `ctx`.
 
 When cadence is omitted, the functions run at turn opening in `loadAgent`. The worker caches what it built for the turn. A tool call that reaches a cold worker runs the functions again on that worker.
 
-The opening activity and each step activity have a 30-second timeout per attempt. A step activity also has a one-minute total timeout. An invalid opted-in definition or payload limit fails the turn with its error message. Query failures and errors thrown by a callback follow the activity retry policy. Keep slow lookups in a `memo`.
+Opening and step activities time out after 30 seconds per attempt. Step activities have one minute total. Invalid definitions and oversized payloads fail the turn. Query and callback failures follow the activity retry policy. Memoize slow lookups.
 
 A name belongs to one definition:
 
@@ -1602,7 +1603,7 @@ The configured provider resolves the model ID. A selection can also set `modelOp
 
 Each call carries the recorded tool offering. After a deploy, a pending tool call can still run if its name, schema, execution settings, output mode, and authored source file digest match. The check also covers the source's recorded memo values and, for `load_skill`, the skill catalog. A changed offering returns a tool error before execution. Failed lookups follow the tool activity's retry policy and report their error when the retries run out. Values that a tool closure needs after a restart must come from the frozen context, a memo, or the deployed code.
 
-When a deploy changes the agent revision during a turn, the next step evaluation uses the new revision and drops the old revision's memos. Definitions with turn cadence still resolve once per turn. Step callbacks use the code currently loaded by the worker.
+A new revision discards old memos at the next step evaluation. Turn definitions still resolve once per turn. Step callbacks use the worker’s current code.
 
 The agent revision hashes the agent bundles, static instructions, skill content, the project lockfile when present, and `TEVE_DEPLOYMENT_REVISION` when set. A project without a lockfile must set this variable to a shared immutable release identifier.
 
@@ -1619,7 +1620,7 @@ defineAgent({
 	model: "anthropic/claude-sonnet-4.5",
 	maxSteps: 8,
 	prepareStep({ stepNumber }) {
-		if (stepNumber === 7) return { activeTools: [], toolChoice: "none" };
+		if (stepNumber === 7) return { toolChoice: "none" };
 	},
 	stopWhen({ steps }) {
 		const latest = steps.at(-1);
@@ -1629,9 +1630,9 @@ defineAgent({
 });
 ```
 
-`prepareStep` receives the current model settings, offered names, the upcoming conversation, and earlier completed steps. Its result can set `activeTools`, `toolChoice`, or `appendMessages`. Appended messages must be user text and apply to one request. A forced tool must be active. A structured turn that uses the reply tool must keep it available. `prepareStep` cannot use `promptCacheKeepWarm`.
+`prepareStep` sees settings, tools, messages and prior steps. `activeTools` selects schemas. `toolChoice: "none"` keeps them but blocks calls. A forced tool must be active. Keep the structured reply tool callable. `appendMessages` adds user text for one call. Incompatible with `promptCacheKeepWarm`.
 
-`stopWhen` receives completed step text, finish reasons, usage, and bounded tool results. It runs only at a boundary where the SDK can continue and the built-in stops allow it. A true result ends the turn with the last step's text. Structured turns and turns with a delegated reply skip it. A tool's `endsTurn` ends the turn with no reply and no activity.
+`stopWhen` sees completed step text, finish reasons, usage and bounded tool results. It runs only when built-in stops and the SDK allow another step. Returning true keeps the last step’s text. Structured turns and delegated replies skip it. `endsTurn` stops silently without an extra activity.
 
 ### `ctx.memo`
 
@@ -2101,7 +2102,7 @@ export default defineInstructions({ content: BOAT_CUA_INSTRUCTIONS });
 
 - eve gives every agent a sandbox. teve gives a sandbox only to an agent with a sandbox file or a `sandbox/` directory.
 - eve records that a sandbox runs after every tool call. teve records it only when the tool call returns. If a tool of your own opens the sandbox and then throws, and no other call of the session recorded the sandbox, teve does not stop that sandbox when the session is idle.
-- The media-aware `read_file` can return images and PDFs with a worker artifact store. The legacy tool returns metadata.
+- `read_file` returns images and PDFs when the worker has an artifact store, and metadata without one.
 - Delegated children have independent sandboxes.
 - eve builds a template only in `eve build`. teve can also build it again while the worker runs, from nothing or from the template in use. See [Build the template again](#build-the-template-again).
 - teve adds `BoatSandbox` and its tools. eve has no Boat provider.
@@ -2324,7 +2325,7 @@ A turn iterator stops on completion, failure, cancellation, a question, or an in
 | `turn.error` | `message` | The turn failed. The session stays open. |
 | `turn.cancelled` | `id`, `clear` | A cancel stopped the turn, or a [clear](#clear-a-conversation) did. `id` is the ID of the cancel or of the clear. `clear` is `true` for a clear, and is missing for a cancel. The session stays open. |
 | `context.started` | `changeId`, `kind`, `inputTokens` | A [compaction](#compaction) started. `kind` is `"compaction"`. `inputTokens` is the count that started it. |
-| `context.settled` | `changeId`, `kind`, `outcome`, `stage`, `message` | The compaction ended. `outcome` is `"completed"`, `"failed"`, or `"cancelled"` when a cancel stopped the turn. `stage` says what stayed word for word: `"tail"` for the recent messages, `"text-tail"` for their text, `"summary-only"` for nothing. `message` is the error of a failed one. |
+| `context.settled` | `changeId`, `kind`, `outcome`, `stage`, `contextTokens`, `message` | The compaction ended. `outcome` is `"completed"`, `"failed"`, or `"cancelled"` when a cancel stopped the turn. `stage` says what stayed word for word: `"tail"` for the recent messages, `"text-tail"` for their text, `"summary-only"` for nothing. `contextTokens` estimates the rest. `message` is the error of a failed one. |
 | `question.asked` | `callId`, `tool`, `question` | The agent asked a question with `ask_question`, and the turn waits. `question` has the `prompt` and, for a choice, the `options`, each with a `label` and a `description`. |
 | `signin.asked` | `callId`, `tool`, `attemptId`, `name`, `callbackUrl`, and the challenge | A tool call needs a [sign-in](#sign-in) to the connection `name`, and the turn waits. The challenge is `displayName`, `url`, `userCode`, `expiresAt`, and `instructions`, each present when the provider gave it. |
 | `signin.settled` | `attemptId`, `name`, `outcome`, `reason` | The sign-in ended. `outcome` is `accepted`, `declined`, `failed`, `withdrawn`, or `expired`. |
@@ -2473,11 +2474,12 @@ A cancel returns at once, before the turn has ended. The turn's end arrives wher
 
 After a cancel, the conversation that the model reads has these things from the turn:
 
-- Each message of the turn, including a message that joined it.
-- Each step that finished, with its tool calls and their results.
-- Each tool call that the cancel stopped, with the result `The turn was cancelled before this call finished.`
+- Each message of the turn, also one that joined it.
+- Each step that finished, with its tool calls and results.
+- Each tool call that it stopped, with the result `The turn was cancelled before this call finished.`
+- After a message that no finished step answered, `[The turn was cancelled before it finished.]`
 
-A model call that the cancel stopped leaves nothing in the conversation, and its text so far is not kept.
+A model call that the cancel stopped leaves no text.
 
 `turnId` names the turn to cancel, in the form that eve's stream gives it: `turn_0` for a session's first turn, `turn_1` for the next. A cancel that names another turn than the one that runs does nothing. Pass the turn that you saw, so that a cancel that arrives late stops no newer turn.
 
@@ -2606,9 +2608,9 @@ Without a `registry`, `createTeveWorker` builds the sandbox templates before it 
 
 ### Tool artifact storage
 
-`createTeveWorker` accepts `toolArtifacts: { project, store }`. All workers that poll the project's tasks share the same stable project identifier and private `ToolArtifactStore`. `localToolArtifactStore(directory)` provides a single-host SQLite store for development.
+`createTeveWorker` and `teve.config.ts` accept `toolArtifacts: { project, store }`. All workers that poll a project's tasks must share the same project ID and backing store. Built-in stores include `localToolArtifactStore` (dev/single-host SQLite, auto-enabled by `teve dev`), `sandboxToolArtifactStore` (for remote sandboxes), `postgresToolArtifactStore` (with optional blob byte offloading), and `blobToolArtifactStore` (S3/R2/Vercel Blob). See [Tool artifact storage](./tool-artifacts.md).
 
-The store receives a scope that identifies the project, namespace, workflow ID, and first execution run ID. Continue-as-new keeps the same scope. A new session that reuses the workflow ID receives a fresh scope. A delegated child has its own scope. Its files expire when the child closes or its idle lease expires. After authorizing access to a specific execution chain, the host calls `resolveToolArtifact(storage, { namespace, workflowId, firstRunId }, handle)` from `@nautilusengineering/teve/tool-artifacts`. This entry point loads neither the Temporal worker nor SQLite. `teve start` and `teve dev` currently provide no artifact store configuration.
+The store receives a scope identifying `(project, namespace, workflowId, firstRunId)` (preserved across continue-as-new; fresh on restarted sessions; separate for delegated children). After server-side session authorization, hosts call `resolveToolArtifact(storage, { namespace, workflowId, firstRunId }, handle)` from `@nautilusengineering/teve/tool-artifacts` (loads neither worker nor SQLite). Use `verifyToolArtifactStore` to test custom stores.
 
 - `put(scope, object, expiresAt, quota)` commits the immutable object, quota reservation, and lease atomically. The quota applies to distinct handles of the same `object.descriptor.kind` in that scope. Media uses 24 MiB, and its `maxObjects` is `Infinity`. Archived results use a separate limit of 16 objects and 8 MiB. An identical write uses no additional quota while the object counts toward the limit. A write for released media reserves quota again.
 - `releaseMedia(scope, handles, signal)` frees quota for the listed media. The bytes remain readable through their current expiry. Later renewal skips released media.

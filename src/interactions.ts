@@ -6,7 +6,7 @@ import { RELAY_ID_PREFIX, type ChildAdmission } from "./execution/tasks/types.js
 import type { RunToolInput } from "./activities.js";
 import type { ApprovalResponse } from "./approval/definition.js";
 import type { ApprovalMemory, EvaluatedApproval } from "./approval/evaluation.js";
-import { CLIENT_TOOL_CLAIM_HEX, clientToolResultKind, utf8Length } from "./shared.js";
+import { CLIENT_TOOL_CLAIM_HEX, clientToolResultKind, utf8Length, validateEphemeralContext } from "./shared.js";
 import type { SessionAuthContext } from "./channels/shims/channel.js";
 import type { SessionEvent } from "./types.js";
 import type { InteractionOpenedData, InteractionOutcome } from "./vendor/eve/protocol/session-events/families/interaction.js";
@@ -26,6 +26,7 @@ export interface RespondInput {
   deliveryId: string;
   answers: readonly Answer[];
   auth: SessionAuthContext;
+  ephemeralContext?: readonly string[];
 }
 
 export interface RespondReceipt {
@@ -44,7 +45,7 @@ export type PendingInteraction = TeveInteractionOpenedData & {
   outputSchema?: Record<string, unknown>;
   /** Requester-only metadata. The claim secret and digest stay private. */
   claimed?: boolean;
-  expiresAt: number;
+  expiresAt?: number;
   turnId: string;
   toolName: string;
   input: JSONValue;
@@ -75,7 +76,7 @@ export interface ClientToolReceipt { interactionId: string }
 
 interface ClientToolRecord {
   kind: "client-tool";
-  pending: PendingInteraction & { outputSchema: Record<string, unknown> };
+  pending: PendingInteraction & { outputSchema: Record<string, unknown>; expiresAt: number };
   requester: SessionAuthContext;
   claim?: string;
   result?: ClientToolResult;
@@ -182,13 +183,14 @@ export class Interactions {
 
   open(args: {
     id: string; turnId: string; call: RunToolInput; requester: SessionAuthContext;
-    evaluation: EvaluatedApproval; generation: number; expiresAt: number;
+    evaluation: EvaluatedApproval; generation: number; expiresAt?: number;
   }): ApprovalRecord {
     if (this.rows.size >= 16) throw refusal("Too many tool approvals are pending.", "ApprovalUnavailable");
     const { call, evaluation, requester } = args;
     const toolName = call.programAgent?.target ?? call.tool;
     const pending: PendingInteraction = {
-      interactionId: args.id, turnId: args.turnId, toolName, expiresAt: args.expiresAt,
+      interactionId: args.id, turnId: args.turnId, toolName,
+      ...(args.expiresAt !== undefined && { expiresAt: args.expiresAt }),
       input: evaluation.input,
       request: {
         kind: "approval", prompt: evaluation.prompt ?? `Approve ${toolName}?`,
@@ -357,6 +359,10 @@ export class Interactions {
     if (!identified(input.auth) || JSON.stringify(input.auth).length > 8 * 1024) {
       throw refusal("An identified responder is required.", "InteractionForbidden");
     }
+    if (input.ephemeralContext !== undefined) {
+      const error = validateEphemeralContext(input.ephemeralContext);
+      if (error) throw refusal(error, "InteractionInvalid");
+    }
     const ids = new Set<string>();
     for (const answer of input.answers) {
       if (!answer || typeof answer.interactionId !== "string" || !answer.interactionId || answer.interactionId.length > 128 ||
@@ -382,7 +388,8 @@ export class Interactions {
     }
     const rows = input.answers.map(({ interactionId }) => {
       const row = this.rows.get(interactionId);
-      if (row === undefined || row.kind === "client-tool" || (row.kind === "relay" && row.response?.result === "applied") || row.pending.expiresAt <= now) throw stale();
+      if (row === undefined || row.kind === "client-tool" || (row.kind === "relay" && row.response?.result === "applied") ||
+          (row.pending.expiresAt !== undefined && row.pending.expiresAt <= now)) throw stale();
       if (row.kind === "relay" && row.response?.pending) {
         throw refusal("An answer to this delegated request is still pending.", "InteractionConflict");
       }
@@ -484,7 +491,8 @@ export class Interactions {
         row.evaluation.customResponse ? [authorize(row, decisions[index]!.response)] : []));
       for (const check of checks) if (check.status === "rejected") throw check.reason;
       for (const row of rows) {
-        if (this.rows.get(row.pending.interactionId) !== row || row.pending.expiresAt <= now()) throw stale();
+        if (this.rows.get(row.pending.interactionId) !== row ||
+            (row.pending.expiresAt !== undefined && row.pending.expiresAt <= now())) throw stale();
       }
       const responseIds = rows.map((row, index) => {
         const { interactionId } = row.pending;

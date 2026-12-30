@@ -1,4 +1,3 @@
-export { refreshReadFileStamp } from "../../execution/sandbox/write-file.js";
 import { type ToolDefinition } from "../../../../sandbox/shims/tools.js";
 /** Input to the provided `write_file` tool: the file path and its full new content. */
 export interface WriteFileToolInput {

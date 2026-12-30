@@ -33,8 +33,10 @@ import type { Delivery } from "../vendor/eve/shared/delivery.js";
 import type { Answer } from "../vendor/eve/shared/input.js";
 import type { JsonObject } from "../vendor/eve/shared/json.js";
 import type { MessageContent } from "../vendor/eve/shared/message-content.js";
-import { validateSessionHistory } from "../vendor/eve/shared/session-history.js";
+import { InvalidSessionHistoryError } from "../vendor/eve/shared/session-history.js";
+import { validateSessionHistory } from "../vendor/eve/internal/session-history.js";
 import { sessionEvents } from "./deliver.js";
+import { matchPath, scoped } from "./routing.js";
 import { eveChannel } from "./eve.js";
 import { messageParts, type SessionHost, sessionOperations, withSessionHost } from "./session.js";
 import {
@@ -133,54 +135,6 @@ function delivery(
   };
 }
 
-const path = (value: string) => (value.length > 1 ? value.replace(/\/$/, "") : value);
-
-/**
- * The values of a route's `:name` segments in a request's path, or undefined
- * when the path is not the route's. Like eve, it decodes a value but leaves an
- * encoded `/` or `\` as it is, so no value gains a path separator.
- */
-function matchPath(route: string, pathname: string): Record<string, string> | undefined {
-  const wanted = path(route).split("/");
-  const given = path(pathname).split("/");
-  if (wanted.length !== given.length) return undefined;
-  const params: Record<string, string> = {};
-  for (const [index, segment] of wanted.entries()) {
-    const value = given[index] as string;
-    if (!segment.startsWith(":")) {
-      if (segment !== value) return undefined;
-      continue;
-    }
-    if (value === "") return undefined;
-    try {
-      params[segment.slice(1)] = decodeURIComponent(value.replace(/%(2f|5c)/gi, "%25$1"));
-    } catch {
-      return undefined;
-    }
-  }
-  return params;
-}
-
-/**
- * A response's body is read after its route returned. This keeps each read
- * inside the route's scope, where the code that streams the body finds its
- * session host.
- */
-function scoped(host: SessionHost, response: Response): Response {
-  if (response.body === null) return response;
-  const reader = response.body.getReader();
-  const body = new ReadableStream<Uint8Array>({
-    pull: (controller) =>
-      withSessionHost(host, async () => {
-        const chunk = await reader.read();
-        if (chunk.done) controller.close();
-        else controller.enqueue(chunk.value);
-      }),
-    cancel: (reason) => withSessionHost(host, () => reader.cancel(reason)),
-  });
-  return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
-}
-
 export function channelFrom(
   host: { registry: AgentRegistry; client: Client; taskQueue: string },
   agent: string,
@@ -194,11 +148,15 @@ export function channelFrom(
       async send(message, sent = {}) {
         const policy = sent.turnPolicy ?? registry.get(agent).channels.get(channel)?.turnPolicy;
         const history = validateSessionHistory(sent.history);
+        if (history?.some((entry) => entry.text === undefined)) {
+          throw new InvalidSessionHistoryError("teve session history supports plain text entries only.");
+        }
         const input: MessageInput = {
           id: sent.idempotencyKey ?? randomUUID(),
           ...messageParts(message, { agent, channel }),
           channel: { name: channel, state: sent.state, auth: sent.auth ?? null },
           ...(sent.context !== undefined && { context: sent.context }),
+          ...(sent.ephemeralContext !== undefined && { ephemeralContext: sent.ephemeralContext }),
           ...(policy !== undefined && { turnPolicy: policy }),
           ...(schedule !== undefined && { schedule }),
           ...(history !== undefined && history.length > 0 && { history }),
@@ -308,18 +266,18 @@ export function createChannelHandler(options: ChannelHandlerOptions): ChannelHan
   const handler = async (request: Request, info?: { ip?: string | null }) => {
     const found = find(request.method, new URL(request.url).pathname);
     if (found === undefined) return undefined;
-    let checkedManifest: ReturnType<AgentRegistry["get"]>["manifest"] | undefined;
-    const manifest = () => checkedManifest ??= registry.get(found.agent).manifest;
+    let checkedAgent: ReturnType<AgentRegistry["get"]> | undefined;
+    const loaded = () => checkedAgent ??= registry.get(found.agent);
     const host: SessionHost = {
       client, agent: found.agent, channel: found.channel, taskQueue,
-      get allowClientTools() { return manifest().allowClientTools; },
-      get claudeCode() { return manifest().harness === "claude-code"; },
+      get allowClientTools() { return loaded().manifest.allowClientTools; },
+      get claudeCode() { return loaded().manifest.harness === "claude-code"; },
       get runtimeInteractions() {
-        const agent = manifest();
-        return agent.tasks !== undefined || agent.dynamicDefinitions !== undefined;
+        const { manifest, hasDynamicTools } = loaded();
+        return hasDynamicTools === true || manifest.tasks !== undefined || manifest.dynamicDefinitions !== undefined;
       },
       get protectedInteractions() {
-        const agent = manifest();
+        const agent = loaded().manifest;
         return agent.approval === true || agent.tools.some((tool) => tool.approval || tool.clientOutputSchema !== undefined);
       },
     };

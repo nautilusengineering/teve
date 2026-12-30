@@ -1,7 +1,7 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/channel/sign-in.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/channel/sign-in.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import { interactionOwner } from "../protocol/session-projection/selectors.js";
-import { signInEnding } from "../protocol/session-projection/reader.js";
+import { signInEnding } from "../protocol/session-projection/ui-selectors.js";
 import { displayProperName } from "../protocol/session-projection/display-name.js";
 export function signInOf(view, interactionId) {
     const row = view.interactions[interactionId];
@@ -44,11 +44,13 @@ export function signInEndedText(input) {
     const reason = input.reason === undefined ? "" : ` (${input.reason})`;
     return `${input.displayName} sign-in ${ending}${reason}.`;
 }
-export async function showSignIn(view, interactionId, surface) {
-    const signIn = signInOf(view, interactionId);
-    if (signIn === undefined || signIn.responseId !== undefined || signIn.waitsOn !== undefined)
+export async function showSignInPrompt(signIn, surface) {
+    if (signIn.waitsOn !== undefined)
         return;
-    if (surface.posted.get(signIn.name) !== undefined)
+    if (signIn.responseId !== undefined && surface.includeResponders !== true)
+        return;
+    const alreadyPosted = signIn.responseId === undefined && surface.posted.get(signIn.name) !== undefined;
+    if (alreadyPosted && surface.includeResponders !== true)
         return;
     let posted;
     if (surface.private) {
@@ -58,28 +60,55 @@ export async function showSignIn(view, interactionId, surface) {
         const delivered = (await surface.deliverPrivately?.(signIn)) === true;
         posted =
             surface.postStatus === undefined
-                ? await surface.post(delivered
-                    ? `Authorization required for ${signIn.displayName}. I sent you the sign-in details privately.`
-                    : `Authorization required for ${signIn.displayName}. Continue in a direct message with this agent.`)
-                : await surface.postStatus(signIn, delivered);
+                ? alreadyPosted
+                    ? undefined
+                    : await surface.post(delivered
+                        ? `Authorization required for ${signIn.displayName}. I sent you the sign-in details privately.`
+                        : `Authorization required for ${signIn.displayName}. Continue in a direct message with this agent.`)
+                : await surface.postStatus(signIn, delivered, alreadyPosted);
     }
-    surface.posted.set(signIn.name, posted ?? "");
+    if (signIn.responseId === undefined && !alreadyPosted) {
+        const record = posted ?? (surface.postUnrecordedEnding === false ? undefined : "");
+        if (record !== undefined)
+            surface.posted.set(signIn.name, record);
+    }
 }
-export async function settleSignIn(view, data, surface) {
-    const signIn = signInOf(view, data.interactionId);
-    if (signIn === undefined || signIn.responseId !== undefined || signIn.waitsOn !== undefined)
+export async function showSignIn(view, interactionId, surface) {
+    const signIn = signInOf(view, interactionId);
+    if (signIn === undefined)
         return;
-    const posted = surface.posted.get(signIn.name);
+    await showSignInPrompt(signIn, surface);
+}
+export async function settleSignInPrompt(signIn, data, surface) {
+    if (signIn.waitsOn !== undefined)
+        return;
+    if (signIn.responseId !== undefined && surface.includeResponders !== true)
+        return;
+    const text = surface.formatEnded?.(signIn, data) ??
+        signInEndedText({ ...signIn, outcome: data.outcome, reason: data.reason });
+    if (data.outcome === "accepted" &&
+        signIn.responseId === undefined &&
+        surface.settlePrivate !== undefined) {
+        await surface.typing?.(`Connected to ${signIn.displayName}. Resuming...`);
+    }
+    await surface.settlePrivate?.(signIn, text);
+    const posted = signIn.responseId === undefined ? surface.posted.get(signIn.name) : undefined;
     if (posted === undefined)
         return;
     surface.posted.set(signIn.name, undefined);
-    const text = signInEndedText({ ...signIn, outcome: data.outcome, reason: data.reason });
     if (posted !== "" && surface.edit !== undefined)
         await surface.edit(posted, text);
-    else
+    else if (surface.postUnrecordedEnding !== false)
         await surface.post(text);
-    if (data.outcome === "accepted")
+    if (data.outcome === "accepted" && surface.settlePrivate === undefined) {
         await surface.typing?.("Connected. Resuming...");
+    }
+}
+export async function settleSignIn(view, data, surface) {
+    const signIn = signInOf(view, data.interactionId);
+    if (signIn === undefined)
+        return;
+    await settleSignInPrompt(signIn, data, surface);
 }
 export function postedIn(state, key) {
     return {

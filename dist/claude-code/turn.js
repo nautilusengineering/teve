@@ -13,6 +13,7 @@ import { CLAUDE_CALL_QUERY, CLAUDE_SESSION_QUERY, CLAUDE_TOOL_UPDATE, CLAUDE_TRA
 import { limitWindows } from "./credentials.js";
 import { claudeEnv, credentialEnv, credentialProblem, nativeModelId } from "./env.js";
 import { TurnInput } from "./input.js";
+import { ClaudeMedia, IMAGE } from "./media.js";
 import { finishedTurn, openCalls, recoveryNote } from "./recovery.js";
 import { WorkflowTranscript } from "./transcript.js";
 import { agentSdkProblem, CLAUDE_AGENT_SDK, CLAUDE_AGENT_SDK_INSTALL, installedPackage } from "./versions.js";
@@ -154,7 +155,6 @@ function loadMcp() {
     }
 }
 const errorResult = (text) => ({ content: [{ type: "text", text }], isError: true });
-const IMAGE = /^image\/(png|jpeg|gif|webp)$/;
 function promptContent(parts) {
     const blocks = parts.map((part) => {
         if (part.type === "text")
@@ -235,11 +235,12 @@ export async function runClaudeTurn(input, deps) {
         // attempt that still runs, so what this attempt reads next is all that the earlier ones did.
         if (!input.summarize)
             await send([], 0);
+        const media = new ClaudeMedia(deps.artifacts, (message, error) => log.warn(message, { error: rootMessage(error) }));
         const lines = [];
         for (let from = 0;;) {
             const page = await retryWorkflowRpc(() => session.query(CLAUDE_SESSION_QUERY, from), context.cancellationSignal);
             for (const batch of page.batches)
-                lines.push(...batch.lines);
+                lines.push(...await Promise.all(batch.lines.map((line) => media.hydrate(line))));
             if (page.next >= page.end)
                 break;
             from = page.next;
@@ -252,6 +253,7 @@ export async function runClaudeTurn(input, deps) {
         };
         const activeTranscript = new WorkflowTranscript({
             loaded: lines,
+            dehydrate: (line) => media.dehydrate(line),
             send: input.summarize ? async () => undefined : send,
             onFailure: halt,
         });
@@ -339,6 +341,7 @@ export async function runClaudeTurn(input, deps) {
                 const outcome = state.outcome ?? (await outcomeOf({ callId: call.callId, tool: name, input: call.input }));
                 if (outcome === undefined)
                     break;
+                await media.release(outcome.content);
                 if (outcome.endsTurn)
                     return { text: "", silent: true };
                 calls.push({ ...call, name, status: outcome.error ? "failed" : "completed", text: outcome.text });
@@ -418,6 +421,7 @@ export async function runClaudeTurn(input, deps) {
                 const outcome = await outcomeOf({ callId, tool: name, input: args });
                 if (outcome === undefined)
                     return { kind: "stop" };
+                await media.release(outcome.content);
                 return { kind: "outcome", outcome };
             });
             if (dispatched.kind === "stop")
@@ -432,7 +436,10 @@ export async function runClaudeTurn(input, deps) {
             await enqueueSteers(outcome.steer ?? []);
             if (over || abort.signal.aborted)
                 return await new Promise(() => undefined);
-            return { content: [{ type: "text", text: outcome.text }], ...(outcome.error && { isError: true }) };
+            const content = outcome.content === undefined
+                ? [{ type: "text", text: outcome.text }]
+                : await media.toolContent(outcome.content);
+            return { content, ...(outcome.error && { isError: true }) };
         };
         let server;
         if (mcp !== undefined) {
@@ -676,6 +683,7 @@ export async function runClaudeTurn(input, deps) {
         if (result.subtype === "error_max_turns" && !input.summarize) {
             const wrapTranscript = new WorkflowTranscript({
                 loaded: [...activeTranscript.all()],
+                dehydrate: (line) => media.dehydrate(line),
                 send,
                 onFailure: halt,
             });

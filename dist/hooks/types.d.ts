@@ -1,9 +1,9 @@
 import type { ChannelRecord } from "../channels/deliver.js";
 import type { SessionAuthContext } from "../channels/shims/channel.js";
 import type { ParentSession } from "../execution/tasks/types.js";
-import type { DynamicMemoBank } from "../types.js";
+import type { DynamicMemoBank, SandboxPatch, SandboxRecord } from "../types.js";
 import type { AuthoringEventType } from "../vendor/eve/protocol/session-events/authoring.js";
-import type { Cause, ErrorInfo } from "../vendor/eve/protocol/session-events/envelope.js";
+import type { Cause, ErrorInfo, JsonValue, Scope } from "../vendor/eve/protocol/session-events/envelope.js";
 export declare const HOOK_ACTION_SIGNAL = "hookAction";
 /** Authored hook event keys, including the wildcard subscriber. */
 export type HookEventKey = AuthoringEventType | "*";
@@ -13,6 +13,8 @@ export declare const hasSessionEndHooks: (events: readonly HookEventKey[] | unde
 /** Summary of an agent's authored hooks exposed on the workflow manifest. */
 export interface HookManifest {
     readonly slugs: readonly string[];
+    readonly sandbox?: true;
+    readonly project?: string;
     readonly events: readonly HookEventKey[];
 }
 export interface HookAuth {
@@ -36,6 +38,12 @@ export interface HookContinuation {
 export interface HookEndRequest {
     readonly hook: string;
     readonly reason?: string;
+}
+export interface HookEmittedData {
+    readonly kind: string;
+    readonly id?: string;
+    readonly value: JsonValue;
+    readonly scope?: Scope;
 }
 /** Immediate control action sent from a running hook activity to its session workflow. */
 export type HookActionSignal = {
@@ -76,6 +84,10 @@ export interface HookContextInput {
 }
 export type HookLinesInput = HookContextInput & ({
     readonly kind: "opening";
+    readonly sandbox?: Pick<SandboxRecord, "session" | "running"> & {
+        readonly id: string;
+        readonly project?: string;
+    };
     readonly turnId: string;
     readonly sequence: number;
     readonly now: number;
@@ -95,7 +107,13 @@ export type HookLinesInput = HookContextInput & ({
     readonly error?: ErrorInfo;
 });
 export interface HookLinesResult {
+    readonly sandbox?: SandboxPatch;
+    readonly project?: {
+        key: string;
+        content: string;
+    };
     readonly cursor: HookCursor;
+    readonly emittedData?: readonly HookEmittedData[];
     readonly cancel?: {
         readonly hook: string;
         readonly reason?: string;
@@ -115,6 +133,7 @@ export interface HookTurnInput extends HookContextInput {
 export interface HookTurnResult {
     readonly cursor: HookCursor;
     readonly continuations: readonly HookContinuation[];
+    readonly emittedData?: readonly HookEmittedData[];
     readonly cancel?: {
         readonly hook: string;
         readonly reason?: string;

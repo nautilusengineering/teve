@@ -19,7 +19,7 @@ import { createDevScheduleRoutes } from "./schedules/dev-route.js";
 import { syncSchedules } from "./schedules/sync.js";
 import { DEFAULT_TASK_QUEUE } from "./types.js";
 import { DEVELOPMENT_WORKFLOW_SECRET_ENV } from "./vendor/eve/internal/application/dev-transport.js";
-import { createTeveWorker } from "./worker.js";
+import { createTeveWorker, localToolArtifactStore } from "./worker.js";
 
 const USAGE = `teve <command> [options]
 
@@ -158,29 +158,44 @@ async function dev(root: string, flags: { agent?: string; session?: string }) {
   const config = await loadConfig(root);
   const agent = pickAgent(registry.names(), flags.agent);
   const link = (await connectFromEnv()) ?? (await connectLocal(root, { start: true }));
-  await withLink(link, async (client) => {
-    const worker = await createTeveWorker({ root, registry, connection: link.connection, namespace: link.namespace });
-    const running = worker.run();
-
-    console.log(dim(link.description));
-    console.log(describe(registry).join("\n"));
-    const stopChannels = await serveProjectChannels(registry, client, config.taskQueue, agent);
-    console.log();
-
-    const chat = createChat(client, {
-      agent,
-      session: flags.session ?? "dev",
-      taskQueue: config.taskQueue ?? DEFAULT_TASK_QUEUE,
-    });
-    registry.log = chat.notify;
-    const stopWatching = watchAgents(root, registry, chat.notify);
-    await Promise.race([chat.run(), running]);
-
-    stopWatching();
-    stopChannels();
-    if (worker.getState() === "RUNNING") worker.shutdown();
-    await running;
+  const devArtifacts = config.toolArtifacts === undefined ? localToolArtifactStore(path.join(root, ".teve", "artifacts")) : undefined;
+  const toolArtifacts = config.toolArtifacts ?? (devArtifacts === undefined ? undefined : {
+    project: path.basename(root) || "teve-dev",
+    store: devArtifacts,
   });
+  try {
+    await withLink(link, async (client) => {
+      const worker = await createTeveWorker({
+        root,
+        registry,
+        connection: link.connection,
+        namespace: link.namespace,
+        ...(toolArtifacts !== undefined && { toolArtifacts }),
+      });
+      const running = worker.run();
+
+      console.log(dim(link.description));
+      console.log(describe(registry).join("\n"));
+      const stopChannels = await serveProjectChannels(registry, client, config.taskQueue, agent);
+      console.log();
+
+      const chat = createChat(client, {
+        agent,
+        session: flags.session ?? "dev",
+        taskQueue: config.taskQueue ?? DEFAULT_TASK_QUEUE,
+      });
+      registry.log = chat.notify;
+      const stopWatching = watchAgents(root, registry, chat.notify);
+      await Promise.race([chat.run(), running]);
+
+      stopWatching();
+      stopChannels();
+      if (worker.getState() === "RUNNING") worker.shutdown();
+      await running;
+    });
+  } finally {
+    devArtifacts?.close();
+  }
 }
 
 async function start(root: string) {

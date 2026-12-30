@@ -15,6 +15,7 @@ Always style the framework name as `teve`, lowercase, in user-facing copy, docs,
   - [`temporal-developer`](./.agents/skills/temporal-developer/SKILL.md) covers Temporal workflows, activities, workers, and SDK integrations. Begin with its [TypeScript guide](./.agents/skills/temporal-developer/references/typescript/typescript.md) for teve. [Upstream revision](https://github.com/temporalio/skill-temporal-developer/tree/db4cbca5e5d278b99631d522ad7f93c14f20ec8f)
   - [`replay-safety`](./.agents/skills/replay-safety/SKILL.md) — Temporal determinism, `wf.patched()`, Continue-As-New, and replay fixture checks before touching workflow code.
   - [`pr-simplify`](./.agents/skills/pr-simplify/SKILL.md) — fresh-eyes line-reduction and invariant pass when asked to simplify a branch or PR.
+  - [`release`](./.agents/skills/release/SKILL.md) — bump `package.json` and open a release PR against `main` so CI publishes to npm and creates the GitHub release.
   - [`visual-pr`](./.agents/skills/visual-pr/SKILL.md) — writes or updates a PR description in the format that [CONTRIBUTING.md](./CONTRIBUTING.md) describes, when asked for by name.
   - Codex discovers `.agents/skills/` automatically. For Claude Code, run this from the repository root to link any missing skills into the gitignored `.claude/skills/` directory.
 
@@ -73,7 +74,7 @@ Never hand-edit generated or vendored artifacts to silence a failure. Update the
 | --- | --- |
 | Any file under `src/` or `ui/` | Run `pnpm build` and commit updated `dist/` artifacts (required while consumers install via GitHub URL). |
 | `src/workflow.ts` or any workflow-bundled file | Run `pnpm vitest run test/replay.test.ts`. Guard command-order changes with `wf.patched(...)`, and record a new replay fixture when shipping a release that changes workflow commands. |
-| Vendored Eve files (`src/vendor/eve/`) | Run `node scripts/vendor-eve.mjs <path-to-eve-checkout>`, keep `LICENSE`/`NOTICE`, and fix any `pnpm typecheck` diagnostics in shims. |
+| Vendored Eve files (`src/vendor/eve/`) | Run `node scripts/vendor-eve.mjs <path-to-eve-checkout>`, keep `LICENSE`/`NOTICE`, and fix any `pnpm typecheck` diagnostics in shims. Check out the eve commit that the file headers name. The extension files (`public/extension`, `extensions/code`, and `extensions/git`) name a newer commit than the other files. To regenerate only the extension files, pass `--extensions`. A run without `--extensions` moves every file to the checkout's commit. |
 | Public exports in `package.json` | Run `pnpm build && pnpm guard:invariants` to confirm every `.js` and `.d.ts` entry resolves. |
 | Public docs under `docs/` | Keep every new Markdown page at or below **20,000 bytes** (~5,000 tokens) so coding agents can read it in a single tool call. Run `pnpm guard:invariants`. |
 

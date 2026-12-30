@@ -38,6 +38,7 @@ interface SourceOptions<IncludeSources extends boolean> {
      * `modelOptions.providerOptions.anthropic.thinking` to `{ type: "adaptive", display: "summarized" }`.
      */
     includeReasoning?: boolean;
+    signal?: AbortSignal;
 }
 export interface SessionRef {
     agent: string;
@@ -51,6 +52,7 @@ export interface SendMessageOptions<IncludeSources extends boolean = false> exte
     /** Advertise this backend's ability to answer approvals and complete client tools. */
     approvals?: boolean;
     context?: readonly string[];
+    ephemeralContext?: readonly string[];
     /**
      * What happens when a turn runs. `steer`, the default, adds the message to
      * that turn before its next model call. `queue` keeps it for the next turn.
@@ -114,9 +116,7 @@ export declare function sessionStreamOffset(client: Client, ref: SessionRef): Pr
 /** Lists open interactions without using a Temporal Update slot. */
 export declare function pendingInteractions(client: Client, ref: SessionRef, auth?: SessionAuthContext | null): Promise<PendingInteraction[]>;
 /** Submits a batch using a verified backend identity, then returns after the decisions are recorded. */
-export declare function respond(client: Client, options: SessionRef & {
-    answers: readonly Answer[];
-    auth: SessionAuthContext;
+export declare function respond(client: Client, options: SessionRef & Omit<RespondInput, "deliveryId"> & {
     deliveryId?: string;
 }): Promise<RespondReceipt>;
 /** Generate and retain one claim per client instance and interaction. */

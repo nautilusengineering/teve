@@ -1,4 +1,4 @@
-import type { JustBashSandboxCreateOptions } from "../../public/sandbox/just-bash-sandbox.js";
+import type { JustBashSandboxCreateOptions } from "../contracts/just-bash-sandbox.js";
 import { type WithPrepareOption } from "../../public/sandbox/provider.js";
 import type { SandboxSession } from "../../public/sandbox/index.js";
 /** just-bash create options plus `prepare`, which receives a {@link SandboxSession}. */

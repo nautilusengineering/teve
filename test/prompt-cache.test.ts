@@ -1,12 +1,14 @@
-import { rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import type { Client } from "@temporalio/client";
+import { ApplicationFailure } from "@temporalio/common";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { getMessages, type SessionOutput, sendMessage, sessionWorkflowId } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
-import { modelCacheProfile } from "../src/prompt-cache.js";
+import { modelCacheProfile, promptCaching } from "../src/prompt-cache.js";
 import { MODEL_TOPIC } from "../src/types.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
 import { copyFixture } from "./helpers.js";
@@ -192,17 +194,27 @@ test("eve's model profile decides which calls teve caches", () => {
     gateway: false,
     provider: "anthropic",
     anthropicCache: { ttl: "5m" },
+    nativeCompaction: "anthropic",
   });
   expect(profile("amazon-bedrock", "us.anthropic.claude-sonnet-5-5")).toMatchObject({ anthropicCache: { ttl: "5m" } });
-  expect(profile("openai.responses", "gpt-6")).toBeUndefined();
+  expect(profile("openai.responses", "gpt-6")).toEqual({
+    gateway: false,
+    provider: "openai",
+    nativeCompaction: "openai",
+  });
   expect(profile("amazon-bedrock", "arn:aws:bedrock:us-east-1:1:application-inference-profile/x")).toBeUndefined();
   expect(
     profile("amazon-bedrock", "arn:aws:bedrock:us-east-1:1:application-inference-profile/x", { anthropic: { ttl: "1h" } })
   ).toMatchObject({ anthropicCache: { ttl: "1h" } });
-  expect(profile("gateway", "anthropic/claude-sonnet-5.5")).toEqual({ gateway: true, provider: "anthropic" });
+  expect(profile("gateway", "anthropic/claude-sonnet-5.5")).toEqual({
+    gateway: true,
+    provider: "anthropic",
+    nativeCompaction: "anthropic",
+  });
   expect(profile("gateway", "anthropic/claude-sonnet-5.5", { anthropic: { ttl: "5m" } })).toEqual({
     gateway: true,
     provider: "anthropic",
+    nativeCompaction: "anthropic",
   });
 });
 
@@ -226,4 +238,225 @@ test("the session's stream has the usage of each model call, with the tokens tha
       },
     }),
   ]);
+});
+
+test("promptCaching splits cached base system blocks from uncached volatile blocks within Anthropic's breakpoint budget", () => {
+  const direct = promptCaching({ gateway: false, provider: "anthropic", anthropicCache: { ttl: "5m" } });
+  expect(direct.system(["Base rules.", "Volatile tail."], "Task note.")).toEqual([
+    { role: "system", content: "Base rules.", providerOptions: FIVE_MINUTES },
+    { role: "system", content: "Volatile tail.\n\nTask note." },
+  ]);
+  expect(direct.system(["", "Volatile only."])).toEqual([
+    { role: "system", content: "Volatile only." },
+  ]);
+
+  const gatewayAuto = promptCaching({ gateway: true, provider: "anthropic" });
+  expect(gatewayAuto.system(["Base rules.", "Volatile tail."])).toEqual([
+    { role: "system", content: "Base rules." },
+    { role: "system", content: "Volatile tail." },
+  ]);
+
+  const plain = promptCaching(undefined);
+  expect(plain.system(["Base rules.", "Volatile tail."], "Task note.")).toBe(
+    "Base rules.\n\nVolatile tail.\n\nTask note."
+  );
+});
+
+test("split system blocks, role: user announcements, and ephemeralContext preserve the cached system prefix", async () => {
+  const splitRoot = copyFixture("prompt-cache");
+  const agentDir = path.join(splitRoot, "agents", "split");
+  mkdirSync(path.join(agentDir, "instructions"), { recursive: true });
+  writeFileSync(path.join(agentDir, "agent.ts"), 'export default { model: "claude" };');
+  writeFileSync(path.join(agentDir, "instructions.md"), "Stable base instructions.");
+  writeFileSync(
+    path.join(agentDir, "instructions", "10-volatile.ts"),
+    `import { defineDynamic, defineInstructions } from "@nautilusengineering/teve/instructions";
+export default defineDynamic(() => defineInstructions({
+  content: String(globalThis[Symbol.for("teve.test.volatile")] ?? "v1"),
+  cache: false,
+}));`
+  );
+  writeFileSync(
+    path.join(agentDir, "instructions", "20-org.ts"),
+    `import { defineDynamic, defineInstructions } from "@nautilusengineering/teve/instructions";
+export default defineDynamic(() => defineInstructions({
+  content: String(globalThis[Symbol.for("teve.test.org")] ?? "Org: Alpha"),
+  role: "user",
+}));`
+  );
+
+  const volatileKey = Symbol.for("teve.test.volatile");
+  const orgKey = Symbol.for("teve.test.org");
+  Object.assign(globalThis, { [volatileKey]: "Volatile v1", [orgKey]: "Org: Alpha" });
+  const splitRegistry = new AgentRegistry(splitRoot);
+  expect(await splitRegistry.load()).toEqual([]);
+  const splitWorker = await createTeveWorker({
+    root: splitRoot,
+    registry: splitRegistry,
+    connection: environment.nativeConnection,
+    provider: mock.provider,
+    taskQueue: "teve-split-cache",
+  });
+  const splitRunning = splitWorker.run();
+  try {
+    const runSplitTurn = async (text: string, ephemeralContext?: readonly string[]) => {
+      const outputs: SessionOutput[] = [];
+      for await (const output of sendMessage(client, {
+        agent: "split",
+        session: "split-session",
+        taskQueue: "teve-split-cache",
+        text,
+        ...(ephemeralContext !== undefined && { ephemeralContext }),
+      })) {
+        outputs.push(output);
+      }
+      return outputs;
+    };
+
+    const before = callsOf("claude").length;
+    await runSplitTurn("first", ["Current screen: Dashboard"]);
+    const firstCall = callsOf("claude")[before]!;
+    expect(firstCall.prompt.map((message) => message.role)).toEqual(["system", "system", "user", "user", "user"]);
+    expect(firstCall.prompt[0]).toMatchObject({ role: "system", content: "Stable base instructions.", providerOptions: FIVE_MINUTES });
+    expect(firstCall.prompt[1]).toEqual({ role: "system", content: "Volatile v1" });
+    expect(JSON.stringify(firstCall.prompt.slice(2))).toContain("Org: Alpha");
+    expect(JSON.stringify(firstCall.prompt.slice(2))).toContain("Current screen: Dashboard");
+    expect(breakpoints(firstCall).messages.length).toBeLessThanOrEqual(3);
+
+    const storedAfterFirst = await getMessages(client, { agent: "split", session: "split-session" });
+    expect(JSON.stringify(storedAfterFirst)).toContain("Org: Alpha");
+    expect(JSON.stringify(storedAfterFirst)).not.toContain("Current screen: Dashboard");
+
+    Object.assign(globalThis, { [volatileKey]: "Volatile v2" });
+    await runSplitTurn("second");
+    const secondCall = callsOf("claude")[before + 1]!;
+    expect(secondCall.prompt[0]).toMatchObject({ role: "system", content: "Stable base instructions.", providerOptions: FIVE_MINUTES });
+    expect(secondCall.prompt[1]).toEqual({ role: "system", content: "Volatile v2" });
+    const orgMatchesSecond = JSON.stringify(secondCall.prompt).match(/Org: Alpha/g) ?? [];
+    expect(orgMatchesSecond).toHaveLength(1);
+    expect(JSON.stringify(secondCall.prompt)).not.toContain("Current screen: Dashboard");
+
+    Object.assign(globalThis, { [orgKey]: "Org: Beta" });
+    await runSplitTurn("third");
+    const thirdCall = callsOf("claude")[before + 2]!;
+    expect(thirdCall.prompt[0]).toMatchObject({ role: "system", content: "Stable base instructions.", providerOptions: FIVE_MINUTES });
+    expect(JSON.stringify(thirdCall.prompt)).toContain("Org: Alpha");
+    expect(JSON.stringify(thirdCall.prompt)).toContain("Org: Beta");
+    expect(breakpoints(thirdCall).messages.length).toBeLessThanOrEqual(3);
+
+    await expect(
+      runSplitTurn("too many", Array.from({ length: 33 }, (_, i) => `item-${i}`))
+    ).rejects.toThrow("at most 32 entries");
+    await expect(
+      runSplitTurn("too big", ["x".repeat(65 * 1024)])
+    ).rejects.toThrow("64 KiB limit");
+  } finally {
+    splitWorker.shutdown();
+    await splitRunning;
+    rmSync(splitRoot, { recursive: true, force: true });
+    Reflect.deleteProperty(globalThis, volatileKey);
+    Reflect.deleteProperty(globalThis, orgKey);
+  }
+});
+
+test("step-level role: user instructions survive failed steps and re-announce immediately after mid-turn compaction", async () => {
+  const retryRoot = copyFixture("prompt-cache");
+  const retryDir = path.join(retryRoot, "agents", "step-user");
+  const compactDir = path.join(retryRoot, "agents", "compact-user");
+  mkdirSync(path.join(retryDir, "instructions"), { recursive: true });
+  mkdirSync(path.join(compactDir, "instructions"), { recursive: true });
+  mkdirSync(path.join(compactDir, "tools"), { recursive: true });
+
+  const stepOrgKey = Symbol.for("teve.test.step-org");
+  Object.assign(globalThis, { [stepOrgKey]: "Org: Step1" });
+  writeFileSync(
+    path.join(retryDir, "agent.ts"),
+    'export default { model: "claude", dynamicDefinitions: "step" };'
+  );
+  writeFileSync(path.join(retryDir, "instructions.md"), "Step agent.");
+  writeFileSync(
+    path.join(retryDir, "instructions", "10-org.ts"),
+    `import { defineDynamic, defineInstructions } from "@nautilusengineering/teve/instructions";
+export default defineDynamic((ctx) =>
+  ctx.stage === "opening"
+    ? null
+    : defineInstructions({ content: String(globalThis[Symbol.for("teve.test.step-org")]), role: "user" })
+);`
+  );
+
+  writeFileSync(
+    path.join(compactDir, "agent.ts"),
+    'export default { model: "claude", compaction: { contextWindow: 4_000, threshold: 0.5 } };'
+  );
+  writeFileSync(path.join(compactDir, "instructions.md"), "Compact agent.");
+  writeFileSync(
+    path.join(compactDir, "instructions", "10-org.ts"),
+    `import { defineInstructions } from "@nautilusengineering/teve/instructions";
+export default defineInstructions({ content: "Org: MustSurviveCompaction", role: "user" });`
+  );
+  writeFileSync(
+    path.join(compactDir, "tools", "big_note.ts"),
+    `import { defineTool } from "@nautilusengineering/teve";
+export default defineTool({
+  description: "Return a large payload to trigger mid-turn compaction.",
+  inputSchema: { type: "object" },
+  execute: () => ({ data: "payload ".repeat(1_200) }),
+});`
+  );
+
+  const retryRegistry = new AgentRegistry(retryRoot);
+  expect(await retryRegistry.load()).toEqual([]);
+  const retryMock = createMockProvider({ claude: { provider: "anthropic.messages" } });
+  let failStep = true;
+  const retryModel = retryMock.provider.languageModel("claude");
+  const origDoStream = retryModel.doStream.bind(retryModel);
+  retryModel.doStream = async (options) => {
+    if (failStep && JSON.stringify(options.prompt).includes("Org: Step1")) {
+      throw ApplicationFailure.nonRetryable("Simulated step failure after prepareStep.");
+    }
+    return origDoStream(options);
+  };
+  const retryWorker = await createTeveWorker({
+    root: retryRoot,
+    registry: retryRegistry,
+    connection: environment.nativeConnection,
+    provider: retryMock.provider,
+    taskQueue: "teve-user-inst-edge",
+  });
+  const retryRunning = retryWorker.run();
+  try {
+    const run = async (agent: string, session: string, text: string) => {
+      const outputs: SessionOutput[] = [];
+      for await (const output of sendMessage(client, { agent, session, taskQueue: "teve-user-inst-edge", text })) {
+        outputs.push(output);
+      }
+      return outputs;
+    };
+
+    const failEvents = await run("step-user", "fail-step", "trigger failure");
+    expect(failEvents.at(-1)?.type).toBe("turn.error");
+
+    failStep = false;
+    const beforeRetry = retryMock.models.claude!.doStreamCalls.length;
+    const okEvents = await run("step-user", "fail-step", "recovered");
+    expect(okEvents.at(-1)?.type).toBe("turn.end");
+    expect(JSON.stringify(retryMock.models.claude!.doStreamCalls[beforeRetry]!.prompt)).toContain("Org: Step1");
+
+    await run("compact-user", "mid-turn-compact", `one ${"word ".repeat(120)}`);
+    await run("compact-user", "mid-turn-compact", `two ${"word ".repeat(120)}`);
+    const beforeCompact = retryMock.models.claude!.doStreamCalls.length;
+    const compactEvents = await run("compact-user", "mid-turn-compact", "call big_note {}");
+    expect(compactEvents.at(-1)?.type).toBe("turn.end");
+    expect(compactEvents.some((event) => event.type === "context.settled" && event.outcome === "completed")).toBe(true);
+    const compactCalls = retryMock.models.claude!.doStreamCalls.slice(beforeCompact);
+    expect(compactCalls.length).toBeGreaterThanOrEqual(2);
+    expect(JSON.stringify(compactCalls.at(-1)!.prompt)).toContain("Org: MustSurviveCompaction");
+    const storedCompact = await getMessages(client, { agent: "compact-user", session: "mid-turn-compact" });
+    expect(JSON.stringify(storedCompact)).toContain("Org: MustSurviveCompaction");
+  } finally {
+    retryWorker.shutdown();
+    await retryRunning;
+    rmSync(retryRoot, { recursive: true, force: true });
+    Reflect.deleteProperty(globalThis, stepOrgKey);
+  }
 });

@@ -1,11 +1,23 @@
-export type { Dynamic, DynamicContext, ToolContext, ToolDefinition } from "../define.js";
-export { defineDynamic, defineTool, disableTool } from "../define.js";
+export type {
+  Dynamic,
+  DynamicContext,
+  ToolAnswer,
+  ToolAskOptions,
+  ToolContext,
+  ToolDefinition,
+  ToolResultOf,
+  ToolQuestion,
+  ToolQuestionOption,
+  WorkflowToolContext,
+  WorkflowToolDefinition,
+} from "../define.js";
+export { defineDynamic, defineTool, defineWorkflowTool, disableTool } from "../define.js";
 
 export type { ToolModelOutput, ToolModelOutputContext, ToolModelOutputPart } from "../vendor/eve/tools/model-output.js";
 export { offloadContent, type OffloadContentOptions } from "../vendor/eve/tools/offload-content.js";
 
 import { declareToolFile } from "./media-declarations.js";
-import { toolOutput as eveToolOutput, toolOutputPart as eveToolOutputPart } from "../vendor/eve/tools/model-output.js";
+import { toolOutput as eveToolOutput, toolOutputPart as eveToolOutputPart } from "../vendor/eve/tools/model-output-builders.js";
 
 export const toolOutput = {
   text: eveToolOutput.text,

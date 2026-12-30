@@ -1,3 +1,4 @@
+import type { Approval } from "../approval/definition.js";
 import type {
   ConnectionAuthDefinition,
   HeadersDefinition,
@@ -7,6 +8,7 @@ import { normalizeAuthorizationSpec } from "../vendor/eve/shared/validate-author
 
 /** Declares an HTTP MCP connection. The filename supplies its name and auth resolves per caller. */
 export interface McpClientConnectionDefinition {
+  readonly approval?: Approval<Record<string, unknown>>;
   /** The MCP server's HTTP endpoint. It must support the Streamable HTTP or the SSE transport. */
   readonly url: string;
   readonly description: string;

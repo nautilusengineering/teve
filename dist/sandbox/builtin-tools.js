@@ -1,9 +1,12 @@
+import { toolOutputOf } from "../tools/progress.js";
 import { invalidInput, schemaProblem } from "../json-schema.js";
 import bash from "../vendor/eve/tools/provided/bash.js";
 import editFile from "../vendor/eve/tools/provided/edit-file.js";
 import readFile from "../vendor/eve/tools/provided/read-file.js";
 import writeFile from "../vendor/eve/tools/provided/write-file.js";
 import { defaultToolModelOutput } from "../vendor/eve/tools/model-output.js";
+import { toolOutput } from "../vendor/eve/tools/model-output-builders.js";
+import { toolMediaEnabled } from "../tools/read-file-media.js";
 // An agent's files import teve from the built package while tests run teve
 // from source. Both copies must read the same mark.
 const EVE_TOOL = Symbol.for("teve.eve-tool");
@@ -58,10 +61,15 @@ export function adapt(tool) {
     const definition = {
         ...raw,
         async execute(input, ctx) {
-            const output = await raw.execute(input, ctx);
+            const output = await toolOutputOf(raw.execute(input, ctx));
             if (tool.toModelOutput === undefined)
                 return output;
-            return flattenToolModelOutput(await tool.toModelOutput(output));
+            return flattenToolModelOutput(await tool.toModelOutput(output, {
+                callId: ctx.callId,
+                defaultModelOutput: defaultToolModelOutput,
+                getSandbox: () => ctx.getSandbox().catch(() => undefined),
+                toolName: ctx.toolName,
+            }));
         },
     };
     return Object.assign(definition, { [EVE_TOOL]: true });
@@ -70,12 +78,19 @@ const SANDBOX_REQUIRED = Symbol.for("teve.sandbox-required");
 export const requiresSandbox = (definition) => definition[SANDBOX_REQUIRED] === true;
 export function sandboxTool(tool) {
     const definition = rawTool(tool);
-    definition.toModelOutput = tool.toModelOutput ?? defaultToolModelOutput;
+    definition.toModelOutput = (tool.toModelOutput ?? defaultToolModelOutput);
     return Object.assign(definition, { [EVE_TOOL]: true, [SANDBOX_REQUIRED]: true });
 }
+export const readFileTool = Object.assign(sandboxTool({
+    ...readFile,
+    description: readFile.description.replace("are sent as attachments.", "are sent as attachments when tool artifact storage is enabled."),
+    toModelOutput: (output, context) => output.file && !toolMediaEnabled()
+        ? toolOutput.text(output.content)
+        : readFile.toModelOutput(output, context),
+}), { readOnly: true });
 export const SANDBOX_TOOLS = [
     ["bash", adapt(bash)],
-    ["read_file", Object.assign(adapt(readFile), { readOnly: true })],
+    ["read_file", readFileTool],
     ["write_file", adapt(writeFile)],
     ["edit_file", adapt(editFile)],
 ];

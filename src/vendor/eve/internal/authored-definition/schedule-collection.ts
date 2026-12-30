@@ -1,15 +1,13 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/internal/authored-definition/schedule-collection.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/internal/authored-definition/schedule-collection.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import {
   expectAgentToolExposure,
   expectObjectRecord,
   expectOnlyKnownKeys,
 } from "../../../../schedules/shims/eve.js";
-import type {
-  DynamicSchedulesDefinition,
-  ScheduleProvider,
-} from "../../public/schedules/subscription.js";
+import type { DynamicSchedulesDefinition, ScheduleProvider } from "../../schedules/subscription.js";
 import { isScheduleCollectionDefinition } from "../../shared/schedule-collection-definition.js";
+import { getStandardSchemaProperties } from "../../shared/schema-emission.js";
 
 const SCHEDULE_OPERATIONS = [
   "create",
@@ -76,14 +74,9 @@ export function normalizeScheduleCollectionDefinition(
     (typeof record.description !== "string" || record.description.trim() === "")
   )
     throw new Error(`${message} "description" must be a non-empty string when provided.`);
-  const schema = expectObjectRecord(
-    record.inputSchema,
-    `${message} "inputSchema" is required and must be a Standard Schema.`,
-  );
-  const standard = expectObjectRecord(
-    schema["~standard"],
-    `${message} "inputSchema" must be a Standard Schema.`,
-  );
+  const standard = getStandardSchemaProperties(record.inputSchema);
+  if (standard === undefined)
+    throw new Error(`${message} "inputSchema" is required and must be a Standard Schema.`);
   if (typeof standard.validate !== "function")
     throw new Error(`${message} "inputSchema" must supply a Standard Schema validate function.`);
   if (record.preparePayload !== undefined && typeof record.preparePayload !== "function")

@@ -1,4 +1,4 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/client/ndjson.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/ndjson.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import { throwIfAborted } from "./abort-signal.js";
 import { classifyRecord } from "../protocol/session-events/envelope.js";
@@ -14,18 +14,28 @@ export function isStreamDisconnectError(error) {
         error.message === "terminated" ||
         errorCode === "UND_ERR_SOCKET" ||
         (error instanceof TypeError &&
-            /^(?:failed to fetch|fetch failed|load failed|networkerror when attempting to fetch resource\.)$/i.test(error.message)) ||
+            /^(?:failed to fetch|fetch failed|load failed|network error|networkerror when attempting to fetch resource\.)$/i.test(error.message)) ||
         /abort|cancel|disconnect|premature close|socket|terminated/i.test(error.message));
+}
+export function cancelUnlockedStream(body) {
+    if (!body || body.locked)
+        return;
+    void body.cancel().catch(() => { });
 }
 export async function* readNdjsonStream(body, options = {}) {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
     let reachedEof = false;
-    const abort = () => {
+    let cancelled = false;
+    let released = false;
+    const cancelReader = () => {
+        if (cancelled || released || reachedEof)
+            return;
+        cancelled = true;
         void reader.cancel().catch(() => { });
     };
-    options.signal?.addEventListener("abort", abort, { once: true });
+    options.signal?.addEventListener("abort", cancelReader, { once: true });
     try {
         while (true) {
             throwIfAborted(options.signal);
@@ -41,6 +51,7 @@ export async function* readNdjsonStream(body, options = {}) {
             }
             let newlineIndex = buffer.indexOf("\n");
             while (newlineIndex !== -1) {
+                throwIfAborted(options.signal);
                 const line = buffer.slice(0, newlineIndex).trim();
                 buffer = buffer.slice(newlineIndex + 1);
                 if (line.length > 0)
@@ -48,16 +59,21 @@ export async function* readNdjsonStream(body, options = {}) {
                 newlineIndex = buffer.indexOf("\n");
             }
         }
+        throwIfAborted(options.signal);
         const trailing = buffer.trim();
         if (trailing.length > 0)
             yield parseRecord(trailing);
     }
     finally {
-        options.signal?.removeEventListener("abort", abort);
-        if (!reachedEof) {
-            void reader.cancel().catch(() => { });
+        options.signal?.removeEventListener("abort", cancelReader);
+        try {
+            if (!reachedEof)
+                cancelReader();
         }
-        reader.releaseLock();
+        finally {
+            released = true;
+            reader.releaseLock();
+        }
     }
 }
 function parseRecord(line) {

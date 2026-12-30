@@ -36,6 +36,10 @@ export class ContextContainer implements ContextAccessor {
   ensure<T>(key: ContextKey<T>, create: () => T): T {
     return this.has(key) ? (this.get(key) as T) : this.set(key, create());
   }
+
+  delete<T>(key: ContextKey<T>): boolean {
+    return this.values.delete(key.name);
+  }
 }
 
 export type AlsContext = ContextContainer;
@@ -77,6 +81,7 @@ export interface SessionAuth {
 
 export const InitiatorAuthKey = new ContextKey<SessionAuthContext | null>("eve.initiatorAuth");
 export const SteeredByKey = new ContextKey<readonly SessionAuthContext[]>("eve.steeredBy");
+export const TurnDeliveryIdsKey = new ContextKey<readonly string[]>("eve.turnDeliveryIds");
 
 const UNIDENTIFIED_STEERER: SessionAuthContext = {
   authenticator: "unidentified",

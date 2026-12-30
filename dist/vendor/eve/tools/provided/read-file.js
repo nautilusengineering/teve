@@ -1,23 +1,25 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/tools/provided/read-file.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/tools/provided/read-file.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
-import { executeReadFileOnSandbox } from "../../execution/sandbox/read-file.js";
+import { executeReadFileOnSandbox } from "../../sandbox/runtime/read-file.js";
 import { toolLabel } from "../../../../sandbox/shims/tools.js";
 import { defineTool } from "../../../../sandbox/shims/tools.js";
 import { basename } from "node:path";
-import { contextStorage } from "../../../../sandbox/shims/context.js";
-import { SandboxKey } from "../../../../sandbox/shims/context.js";
-import { resolveAbsoluteFilePath } from "../../execution/sandbox/require-sandbox.js";
-import { toolOutput, toolOutputPart } from "../../../../sandbox/shims/tools.js";
+import { readSandboxFileBounded } from "../../sandbox/runtime/bounded-read.js";
+import { resolveAbsoluteFilePath } from "../../sandbox/runtime/require-sandbox.js";
+import { getCallSandbox } from "../model-output.js";
+import { toolOutput, toolOutputPart } from "../model-output-builders.js";
 import { defineJsonSchema } from "../../../../sandbox/shims/tools.js";
+import { prepareFilePathAlias } from "./file-path-alias.js";
+import { prepareJsonSchema } from "../../../../sandbox/shims/tools.js";
 /**
  * Input schema for the provided `read_file` tool.
  */
-export const READ_FILE_INPUT_SCHEMA = defineJsonSchema({
+export const READ_FILE_INPUT_SCHEMA = prepareJsonSchema({
     type: "object",
     properties: {
         filePath: {
             type: "string",
-            description: "The path to the file to read: absolute, relative to the workspace root, or beginning with $HOME/.",
+            description: "The path to the file to read: absolute, relative to the workspace root, or beginning with ~/ or $HOME/.",
         },
         limit: {
             type: "integer",
@@ -32,7 +34,7 @@ export const READ_FILE_INPUT_SCHEMA = defineJsonSchema({
     },
     required: ["filePath"],
     additionalProperties: false,
-});
+}, prepareFilePathAlias);
 /**
  * Output schema for the provided `read_file` tool.
  */
@@ -66,36 +68,28 @@ export const READ_FILE_OUTPUT_SCHEMA = defineJsonSchema({
 export const readFile = frameworkTool(defineTool({
     label: { start: (input) => toolLabel("Read", input.filePath) },
     description: [
-        "Read a file from the local filesystem. If the path does not exist, an error is returned.",
-        "",
-        "Usage:",
-        "- The filePath parameter is an absolute path, a path relative to the workspace root (where `bash` commands start), or a path beginning with $HOME/.",
-        "- By default, this tool returns up to 2000 lines from the start of the file.",
-        "- The offset parameter is the line number to start from (1-indexed).",
-        "- To read later sections, call this tool again with a larger offset.",
-        '- Contents are returned with each line prefixed by its line number as `<line>: <content>`. For example, if a file has contents "foo\\n", you will receive "1: foo\\n".',
-        "- Any line longer than 2000 characters is truncated.",
-        "- PNG, JPEG, GIF, and WebP images up to 3 MiB and PDFs up to 20 MiB are shown to you as files, including files named in `Attached file <path>` references.",
-        "- Call this tool in parallel when you know there are multiple files you want to read.",
-        "- Avoid tiny repeated slices (30 line chunks). If you need more context, read a larger window.",
+        "Read the contents of a file. Supports text files, images (PNG, JPEG, GIF, WebP), and PDFs, including `Attached file <path>` references. Images and PDFs are sent as attachments.",
+        "Text is returned with a `<line>: ` prefix on each line; the prefix is not part of the file. Output stops at `limit` lines or 50 KB, whichever is hit first. Use `offset` and `limit` for large files, in large windows rather than tiny slices. When you need the full file, continue with `offset` until complete.",
     ].join("\n"),
     async execute(input, ctx) {
         return await executeReadFileOnSandbox(await ctx.getSandbox(), input);
     },
     inputSchema: READ_FILE_INPUT_SCHEMA,
     outputSchema: READ_FILE_OUTPUT_SCHEMA,
-    async toModelOutput(output) {
+    async toModelOutput(output, context) {
+        if (!isReadFileResult(output)) {
+            return typeof output === "string" ? toolOutput.text(output) : toolOutput.json(output);
+        }
         if (output.file === undefined)
-            return toolOutput.json(output);
-        const sandbox = await contextStorage.getStore()?.get(SandboxKey)?.get();
-        const bytes = sandbox === undefined || sandbox === null
+            return toolOutput.text(formatReadFileModelOutput(output));
+        const sandbox = await getCallSandbox(context);
+        const read = sandbox === undefined
             ? null
-            : await sandbox.readBinaryFile({
-                path: await resolveAbsoluteFilePath(sandbox, output.path),
-            });
-        if (bytes === null)
+            : await readSandboxFileBounded(sandbox, await resolveAbsoluteFilePath(sandbox, output.path), output.file.size);
+        if (read === null)
             return toolOutput.text(`${output.content} The file could not be loaded.`);
-        if (bytes.byteLength !== output.file.size) {
+        const { bytes } = read;
+        if (read.overflowed || bytes.byteLength !== output.file.size) {
             return toolOutput.text(`${output.content} The file changed after it was read; read it again.`);
         }
         return toolOutput.content([
@@ -107,5 +101,32 @@ export const readFile = frameworkTool(defineTool({
         ]);
     },
 }));
+const READ_FILE_OUTPUT_KEYS = new Set([
+    "content",
+    "file",
+    "nextOffset",
+    "path",
+    "totalLines",
+    "truncated",
+]);
+function isReadFileResult(output) {
+    if (typeof output !== "object" || output === null)
+        return false;
+    const value = output;
+    return (Object.keys(value).every((key) => READ_FILE_OUTPUT_KEYS.has(key)) &&
+        typeof value.content === "string" &&
+        typeof value.path === "string" &&
+        typeof value.totalLines === "number" &&
+        typeof value.truncated === "boolean");
+}
+function formatReadFileModelOutput(output) {
+    if (output.totalLines === 0)
+        return `[${output.path}: empty file]`;
+    if (!output.truncated)
+        return output.content;
+    const shownEnd = output.nextOffset !== undefined ? output.nextOffset - 1 : output.totalLines;
+    const continuation = output.nextOffset !== undefined ? ` Use offset=${output.nextOffset} to read more.` : "";
+    return `${output.content}\n[Truncated: showing through line ${shownEnd} of ${output.totalLines}.${continuation}]`;
+}
 export default readFile;
 import { frameworkTool } from "../../../../sandbox/shims/tools.js";

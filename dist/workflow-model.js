@@ -39,7 +39,11 @@ export function activityModels({ streamingTopic, ...options }) {
                             if (item.type === "text") {
                                 controller.enqueue({ type: "text-start", id });
                                 controller.enqueue({ type: "text-delta", id, delta: item.text });
-                                controller.enqueue({ type: "text-end", id });
+                                controller.enqueue({
+                                    type: "text-end",
+                                    id,
+                                    ...(item.providerMetadata !== undefined && { providerMetadata: item.providerMetadata }),
+                                });
                             }
                             else if (item.type === "reasoning") {
                                 controller.enqueue({ type: "reasoning-start", id });

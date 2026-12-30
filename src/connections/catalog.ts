@@ -5,19 +5,24 @@ import { type JsonSchema, schemaProblem } from "../json-schema.js";
 import { flattenToolModelOutput } from "../sandbox/builtin-tools.js";
 import type { ChannelDefinition } from "../channels/shims/channel.js";
 import { isConnectionAuthorizationRequiredError } from "../vendor/eve/connections/errors.js";
-import { connectionToolName } from "../vendor/eve/connections/ownership.js";
+import { connectionToolName } from "../vendor/eve/shared/connection-ownership.js";
 import {
   completeConnectionSignIn,
   listConnectionTools,
 } from "../vendor/eve/execution/catalog/connection-auth.js";
 import { closestNames } from "../vendor/eve/execution/catalog/rank.js";
-import { createSearchTool, type SubscriptionSource } from "../vendor/eve/execution/catalog/search.js";
+import { createSearchTool } from "../vendor/eve/execution/catalog/search.js";
 import { connectionToolSignature } from "../vendor/eve/execution/catalog/signatures.js";
 import { CALL_TOOL_NAME, SEARCH_TOOL_NAME, SUBSCRIBE_TOOL_NAME, STOP_SUBSCRIPTION_TOOL_NAME } from "./catalog-tools.js";
 import { displayProperName } from "../vendor/eve/protocol/session-projection/display-name.js";
-import { connectionToolModelOutput, toConnectionToolResult } from "../vendor/eve/runtime/connections/tool-result.js";
+import { connectionToolModelOutput, toConnectionToolResult } from "../vendor/eve/connections/runtime/tool-result.js";
 import type { ConnectionClient, ConnectionToolMetadata } from "../vendor/eve/shared/connection-types.js";
-import type { ConnectionRegistry, HarnessToolDefinition, ResolvedConnectionDefinition } from "./shims/eve.js";
+import type {
+  ConnectionRegistry,
+  HarnessToolDefinition,
+  ResolvedConnectionDefinition,
+  SubscriptionSource,
+} from "./shims/eve.js";
 
 export { CALL_TOOL_NAME, SEARCH_TOOL_NAME };
 
@@ -48,12 +53,13 @@ const searchTool = (
   subscriptions: readonly SubscriptionSource[],
 ) =>
   createSearchTool({
+    connections: registry?.getConnections() ?? [],
     deferred,
     describe: (definition) => definition.description,
     reach: { connections, skills: false, tools, subscriptions: subscriptions.length > 0 },
     registry,
     skills: [],
-    subscriptions,
+    subscriptions: { channels: subscriptions, connections: [] },
   });
 
 export function catalogToolManifests(
@@ -103,18 +109,31 @@ export function connectionIndex(connections: readonly ResolvedConnectionDefiniti
 export interface CatalogCall {
   readonly callId: string;
   readonly abortSignal: AbortSignal;
+  readonly refreshMetadata?: boolean;
+  readonly checkOperation?: (connection: ResolvedConnectionDefinition, tool: ConnectionToolMetadata) => unknown;
 }
 
-export function deferredToolIndex(groups: readonly { prefix: string; description?: string }[]): string {
-  if (groups.length === 0) return "";
-  return [
+export function deferredToolIndex(
+  groups: readonly { prefix: string; description?: string }[],
+  unprefixedCount = 0
+): string {
+  if (groups.length === 0 && unprefixedCount === 0) return "";
+  const lines = [
     "\n\n## More tools\n",
     `You have more tools than are loaded here. Before saying you have no tool for a task, look for one with ${SEARCH_TOOL_NAME}, which searches your own catalog, not the web. Call them with ${CALL_TOOL_NAME}({ name, input }).`,
-    'Tools, by the start of their names; search one set with "<start>":',
-    ...groups
-      .toSorted((a, b) => a.prefix.localeCompare(b.prefix))
-      .map(({ prefix, description }) => (description === undefined ? `- ${prefix}` : `- ${prefix}: ${description}`)),
-  ].join("\n");
+  ];
+  if (groups.length > 0) {
+    lines.push(
+      'Tools, by the start of their names; search one set with "<start>":',
+      ...groups
+        .toSorted((a, b) => a.prefix.localeCompare(b.prefix))
+        .map(({ prefix, description }) => (description === undefined ? `- ${prefix}` : `- ${prefix}: ${description}`))
+    );
+  }
+  if (unprefixedCount > 0 && groups.length > 0) {
+    lines.push(`Additional tools are also available; search for them by keyword with ${SEARCH_TOOL_NAME}.`);
+  }
+  return lines.join("\n");
 }
 
 export async function runCatalogTool(
@@ -160,7 +179,7 @@ export async function runCatalogTool(
 
 async function connect(registry: ConnectionRegistry, connection: ResolvedConnectionDefinition): Promise<string> {
   const session = await completeConnectionSignIn(registry, connection);
-  const listing = await listConnectionTools(connection, session);
+  const listing = await listConnectionTools(connection, session, { refresh: true });
   if ("failure" in listing) throw new Error(listing.failure);
   if ("authorization" in listing) return session.auth.handleError(listing.error, listing.authorization);
   const displayName = displayProperName(connection.connectionName);
@@ -179,16 +198,28 @@ async function callConnectionTool(
 ): Promise<unknown> {
   const session = await completeConnectionSignIn(registry, connection);
   const { auth, client, scoped } = session;
-  const listing = await listConnectionTools(connection, session);
-  if ("failure" in listing) throw new Error(listing.failure);
-  if ("authorization" in listing) return auth.handleError(listing.error, listing.authorization);
+  let tool: ConnectionToolMetadata | undefined;
+  for (let attempt = 0; ; attempt += 1) {
+    const listing = await listConnectionTools(connection, session, {
+      refresh: call.refreshMetadata === true || (attempt > 0 && client.toolMetadataFromCache === true),
+    });
+    const fromCache = client.toolMetadataFromCache === true;
+    if ("failure" in listing) throw new Error(listing.failure);
+    if ("authorization" in listing) return auth.handleError(listing.error, listing.authorization);
 
-  const tool = listing.tools.find((entry) => entry.name === toolName);
-  if (tool === undefined) throw new Error(unknownToolMessage(connection, toolName, listing.tools));
-  const problem = schemaProblem(tool.inputSchema, input, "input");
-  if (problem !== undefined) {
+    tool = listing.tools.find((entry) => entry.name === toolName);
+    if (tool === undefined) {
+      if (attempt === 0 && fromCache) continue;
+      throw new Error(unknownToolMessage(connection, toolName, listing.tools));
+    }
+    const problem = schemaProblem(tool.inputSchema, input, "input");
+    if (problem === undefined) break;
+    if (attempt === 0 && fromCache) continue;
     throw new Error(`Invalid input: ${problem}. Signature: ${connectionToolSignature(connection, tool)}`);
   }
+  if (connection.approval && !call.checkOperation) throw new Error("Connection approval is required.");
+  const inspection = call.checkOperation?.(connection, tool);
+  if (inspection !== undefined) return inspection;
 
   let raw: unknown;
   try {

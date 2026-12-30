@@ -1,0 +1,6 @@
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/public/schedules/testing.ts.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
+export {
+  inMemoryScheduleProvider,
+  type InMemoryScheduleProviderOptions,
+} from "../../schedules/providers/in-memory.js";

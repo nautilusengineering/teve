@@ -1,4 +1,4 @@
-import type { RuntimeSessionAuthAttributes, RuntimeSessionAuthContext, RuntimeSessionAuthenticator, RuntimeSessionPrincipalType } from "../../shared/session-auth.js";
+import type { RuntimeSessionAuthAttributes, RuntimeSessionAuthContext, RuntimeSessionAuthenticator, RuntimeSessionPrincipalType } from "./session-auth.js";
 export type RouteAuthAttributes = RuntimeSessionAuthAttributes;
 export interface AuthenticatedCallerPrincipal {
     readonly attributes: RouteAuthAttributes;

@@ -1,7 +1,11 @@
+import { readProjectInstructions } from "./extensions.js";
 import { clientToolValue } from "./client-tool-schema.js";
-import { APPROVAL_INPUT_BYTES, approvalMemoryKey, checkApprovalDefinition, evaluateApproval } from "./approval/evaluation.js";
+import { APPROVAL_INPUT_BYTES, approvalMemoryKey, checkApprovalDefinition, evaluateApproval, parsePositiveDuration } from "./approval/evaluation.js";
 import { catalogCallName, CALL_TOOL_NAME, SEARCH_TOOL_NAME } from "./connections/catalog-tools.js";
 import { subscriptionSources } from "./connections/catalog.js";
+import { ConnectionApprovalActiveKey } from "./connections/shims/eve.js";
+import { flattenToolModelOutput } from "./sandbox/builtin-tools.js";
+import { defaultToolModelOutput } from "./vendor/eve/tools/model-output.js";
 import { fromJSONSchema } from "zod";
 import { approvalExempt, isManagedTaskTool, isTaskRead } from "./execution/tasks/tools.js";
 import { delegatedActivities } from "./subagents/session.js";
@@ -15,7 +19,9 @@ import { WithStartWorkflowOperation, WorkflowNotFoundError, WorkflowUpdateFailed
 import { deliverSegment, projectDynamicChannel, receiveDelivery, } from "./channels/deliver.js";
 import { UNKNOWN_WINDOW_THRESHOLD } from "./compaction.js";
 import { runClaudeTurn } from "./claude-code/turn.js";
-import { callConnection, PUBLIC_URL_ENV, startConnectionSignIn, } from "./connections/runtime.js";
+import { callConnection, connectionConfigFingerprint, PUBLIC_URL_ENV, startConnectionSignIn, } from "./connections/runtime.js";
+import { isAuthoredWorkflowTool, } from "./define.js";
+import { assertWorkflowToolBudget, normalizeJournalJson, validateToolQuestion, } from "./workflow-tool.js";
 import { DYNAMIC_RESULT_BYTES, DYNAMIC_SNAPSHOT_LIMIT, DYNAMIC_SNAPSHOT_PAGED, stepDelta } from "./dynamic-state.js";
 import { assertJsonBudget, digest, DynamicDefinitionError, dynamicMemos, MissingOfferingMemoError, offeringVersion, plainJson, readStepPreparation, } from "./dynamic-step.js";
 import { PROGRAM_LIMITS } from "./execution/code-mode/limits.js";
@@ -30,6 +36,7 @@ import { msToNumber } from "@temporalio/common/lib/time.js";
 import { artifactScope, releaseToolArtifactMedia, toolArtifactTarget, updateToolArtifactLease } from "./tool-artifacts.js";
 import { archiveToolClientResult, projectStoredToolResult } from "./tools/media-result.js";
 import { withToolMedia } from "./tools/read-file-media.js";
+import { callProgress, toolOutputOf } from "./tools/progress.js";
 import { readSessionStream } from "./session-stream.js";
 import { registerChannelSubscription, retireSessionSubscriptions as retireSubscriptions, stopChannelSubscription, } from "./subscriptions/client.js";
 import { deliveryIdempotencyKey } from "./subscriptions/keys.js";
@@ -37,9 +44,123 @@ import { parseSubscriptionStop, prepareChannelSubscription } from "./subscriptio
 import { DELIVER_EVENT_UPDATE, SESSION_QUEUE_MAX_BYTES, SUBSCRIPTION_CAPACITY_ERROR, SUBSCRIPTION_DEADLINE_EXPIRED, SUBSCRIPTION_INVALID_REQUEST, SUBSCRIPTION_LINEAGE_MISMATCH_ERROR, SUBSCRIPTION_QUEUE_FULL_ERROR, SUBSCRIPTION_REVOKED_ERROR, SUBSCRIPTION_REGISTRATION_REJECTED, SubscriptionCapacityError, } from "./subscriptions/types.js";
 import { DYNAMIC_FRAME_QUERY, EVENTS_TOPIC, isDelegatedWorkflowId, MESSAGE_UPDATE, MESSAGES_QUERY, MODEL_TOPIC, sessionNameOfWorkflowId, SESSION_WORKFLOW, } from "./types.js";
 import { REPLY_TOOL_NAME } from "./vendor/eve/protocol/reply-tool.js";
-import { withModelCall } from "./vendor/eve/runtime/connections/identity-hold.js";
-import { ReadFileStateKey } from "./vendor/eve/execution/tools/file-state.js";
+import { withModelCall } from "./vendor/eve/connections/runtime/identity-hold.js";
 const HEARTBEAT_INTERVAL_MS = 4_000;
+async function runWorkflowToolExecution(definition, value, baseCtx, recorded, cancellationSignal) {
+    let cursor = 0;
+    const appended = [];
+    let suspended;
+    const suspendReady = Promise.withResolvers();
+    const never = () => new Promise(() => { });
+    const recordEntry = (entry) => {
+        appended.push(entry);
+        assertWorkflowToolBudget([...recorded, ...appended]);
+    };
+    const replay = (kind, stepName) => {
+        if (cursor >= recorded.length)
+            return undefined;
+        const entry = recorded[cursor++];
+        if (entry.kind !== kind || (kind === "step" && entry.name !== stepName)) {
+            const expected = kind === "step" ? `step "${stepName}"` : kind;
+            const actual = entry.kind === "step" ? entry.name : entry.kind;
+            throw new Error(`Workflow tool replay mismatch at step ${cursor - 1}: expected ${expected}, recorded "${actual}". Make sure code before ctx.ask() or ctx.sleep() is deterministic or wrapped in ctx.step().`);
+        }
+        return entry;
+    };
+    const triggerSuspend = (request) => {
+        if (suspended === undefined) {
+            const placeholder = request.kind === "ask"
+                ? { kind: "ask", answer: { status: "cancelled" } }
+                : { kind: "sleep", result: { waitedSeconds: request.ms / 1_000 } };
+            assertWorkflowToolBudget([...recorded, ...appended, placeholder]);
+            suspended = { suspend: request, entries: appended };
+            suspendReady.resolve(suspended);
+        }
+        return never();
+    };
+    const workflowCtx = {
+        ...baseCtx,
+        async step(name, fn) {
+            if (suspended !== undefined)
+                return never();
+            if (typeof name !== "string" || name.trim() === "")
+                throw new Error("ctx.step(name, fn) requires a non-empty step name.");
+            if (typeof fn !== "function")
+                throw new Error("ctx.step(name, fn) requires a function.");
+            const previous = replay("step", name);
+            if (previous !== undefined)
+                return structuredClone(previous.output);
+            const stepOutput = await fn();
+            if (suspended !== undefined)
+                return never();
+            const normalized = normalizeJournalJson(stepOutput, `ctx.step("${name}") output`);
+            recordEntry({ kind: "step", name, output: normalized });
+            return structuredClone(normalized);
+        },
+        async ask(question, askOptions) {
+            if (suspended !== undefined)
+                return never();
+            const validated = validateToolQuestion(question);
+            const previous = replay("ask");
+            if (previous !== undefined)
+                return structuredClone(previous.answer);
+            if (askOptions?.signal?.aborted || cancellationSignal.aborted) {
+                const answer = { status: "cancelled" };
+                recordEntry({ kind: "ask", answer });
+                return answer;
+            }
+            return await triggerSuspend({ kind: "ask", question: validated });
+        },
+        async sleep(duration) {
+            if (suspended !== undefined)
+                return never();
+            const ms = parsePositiveDuration(duration, "ctx.sleep(duration)");
+            const previous = replay("sleep");
+            if (previous !== undefined)
+                return structuredClone(previous.result);
+            return await triggerSuspend({ kind: "sleep", ms });
+        },
+    };
+    const finished = Promise.resolve().then(() => definition.execute(value, workflowCtx));
+    const raced = await Promise.race([
+        finished.then((output) => ({ kind: "done", output })),
+        suspendReady.promise.then((workflowSuspend) => ({ kind: "suspend", workflowSuspend })),
+    ]);
+    if (raced.kind === "suspend" || suspended !== undefined) {
+        void finished.catch(() => undefined);
+        return { kind: "suspend", workflowSuspend: raced.kind === "suspend" ? raced.workflowSuspend : suspended };
+    }
+    return raced;
+}
+function createSandboxTracker(sandbox, id, record) {
+    let opening;
+    return {
+        async get() {
+            opening ??= sandbox.open(id, record.session);
+            return (await opening).sandbox;
+        },
+        async patch() {
+            if (opening === undefined)
+                return undefined;
+            const changes = {};
+            const opened = await opening.catch(() => undefined);
+            const session = opened?.record();
+            if (opened && session?.generation !== record.session?.generation)
+                changes.session = session;
+            const idleTimeoutMs = opened === undefined || opened.running()
+                ? sandbox.idleTimeoutMs(opened === undefined ? record.session : (session ?? null))
+                : undefined;
+            if (idleTimeoutMs !== record.running?.idleTimeoutMs) {
+                changes.running = idleTimeoutMs === undefined ? null : { idleTimeoutMs };
+            }
+            return Object.keys(changes).length > 0 ? changes : undefined;
+        },
+        async close() {
+            const opened = await opening?.catch(() => undefined);
+            await opened?.close().catch(() => undefined);
+        },
+    };
+}
 export function createActivities(registry, options = {}) {
     async function childFor(name, binding) {
         if (!isInternalAgent(name))
@@ -220,6 +341,39 @@ export function createActivities(registry, options = {}) {
             ...(bundleDigest !== undefined && { bundleDigest }),
             ...(policyDigest !== undefined && { policyDigest }),
         };
+        const isCatalog = source === `connection:${SEARCH_TOOL_NAME}` || source === `connection:${CALL_TOOL_NAME}`;
+        const deferredEntries = isCatalog && agent.deferred.size > 0
+            ? [...agent.deferred]
+                .filter(([, entry]) => entry.source !== undefined)
+                .map(([name, entry]) => ({
+                name,
+                description: entry.definition.description,
+                inputSchema: entry.inputSchema,
+                source: entry.source,
+                sourceDigest: entry.source !== undefined ? agent.toolSourceDigest?.(entry.source) : undefined,
+                bundleDigest: entry.source !== undefined ? agent.toolBundleDigest?.(entry.source) : undefined,
+                memos: entry.source !== undefined ? memos?.forSource(entry.source) : undefined,
+            }))
+            : undefined;
+        const dynamicConnectionMeta = isCatalog && agent.dynamicConnectionSources !== undefined
+            ? {
+                connections: agent.connections.map((connection) => ({
+                    connectionName: connection.connectionName,
+                    url: connection.url,
+                    description: connection.description,
+                    configDigest: connectionConfigFingerprint(connection),
+                    ...(connection.approval !== undefined && { approval: true }),
+                })),
+                memos: agent.dynamicConnectionSources.map((file) => [file, memos?.forSource(file)]),
+            }
+            : undefined;
+        const deferredMeta = deferredEntries !== undefined && deferredEntries.length > 0
+            ? dynamicConnectionMeta !== undefined
+                ? { deferred: deferredEntries, dynamicConnections: dynamicConnectionMeta }
+                : deferredEntries
+            : dynamicConnectionMeta !== undefined
+                ? { dynamicConnections: dynamicConnectionMeta }
+                : undefined;
         return {
             snapshotId,
             revision,
@@ -227,7 +381,7 @@ export function createActivities(registry, options = {}) {
             toolName: tool.name,
             ...(sourceDigest !== undefined && { sourceDigest }),
             ...executable,
-            version: offeringVersion(declaration, source, memos?.forSource(source), sourceDigest, skills, bundleDigest === undefined && policyDigest === undefined ? undefined : executable),
+            version: offeringVersion(declaration, source, memos?.forSource(source), sourceDigest, skills, bundleDigest === undefined && policyDigest === undefined ? undefined : executable, deferredMeta),
         };
     }
     // The key includes the workflow run because a turn ID can repeat after a reset.
@@ -244,6 +398,25 @@ export function createActivities(registry, options = {}) {
             offerings.delete(offerings.keys().next().value);
     }
     async function checkedOffering(args) {
+        const { connectionName } = args;
+        if (connectionName) {
+            const agent = await checkedOffering({ ...args, tool: CALL_TOOL_NAME, connectionName: undefined });
+            if (agent.deferred.has(args.tool)) {
+                throw ApplicationFailure.nonRetryable(`"${args.tool}" overlaps a deferred tool. Rename the "${connectionName}" connection.`, "ToolOfferingChanged");
+            }
+            if (!args.tool.startsWith(`${connectionName}__`) ||
+                !agent.manifest.tools.some((tool) => tool.protectedConnections?.includes(connectionName))) {
+                throw ApplicationFailure.nonRetryable("The connection is no longer available.", "ToolOfferingChanged");
+            }
+            return agent;
+        }
+        if (args.deferredSource) {
+            const agent = await checkedOffering({ ...args, tool: CALL_TOOL_NAME, deferredSource: undefined, outputMode: undefined });
+            if (!agent.manifest.tools.some((tool) => tool.deferredTargets?.some((entry) => entry.name === args.tool && entry.source === args.deferredSource && entry.outputMode === args.outputMode))) {
+                throw ApplicationFailure.nonRetryable("The deferred tool is no longer available.", "ToolOfferingChanged");
+            }
+            return agent;
+        }
         const ref = args.offering;
         const context = Context.current();
         const matches = (candidate) => candidate !== undefined && candidate.toolName === args.tool && candidate.toolName === ref.toolName &&
@@ -289,7 +462,8 @@ export function createActivities(registry, options = {}) {
                 const frame = await readFrame(definitionSnapshot);
                 // Legacy dynamic closures have no durable inputs to rebuild from after eviction.
                 // Explicit dynamicDefinitions uses the recorded restoration path below.
-                if (current.resolve !== undefined && current.tools.get(args.tool)?.source !== ref.source) {
+                if (current.resolve !== undefined && current.tools.get(args.tool)?.source !== ref.source &&
+                    !(args.tool === CALL_TOOL_NAME && ref.source === `connection:${CALL_TOOL_NAME}`)) {
                     throw mismatch();
                 }
                 const restored = recorded.sandbox && !current.sandbox ? { ...current, sandbox: current.dynamicToolSandbox?.() } : current;
@@ -332,7 +506,7 @@ export function createActivities(registry, options = {}) {
             return failDynamic(error);
         }
     }
-    async function resolveDynamic(name, fixed, snapshot, stage, historyBytes, binding) {
+    async function resolveDynamic(name, fixed, snapshot, stage, historyBytes, binding, clientTools) {
         const dynamic = fixed.dynamic;
         if (dynamic === undefined) {
             throw ApplicationFailure.nonRetryable("The agent no longer enables dynamic definitions.", "DynamicDefinitionsError");
@@ -346,16 +520,28 @@ export function createActivities(registry, options = {}) {
             const prior = () => readDynamic(snapshot, "memos");
             const memos = dynamicMemos(sessionId, dynamic.revision, prior, context.cancellationSignal);
             try {
-                const agent = baseline ? fixed : await resolveRegistry(name, frame, {
-                    context: dynamicContext(name, sessionId, frame, channel, snapshot), memo: memos.memo, log: registry.log, optedIn: true,
-                }, fixed, binding);
+                const [agent, rawMemoryTools] = baseline
+                    ? [fixed, []]
+                    : await Promise.all([
+                        resolveRegistry(name, frame, {
+                            context: dynamicContext(name, sessionId, frame, channel, snapshot), memo: memos.memo, log: registry.log, optedIn: true,
+                        }, fixed, binding),
+                        resolveMemoryTools(fixed.memory, name, sessionId, frame.turn, context.cancellationSignal),
+                    ]);
                 if (agent.dynamic?.revision !== undefined && agent.dynamic.revision !== dynamic.revision) {
                     throw new Error("The agent was reloaded during definition resolution.");
                 }
-                const scoped = baseline ? new Map() : await memoryTools(agent, name, frame.turn);
+                const scoped = baseline ? new Map() : collectMemoryTools(agent, rawMemoryTools);
                 const profiled = baseline ? fixed.manifest : await profileManifest(agent, name, frame.turn, scoped);
                 const manifest = {
                     ...profiled,
+                    ...(clientTools && {
+                        clientToolCatalog: {
+                            deferred: [...agent.deferred.keys()],
+                            connectionPrefixes: agent.connections.map(({ connectionName }) => `${connectionName}__`),
+                            ...(agent.approval && { policyRevision: agent.approvalRevision() }),
+                        },
+                    }),
                     tools: profiled.tools.map((tool) => ({
                         ...tool,
                         offering: referenceOf(tool, agent, snapshot, dynamic.revision, memos),
@@ -385,31 +571,34 @@ export function createActivities(registry, options = {}) {
         session: { id: sessionId, auth: { current: turn?.auth ?? null } },
         channel: turn?.channel === undefined ? null : { name: turn.channel },
     });
-    async function scopedSlots(agent, name, sessionId, turn) {
-        const slots = await Promise.all([...agent.memory].map(async ([slot, definition]) => {
+    async function scopedSlots(memory, name, sessionId, turn) {
+        const slots = await Promise.all([...memory].map(async ([slot, definition]) => {
             const scope = await resolveMemoryScope(slot, definition, scopeContext(name, sessionId, turn));
             return scope === null ? [] : [{ slot, definition, scope }];
         }));
         return slots.flat();
     }
-    /**
-     * The tools of an agent's memory slots for one turn, by qualified name. eve asks a provider for its tools
-     * on each turn, with the turn's scope, and again after a restart. So does each activity here.
-     */
-    async function memoryTools(agent, name, turn) {
-        if (agent.memory.size === 0)
-            return new Map();
-        const context = Context.current();
-        const sessionId = context.info.workflowExecution?.workflowId ?? "";
-        const tools = new Map();
-        const taken = new Set(agent.manifest.tools.map((tool) => tool.name));
-        for (const { slot, definition, scope } of await scopedSlots(agent, name, sessionId, turn)) {
-            const made = await definition.provider.tools?.({
+    async function resolveMemoryTools(memory, name, sessionId, turn, abortSignal) {
+        if (memory.size === 0)
+            return [];
+        const slots = await scopedSlots(memory, name, sessionId, turn);
+        return await Promise.all(slots.map(async ({ slot, definition, scope }) => ({
+            slot,
+            definition,
+            made: await definition.provider.tools?.({
                 memory: { scope, slot },
                 session: { id: sessionId, auth: { current: turn.auth } },
                 channel: turn.channel === undefined ? null : { name: turn.channel },
-                abortSignal: context.cancellationSignal,
-            });
+                abortSignal,
+            }),
+        })));
+    }
+    function collectMemoryTools(agent, resolved) {
+        if (resolved.length === 0)
+            return new Map();
+        const tools = new Map();
+        const taken = new Set(agent.manifest.tools.map((tool) => tool.name));
+        for (const { slot, definition, made } of resolved) {
             for (const [qualified, tool] of qualifyMemoryTools(slot, definition, made)) {
                 if (taken.has(qualified) || tools.has(qualified)) {
                     const Failure = agent.dynamic === undefined ? Error : DynamicDefinitionError;
@@ -424,6 +613,17 @@ export function createActivities(registry, options = {}) {
             }
         }
         return tools;
+    }
+    /**
+     * The tools of an agent's memory slots for one turn, by qualified name. eve asks a provider for its tools
+     * on each turn, with the turn's scope, and again after a restart. So does each activity here.
+     */
+    async function memoryTools(agent, name, turn) {
+        if (agent.memory.size === 0)
+            return new Map();
+        const context = Context.current();
+        const sessionId = context.info.workflowExecution?.workflowId ?? "";
+        return collectMemoryTools(agent, await resolveMemoryTools(agent.memory, name, sessionId, turn, context.cancellationSignal));
     }
     async function turnManifest(agent, name, turn, scoped) {
         if (turn === undefined || agent.memory.size === 0)
@@ -472,6 +672,7 @@ export function createActivities(registry, options = {}) {
         const json = plainJson(value, "Validated approval input");
         assertJsonBudget(json, APPROVAL_INPUT_BYTES, "Approval input");
         return digest(JSON.stringify([args.session?.turnId ?? args.turn?.id, args.callId, args.tool, args.offering, json,
+            ...(args.connectionOperation ? [args.connectionName, args.connectionOperation.version] : []),
             ...(args.clientDeclaration === undefined ? [] : [args.clientDeclaration]),
             ...(args.programAgent === undefined ? [] : [args.programAgent.target]),
         ]));
@@ -485,6 +686,7 @@ export function createActivities(registry, options = {}) {
             callId: args.callId,
             toolName: args.programAgent?.target ?? args.tool,
             toolInput: structuredClone(input),
+            ...(args.connectionOperation?.annotations && { toolAnnotations: structuredClone(args.connectionOperation.annotations) }),
             session: approvalSession(args),
             abortSignal: Context.current().cancellationSignal,
         };
@@ -533,8 +735,9 @@ export function createActivities(registry, options = {}) {
             return clientInput;
         const json = plainJson(input, "Approval input");
         const schema = fromJSONSchema(await tool.schema.jsonSchema);
-        if (!(await schema.safeParseAsync(json)).success)
-            throw new Error("The proposed tool input is invalid.");
+        if (!(await schema.safeParseAsync(json)).success) {
+            throw ApplicationFailure.nonRetryable("The proposed tool input is invalid.", "InvalidToolInput");
+        }
         return json;
     }
     function verifyApproval(args, value, agent, tool) {
@@ -570,18 +773,22 @@ export function createActivities(registry, options = {}) {
         if (args.inlineAuthPhase !== undefined && args.inlineAuthPhase.request.revision !== revision) {
             return { error: "The tool definition changed during sign-in. Request the tool again to start a new authorization." };
         }
-        const tool = agent.tools.get(args.tool) ??
-            (args.turn === undefined || args.offering !== undefined ? undefined : (await memoryTools(agent, args.agent, args.turn)).get(args.tool));
+        const tool = args.deferredSource ? agent.deferred.get(args.tool) :
+            agent.tools.get(args.tool) ??
+                (args.turn === undefined || args.offering !== undefined ? undefined : (await memoryTools(agent, args.agent, args.turn)).get(args.tool));
         if (!tool)
             throw ApplicationFailure.nonRetryable(`Agent "${args.agent}" has no tool "${args.tool}".`);
         const executeTool = tool.definition.execute;
         if (executeTool === undefined)
             throw ApplicationFailure.nonRetryable("This tool must be completed by a client.", "ClientToolUnavailable");
+        if (isAuthoredWorkflowTool(tool.definition) && args.workflowTool === undefined) {
+            throw ApplicationFailure.nonRetryable("This workflow tool requires a worker that supports durable workflow tool execution.", "WorkflowToolUnsupported");
+        }
         const checked = tool.schema.validate ? await tool.schema.validate(args.input) : undefined;
         if (checked && !checked.success) {
             throw ApplicationFailure.nonRetryable(`Invalid input for ${args.tool}: ${checked.error.message}`);
         }
-        const value = checked ? checked.value : args.input;
+        const value = checked ? checked.value : args.deferredSource ? await validatedApprovalInput(tool, args.input) : args.input;
         if (args.approval || agent.approval || agent.rootApproval || tool.definition.approval) {
             try {
                 if (args.approval !== undefined)
@@ -613,13 +820,14 @@ export function createActivities(registry, options = {}) {
             publicUrl: process.env[PUBLIC_URL_ENV] || registry.publicUrl,
             phase: args.inlineAuthPhase,
         });
-        let opening;
+        const tracker = sandboxed && agent.sandbox
+            ? createSandboxTracker(agent.sandbox, sandboxed.session, sandboxed.record)
+            : undefined;
         const getSandbox = async () => {
-            if (!sandboxed || !agent.sandbox) {
+            if (!tracker) {
                 throw new Error(`Agent "${args.agent}" has no sandbox. Add a sandbox.ts file to its directory.`);
             }
-            opening ??= agent.sandbox.open(sandboxed.session, sandboxed.record.session);
-            return (await opening).sandbox;
+            return await tracker.get();
         };
         const container = new ContextContainer();
         setScheduleCaller(container, {
@@ -632,38 +840,15 @@ export function createActivities(registry, options = {}) {
             steeredByUnidentified: session.steeredByUnidentified,
         });
         if (sandboxed) {
-            container.set(ReadFileStateKey, { byTarget: sandboxed.record.readFiles });
             container.set(SandboxKey, { get: getSandbox });
         }
-        const patch = async () => {
-            if (!sandboxed)
-                return undefined;
-            const changes = {};
-            const opened = await opening?.catch(() => undefined);
-            const session = opened?.record();
-            if (opened && session?.generation !== sandboxed.record.session?.generation)
-                changes.session = session;
-            if (opening !== undefined) {
-                // An open that failed may have started the sandbox, so it counts as running, as in eve.
-                const idleTimeoutMs = opened === undefined || opened.running()
-                    ? agent.sandbox?.idleTimeoutMs(opened === undefined ? sandboxed.record.session : (session ?? null))
-                    : undefined;
-                if (idleTimeoutMs !== sandboxed.record.running?.idleTimeoutMs) {
-                    changes.running = idleTimeoutMs === undefined ? null : { idleTimeoutMs };
-                }
-            }
-            const before = sandboxed.record.readFiles;
-            const readFiles = Object.entries(container.get(ReadFileStateKey)?.byTarget ?? {}).filter(([target, stamp]) => before[target]?.contentHash !== stamp.contentHash);
-            if (readFiles.length > 0)
-                changes.readFiles = Object.fromEntries(readFiles);
-            return Object.keys(changes).length > 0 ? changes : undefined;
-        };
+        const patch = async () => await tracker?.patch();
         // Temporal delivers cancellation with the reply to a heartbeat. Calls
         // scheduled before unsandboxed tools gained a heartbeat keep their old cadence.
         try {
             return await withHeartbeat(async () => {
                 const result = await contextStorage.run(container, () => withModelCall(async () => {
-                    const rawOutput = await executeTool.call(tool.definition, value, {
+                    const baseCtx = {
                         agent: args.agent,
                         sessionId,
                         session: toolSession(sessionId, session, session.turnId),
@@ -674,7 +859,31 @@ export function createActivities(registry, options = {}) {
                         getSandbox,
                         getToken: authorization.getToken,
                         requireAuth: authorization.requireAuth,
-                    });
+                    };
+                    const definition = tool.definition;
+                    let rawOutput;
+                    if (isAuthoredWorkflowTool(definition)) {
+                        const outcome = await runWorkflowToolExecution(definition, value, baseCtx, args.workflowTool.entries, context.cancellationSignal);
+                        if (outcome.kind === "suspend")
+                            return { workflowSuspend: outcome.workflowSuspend };
+                        rawOutput = outcome.output;
+                    }
+                    else {
+                        const progress = args.programTool
+                            ? undefined
+                            : callProgress(args.callId, context.cancellationSignal, (message) => log.warn(message, { tool: args.tool }));
+                        try {
+                            rawOutput = await toolOutputOf(executeTool.call(definition, value, baseCtx), (update) => {
+                                if (!authorization.safeOutput(update)) {
+                                    throw new Error("The tool put a credential in a progress update. Yield a status without it instead.");
+                                }
+                                progress?.publish(update);
+                            });
+                        }
+                        finally {
+                            await progress?.close();
+                        }
+                    }
                     const auth = await authorization.interrupted();
                     if (auth.error !== undefined || auth.inlineAuth?.request || auth.inlineAuth?.started)
                         return auth;
@@ -688,12 +897,11 @@ export function createActivities(registry, options = {}) {
                     if (args.outputMode !== "views-v1")
                         return { ...auth, output: output ?? null };
                     const target = await artifactTarget(msToNumber(agent.manifest.sessionTimeout));
-                    const claude = agent.manifest.harness === "claude-code";
-                    const views = await withToolMedia(target !== undefined || claude, () => projectStoredToolResult(tool.definition, output, {
+                    const views = await withToolMedia(target !== undefined, () => projectStoredToolResult(tool.definition, output, {
                         callId: args.callId,
                         toolName: args.tool,
                         getSandbox: async () => (sandboxed ? await getSandbox() : undefined),
-                    }, { target, claude, signal: context.cancellationSignal, allowProjection: authorization.safeOutput }));
+                    }, { target, signal: context.cancellationSignal, allowProjection: authorization.safeOutput }));
                     return { ...auth, views };
                 }));
                 return { ...result, sandbox: await patch() };
@@ -713,8 +921,7 @@ export function createActivities(registry, options = {}) {
             return { ...auth, error: safe instanceof Error ? safe.message : String(safe), sandbox: await patch() };
         }
         finally {
-            const opened = await opening?.catch(() => undefined);
-            await opened?.close().catch(() => undefined);
+            await tracker?.close();
         }
     }
     const sandboxOf = (agent, state) => {
@@ -863,28 +1070,62 @@ export function createActivities(registry, options = {}) {
         async runConnectionTool(args) {
             return await withHeartbeat(async (context) => {
                 const sessionId = context.info.workflowExecution?.workflowId ?? "";
-                if (args.programTool)
+                if (args.programTool || args.connectionName)
                     requireOffering(args);
-                const agent = args.offering === undefined ? registry.get(args.agent) : await checkedOffering(args);
+                const agent = args.offering === undefined ? await agentFor(args.agent, args.turn) : await checkedOffering(args);
                 if ((agent.approval || agent.rootApproval) && args.tool === CALL_TOOL_NAME &&
                     !agent.connections.some(({ connectionName }) => connectionName === catalogCallName(args.input))) {
                     throw ApplicationFailure.nonRetryable("Approval is unavailable for a deferred connection or tool call.", "ApprovalUnavailable");
                 }
+                const checkOperation = (connection, tool) => {
+                    if (!args.connectionName) {
+                        if (connection.approval || agent.approval || agent.rootApproval)
+                            throw new Error("Connection approval is required.");
+                        return;
+                    }
+                    if (connection.connectionName !== args.connectionName || args.tool !== `${connection.connectionName}__${tool.name}`) {
+                        throw new Error("The connection tool changed before execution.");
+                    }
+                    const version = digest(JSON.stringify([connection.url, agent.approvalRevision(), tool, args.auth]));
+                    if (args.inspect) {
+                        const operation = { version, annotations: tool.annotations };
+                        assertJsonBudget(operation, 16 * 1024, "Connection tool metadata");
+                        return operation;
+                    }
+                    if (args.connectionOperation?.version !== version || !args.approval ||
+                        args.approval.fingerprint !== fingerprint(args, args.input)) {
+                        throw new Error("The approved operation changed. Request a new call and approval.");
+                    }
+                };
                 const result = await callConnection(agent.connections, {
+                    agentRevision: agent.authRevision,
                     sessionId, turnId: args.turnId, auth: args.auth,
                     steeredBy: args.session?.steeredBy, steeredByUnidentified: args.session?.steeredByUnidentified,
-                }, { tool: args.tool, input: args.input, ...(args.completed !== undefined && { completed: args.completed }) }, { callId: args.callId, abortSignal: context.cancellationSignal }, {
+                }, {
+                    ...(args.connectionName
+                        ? { tool: CALL_TOOL_NAME, input: { name: args.tool, input: args.input } }
+                        : { tool: args.tool, input: args.input }),
+                    ...(args.completed !== undefined && { completed: args.completed }),
+                }, {
+                    callId: args.callId,
+                    abortSignal: context.cancellationSignal,
+                    checkOperation,
+                    ...(args.connectionName !== undefined && { refreshMetadata: true }),
+                }, {
                     ...(args.tool === SEARCH_TOOL_NAME && !isInternalAgent(args.agent) && args.session?.parent === undefined && {
                         subscriptions: subscriptionSources(agent.channels),
                     }),
                     deferred: {
                         tools: [...agent.deferred].map(([name, tool]) => ({
                             name,
-                            description: tool.definition.description,
+                            description: endsTurnDescription(tool.definition.description, tool.definition.endsTurn === true && args.session?.parent === undefined && !isInternalAgent(args.agent)),
                             inputSchema: tool.inputSchema,
                         })),
                         async call(name, input) {
                             const tool = agent.deferred.get(name);
+                            if (isAuthoredWorkflowTool(tool.definition) || tool.definition.approval || agent.approval || agent.rootApproval) {
+                                throw new Error("This deferred tool requires a worker with native catalog dispatch.");
+                            }
                             const checked = tool.schema.validate ? await tool.schema.validate(input) : undefined;
                             if (checked && !checked.success)
                                 throw new Error(`Invalid input for ${name}: ${checked.error.message}`);
@@ -898,7 +1139,7 @@ export function createActivities(registry, options = {}) {
                                 claude: agent.manifest.harness === "claude-code",
                             });
                             try {
-                                const output = await tool.definition.execute(checked ? checked.value : input, {
+                                const output = await toolOutputOf(tool.definition.execute(checked ? checked.value : input, {
                                     agent: args.agent,
                                     sessionId,
                                     session: toolSession(sessionId, args.session, args.turnId, args.auth),
@@ -908,33 +1149,51 @@ export function createActivities(registry, options = {}) {
                                     getSandbox: () => Promise.reject(new Error("A deferred tool has no sandbox.")),
                                     getToken: authorization.getToken,
                                     requireAuth: authorization.requireAuth,
-                                });
+                                }));
                                 const auth = await authorization.interrupted();
                                 if (auth.error !== undefined)
                                     throw new Error(auth.error);
                                 if (!authorization.safeOutput(output))
                                     throw new Error("The tool returned a credential in its result.");
-                                if (!args.programTool)
-                                    return output;
-                                const validated = await validatedProgramOutput(output, tool.definition);
-                                if (!authorization.safeOutput(validated))
-                                    throw new Error("The tool returned a credential in its result.");
-                                return validated;
+                                if (args.programTool) {
+                                    const validated = await validatedProgramOutput(output, tool.definition);
+                                    if (!authorization.safeOutput(validated))
+                                        throw new Error("The tool returned a credential in its result.");
+                                    return validated;
+                                }
+                                if (tool.definition.toModelOutput !== undefined) {
+                                    const projected = await tool.definition.toModelOutput(output, {
+                                        callId: args.callId,
+                                        toolName: name,
+                                        getSandbox: async () => undefined,
+                                        defaultModelOutput: defaultToolModelOutput,
+                                    });
+                                    const flattened = flattenToolModelOutput(projected);
+                                    if (!authorization.safeOutput(flattened))
+                                        throw new Error("The tool returned a credential in its result.");
+                                    return flattened;
+                                }
+                                return output;
                             }
                             catch (error) {
                                 throw authorization.redactError(error);
                             }
                         },
                     },
-                    prepare: (container) => setScheduleCaller(container, {
-                        host: scheduleHost(args.agent),
-                        sessionId,
-                        turn: args.turn,
-                        auth: args.auth,
-                        initiator: args.session?.initiator ?? null,
-                        steeredBy: args.session?.steeredBy,
-                        steeredByUnidentified: args.session?.steeredByUnidentified,
-                    }),
+                    prepare: (container) => {
+                        if (args.connectionName !== undefined || args.approval !== undefined) {
+                            container.set(ConnectionApprovalActiveKey, true);
+                        }
+                        setScheduleCaller(container, {
+                            host: scheduleHost(args.agent),
+                            sessionId,
+                            turn: args.turn,
+                            auth: args.auth,
+                            initiator: args.session?.initiator ?? null,
+                            steeredBy: args.session?.steeredBy,
+                            steeredByUnidentified: args.session?.steeredByUnidentified,
+                        });
+                    },
                 });
                 if (args.programTool && result.error === undefined && result.signIn === undefined) {
                     try {
@@ -948,9 +1207,17 @@ export function createActivities(registry, options = {}) {
             });
         },
         async startSignIn(args) {
-            const connection = registry
-                .get(args.agent)
-                .connections.find((candidate) => candidate.connectionName === args.connection);
+            const agent = args.offering !== undefined
+                ? await checkedOffering({
+                    agent: args.agent,
+                    tool: args.offering.toolName,
+                    input: {},
+                    callId: args.attemptId,
+                    turn: args.turn,
+                    offering: args.offering,
+                })
+                : await agentFor(args.agent, args.turn);
+            const connection = agent.connections.find((candidate) => candidate.connectionName === args.connection);
             if (!connection) {
                 throw ApplicationFailure.nonRetryable(`Agent "${args.agent}" has no connection "${args.connection}".`);
             }
@@ -969,15 +1236,25 @@ export function createActivities(registry, options = {}) {
             const withTaskBudget = (agent) => agent.tasks === undefined || historyBytes === undefined ? agent :
                 { ...agent, tasks: { ...agent.tasks, historyBytes } };
             const fixed = registry.get(name);
-            const clientToolCatalog = clientTools ? {
-                deferred: [...fixed.deferred.keys()],
-                connectionPrefixes: fixed.connections.map(({ connectionName }) => `${connectionName}__`),
-                ...(fixed.approval && { policyRevision: fixed.approvalRevision() }),
+            const catalogFor = (loaded) => clientTools ? {
+                deferred: [...loaded.deferred.keys()],
+                connectionPrefixes: loaded.connections.map(({ connectionName }) => `${connectionName}__`),
+                ...(loaded.approval && { policyRevision: loaded.approvalRevision() }),
             } : undefined;
             if (fixed.dynamic === undefined || turn === undefined || snapshot === undefined) {
-                const agent = await agentFor(name, turn, child, fixed);
-                const scoped = turn === undefined ? undefined : await memoryTools(agent, name, turn);
+                const [agent, rawMemoryTools] = await Promise.all([
+                    agentFor(name, turn, child, fixed),
+                    turn === undefined || fixed.memory.size === 0
+                        ? Promise.resolve(undefined)
+                        : (() => {
+                            const context = Context.current();
+                            const sessionId = context.info.workflowExecution?.workflowId ?? "";
+                            return resolveMemoryTools(fixed.memory, name, sessionId, turn, context.cancellationSignal);
+                        })(),
+                ]);
+                const scoped = rawMemoryTools === undefined ? undefined : collectMemoryTools(agent, rawMemoryTools);
                 const profile = withTaskBudget(await profileManifest(agent, name, turn, scoped));
+                const clientToolCatalog = catalogFor(agent);
                 const manifest = clientToolCatalog === undefined ? profile : { ...profile, clientToolCatalog };
                 const toolProgram = manifest.tools.some(({ program }) => program?.tools === true);
                 if (snapshot === undefined || turn === undefined ||
@@ -995,8 +1272,7 @@ export function createActivities(registry, options = {}) {
                 return offered;
             }
             return await withHeartbeat(async () => {
-                const manifest = withTaskBudget(await resolveDynamic(name, fixed, snapshot, "opening", historyBytes, child));
-                return clientToolCatalog === undefined ? manifest : { ...manifest, clientToolCatalog };
+                return withTaskBudget(await resolveDynamic(name, fixed, snapshot, "opening", historyBytes, child, clientTools));
             });
         },
         async resolveModelStep(name, _revision, snapshot, previous, needsReply = false) {
@@ -1024,7 +1300,12 @@ export function createActivities(registry, options = {}) {
                                 reasoning: next.reasoning,
                                 maxOutputTokens: next.maxOutputTokens,
                                 modelContextWindowTokens: next.compaction?.contextWindow,
-                                modelOptions: { providerOptions: next.providerOptions },
+                                modelOptions: {
+                                    providerOptions: next.providerOptions,
+                                    ...(next.modelProfile?.anthropicCache !== undefined && {
+                                        promptCache: { anthropic: { ttl: next.modelProfile.anthropicCache.ttl } },
+                                    }),
+                                },
                             },
                             steps,
                             tools,
@@ -1066,8 +1347,7 @@ export function createActivities(registry, options = {}) {
             const context = Context.current();
             const sessionId = context.info.workflowExecution?.workflowId ?? "";
             const fixed = registry.get(name);
-            const agent = fixed.dynamic ? fixed : await agentFor(name, turn, undefined, fixed);
-            const slots = await scopedSlots(agent, name, sessionId, turn);
+            const slots = await scopedSlots(fixed.memory, name, sessionId, turn);
             const recalled = await Promise.all(slots.map(async ({ slot, definition, scope }) => {
                 const messages = readRecall(slot, await definition.provider.recall["turn.started"]({
                     memory: { scope, slot },
@@ -1085,8 +1365,7 @@ export function createActivities(registry, options = {}) {
             const context = Context.current();
             const sessionId = context.info.workflowExecution?.workflowId ?? "";
             const fixed = registry.get(name);
-            const agent = fixed.dynamic ? fixed : await agentFor(name, turn ?? undefined, undefined, fixed);
-            const slots = await scopedSlots(agent, name, sessionId, turn);
+            const slots = await scopedSlots(fixed.memory, name, sessionId, turn);
             await Promise.all(slots.map(async ({ slot, definition, scope }) => {
                 // The workflow sends a turn with "turn.completed" and a compaction with "compaction.requested".
                 const capture = definition.provider.capture?.[phase];
@@ -1119,10 +1398,22 @@ export function createActivities(registry, options = {}) {
                         return { ...result, input, fingerprint: fingerprint(args, input) };
                     }
                     const agent = await checkedOffering(args);
+                    if (args.connectionName) {
+                        const owner = agent.connections.find((entry) => entry.connectionName === args.connectionName);
+                        if (!owner || !args.connectionOperation)
+                            throw new Error("The connection tool is unavailable.");
+                        const input = plainJson(args.input, "Connection input");
+                        const checked = fingerprint(args, input);
+                        const policies = [agent.rootApproval, agent.approval].filter((entry) => entry !== undefined);
+                        const result = await evaluateApproval(policies, owner.approval, approvalContext(args, input), {
+                            memory, memoryKey, pending, recheck,
+                        });
+                        return { ...result, input, fingerprint: checked };
+                    }
                     if (args.tool === CALL_TOOL_NAME) {
                         throw ApplicationFailure.nonRetryable("Approval is unavailable for a deferred connection or tool call.", "ApprovalUnavailable");
                     }
-                    const tool = agent.tools.get(args.tool);
+                    const tool = args.deferredSource ? agent.deferred.get(args.tool) : agent.tools.get(args.tool);
                     const capability = agent.manifest.tools.find(({ name }) => name === args.tool);
                     if (args.programAgent !== undefined) {
                         const { target, input: proposed } = args.programAgent;
@@ -1160,10 +1451,10 @@ export function createActivities(registry, options = {}) {
         async authorizeToolApproval(args, interactionId, expectedInput, response) {
             requireOffering(args);
             const agent = await checkedOffering(args);
-            const tool = agent.tools.get(args.tool);
-            if (!tool)
-                return { status: "rejected", reason: "The tool is unavailable." };
-            const policy = tool.definition.approval;
+            const tool = args.deferredSource ? agent.deferred.get(args.tool) : agent.tools.get(args.tool);
+            const policy = args.connectionName
+                ? agent.connections.find((entry) => entry.connectionName === args.connectionName)?.approval
+                : tool?.definition.approval;
             if (typeof policy !== "object" || policy.response === undefined) {
                 return { status: "rejected", reason: "The approval response policy is unavailable." };
             }
@@ -1171,7 +1462,8 @@ export function createActivities(registry, options = {}) {
                 const clientTool = args.clientTool ? agent.manifest.tools.find(({ name }) => name === args.tool) : undefined;
                 if (args.clientTool && clientTool?.clientOutputSchema === undefined)
                     throw new Error("The client tool is unavailable.");
-                const toolInput = await validatedApprovalInput(tool, args.input, clientTool);
+                const toolInput = args.connectionName ? plainJson(args.input, "Connection input") :
+                    await validatedApprovalInput(tool, args.input, clientTool);
                 if (expectedInput !== fingerprint(args, toolInput)) {
                     return { status: "rejected", reason: "The proposed tool input changed." };
                 }
@@ -1219,6 +1511,8 @@ export function createActivities(registry, options = {}) {
         },
         async runTool(args) {
             const result = await execute(args);
+            if (args.workflowTool !== undefined)
+                return result;
             if (args.inlineAuthMode === "v2")
                 return { ...result, inlineAuthResult: "v2" };
             if (args.inlineAuthMode === "v1")
@@ -1234,10 +1528,15 @@ export function createActivities(registry, options = {}) {
         },
         async runClaudeCodeTurn(args) {
             const manifest = args.recordedManifest ?? await turnManifest(await agentFor(args.agent, args.turn), args.agent, args.turn);
+            const artifacts = await artifactTarget(msToNumber(manifest.sessionTimeout));
+            if (options.toolArtifacts !== undefined && artifacts === undefined) {
+                throw ApplicationFailure.retryable("teve could not resolve the session's tool artifact store. The turn starts again.");
+            }
             return await runClaudeTurn(args, {
                 manifest,
                 ...(options.claudeSdk !== undefined && { sdk: options.claudeSdk }),
                 ...(options.claudeCredentials !== undefined && { credentials: options.claudeCredentials }),
+                ...(artifacts !== undefined && { artifacts }),
             });
         },
         async runSandboxTool({ sandbox, sandboxSession, ...args }) {
@@ -1298,7 +1597,43 @@ export function createActivities(registry, options = {}) {
             return await withHeartbeat(async (context) => {
                 const loaded = registry.get(args.agent);
                 const sessionId = context.info.workflowExecution?.workflowId ?? "";
-                return await runHookLinesSegment(loaded.hooks, sessionId, hookChannelOf(loaded, args), args, context.cancellationSignal);
+                const sandbox = loaded.sandbox;
+                const channel = hookChannelOf(loaded, args);
+                const run = (getSandbox) => runHookLinesSegment(loaded.hooks, sessionId, channel, args, context.cancellationSignal, getSandbox);
+                if (args.kind !== "opening" || !args.sandbox || !sandbox)
+                    return await run();
+                const opening = args.sandbox;
+                const tracker = createSandboxTracker(sandbox, opening.id, opening);
+                try {
+                    const result = await run(tracker.get);
+                    const key = opening.project;
+                    const project = key !== undefined && key === loaded.manifest.hooks?.project ? loaded.projectInstructions : undefined;
+                    const content = project && !context.cancellationSignal.aborted && !result.error && !result.end && !result.cancel
+                        ? await readProjectInstructions(project, {
+                            session: {
+                                id: sessionId,
+                                agent: args.agent,
+                                ...(args.parent !== undefined && { parent: args.parent }),
+                                name: sessionNameOfWorkflowId(sessionId, args.agent),
+                                auth: args.auth,
+                            },
+                            channel,
+                            turn: { id: args.turnId, status: "running" },
+                            now: new Date(args.now),
+                            model: { id: args.model },
+                            getSandbox: tracker.get,
+                        }, context.cancellationSignal)
+                        : undefined;
+                    const sandboxPatch = await tracker.patch();
+                    return {
+                        ...result,
+                        ...(sandboxPatch && { sandbox: sandboxPatch }),
+                        ...(content !== undefined && key && { project: { key, content } }),
+                    };
+                }
+                finally {
+                    await tracker.close();
+                }
             });
         },
         async runTurnHooks(args) {

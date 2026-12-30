@@ -5,7 +5,7 @@ import type { SendTurnPayload } from "./types.js";
 import type { SessionView } from "../protocol/session-projection/tables.js";
 import type { Answer } from "../shared/input.js";
 import { SessionEventStream, type SessionEventStreamOptions } from "./session-event-stream.js";
-import type { ClientSession } from "./session.js";
+import type { SessionStoreTransport } from "./session-store-transport.js";
 export declare class ConversationClient {
     #private;
     constructor(onChange: () => void);
@@ -30,8 +30,8 @@ export declare class ConversationClient {
     }): boolean;
     reconcileFollowing(): void;
     hydrate(event: SessionStreamEvent): boolean;
-    follow(session: ClientSession, policy: FollowAgents): void;
-    stream(session: ClientSession, options: SessionEventStreamOptions): SessionEventStream;
+    follow(session: SessionStoreTransport, policy: FollowAgents): void;
+    stream(session: SessionStoreTransport, options: SessionEventStreamOptions): SessionEventStream;
     closeStream(): void;
     stop(): void;
     reset(): void;

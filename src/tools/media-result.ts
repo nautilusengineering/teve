@@ -3,7 +3,7 @@ import { utf8Length } from "../shared.js";
 import { storeToolArtifact, type ToolArtifactStore } from "../tool-artifacts.js";
 import { artifactLabel, type ToolArtifact, type ToolMediaPart } from "../tool-media-ref.js";
 import type { ToolModelResult, ToolResultViews } from "../types.js";
-import { INLINE_IMAGE_MEDIA_TYPES, readImageDimensions, verifyMediaType } from "../vendor/eve/internal/attachments/media-metadata.js";
+import { INLINE_IMAGE_MEDIA_TYPES, readImageDimensions, verifyMediaType } from "../vendor/eve/shared/attachments/media-metadata.js";
 import {
   defaultToolModelOutput, type ToolModelOutput, type ToolModelOutputContext,
 } from "../vendor/eve/tools/model-output.js";
@@ -102,7 +102,7 @@ export async function archiveToolClientResult(output: unknown, target: ArtifactT
 
 export async function projectStoredToolResult(
   definition: Pick<ToolDefinition, "toModelOutput">, output: unknown, context: Omit<ToolModelOutputContext, "defaultModelOutput">,
-  options: { target?: ArtifactTarget; claude: boolean; signal: AbortSignal; allowProjection?: (value: unknown) => boolean },
+  options: { target?: ArtifactTarget; signal: AbortSignal; allowProjection?: (value: unknown) => boolean },
 ): Promise<ToolResultViews> {
   let projected: ToolModelOutput | undefined;
   let failed = false;
@@ -173,13 +173,11 @@ export async function projectStoredToolResult(
       const safeText = redact(part.text, files, stored);
       return typeof safeText === "string" ? [{ type: "text", text: safeText }] : [];
     });
-    views.modelOutput = options.claude
-      ? mediaError("The tool finished. The Claude Code harness cannot receive tool media.")
-      : !target
-        ? mediaError("The tool finished. Tool media requires a worker artifact store.")
-        : utf8Length(JSON.stringify(combined)) > 32 * 1024
-          ? mediaError("The tool finished. Its model content exceeded 32 KiB.")
-          : { type: "content", value: combined };
+    views.modelOutput = !target
+      ? mediaError("The tool finished. Tool media requires a worker artifact store.")
+      : utf8Length(JSON.stringify(combined)) > 32 * 1024
+        ? mediaError("The tool finished. Its model content exceeded 32 KiB.")
+        : { type: "content", value: combined };
   }
   const attachments = stored.filter((item) => item !== undefined);
   const client = views.clientOutput;

@@ -57,7 +57,7 @@ import {
 import { artifactScope } from "../src/tool-artifacts.js";
 import { projectStoredToolResult } from "../src/tools/media-result.js";
 import { withToolMedia } from "../src/tools/read-file-media.js";
-import { createConnectionSession } from "../src/vendor/eve/execution/sandbox/session.js";
+import { createConnectionSession } from "../src/vendor/eve/sandbox/runtime/session.js";
 import { SandboxSessionGoneError } from "../src/vendor/eve/public/sandbox/provider.js";
 import {
   invalidPreparedSandboxArtifactError,
@@ -744,7 +744,7 @@ describe("BoatCuaDriver and cua-driver computer backend", () => {
 
     try {
       const views = await withToolMedia(true, () =>
-        projectStoredToolResult(cuaGetWindowState, output, ctx, { target, claude: false, signal }),
+        projectStoredToolResult(cuaGetWindowState, output, ctx, { target, signal }),
       );
       expect(views.attachments).toHaveLength(1);
       expect(views.attachments![0]).toMatchObject({ kind: "media", mediaType: "image/png", filename: "get_window_state.png" });
@@ -2086,7 +2086,7 @@ describe("BoatSandbox provider lifecycles and Saved Snapshot templates", () => {
 
     try {
       const withStore = await withToolMedia(true, () =>
-        projectStoredToolResult(computerScreenshot, output, ctx, { target, claude: false, signal }),
+        projectStoredToolResult(computerScreenshot, output, ctx, { target, signal }),
       );
       expect(withStore.attachments).toHaveLength(1);
       expect(withStore.attachments![0]).toMatchObject({ kind: "media", mediaType: "image/jpeg", filename: "desktop.jpg" });
@@ -2100,7 +2100,7 @@ describe("BoatSandbox provider lifecycles and Saved Snapshot templates", () => {
       });
 
       const withoutStore = await withToolMedia(false, () =>
-        projectStoredToolResult(computerScreenshot, output, ctx, { claude: false, signal }),
+        projectStoredToolResult(computerScreenshot, output, ctx, { signal }),
       );
       expect(withoutStore.attachments).toBeUndefined();
       expect(JSON.stringify(withoutStore)).not.toContain(output.screenshotBase64);
@@ -2621,7 +2621,7 @@ export default defineTool({
 
     expect(await callTool("thread-1", "write_file", { filePath: "pos-session.txt", content: "signed-in\n" })).toMatchObject({
       type: "tool.result",
-      output: { existed: false },
+      output: "Wrote /home/user/workspace/pos-session.txt.",
     });
     expect(await callTool("thread-1", "desktop_url", {})).toMatchObject({
       type: "tool.result",

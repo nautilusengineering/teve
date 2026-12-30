@@ -1,8 +1,8 @@
 import type { MemoryOperationContext, MemoryRecallResult, MemoryToolsContext } from "../../memory.js";
 import { isEveDevEnvironment } from "../../sandbox/shims/environment.js";
 import type { ToolDefinition } from "../../sandbox/shims/tools.js";
-import type { MemoryDocumentBackend } from "../../vendor/eve/public/memory/file/backend.js";
-import { inMemory } from "../../vendor/eve/public/memory/file/backends/in-memory.js";
+import type { MemoryDocumentBackend } from "../../vendor/eve/memory/file/backend.js";
+import { inMemory } from "../../vendor/eve/memory/file/backends/in-memory.js";
 
 export const NO_BACKEND = "fileMemory() requires an explicit backend outside teve dev. Pass fileMemory({ backend }).";
 

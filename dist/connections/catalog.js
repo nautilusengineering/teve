@@ -4,14 +4,14 @@
 import { schemaProblem } from "../json-schema.js";
 import { flattenToolModelOutput } from "../sandbox/builtin-tools.js";
 import { isConnectionAuthorizationRequiredError } from "../vendor/eve/connections/errors.js";
-import { connectionToolName } from "../vendor/eve/connections/ownership.js";
+import { connectionToolName } from "../vendor/eve/shared/connection-ownership.js";
 import { completeConnectionSignIn, listConnectionTools, } from "../vendor/eve/execution/catalog/connection-auth.js";
 import { closestNames } from "../vendor/eve/execution/catalog/rank.js";
 import { createSearchTool } from "../vendor/eve/execution/catalog/search.js";
 import { connectionToolSignature } from "../vendor/eve/execution/catalog/signatures.js";
 import { CALL_TOOL_NAME, SEARCH_TOOL_NAME, SUBSCRIBE_TOOL_NAME, STOP_SUBSCRIPTION_TOOL_NAME } from "./catalog-tools.js";
 import { displayProperName } from "../vendor/eve/protocol/session-projection/display-name.js";
-import { connectionToolModelOutput, toConnectionToolResult } from "../vendor/eve/runtime/connections/tool-result.js";
+import { connectionToolModelOutput, toConnectionToolResult } from "../vendor/eve/connections/runtime/tool-result.js";
 export { CALL_TOOL_NAME, SEARCH_TOOL_NAME };
 export const CALL_TIMEOUT_MS = 5 * 60_000;
 const CALL_TOOL_DESCRIPTION = `Call a tool that isn't in your tool list by its exact name from ${SEARCH_TOOL_NAME}, with \`input\` matching its signature. Prefer connected services over web search or general knowledge when a request relates to them.`;
@@ -25,12 +25,13 @@ const CALL_TOOL_INPUT_SCHEMA = {
     additionalProperties: false,
 };
 const searchTool = (registry, deferred, connections, tools, subscriptions) => createSearchTool({
+    connections: registry?.getConnections() ?? [],
     deferred,
     describe: (definition) => definition.description,
     reach: { connections, skills: false, tools, subscriptions: subscriptions.length > 0 },
     registry,
     skills: [],
-    subscriptions,
+    subscriptions: { channels: subscriptions, connections: [] },
 });
 export function catalogToolManifests(reach = { connections: true }) {
     const hasCalls = reach.connections || reach.deferred === true;
@@ -71,17 +72,22 @@ export function connectionIndex(connections) {
             .map(({ connectionName, description }) => description === "" ? `- ${connectionName}` : `- ${connectionName}: ${description}`),
     ].join("\n");
 }
-export function deferredToolIndex(groups) {
-    if (groups.length === 0)
+export function deferredToolIndex(groups, unprefixedCount = 0) {
+    if (groups.length === 0 && unprefixedCount === 0)
         return "";
-    return [
+    const lines = [
         "\n\n## More tools\n",
         `You have more tools than are loaded here. Before saying you have no tool for a task, look for one with ${SEARCH_TOOL_NAME}, which searches your own catalog, not the web. Call them with ${CALL_TOOL_NAME}({ name, input }).`,
-        'Tools, by the start of their names; search one set with "<start>":',
-        ...groups
+    ];
+    if (groups.length > 0) {
+        lines.push('Tools, by the start of their names; search one set with "<start>":', ...groups
             .toSorted((a, b) => a.prefix.localeCompare(b.prefix))
-            .map(({ prefix, description }) => (description === undefined ? `- ${prefix}` : `- ${prefix}: ${description}`)),
-    ].join("\n");
+            .map(({ prefix, description }) => (description === undefined ? `- ${prefix}` : `- ${prefix}: ${description}`)));
+    }
+    if (unprefixedCount > 0 && groups.length > 0) {
+        lines.push(`Additional tools are also available; search for them by keyword with ${SEARCH_TOOL_NAME}.`);
+    }
+    return lines.join("\n");
 }
 export async function runCatalogTool(registry, tool, input, call, deferred, subscriptions = []) {
     if (tool === SEARCH_TOOL_NAME) {
@@ -118,7 +124,7 @@ export async function runCatalogTool(registry, tool, input, call, deferred, subs
 }
 async function connect(registry, connection) {
     const session = await completeConnectionSignIn(registry, connection);
-    const listing = await listConnectionTools(connection, session);
+    const listing = await listConnectionTools(connection, session, { refresh: true });
     if ("failure" in listing)
         throw new Error(listing.failure);
     if ("authorization" in listing)
@@ -132,18 +138,34 @@ async function connect(registry, connection) {
 async function callConnectionTool(registry, connection, toolName, input, call) {
     const session = await completeConnectionSignIn(registry, connection);
     const { auth, client, scoped } = session;
-    const listing = await listConnectionTools(connection, session);
-    if ("failure" in listing)
-        throw new Error(listing.failure);
-    if ("authorization" in listing)
-        return auth.handleError(listing.error, listing.authorization);
-    const tool = listing.tools.find((entry) => entry.name === toolName);
-    if (tool === undefined)
-        throw new Error(unknownToolMessage(connection, toolName, listing.tools));
-    const problem = schemaProblem(tool.inputSchema, input, "input");
-    if (problem !== undefined) {
+    let tool;
+    for (let attempt = 0;; attempt += 1) {
+        const listing = await listConnectionTools(connection, session, {
+            refresh: call.refreshMetadata === true || (attempt > 0 && client.toolMetadataFromCache === true),
+        });
+        const fromCache = client.toolMetadataFromCache === true;
+        if ("failure" in listing)
+            throw new Error(listing.failure);
+        if ("authorization" in listing)
+            return auth.handleError(listing.error, listing.authorization);
+        tool = listing.tools.find((entry) => entry.name === toolName);
+        if (tool === undefined) {
+            if (attempt === 0 && fromCache)
+                continue;
+            throw new Error(unknownToolMessage(connection, toolName, listing.tools));
+        }
+        const problem = schemaProblem(tool.inputSchema, input, "input");
+        if (problem === undefined)
+            break;
+        if (attempt === 0 && fromCache)
+            continue;
         throw new Error(`Invalid input: ${problem}. Signature: ${connectionToolSignature(connection, tool)}`);
     }
+    if (connection.approval && !call.checkOperation)
+        throw new Error("Connection approval is required.");
+    const inspection = call.checkOperation?.(connection, tool);
+    if (inspection !== undefined)
+        return inspection;
     let raw;
     try {
         raw = await executeWithDeadline(connection.connectionName, client, tool.name, input, call);

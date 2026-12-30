@@ -5,18 +5,18 @@
 import { createHash, randomUUID } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import path from "node:path";
-import { copyDirectoryAtomically } from "../vendor/eve/execution/sandbox/bindings/local-provider-utils.js";
-import { sandboxConnectionDisposal } from "../vendor/eve/execution/sandbox/connection-disposal.js";
-import { createLoggingSandboxSession } from "../vendor/eve/execution/sandbox/logging-session.js";
-import { createSandboxProviderFiles } from "../vendor/eve/execution/sandbox/provider-files.js";
-import { createSandboxProviderIdentity } from "../vendor/eve/execution/sandbox/provider-identity.js";
-import { createConnectionSession } from "../vendor/eve/execution/sandbox/session.js";
+import { copyDirectoryAtomically } from "../vendor/eve/sandbox/runtime/bindings/local-provider-utils.js";
+import { sandboxConnectionDisposal } from "../vendor/eve/sandbox/runtime/connection-disposal.js";
+import { createLoggingSandboxSession } from "../vendor/eve/sandbox/runtime/logging-session.js";
+import { createSandboxProviderFiles } from "../vendor/eve/sandbox/runtime/provider-files.js";
+import { createSandboxProviderIdentity } from "../vendor/eve/sandbox/runtime/provider-identity.js";
+import { createConnectionSession } from "../vendor/eve/sandbox/runtime/session.js";
 import { recordedSandboxStopsIdle, resolvePersistedSandboxSessionState, resolveRecordedSandboxProvider, } from "../vendor/eve/sandbox/state.js";
-import { getSandboxEnvironmentRuntime, runWithSandboxConstructorRuntime, } from "../vendor/eve/shared/sandbox-environment.js";
+import { getSandboxEnvironmentRuntime, runWithSandboxConstructorRuntime, } from "../vendor/eve/context/sandbox-environment.js";
 import { isSandboxPreparedArtifact } from "../vendor/eve/shared/sandbox-provider.js";
 import { SandboxSessionGoneError } from "../vendor/eve/shared/sandbox-session-gone-error.js";
 import { shellQuote } from "../vendor/eve/shared/shell-quote.js";
-import { MODEL_SKILL_ROOT, resolveSandboxModelPath } from "../vendor/eve/shared/skill-paths.js";
+import { MODEL_SKILL_ROOT, resolveSandboxModelPath, resolveSandboxSkillRoot } from "../vendor/eve/sandbox/skill-paths.js";
 import { resolveSandboxCacheDirectory } from "./shims/environment.js";
 function listFiles(dir) {
     if (!existsSync(dir))
@@ -88,15 +88,15 @@ function withLifecycle(sandbox, deleteSandbox, stop) {
 }
 async function copyMountedResources(session, quotedRoot) {
     const workspace = shellQuote(session.resolvePath("."));
+    const skillsRoot = shellQuote(await resolveSandboxSkillRoot({ sandbox: session }));
     const result = await session.run({
         command: [
             "set -e",
             `if [ -d ${quotedRoot}/workspace ]; then cp -a ${quotedRoot}/workspace/. ${workspace}/; fi`,
             `if [ -d ${quotedRoot}/skills ]; then`,
-            '  mkdir -p "$HOME/.agents"',
-            '  rm -rf "$HOME/.agents/skills"',
-            '  mkdir -p "$HOME/.agents/skills"',
-            `  cp -a ${quotedRoot}/skills/. "$HOME/.agents/skills/"`,
+            `  rm -rf ${skillsRoot}`,
+            `  mkdir -p ${skillsRoot}`,
+            `  cp -a ${quotedRoot}/skills/. ${skillsRoot}/`,
             "fi",
         ].join("\n"),
     });

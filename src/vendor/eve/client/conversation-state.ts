@@ -1,7 +1,8 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/client/conversation-state.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/conversation-state.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import type { EveMessage } from "./message-types.js";
 import type { DeliveryOutcome } from "../protocol/session-events/families/delivery.js";
+import type { AppDataMap } from "../protocol/session-projection/public-view.js";
 import type { CallRow, DeliveryRow, TaskRow } from "../protocol/session-projection/tables.js";
 import { sessionTables, type SessionView } from "../protocol/session-projection/session-view.js";
 
@@ -62,9 +63,9 @@ export interface ConversationAgentSession {
 }
 
 /** Immutable lifecycle observations, with renderable messages and local answers. */
-export interface ConversationState {
+export interface ConversationState<TData extends AppDataMap = AppDataMap> {
   readonly view: SessionView;
-  readonly messages: readonly EveMessage[];
+  readonly messages: readonly EveMessage<TData>[];
   readonly agents: Readonly<Record<string, ConversationAgentSession>>;
 }
 

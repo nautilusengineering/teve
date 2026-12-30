@@ -11,6 +11,7 @@ export interface SessionHost {
     claudeCode?: boolean;
     protectedInteractions?: boolean;
     runtimeInteractions?: boolean;
+    beforeSessionStart?: (sessionId: string) => Promise<void>;
 }
 export declare const withSessionHost: <T>(host: SessionHost, route: () => T) => T;
 export declare function currentSessionHost(): SessionHost;

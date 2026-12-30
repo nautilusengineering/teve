@@ -1,4 +1,4 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/client/conversation.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/conversation.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import type {
   AgentObservation,
@@ -19,7 +19,8 @@ import {
   emptySessionView,
   foldReceivedEvent,
 } from "../protocol/session-projection/fold.js";
-import { conversation, runTurn } from "../protocol/session-projection/selectors.js";
+import { runTurn } from "../protocol/session-projection/selectors.js";
+import { conversation } from "../protocol/session-projection/ui-selectors.js";
 import type { SessionPreviews, SessionView } from "../protocol/session-projection/tables.js";
 import {
   snapshotOf,
@@ -30,7 +31,7 @@ import {
   interaction,
   interactionPlace,
   type Interaction,
-} from "../protocol/session-projection/reader.js";
+} from "../protocol/session-projection/ui-selectors.js";
 import type { Answer } from "../shared/input.js";
 import { answersDeliveryId } from "../shared/answers-delivery-id.js";
 

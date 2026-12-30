@@ -1,4 +1,4 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/client/index.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/index.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 export { SessionStore } from "./session-store.js";
 export { Client } from "./client.js";
@@ -10,6 +10,7 @@ export {
   ClientSessionStrandedError,
   type ClientErrorCode,
 } from "./client-error.js";
+export { SessionFailedError, TurnFailedError } from "./recorded-failure-error.js";
 export { SessionNotActiveError } from "../../../channels/shims/channel.js";
 export { conversationOf } from "./conversation.js";
 export { agentCallActivity } from "./conversation-state.js";
@@ -37,6 +38,7 @@ export type {
   MessagePart,
   MessageTextPart,
 } from "../shared/message-content.js";
+export { MAX_MESSAGE_PARTS } from "../shared/message-content.js";
 export type { ClientAgentSession } from "./agent-session.js";
 export type { ClientSession } from "./session.js";
 export type {
@@ -46,12 +48,14 @@ export type {
 } from "./sessions.js";
 
 export type {
+  CustomDataEvent,
   SessionStoreCallbacks,
   SessionStoreInit,
   SessionStoreSnapshot,
   SessionStoreStatus,
   PrepareSend,
 } from "./session-store.js";
+export type { AppDataMap } from "../protocol/session-projection/public-view.js";
 
 export type {
   AgentInfoEntry,
@@ -89,6 +93,7 @@ export type {
 } from "./types.js";
 
 export type {
+  EveDataPart,
   EveInteractionPart,
   EveMessage,
   EveMessageMetadata,

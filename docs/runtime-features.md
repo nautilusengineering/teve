@@ -1,0 +1,87 @@
+# Runtime performance and compaction features
+
+teve implements three runtime capabilities from `eve@1.16.0` on top of Temporal workflows and activities.
+
+## MCP schema caching and connection pooling
+
+MCP connections reuse warm transports and cached tool catalogs across turns and steps on the same worker:
+
+- **Connection pool:** `McpClientPool` pools idle `McpConnectionClient` instances keyed by caller scope (`agentRevision`, `sessionId`, verified caller `auth`) and connection configuration fingerprint (name, URL, authorization summary, static/dynamic header summary, `forwardPrincipal`, `protocolVersionDiscovery`, and provided arguments). Idle clients are closed on `AgentRegistry.load()` and when `worker.run()` exits.
+- **Schema catalog cache:** `TeveMcpToolCatalogCache` caches discovered `tools/list` metadata (up to 256 entries, 5-minute TTL, 10 seconds in `TEVE_DEV`), scoped by agent revision, connection URL, static headers, and caller principal/session.
+- **Live refresh guarantees:** Explicit sign-in (`teve__tool({ name: "<connection>" })`) and approval-protected inspection or execution always refresh live `tools/list` metadata (`{ refresh: true }`) and bypass shared catalog cache writes via `hasConnectionApproval()`. Unapproved calls retry once with `{ refresh: true }` if a cached schema misses a tool or rejects arguments.
+
+## Parallel dynamic capability resolution
+
+- `connections/<name>.ts` may default-export `defineDynamic(...)` (imported from `@nautilusengineering/teve/connections` or `@nautilusengineering/teve`), returning a connection definition, a map of connections by name, or `null`.
+- Dynamic instructions, skills, connections, and tools resolve concurrently in `Promise.allSettled`, preserving deterministic error ordering and connection-before-tool validation. Duplicate dynamic connection names are rejected.
+- Deferred authored tool schemas, memory slot `provider.tools()` resolvers, and dynamic agent resolution overlap concurrently. `recallMemory` and `captureMemory` read memory slots directly from the fixed agent definition without re-running dynamic resolvers.
+
+## Native compaction (`compaction.strategy`)
+
+Configure `compaction.strategy` in `agent.ts`:
+
+```ts
+import { defineAgent } from "@nautilusengineering/teve";
+
+export default defineAgent({
+  model: "openai/gpt-5.4",
+  compaction: {
+    threshold: 0.9,
+    strategy: "auto", // "auto" (default) | "native" | "text"
+  },
+});
+```
+
+- `"auto"` (default): uses provider-native compaction on supported Anthropic (Claude 4.6/5+) and OpenAI Responses / AI Gateway `openai/*` models when `compaction.model` is not set. On native compaction failure, teve falls back to text compaction while preserving an existing readable native compaction record (`keepRecord`) so prior context is not lost.
+- `"native"`: requires a model that supports native compaction and fails if unsupported or if native compaction errors. Cannot be combined with `compaction.model`.
+- `"text"`: always summarizes with text compaction (preserving an existing native compaction record if the current model can read it).
+- Cross-provider model switches strip unreadable foreign native compaction records from outgoing requests and log a warning.
+
+## Stop reading a turn (`signal`)
+
+`sendMessage`, `answerQuestion`, and `streamTurn` take a `signal` option. Pass it from a request that has a time limit:
+
+```ts
+for await (const output of sendMessage(client, {
+	agent: "weather",
+	session: "thread-42",
+	text: "Weather in Paris?",
+	deliveryId: "question-7",
+	signal: AbortSignal.timeout(60_000),
+})) {
+	console.log(output);
+}
+```
+
+- When the signal aborts, the iterator throws the signal's reason, as a read in eve's client does. It also throws while the turn has no output. `iterator.return()` waits for the next output.
+- A signal that aborted before the send stops the message. An abort during the send can leave the message sent.
+- The signal does not cancel a turn. To stop the turn, call `cancelTurn`.
+- To read the turn later, call `streamTurn` with a saved offset and the message's `deliveryId`.
+
+## Report progress from a tool (`yield`)
+
+Write `execute` as an async generator to show each step of a long call while it runs:
+
+```ts
+import { defineTool } from "@nautilusengineering/teve/tools";
+import { z } from "zod";
+import { goLive, upload } from "../lib/site.js";
+
+export default defineTool({
+	description: "Publish the site.",
+	inputSchema: z.object({ siteId: z.string() }),
+	async *execute({ siteId }) {
+		yield { step: "Uploading" };
+		const build = await upload(siteId);
+		yield { step: "Going live" };
+		return await goLive(build);
+	},
+});
+```
+
+- Each yield is a `call.progress` event. In a chat, `callPreview(view, callId)?.output` from `@nautilusengineering/teve/events` is the latest one, until the call settles.
+- The returned value is the tool's result. A tool that returns nothing settles with its last yield. The model reads only the result.
+- teve sends the first update at once, then the latest one each second. It skips a repeated update, and an update over 16 KiB with a warning in the worker's log. An update that was not sent does not fail the call.
+- An update that is not JSON, or that contains a credential from `ctx.getToken`, fails the call.
+- A cancel aborts `ctx.abortSignal`. Pass it to the work between yields, and clean up in `finally`.
+- A code-mode program does not forward its tools' yields. It reports its own progress with `ctx.progress`.

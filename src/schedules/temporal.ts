@@ -7,12 +7,12 @@ import {
 } from "@temporalio/client";
 import { contextStorage } from "../sandbox/shims/context.js";
 import { OCCURRENCE_WORKFLOW, type ScheduleOccurrenceInput } from "../types.js";
-import type { ScheduleProviderContext } from "../vendor/eve/public/schedules/provider-types.js";
+import type { ScheduleProviderContext } from "../vendor/eve/schedules/provider-types.js";
 import type {
   ScheduleExpression,
   ScheduleProvider,
   ScheduleRecord,
-} from "../vendor/eve/public/schedules/subscription.js";
+} from "../vendor/eve/schedules/subscription.js";
 import { type ScheduleHost, ScheduleHostKey } from "./shims/eve.js";
 
 const SCHEDULE_ID_PREFIX = "teve-schedule:";

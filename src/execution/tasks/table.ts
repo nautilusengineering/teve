@@ -1,6 +1,6 @@
 import type { SessionAuthContext } from "../../channels/shims/channel.js";
 import { utf8Length } from "../../shared.js";
-import { principalIdentity } from "../../vendor/eve/channel/principal-identity.js";
+import { principalIdentity } from "../../vendor/eve/shared/principal-identity.js";
 import { renderTooManyTasksError } from "./render.js";
 import type { ChildBinding, ChildSettlement, TaskTarget } from "./types.js";
 

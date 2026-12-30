@@ -1,4 +1,4 @@
-import type { Interaction } from "../protocol/session-projection/reader.js";
+import type { Interaction } from "../protocol/session-projection/ui-selectors.js";
 import type { EveMessage } from "./message-types.js";
 import type { ImportedMessage } from "../protocol/session-events/families/delivery.js";
 import type { DeliveryRow, SessionPreviews, SessionView } from "../protocol/session-projection/tables.js";

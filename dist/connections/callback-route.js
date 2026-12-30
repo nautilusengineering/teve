@@ -6,7 +6,7 @@ import { readBoundedRequestBytes } from "../channels/server.js";
 import { INLINE_SIGN_IN_CALLBACK_NAME_REQUIRED, INLINE_SIGN_IN_NONCE_PREFIX, SIGN_IN_CALLBACK_BYTES } from "../tool-auth-ref.js";
 import { SIGN_IN_UPDATE } from "../types.js";
 import { EVE_CONNECTION_CALLBACK_ROUTE_PATTERN, parseEveConnectionCallbackRoutePath, } from "../vendor/eve/protocol/routes.js";
-import { buildAuthorizationCompletePage } from "../vendor/eve/runtime/connections/authorization-complete-page.js";
+import { buildAuthorizationCallbackPage } from "../vendor/eve/connections/runtime/authorization-callback-page.js";
 import { parseCallbackToken } from "./runtime.js";
 export const CONNECTION_CALLBACK_ROUTES = ["GET", "POST"].map((method) => `${method} ${EVE_CONNECTION_CALLBACK_ROUTE_PATTERN}`);
 const notPending = () => Response.json({ error: "Connection callback not pending.", ok: false }, { status: 404 });
@@ -73,6 +73,6 @@ export function createConnectionCallbackRoutes(options) {
                 return notPending();
             }
         }
-        return buildAuthorizationCompletePage(callback.params.error === undefined ? "authorized" : "failed");
+        return buildAuthorizationCallbackPage(callback.params.error === undefined ? "received" : "failed");
     };
 }

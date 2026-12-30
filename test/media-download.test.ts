@@ -69,7 +69,7 @@ test("HTTPS projection stores a snapshot and blocks private addresses and oversi
   });
   const result = await projectStoredToolResult(definition, src, {
     callId: "file", toolName: "file", getSandbox: async () => undefined,
-  }, { target, claude: false, signal });
+  }, { target, signal });
   expect(result.attachments).toHaveLength(1);
   expect((await target.store.read(target.scope, result.attachments![0]!.handle))?.bytes).toEqual(bytes);
   expect(JSON.stringify(result)).not.toContain("signature=ephemeral");

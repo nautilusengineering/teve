@@ -3,7 +3,7 @@ import { type Client, WithStartWorkflowOperation, WorkflowNotFoundError } from "
 import { ApplicationFailure, type Workflow } from "@temporalio/common";
 import { endSession, respond, sessionWorkflowId } from "../client.js";
 import { identified, usesRespondUpdate } from "../interactions.js";
-import { channelFileUrl } from "../files.js";
+import { channelFileUrl } from "../file-ref.js";
 import {
   ANSWER_UPDATE,
   type AnswerInput,
@@ -21,7 +21,7 @@ import {
   type TurnOutcome,
 } from "../types.js";
 import { contextScopeValue, withContextScopeValue } from "../sandbox/shims/context.js";
-import { buildInvocationAttributes } from "../vendor/eve/internal/invocation/metadata.js";
+import { buildInvocationAttributes } from "../vendor/eve/execution/invocation/metadata.js";
 import type { MessageContent } from "../vendor/eve/shared/message-content.js";
 import { textOf } from "./deliver.js";
 import { answerDeliveryId } from "./session-lines.js";
@@ -42,6 +42,7 @@ export interface SessionHost {
   claudeCode?: boolean;
   protectedInteractions?: boolean;
   runtimeInteractions?: boolean;
+  beforeSessionStart?: (sessionId: string) => Promise<void>;
 }
 
 // Share the route's async context between the compiled package and modules loaded directly from source.
@@ -131,6 +132,7 @@ export function sessionOperations(host: SessionHost): SessionOperations {
             ...(options.clientTools !== undefined && { clientTools: options.clientTools }),
             ...(options.clientToolsAllowedByChannel && { clientToolsAllowedByChannel: true as const }),
             ...(options.context !== undefined && { context: options.context }),
+            ...(options.ephemeralContext !== undefined && { ephemeralContext: options.ephemeralContext }),
             ...(options.turnPolicy !== undefined && { turnPolicy: options.turnPolicy }),
             ...(options.interactionTransport === "http" && {
               interactionTransport: "http" as const,
@@ -158,6 +160,7 @@ export function sessionOperations(host: SessionHost): SessionOperations {
             }
             const receipt = await respond(client, {
               agent: host.agent, session: sessionId, auth: options.auth, answers,
+              ephemeralContext: options.ephemeralContext,
               deliveryId: options.deliveryId ?? options.idempotencyKey ?? `delivery_${randomUUID()}`,
             });
             return { sessionId, deliveryId: receipt.deliveryId };
@@ -168,6 +171,7 @@ export function sessionOperations(host: SessionHost): SessionOperations {
           const input: AnswerInput = {
             callId: answer.interactionId,
             answer: answer.optionId ?? answer.text ?? "",
+            ...(options.ephemeralContext !== undefined && { ephemeralContext: options.ephemeralContext }),
             ...(options.auth !== undefined && { auth: options.auth }),
             ...(options.deliveryId !== undefined && { id: options.deliveryId }),
             admissionOnly: true,
@@ -227,6 +231,7 @@ export function sessionOperations(host: SessionHost): SessionOperations {
     async createSession(input) {
       const sessionId =
         input.continuationToken === undefined ? `${host.channel}-${randomUUID()}` : named(input.continuationToken);
+      if (host.beforeSessionStart) await host.beforeSessionStart(sessionId);
       const start = {
         workflowId: workflowIdOf(sessionId),
         taskQueue: host.taskQueue,
@@ -246,6 +251,7 @@ export function sessionOperations(host: SessionHost): SessionOperations {
         ...(input.input?.clientTools !== undefined && { clientTools: input.input.clientTools }),
         ...(input.input?.clientToolsAllowedByChannel && { clientToolsAllowedByChannel: true as const }),
         ...(input.input?.context !== undefined && { context: input.input.context }),
+        ...(input.input?.ephemeralContext !== undefined && { ephemeralContext: input.input.ephemeralContext }),
         ...(input.input?.turnPolicy !== undefined && { turnPolicy: input.input.turnPolicy }),
         ...(input.interactionTransport === "http" && {
           interactionTransport: "http" as const,

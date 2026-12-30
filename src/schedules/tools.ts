@@ -3,9 +3,9 @@
 import { z } from "zod";
 import type { ToolDefinition } from "../define.js";
 import { loadContext, ScheduleIdKey } from "../sandbox/shims/context.js";
-import { bindScheduleCollection, schedules } from "../vendor/eve/public/experimental/schedules/client.js";
-import type { DefinedDynamicSchedules, DynamicSchedulesDefinition } from "../vendor/eve/public/schedules/subscription.js";
-import { MAX_SCHEDULE_DELAY_MINUTES } from "../vendor/eve/runtime/schedules/validation.js";
+import { bindScheduleCollection, schedules } from "../vendor/eve/schedules/client.js";
+import type { DefinedDynamicSchedules, DynamicSchedulesDefinition } from "../vendor/eve/schedules/subscription.js";
+import { MAX_SCHEDULE_DELAY_MINUTES } from "../vendor/eve/schedules/runtime/validation.js";
 import { scheduleCollectionToolPrefix } from "../vendor/eve/shared/schedule-collection-tools.js";
 
 const nameSchema = z

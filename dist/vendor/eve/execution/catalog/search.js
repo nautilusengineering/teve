@@ -1,10 +1,14 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/execution/catalog/search.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/execution/catalog/search.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
-import { connectionToolName } from "../../connections/ownership.js";
-import { CALL_TOOL_NAME, SEARCH_TOOL_NAME, SKILL_TOOL_NAME, SUBSCRIBE_TOOL_NAME } from "../../../../connections/catalog-tools.js";
-import { readEventCatalog, subscriptionEventSignature } from "../../../../subscriptions/events.js";
+import { isConnectionAuthorizationRequiredError } from "../../connections/errors.js";
+import { connectionToolName } from "../../shared/connection-ownership.js";
+import { CALL_TOOL_NAME, SEARCH_TOOL_NAME, SKILL_TOOL_NAME } from "../../../../connections/catalog-tools.js";
+import { SUBSCRIBE_TOOL } from "../../../../connections/shims/eve.js";
+import { readEventCatalog } from "../../../../connections/shims/eve.js";
 import { serializeInputSchema, toInputSchema } from "../../../../sandbox/shims/tools.js";
-import { completeConnectionSignIn, listConnectionTools, listingFailureMessage, } from "./connection-auth.js";
+import { toErrorMessage } from "../../shared/errors.js";
+import { renderToolSignature } from "../../tools/signature.js";
+import { authorizationRequired, completeConnectionSignIn, listConnectionTools, listingFailureMessage, ListingTimeoutError, withListingDeadline, } from "./connection-auth.js";
 import { connectionSignInEntry } from "../../../../connections/shims/eve.js";
 import { closestNames, isEmptyQuery, rankCandidates } from "./rank.js";
 import { connectionToolSignature, entrySignature } from "./signatures.js";
@@ -20,7 +24,7 @@ function searchDescription({ connections, skills, subscriptions, tools }) {
             ? `A result with \`skill\` has the name and description: load it with ${SKILL_TOOL_NAME}({ name }).`
             : undefined,
         subscriptions
-            ? `A result with \`event\` gives the source, event name, and signature of the ${SUBSCRIBE_TOOL_NAME} call. Find events with "subscriptions__<source>__" or words such as "check suite".`
+            ? `A result with \`event\` is an event you can subscribe to: it has the \`source\`, the exact event name, and the signature of the ${SUBSCRIBE_TOOL} call. Find them with the prefix "subscriptions__<source>__" or with words such as "github check suite".`
             : undefined,
         "`searched` counts the entries the query covered, and `remaining` counts the matches past `limit`: when `remaining` is 0, nothing else the query covered matched. Connections under `unavailable` weren't searched.",
         'When you already know a name or connection, from the catalog listing, an earlier result, or an error, search it directly: the exact name, or "<connection>__", which is faster and returns only that connection\'s tools.',
@@ -56,8 +60,8 @@ const SEARCH_LABEL = {
         const searched = `Searched tools${labelQuery(input)}, found ${results.length === 0 ? "nothing" : String(results.length)}`;
         if (results.length > 0 || unavailable.length === 0)
             return searched;
-        const kind = unavailable.some((entry) => "source" in entry) ? "source" : "connection";
-        return `${searched}; ${String(unavailable.length)} ${kind}${unavailable.length === 1 ? "" : "s"} unavailable`;
+        const connections = unavailable.length === 1 ? "connection" : "connections";
+        return `${searched}; ${String(unavailable.length)} ${connections} unavailable`;
     },
 };
 function labelQuery(input) {
@@ -67,53 +71,69 @@ function labelQuery(input) {
 export function createSearchTool(input) {
     return {
         description: searchDescription(input.reach),
-        execute: (rawInput) => search(input, rawInput),
+        execute: (rawInput, options) => search(input, rawInput, options?.ctx),
         frameworkTool: true,
         inputSchema: SEARCH_INPUT_SCHEMA,
         label: SEARCH_LABEL,
         name: SEARCH_TOOL_NAME,
     };
 }
-async function search(catalog, input) {
+async function search(catalog, input, ctx) {
     const query = input.query ?? "";
     if (isEmptyQuery(query)) {
         throw new Error(`${SEARCH_TOOL_NAME} needs at least one word in query, such as a capability ("list open issues") or a name or connection prefix ("linear__").`);
     }
     const namespace = parseNamespace(query);
     const inScope = (name) => namespace === undefined || inNamespace(name, namespace);
-    const subscriptionNamespace = catalog.subscriptions.length > 0 &&
-        (namespace === "subscriptions" || namespace?.startsWith(SUBSCRIPTION_PREFIX) === true);
-    const candidates = subscriptionNamespace ? [] : [
-        ...catalog.deferred.map((definition) => entryCandidate(definition, catalog.describe)),
-        ...catalog.skills.map(skillCandidate),
-    ].filter((candidate) => inScope(candidate.fullName));
-    const unavailable = [];
-    const channels = await Promise.all(catalog.subscriptions
+    const channels = await Promise.all(catalog.subscriptions.channels
         .filter(({ channelName }) => namespace === undefined || mayOwnNamespace(subscriptionName(channelName), namespace))
         .map(searchChannelEvents));
-    for (const channel of channels) {
+    const candidates = [
+        ...catalog.deferred.map((definition) => entryCandidate(definition, catalog.describe)),
+        ...catalog.skills.map(skillCandidate),
+        ...channels.flatMap((channel) => ("candidates" in channel ? channel.candidates : [])),
+    ].filter((candidate) => inScope(candidate.fullName));
+    const unavailable = [];
+    const reportUnavailable = (entry) => {
+        if (!unavailable.some(({ connection }) => connection === entry.connection))
+            unavailable.push(entry);
+    };
+    for (const channel of channels)
         if ("unavailable" in channel)
-            unavailable.push(channel.unavailable);
-        else
-            candidates.push(...channel.candidates.filter((candidate) => inScope(candidate.fullName)));
-    }
+            reportUnavailable(channel.unavailable);
     const { registry } = catalog;
-    if (registry !== undefined && !subscriptionNamespace) {
-        const connections = registry
+    const allowedConnections = new Set(catalog.connections.map(({ connectionName }) => connectionName));
+    const visibleConnections = registry === undefined
+        ? []
+        : registry
             .getConnections()
-            .filter(({ connectionName }) => namespace === undefined || mayOwnNamespace(connectionName, namespace));
-        const found = await Promise.all(connections.map((connection) => searchConnection(registry, connection)));
+            .filter(({ connectionName }) => allowedConnections.has(connectionName));
+    if (registry !== undefined) {
+        const connections = visibleConnections.filter(({ connectionName }) => namespace === undefined || mayOwnNamespace(connectionName, namespace));
+        const found = await Promise.all(connections.map((connection) => searchConnection(registry, connection, ctx)));
         for (const connection of found) {
             if ("unavailable" in connection)
-                unavailable.push(connection.unavailable);
+                reportUnavailable(connection.unavailable);
             else
                 candidates.push(...connection.candidates.filter((candidate) => inScope(candidate.fullName)));
         }
     }
+    if (registry !== undefined) {
+        const sources = catalog.subscriptions.connections.filter(({ connectionName }) => namespace === undefined || mayOwnNamespace(subscriptionName(connectionName), namespace));
+        const found = await Promise.all(sources.map((connection) => searchConnectionEvents(registry, connection, ctx)));
+        for (const connection of found) {
+            if ("unavailable" in connection) {
+                reportUnavailable(connection.unavailable);
+            }
+            else {
+                const known = new Set(candidates.map(({ fullName }) => fullName));
+                candidates.push(...connection.candidates.filter((candidate) => !known.has(candidate.fullName) &&
+                    (connection.signIn === candidate || inScope(candidate.fullName))));
+            }
+        }
+    }
     if (namespace !== undefined && candidates.length === 0 && unavailable.length === 0) {
-        throw new Error(subscriptionNamespace
-            ? unknownSubscriptionNamespace(namespace, catalog.subscriptions)
-            : unknownNamespaceMessage(namespace, registry?.getConnections() ?? []));
+        throw new Error(unknownNamespaceMessage(namespace, visibleConnections, catalog.subscriptions));
     }
     const limit = clampInteger(input.limit, 1, MAX_LIMIT, DEFAULT_LIMIT);
     const matches = rankCandidates(query, candidates);
@@ -124,38 +144,6 @@ async function search(catalog, input) {
         searched: candidates.length,
     };
     return unavailable.length > 0 ? { ...found, unavailable } : found;
-}
-const SUBSCRIPTION_PREFIX = "subscriptions__";
-const subscriptionName = (source) => `${SUBSCRIPTION_PREFIX}${source}`;
-function unknownSubscriptionNamespace(namespace, sources) {
-    if (sources.some(({ channelName }) => subscriptionName(channelName) === namespace)) {
-        return `Subscription source "${namespace.slice(SUBSCRIPTION_PREFIX.length)}" has no events.`;
-    }
-    const closest = closestNames(namespace, sources.map(({ channelName }) => ({
-        name: subscriptionName(channelName), description: "",
-    })));
-    const hint = closest.length > 0 ? ` Closest subscription sources: ${closest.map((name) => name + "__").join(", ")}.` : "";
-    return `No subscription events are named "${namespace}__…".${hint}`;
-}
-async function searchChannelEvents({ channelName, catalog }) {
-    try {
-        const events = await readEventCatalog(catalog);
-        return { candidates: events.map((event) => {
-                const description = event.description || `An event from the ${channelName} channel.`;
-                return {
-                    name: event.name,
-                    description,
-                    connection: { description: "", name: channelName },
-                    fullName: `${subscriptionName(channelName)}__${event.name}`,
-                    result: () => ({
-                        event: event.name, source: channelName, description, signature: subscriptionEventSignature(channelName, event),
-                    }),
-                };
-            }) };
-    }
-    catch {
-        return { unavailable: { source: channelName, error: `Could not read subscription events from "${channelName}".` } };
-    }
 }
 function parseNamespace(query) {
     const word = (query.trim().split(/\s+/u)[0] ?? "").replace(/^[^A-Za-z0-9_-]+/u, "");
@@ -168,24 +156,43 @@ function inNamespace(name, namespace) {
 function mayOwnNamespace(connectionName, namespace) {
     return inNamespace(connectionName, namespace) || namespace.startsWith(`${connectionName}__`);
 }
-function unknownNamespaceMessage(namespace, connections) {
+function unknownNamespaceMessage(namespace, connections, subscriptions) {
     if (connections.some(({ connectionName }) => connectionName === namespace)) {
         return `Connection "${namespace}" has no tools.`;
     }
-    const closest = closestNames(namespace, connections.map(({ connectionName, description }) => ({
+    const sources = [
+        ...subscriptions.channels.map(({ channelName }) => ({ description: "", name: channelName })),
+        ...subscriptions.connections.map(({ connectionName, description }) => ({
+            description,
+            name: connectionName,
+        })),
+    ].map(({ description, name }) => ({ description, name: subscriptionName(name) }));
+    if (sources.some(({ name }) => name === namespace)) {
+        return `Subscription source "${namespace.slice(SUBSCRIPTION_PREFIX.length)}" has no events.`;
+    }
+    const closestConnections = closestNames(namespace, connections.map(({ connectionName, description }) => ({
         description,
         name: connectionName,
     })));
+    const closestSources = closestNames(namespace, sources);
+    const closest = [
+        ...(closestConnections.length > 0
+            ? [`Closest connections: ${closestConnections.join(", ")}.`]
+            : []),
+        ...(closestSources.length > 0
+            ? [`Closest subscription sources: ${closestSources.join(", ")}.`]
+            : []),
+    ];
     const hint = closest.length > 0
-        ? `Closest connections: ${closest.join(", ")}.`
+        ? closest.join(" ")
         : `Find names in the catalog listing or your tool list, or call ${SEARCH_TOOL_NAME} with plain words.`;
     return `No entries are named "${namespace}__…". ${hint}`;
 }
-async function searchConnection(registry, connection) {
+async function searchConnection(registry, connection, ctx) {
     const name = connection.connectionName;
     let listing;
     try {
-        listing = await listConnectionTools(connection, await completeConnectionSignIn(registry, connection));
+        listing = await listConnectionTools(connection, await completeConnectionSignIn(registry, connection, ctx));
     }
     catch (error) {
         return { unavailable: { connection: name, error: listingFailureMessage(name, error) } };
@@ -195,6 +202,81 @@ async function searchConnection(registry, connection) {
     if ("authorization" in listing)
         return { candidates: [signInCandidate(registry, connection)] };
     return { candidates: listing.tools.map((tool) => toolCandidate(connection, tool)) };
+}
+async function searchChannelEvents({ channelName, catalog, }) {
+    try {
+        return {
+            candidates: (await withListingDeadline(channelName, "events", () => readEventCatalog(catalog))).map((event) => subscriptionCandidate(channelName, "channel", event)),
+        };
+    }
+    catch (error) {
+        return {
+            unavailable: {
+                connection: channelName,
+                error: error instanceof ListingTimeoutError
+                    ? error.message
+                    : `Failed to list the events of channel "${channelName}": ${toErrorMessage(error)}`,
+            },
+        };
+    }
+}
+async function searchConnectionEvents(registry, connection, ctx) {
+    const name = connection.connectionName;
+    let session;
+    try {
+        session = await completeConnectionSignIn(registry, connection, ctx);
+        const eventActions = registry.getClient(name).eventActions;
+        const events = eventActions === undefined
+            ? []
+            : await withListingDeadline(name, "events", () => eventActions.getEvents(), connection.listingTimeoutMs);
+        return {
+            candidates: events.map((event) => subscriptionCandidate(name, "connection", event)),
+        };
+    }
+    catch (error) {
+        if (session !== undefined && isConnectionAuthorizationRequiredError(error)) {
+            const required = authorizationRequired(name, session, error);
+            if ("failure" in required)
+                return { unavailable: { connection: name, error: required.failure } };
+            const signIn = signInCandidate(registry, connection);
+            return { candidates: [signIn], signIn };
+        }
+        return { unavailable: { connection: name, error: listingFailureMessage(name, error) } };
+    }
+}
+const SUBSCRIPTION_PREFIX = "subscriptions__";
+function subscriptionName(source) {
+    return `${SUBSCRIPTION_PREFIX}${source}`;
+}
+function subscriptionCandidate(source, kind, event) {
+    const description = event.description === "" ? `A ${kind} event of ${source}.` : event.description;
+    const inputSchema = serializeInputSchema(event.inputSchema);
+    return {
+        connection: { description: `Events from the ${source} ${kind}.`, name: source },
+        description,
+        inputSchema,
+        name: event.name,
+        result: () => ({
+            description,
+            event: event.name,
+            signature: renderToolSignature({
+                name: SUBSCRIBE_TOOL,
+                inputSchema: {
+                    type: "object",
+                    additionalProperties: false,
+                    required: ["source", "event", "input", "ttlMs"],
+                    properties: {
+                        source: { const: source },
+                        event: { const: event.name },
+                        input: inputSchema,
+                        ttlMs: { type: ["integer", "null"] },
+                    },
+                },
+            }),
+            source,
+        }),
+        fullName: `${subscriptionName(source)}__${event.name}`,
+    };
 }
 function entryCandidate(definition, describe) {
     const inputSchema = serializeInputSchema(definition.inputSchema);

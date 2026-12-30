@@ -55,11 +55,11 @@ export interface PendingStream {
     cancel(): void;
 }
 export interface OpenedStream {
-    readonly headers: Headers;
-    readonly body: ReadableStream<Uint8Array>;
+    readonly response: Response;
     close(): void;
     readonly tailIndex: number | undefined;
 }
+export declare function openedStreamFromResponse(response: Response, onClose?: () => void): OpenedStream;
 export declare function openStreamBody(input: OpenStreamInput & {
     readonly retryPolicy?: ResolvedStreamReconnectPolicy;
 }): Promise<OpenedStream>;

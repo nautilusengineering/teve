@@ -1,4 +1,4 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/protocol/session-events/envelope.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/protocol/session-events/envelope.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 /**
  * One line of a session stream: a commit, which holds every fact of one transition, or one
@@ -14,6 +14,8 @@ export interface CommitLine<TFact = unknown> {
   readonly at: string;
   /** Never empty. A fact may reference an entity an earlier fact in the same line introduced. */
   readonly facts: readonly TFact[];
+  /** Present on lines appended directly to the stream outside a session step. */
+  readonly outOfBand?: true;
 }
 
 /** A preview of a value a later fact completes. Any progress record may be missing. */
@@ -39,7 +41,12 @@ export interface Envelope<TType extends string, TData> {
   readonly data: TData;
 }
 
+export type LiveProgress<TProgress = unknown> = ProgressLine<TProgress> & {
+  readonly $eve: "progress";
+};
+
 export type TransportRecord =
+  | LiveProgress
   | PositionMarker
   | { readonly $eve: "heartbeat" }
   | { readonly $eve: "stream.lease-ended" }
@@ -76,6 +83,10 @@ export function classifyRecord<TFact = unknown, TProgress = unknown>(
   const record = value as Record<string, unknown>;
   if (typeof record.$eve === "string") {
     switch (record.$eve) {
+      case "progress":
+        return record.progress !== null && typeof record.progress === "object"
+          ? { kind: "transport", record: { $eve: "progress", progress: record.progress } }
+          : { kind: "unknown-transport", name: record.$eve };
       case "position":
         return typeof record.next === "number" && Number.isSafeInteger(record.next)
           ? { kind: "transport", record: { $eve: "position", next: record.next } }
@@ -97,6 +108,10 @@ export function classifyRecord<TFact = unknown, TProgress = unknown>(
   return { kind: "invalid", value };
 }
 
+export function isLiveProgress(line: StoredLine): line is LiveProgress {
+  return "$eve" in line && line.$eve === "progress";
+}
+
 export function isStoredLine(value: unknown): value is StoredLine {
   const { kind } = classifyRecord(value);
   return kind === "commit" || kind === "progress";
@@ -111,9 +126,9 @@ export const MAX_SESSION_LINE_BYTES = 8 * 1024 * 1024;
 export class SessionLineTooLargeError extends Error {
   readonly bytes: number;
 
-  constructor(bytes: number) {
+  constructor(bytes: number, limit: number = MAX_SESSION_LINE_BYTES) {
     super(
-      `Session commit is ${bytes} bytes; the limit is ${MAX_SESSION_LINE_BYTES}. ` +
+      `Session commit is ${bytes} bytes; the limit is ${limit}. ` +
         "A commit cannot be split. Reduce inline content or use a supported value reference.",
     );
     this.name = "SessionLineTooLargeError";
@@ -191,7 +206,7 @@ export interface ValueReference {
   readonly withheld?: true;
 }
 
-export type { JsonValue } from "./json.js";
+export type { JsonObject, JsonValue } from "./json.js";
 
 /** One part of what a person sent. The kind set is open. */
 export type UserPart =

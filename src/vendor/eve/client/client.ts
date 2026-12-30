@@ -1,10 +1,10 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/client/client.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/client.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import { EVE_HEALTH_ROUTE_PATH, EVE_INFO_ROUTE_PATH } from "../protocol/routes.js";
 import { AgentInfoResponseError } from "./agent-info-error.js";
 import { HealthResponseError } from "./health-response-error.js";
 import { HealthResultSchema } from "./health-schema.js";
-import { encodeBasicCredentials } from "../internal/http/basic-auth.js";
+import { encodeBasicCredentials } from "../shared/basic-auth.js";
 import {
   AgentInfoResultSchema,
   describeAgentInfoVersionMismatch,

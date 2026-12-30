@@ -1,4 +1,4 @@
-// Copied from vercel/eve@372281a1debf, packages/eve/src/tools/provided/web-search.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/tools/provided/web-search.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import type { WebSearchFallbackProvider, WebSearchProvider } from "../../shared/web-search.js";
 import { toolLabel } from "../../../../sandbox/shims/tools.js";

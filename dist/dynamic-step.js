@@ -102,8 +102,9 @@ export function dynamicMemos(sessionId, revision, prior, abortSignal, restoring 
         },
     };
 }
-export function offeringVersion(declaration, source, memos, sourceDigest, skills, executable) {
-    return digest(JSON.stringify([source, declaration, memos, skills?.map(({ name, description, content }) => [name, description, content]), ...(sourceDigest === undefined ? [] : [sourceDigest]), ...(executable === undefined ? [] : [executable])]));
+export function offeringVersion(declaration, source, memos, sourceDigest, skills, executable, deferred) {
+    return digest(JSON.stringify([source, declaration, memos, skills?.map(({ name, description, content }) => [name, description, content]), ...(sourceDigest === undefined ? [] : [sourceDigest]), ...(executable === undefined ? [] : [executable]),
+        ...(deferred === undefined ? [] : [deferred])]));
 }
 export function readStepPreparation(value, tools, replyTool) {
     if (value === undefined)

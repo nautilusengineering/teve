@@ -80,3 +80,21 @@ export function clientToolResultKind(value) {
         return undefined;
     return hasOutput ? "output" : "error";
 }
+export const EPHEMERAL_CONTEXT_MAX_ITEMS = 32;
+export const EPHEMERAL_CONTEXT_MAX_BYTES = 64 * 1024;
+export function validateEphemeralContext(value) {
+    if (!Array.isArray(value) || !value.every((entry) => typeof entry === "string")) {
+        return "The `ephemeralContext` of a message must be a list of strings.";
+    }
+    if (value.length > EPHEMERAL_CONTEXT_MAX_ITEMS) {
+        return `The \`ephemeralContext\` of a message accepts at most ${EPHEMERAL_CONTEXT_MAX_ITEMS} entries.`;
+    }
+    let bytes = 0;
+    for (const entry of value) {
+        bytes += utf8Length(entry);
+        if (bytes > EPHEMERAL_CONTEXT_MAX_BYTES) {
+            return `The \`ephemeralContext\` of a message exceeds the ${EPHEMERAL_CONTEXT_MAX_BYTES / 1024} KiB limit.`;
+        }
+    }
+    return undefined;
+}

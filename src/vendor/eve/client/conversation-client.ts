@@ -1,4 +1,4 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/client/conversation-client.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/conversation-client.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import type { SessionStreamEvent } from "../protocol/session-event.js";
 import { isFactType, isProgressType } from "../protocol/session-events/catalog.js";
@@ -13,7 +13,7 @@ import {
   SessionEventStream,
   type SessionEventStreamOptions,
 } from "./session-event-stream.js";
-import type { ClientSession } from "./session.js";
+import type { SessionStoreTransport } from "./session-store-transport.js";
 
 export class ConversationClient {
   #conversation = new Conversation();
@@ -103,7 +103,9 @@ export class ConversationClient {
     const covered = this.#conversation.view.position;
     if (!this.#conversation.observe(event)) return false;
     const { next, position, endOfLine } = event.meta;
-    if (position.line < covered)
+    const trailing =
+      isProgressType(event.type) && position.line === covered - 1 && position.index > 0;
+    if (position.line < covered && !trailing)
       throw new TypeError(
         "Saved events overlap source lines already covered by the conversation. " +
           "Save the ordered events as eve read them, or read the session again from position 0.",
@@ -119,9 +121,17 @@ export class ConversationClient {
     return true;
   }
 
-  follow(session: ClientSession, policy: FollowAgents): void {
+  follow(session: SessionStoreTransport, policy: FollowAgents): void {
+    const subagents = session.subagents;
+    if (subagents === undefined) return;
     this.#follower ??= new AgentStreamFollower({
-      session,
+      session: {
+        agent: subagents.agent.bind(subagents),
+        id: session.id,
+        stream: () => {
+          throw new Error("Root session stream is driven by SessionEventStream.");
+        },
+      },
       policy,
       conversation: this.#conversation,
       onChange: this.#onChange,
@@ -129,7 +139,7 @@ export class ConversationClient {
     this.#follower.start();
   }
 
-  stream(session: ClientSession, options: SessionEventStreamOptions): SessionEventStream {
+  stream(session: SessionStoreTransport, options: SessionEventStreamOptions): SessionEventStream {
     if (this.#stream !== undefined && !this.#stream.ended) {
       this.#stream.setOptions(options);
       return this.#stream;

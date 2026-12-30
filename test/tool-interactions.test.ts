@@ -1324,4 +1324,154 @@ describe("durable approvals", () => {
     }));
     expect(later.at(-1)?.type).toBe("turn.end");
   });
+
+  test("agent and per-tool approvalTimeout support custom durations, indefinite waits, and delegated relays", async () => {
+    const timeoutRoot = copyFixture();
+    const indefiniteDir = path.join(timeoutRoot, "agents", "indefinite");
+    const shortDir = path.join(timeoutRoot, "agents", "short");
+    const childDir = path.join(indefiniteDir, "subagents", "worker");
+    mkdirSync(path.join(indefiniteDir, "tools"), { recursive: true });
+    mkdirSync(path.join(shortDir, "tools"), { recursive: true });
+    mkdirSync(path.join(childDir, "tools"), { recursive: true });
+    writeFileSync(path.join(indefiniteDir, "instructions.md"), "Indefinite approvals.");
+    writeFileSync(path.join(indefiniteDir, "agent.ts"), 'export default { model: "mock", approvalTimeout: null };');
+    writeFileSync(
+      path.join(indefiniteDir, "tools", "forever_tool.ts"),
+      `import { defineTool } from "@nautilusengineering/teve";
+export default defineTool({
+  description: "Never expires.",
+  inputSchema: {},
+  approval: () => true,
+  execute: () => "ran-forever",
+});`
+    );
+    writeFileSync(
+      path.join(indefiniteDir, "tools", "quick_tool.ts"),
+      `import { defineTool } from "@nautilusengineering/teve";
+export default defineTool({
+  description: "Short override.",
+  inputSchema: {},
+  approval: { request: () => true, timeout: "5 seconds" },
+  execute: () => "ran-quick",
+});`
+    );
+    writeFileSync(path.join(childDir, "instructions.md"), "Child worker.");
+    writeFileSync(
+      path.join(childDir, "agent.ts"),
+      'export default { model: "mock", description: "Delegated worker", approvalTimeout: null };'
+    );
+    writeFileSync(
+      path.join(childDir, "tools", "child_gate.ts"),
+      `import { defineTool } from "@nautilusengineering/teve";
+export default defineTool({
+  description: "Child gate.",
+  inputSchema: {},
+  approval: () => true,
+  execute: () => "child-ran",
+});`
+    );
+    writeFileSync(path.join(shortDir, "instructions.md"), "Short approvals.");
+    writeFileSync(path.join(shortDir, "agent.ts"), 'export default { model: "mock", approvalTimeout: "10 seconds" };');
+    writeFileSync(
+      path.join(shortDir, "tools", "default_short.ts"),
+      `import { defineTool } from "@nautilusengineering/teve";
+export default defineTool({
+  description: "Uses agent short timeout.",
+  inputSchema: {},
+  approval: () => true,
+  execute: () => "ran-short",
+});`
+    );
+    writeFileSync(
+      path.join(shortDir, "tools", "forever_override.ts"),
+      `import { defineTool } from "@nautilusengineering/teve";
+export default defineTool({
+  description: "Overrides short timeout with indefinite wait.",
+  inputSchema: {},
+  approval: { request: () => true, timeout: null },
+  execute: () => "ran-override",
+});`
+    );
+
+    const timeoutRegistry = new AgentRegistry(timeoutRoot);
+    expect(await timeoutRegistry.load()).toEqual([]);
+    const clock = await TestWorkflowEnvironment.createTimeSkipping();
+    try {
+      const timerWorker = await createTeveWorker({
+        root: timeoutRoot,
+        registry: timeoutRegistry,
+        connection: clock.nativeConnection,
+        provider: createMockProvider().provider,
+      });
+      await timerWorker.runUntil(async () => {
+        const client = clock.client;
+
+        const foreverSession = { agent: "indefinite", session: "forever" };
+        expect((await collect(sendMessage(client, { ...foreverSession, auth, approvals: true, text: "call forever_tool {}" }))).at(-1)?.type)
+          .toBe("turn.paused");
+        const [foreverPending] = await pendingInteractions(client, foreverSession);
+        expect(foreverPending).toBeDefined();
+        expect(foreverPending?.expiresAt).toBeUndefined();
+        const foreverOffset = await sessionStreamOffset(client, foreverSession);
+        await clock.sleep(APPROVAL_TIMEOUT_MS * 2);
+        expect((await pendingInteractions(client, foreverSession)).map((row) => row.interactionId)).toEqual([foreverPending!.interactionId]);
+        await respond(client, { ...foreverSession, auth, answers: [{ interactionId: foreverPending!.interactionId, optionId: "approve" }] });
+        const foreverDone = await collect(streamTurn(client, foreverSession, foreverOffset));
+        expect(foreverDone).toContainEqual(expect.objectContaining({ type: "interaction.settled", outcome: "accepted" }));
+        expect(foreverDone.at(-1)).toMatchObject({ type: "turn.end", text: expect.stringContaining("ran-forever") });
+
+        const quickSession = { agent: "indefinite", session: "quick-override" };
+        expect((await collect(sendMessage(client, { ...quickSession, auth, approvals: true, text: "call quick_tool {}" }))).at(-1)?.type)
+          .toBe("turn.paused");
+        const [quickPending] = await pendingInteractions(client, quickSession);
+        expect(quickPending?.expiresAt).toBeTypeOf("number");
+        const quickOffset = await sessionStreamOffset(client, quickSession);
+        await clock.sleep(6_000);
+        const quickDone = await collect(streamTurn(client, quickSession, quickOffset));
+        expect(quickDone).toContainEqual(expect.objectContaining({ type: "interaction.settled", outcome: "expired" }));
+        expect(quickDone.at(-1)).toMatchObject({ type: "turn.end", text: expect.stringContaining("Tool approval expired") });
+
+        const shortSession = { agent: "short", session: "short-default" };
+        expect((await collect(sendMessage(client, { ...shortSession, auth, approvals: true, text: "call default_short {}" }))).at(-1)?.type)
+          .toBe("turn.paused");
+        const shortOffset = await sessionStreamOffset(client, shortSession);
+        await clock.sleep(11_000);
+        const shortDone = await collect(streamTurn(client, shortSession, shortOffset));
+        expect(shortDone).toContainEqual(expect.objectContaining({ type: "interaction.settled", outcome: "expired" }));
+
+        const overrideSession = { agent: "short", session: "forever-override" };
+        expect((await collect(sendMessage(client, { ...overrideSession, auth, approvals: true, text: "call forever_override {}" }))).at(-1)?.type)
+          .toBe("turn.paused");
+        const [overridePending] = await pendingInteractions(client, overrideSession);
+        expect(overridePending?.expiresAt).toBeUndefined();
+        const overrideOffset = await sessionStreamOffset(client, overrideSession);
+        await clock.sleep(APPROVAL_TIMEOUT_MS * 2);
+        await respond(client, { ...overrideSession, auth, answers: [{ interactionId: overridePending!.interactionId, optionId: "approve" }] });
+        const overrideDone = await collect(streamTurn(client, overrideSession, overrideOffset));
+        expect(overrideDone).toContainEqual(expect.objectContaining({ type: "interaction.settled", outcome: "accepted" }));
+        expect(overrideDone.at(-1)).toMatchObject({ type: "turn.end", text: expect.stringContaining("ran-override") });
+
+        const relaySession = { agent: "indefinite", session: "delegated-forever" };
+        expect((await collect(sendMessage(client, {
+          ...relaySession, auth, approvals: true, text: 'call worker {"message":"call child_gate {}"}',
+        }))).at(-1)?.type).toBe("turn.paused");
+        const [relayPending] = await pendingInteractions(client, relaySession, auth);
+        expect(relayPending?.request.kind).toBe("approval");
+        expect(relayPending?.expiresAt).toBeUndefined();
+        const relayOffset = await sessionStreamOffset(client, relaySession);
+        await clock.sleep(APPROVAL_TIMEOUT_MS * 2);
+        expect((await pendingInteractions(client, relaySession, auth)).map((row) => row.interactionId)).toEqual([relayPending!.interactionId]);
+        await respond(client, { ...relaySession, auth, answers: [{ interactionId: relayPending!.interactionId, optionId: "approve" }] });
+        const relayDone = await collect(streamTurn(client, relaySession, relayOffset));
+        expect(relayDone).toContainEqual(expect.objectContaining({ type: "interaction.settled", outcome: "accepted" }));
+        expect(relayDone).toContainEqual(expect.objectContaining({
+          type: "call.settled", outcome: "completed", output: expect.stringContaining("child-ran"),
+        }));
+        expect(relayDone.at(-1)?.type).toBe("turn.end");
+      });
+    } finally {
+      await clock.teardown();
+      rmSync(timeoutRoot, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

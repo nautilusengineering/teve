@@ -10,8 +10,8 @@ import { sessionWorkflowId } from "../client.js";
 import { AuthKey, ChannelInstrumentationKey, ContextContainer, ContinuationTokenKey, contextStorage, InitiatorAuthKey, OccurrenceIdKey, ScheduleIdKey, ScheduleInstanceKey, SessionIdKey, setSteeredBy, } from "../sandbox/shims/context.js";
 import { MESSAGE_UPDATE, SESSION_WORKFLOW, } from "../types.js";
 import { SCHEDULE_APP_AUTH } from "../vendor/eve/channel/schedule-auth.js";
-import { parseSchedulePayload, validateSchedulePayload } from "../vendor/eve/runtime/schedules/payload.js";
-import { scheduleDisplayName } from "../vendor/eve/runtime/schedules/record.js";
+import { parseSchedulePayload, validateSchedulePayload } from "../vendor/eve/schedules/runtime/payload.js";
+import { scheduleDisplayName } from "../vendor/eve/schedules/runtime/record.js";
 import { readScheduleCollectionSource } from "../vendor/eve/shared/schedule-collection-definition.js";
 import { createScheduleProviderContext, ScheduleHostKey } from "./shims/eve.js";
 export class PermanentScheduleError extends Error {

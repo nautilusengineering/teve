@@ -1,8 +1,8 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/sandbox/providers/vercel.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/sandbox/providers/vercel.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import type { VercelSandboxSession } from "../../public/sandbox/vercel.js";
-import { createVercelSandbox } from "../../execution/sandbox/bindings/vercel.js";
-import type { VercelCreateOptions } from "../../execution/sandbox/bindings/vercel-sdk-types.js";
+import { createVercelSandbox } from "../runtime/bindings/vercel.js";
+import type { VercelCreateOptions } from "../runtime/bindings/vercel-sdk-types.js";
 import {
   defineSandboxProvider,
   type SandboxProvider,
@@ -11,14 +11,14 @@ import {
 import type {
   VercelSandboxCreateOptions,
   VercelSandboxRuntimeOptions,
-} from "../../public/sandbox/vercel-sandbox.js";
+} from "../contracts/vercel-sandbox.js";
 
 /** Vercel create options plus `prepare`, which receives a {@link VercelSandboxSession}. */
 export type VercelSandboxEnvironmentOptions = WithPrepareOption<
   VercelSandboxCreateOptions,
   VercelSandboxSession
 >;
-export type { VercelSandboxRuntimeOptions } from "../../public/sandbox/vercel-sandbox.js";
+export type { VercelSandboxRuntimeOptions } from "../contracts/vercel-sandbox.js";
 
 /** Sandbox provider that runs each session's sandbox as a persistent Vercel Sandbox. */
 export const VercelSandbox: SandboxProvider<

@@ -21,7 +21,7 @@ import {
   type ReadFrom,
   type SessionInput,
 } from "../src/types.js";
-import { invocationOwnerKey } from "../src/vendor/eve/internal/invocation/metadata.js";
+import { invocationOwnerKey } from "../src/vendor/eve/execution/invocation/metadata.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
 import { copyFixture } from "./helpers.js";
 import { createMockProvider } from "./mock-model.js";

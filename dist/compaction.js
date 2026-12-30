@@ -13,6 +13,7 @@ const DEGRADE_SLACK_CHARS = 64;
 const MIN_CLIP_CHARS = 40;
 const SUMMARY_REQUEST_SHARE = 0.9;
 const IMAGE_TOKENS = 4_784;
+const PREPARED_COMPACTION_CARRY_BYTES = 256 * 1024;
 export const CHECKPOINT_MARKER = "Summary of our conversation so far:";
 export const RESUMPTION_MESSAGE = "Continue.";
 const SYSTEM_PROMPT = `You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
@@ -34,6 +35,7 @@ export const HANDOFF_REQUEST = `${SYSTEM_PROMPT}\n\n${CHECKPOINT_PROMPT}`;
 const CAPPED_RESULT_PREFIX = "[Truncated by teve: tool result reduced during context compaction. Re-run the tool if you need the full output.]\n\n";
 const NO_SUMMARY = "(The summary did not fit in the context window.)";
 const OMITTED_FILE_NOTE = "[teve: a file in this message was omitted during context compaction: it is too large for the context window.]";
+export const COMPACTION_STRATEGIES = ["auto", "native", "text"];
 export function compactionLimits(settings) {
     const window = settings.contextWindow;
     const threshold = window === undefined ? UNKNOWN_WINDOW_THRESHOLD : Math.max(1, Math.floor(window * settings.threshold));
@@ -42,6 +44,9 @@ export function compactionLimits(settings) {
         threshold,
         target: Math.min(threshold, Math.floor((window ?? UNKNOWN_WINDOW_THRESHOLD) * TARGET_SHARE)),
         summary: summaryWindow ?? window ?? UNKNOWN_WINDOW_THRESHOLD,
+        ...(settings.backgroundThreshold !== undefined && {
+            background: Math.floor((threshold * settings.backgroundThreshold) / settings.threshold),
+        }),
     };
 }
 const ratioOf = (state) => state.estimateRatio ?? DEFAULT_ESTIMATE_RATIO;
@@ -91,13 +96,32 @@ export function withMeasurement(state, call) {
 export function afterCompaction(state, stage) {
     return { ...(state.estimateRatio !== undefined && { estimateRatio: state.estimateRatio }), lastStage: stage };
 }
+export const conversationTokens = (messages, state, overhead = 0) => Math.ceil((estimateTokens(messages) + overhead) * ratioOf(state));
+export function startsWithMessages(messages, prefix) {
+    return (prefix.length <= messages.length &&
+        prefix.every((message, index) => {
+            const other = messages[index];
+            return message === other || JSON.stringify(message) === JSON.stringify(other);
+        }));
+}
+export function carriedCompaction(prepared, messages) {
+    const outcome = prepared?.outcome;
+    if (prepared === undefined || outcome === undefined || outcome === "failed")
+        return undefined;
+    if (utf8Length(JSON.stringify(outcome)) > PREPARED_COMPACTION_CARRY_BYTES)
+        return undefined;
+    if (!startsWithMessages(messages, prepared.prefix))
+        return undefined;
+    return { ...outcome, profile: prepared.profile, covers: prepared.prefix.length };
+}
 export class CompactionOverLimitError extends Error {
     name = "CompactionOverLimitError";
 }
 const overLimit = (room) => new CompactionOverLimitError(`The agent's instructions and tools leave only ~${Math.max(0, room)} tokens for the conversation, too few to compact it. Shorten the instructions, remove tools, or raise \`compaction.threshold\`.`);
 const user = (content) => ({ role: "user", content });
 const isFramework = (message) => message.role === "user" && (message.content === CHECKPOINT_MARKER || message.content === RESUMPTION_MESSAGE);
-export async function compactMessages(messages, state, limits, summarize, overhead = 0) {
+export async function compactMessages(messages, state, limits, summarize, overhead = 0, options) {
+    const idle = options?.idle === true;
     const { conversation, previousCheckpoint } = extractPreviousCheckpoint(messages);
     // The limits are in tokens as the provider counts them. The messages are measured by estimate,
     // so each limit becomes an estimate, and the instructions and the tools come off it.
@@ -109,24 +133,25 @@ export async function compactMessages(messages, state, limits, summarize, overhe
     const budget = Math.min(KEPT_TAIL_TOKENS, Math.floor(room / 2));
     const capped = capToolResults(conversation);
     // The message that the model answers. A compaction that drops it from the kept messages puts it back.
-    const currentIndex = capped.findLastIndex((message) => message.role === "user" && !isFramework(message));
-    const current = capped[currentIndex];
+    const currentIndex = idle ? -1 : capped.findLastIndex((message) => message.role === "user" && !isFramework(message));
+    const current = currentIndex < 0 ? undefined : capped[currentIndex];
     const fit = current === undefined ? undefined : fitCurrentMessage(current, budget);
     const replay = fit?.replay ?? current;
     let keep = selectRecentWindowSize(capped, budget);
     if (replay !== undefined && currentIndex < capped.length - keep) {
         keep = selectRecentWindowSize(capped, Math.max(0, budget - estimateTokens([replay])));
     }
+    const finalize = (candidate, request, limit) => idle ? candidate : resumeAfter(candidate, request, limit);
     const within = (candidate) => estimateTokens(candidate) <= room;
     const noFiles = current === undefined ? undefined : omitFiles(current);
     const floorCut = noFiles === undefined ? undefined : fitCurrentMessage(noFiles, 1)?.replay;
     const floorRequest = noFiles !== undefined && floorCut !== undefined && estimateTokens([floorCut]) < estimateTokens([noFiles])
         ? floorCut
         : noFiles;
-    const floor = resumeAfter(checkpointHead(""), floorRequest, Number.POSITIVE_INFINITY);
+    const floor = finalize(checkpointHead(""), floorRequest, Number.POSITIVE_INFINITY);
     if (!within(floor))
         throw overLimit(room);
-    const { recent } = splitForCompaction(capped, keep);
+    const { recent } = splitForCompaction(capped, keep, idle);
     const summary = await summarize(createCompactionPrompt({
         messages: fit === undefined ? capped : capped.map((message, index) => (index === currentIndex ? fit.cut : message)),
         previousCheckpoint,
@@ -134,22 +159,22 @@ export async function compactMessages(messages, state, limits, summarize, overhe
     }));
     const reachesTarget = (candidate) => estimateTokens(candidate) <= targetRoom;
     // A compaction that follows one that was not enough starts with the next smaller option.
-    const start = state.lastStage === undefined ? "tail" : state.lastStage === "tail" ? "text-tail" : "summary-only";
+    const start = state.lastStage === undefined || state.lastStage === "native" ? "tail" : state.lastStage === "tail" ? "text-tail" : "summary-only";
     if (start === "tail") {
-        const verbatim = resumeAfter([...checkpointHead(summary), ...withoutReasoning(recent)], replay, room);
+        const verbatim = finalize([...checkpointHead(summary), ...withoutReasoning(recent)], replay, room);
         if (reachesTarget(verbatim))
             return { messages: verbatim, stage: "tail" };
     }
     if (start !== "summary-only") {
-        const stripped = resumeAfter([...checkpointHead(summary), ...withoutToolMessages(recent)], replay, room);
+        const stripped = finalize([...checkpointHead(summary), ...withoutToolMessages(recent)], replay, room);
         if (reachesTarget(stripped))
             return { messages: stripped, stage: "text-tail" };
     }
-    const noTail = resumeAfter(checkpointHead(summary), replay, room);
+    const noTail = finalize(checkpointHead(summary), replay, room);
     if (within(noTail))
         return { messages: noTail, stage: "summary-only" };
     const withClippedSummary = (request) => {
-        const build = (chars) => resumeAfter(checkpointHead(chars < MIN_CLIP_CHARS ? sliceUtf16Safe(summary, chars) : clipMiddle(summary, chars)), request, room);
+        const build = (chars) => finalize(checkpointHead(chars < MIN_CLIP_CHARS ? sliceUtf16Safe(summary, chars) : clipMiddle(summary, chars)), request, room);
         if (!within(build(0)))
             return undefined;
         let low = 0;
@@ -166,7 +191,7 @@ export async function compactMessages(messages, state, limits, summarize, overhe
     const clipped = withClippedSummary(replay);
     if (clipped !== undefined)
         return { messages: clipped, stage: "summary-only" };
-    const requestBudget = room - estimateTokens(resumeAfter(checkpointHead(""), undefined, room));
+    const requestBudget = room - estimateTokens(finalize(checkpointHead(""), undefined, room));
     const request = noFiles === undefined ? undefined : (fitCurrentMessage(noFiles, requestBudget)?.replay ?? noFiles);
     return {
         messages: withClippedSummary(request) ?? withClippedSummary(floorRequest) ?? floor,
@@ -207,12 +232,15 @@ function selectRecentWindowSize(messages, budget) {
     return keep;
 }
 /** Splits off the last `keep` messages. The kept part never starts with the result of a call that was cut off. */
-function splitForCompaction(messages, keep) {
+function splitForCompaction(messages, keep, idle = false) {
     if (keep <= 0)
         return { older: [...messages], recent: [] };
     let split = messages.length - keep;
-    while (split < messages.length && opensWithEarlierResult(messages[split]))
+    while (split < messages.length &&
+        (opensWithEarlierResult(messages[split]) ||
+            (idle && messages[split].role === "assistant"))) {
         split += 1;
+    }
     return { older: messages.slice(0, split), recent: messages.slice(split) };
 }
 function opensWithEarlierResult(message) {

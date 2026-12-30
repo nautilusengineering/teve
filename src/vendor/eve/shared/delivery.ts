@@ -1,7 +1,7 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/shared/delivery.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/shared/delivery.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import type { SessionStreamEvent } from "../protocol/session-event.js";
-import type { Interaction } from "../protocol/session-projection/reader.js";
+import type { Interaction } from "../protocol/session-projection/tables.js";
 import type { RequestStatus } from "../protocol/session-projection/request-status.js";
 import type { DeliveryOutcome } from "../protocol/session-events/families/delivery.js";
 import type { ErrorInfo } from "../protocol/session-events/envelope.js";

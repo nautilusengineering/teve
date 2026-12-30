@@ -35,6 +35,10 @@ export const requireCompiledBundle = (_context) => ({
     compiledArtifactsSource: undefined,
 });
 export const installedDurableHost = () => undefined;
+export const installedInProcessRuntime = () => undefined;
+export const activeSessionRuntime = (_input) => {
+    throw new Error("teve has no eve session runtime.");
+};
 export const vercelScheduleProvider = temporalScheduleProvider;
 export function defineSchedule(definition) {
     return definition;
