@@ -1472,7 +1472,12 @@ export default defineTool({
     expect(writeStats.peak).toBe(1);
 
     const workflowId = sessionWorkflowId({ agent: "parallel-coder", session: "parallel-burst" });
-    const history = await client.workflow.getHandle(workflowId).fetchHistory();
+    const { raw } = await client.workflow.getHandle(workflowId).describe();
+    const runId = raw.workflowExecutionInfo?.firstRunId;
+    expect(runId).toBeTruthy();
+    const history = await client.workflow.getHandle(workflowId, runId).fetchHistory();
+    expect(history.events?.filter(({ activityTaskScheduledEventAttributes: activity }) =>
+      activity?.activityType?.name === "runTool")).toHaveLength(6);
     await expect(
       Worker.runReplayHistory(
         {
