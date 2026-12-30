@@ -325,6 +325,18 @@ export interface TeveConfig {
   toolArtifacts?: ToolArtifactStorage;
 }
 
+export interface RemoteAgentDefinition {
+  description: string;
+  agent: string;
+  taskQueue: string;
+  authorize(auth: SessionAuthContext): boolean;
+  tool?: false;
+}
+
+export function defineRemoteAgent(config: RemoteAgentDefinition) {
+  return { ...config, kind: "remote" as const };
+}
+
 export const defineAgent = (config: AgentConfig): AgentConfig => config;
 
 // eve's mark for a disabled tool. An agent's files import teve from the built package while tests

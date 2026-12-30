@@ -327,6 +327,21 @@ export interface TeveConfig {
     temporal?: string;
     toolArtifacts?: ToolArtifactStorage;
 }
+export interface RemoteAgentDefinition {
+    description: string;
+    agent: string;
+    taskQueue: string;
+    authorize(auth: SessionAuthContext): boolean;
+    tool?: false;
+}
+export declare function defineRemoteAgent(config: RemoteAgentDefinition): {
+    description: string;
+    agent: string;
+    taskQueue: string;
+    authorize(auth: SessionAuthContext): boolean;
+    tool?: false;
+    kind: "remote";
+};
 export declare const defineAgent: (config: AgentConfig) => AgentConfig;
 declare const DISABLED_TOOL: unique symbol;
 /** What `disableTool` returns. */

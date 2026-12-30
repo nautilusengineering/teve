@@ -1,5 +1,6 @@
 export type {
   AgentConfig,
+  RemoteAgentDefinition,
   CompactionConfig,
   CompactionStrategy,
   DisabledTool,
@@ -30,6 +31,7 @@ export type {
 } from "./define.js";
 export {
   defineAgent,
+  defineRemoteAgent,
   defineConfig,
   defineDynamic,
   defineInstructions,

@@ -26,7 +26,8 @@ export function taskOwner(auth: SessionAuthContext | null): string {
 }
 
 export function sameChild(a: ChildBinding, b: ChildBinding | undefined | null): boolean {
-  return a.version === b?.version && a.parent.sessionId === b.parent?.sessionId && a.parent.callId === b.parent?.callId &&
+  return a.version === b?.version && a.route === b.route && a.specialistModel === b.specialistModel &&
+    a.parent.sessionId === b.parent?.sessionId && a.parent.callId === b.parent?.callId &&
     a.parentRunId === b.parentRunId && a.taskId === b.taskId && a.childId === b.childId && a.workflowId === b.workflowId;
 }
 

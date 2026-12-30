@@ -93,6 +93,9 @@ export function stepDelta(previous: AgentManifest, next: AgentManifest): Dynamic
   const channel = next.dynamicDefinitions?.channel;
   return {
     ...(revisionChanged && { revision }),
+    ...(previous.tasks?.dynamic && !equal(previous.tasks.targets, next.tasks?.targets) && {
+      taskTargets: next.tasks?.targets ?? [],
+    }),
     ...(set.length > 0 && { settings: Object.fromEntries(set.map((key) => [key, next[key]])) }),
     ...(clear.length > 0 && { clearSettings: clear }),
     ...((tools.length > 0 || remove.length > 0 || order !== undefined) && {
@@ -118,6 +121,7 @@ export function applyStepDelta(previous: AgentManifest, snapshotId: string, delt
 
   const revision = delta.revision ?? descriptor.revision;
   const next = { ...previous, ...delta.settings };
+  if (next.tasks?.dynamic && delta.taskTargets) next.tasks = { ...next.tasks, targets: delta.taskTargets };
   for (const key of delta.clearSettings ?? []) Reflect.deleteProperty(next, key);
   const tools = new Map(previous.tools.map((tool) => [tool.name, tool]));
   for (const tool of delta.tools?.set ?? []) tools.set(tool.name, tool);

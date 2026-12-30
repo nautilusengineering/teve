@@ -388,6 +388,7 @@ export interface DynamicDefinitionsManifest {
 }
 export type DynamicStepSettings = Pick<AgentManifest, "model" | "instructions" | "systemBlocks" | "userInstructions" | "sandbox" | "reasoning" | "maxOutputTokens" | "inlineToolAuth" | "compaction" | "modelProfile" | "providerOptions" | "summaryProviderOptions" | "approvalTimeoutMs">;
 export interface DynamicStepDelta {
+    taskTargets?: TaskCatalog["targets"];
     revision?: string;
     settings?: Partial<DynamicStepSettings>;
     clearSettings?: (keyof DynamicStepSettings)[];

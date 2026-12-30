@@ -405,6 +405,7 @@ export type DynamicStepSettings = Pick<AgentManifest,
   "compaction" | "modelProfile" | "providerOptions" | "summaryProviderOptions" | "approvalTimeoutMs">;
 
 export interface DynamicStepDelta {
+  taskTargets?: TaskCatalog["targets"];
   revision?: string;
   settings?: Partial<DynamicStepSettings>;
   clearSettings?: (keyof DynamicStepSettings)[];

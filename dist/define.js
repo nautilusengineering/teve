@@ -9,6 +9,9 @@ export function defineDynamic(resolve) {
 }
 export const isDynamic = (value) => typeof value === "object" && value !== null && Reflect.get(value, DYNAMIC) === true;
 const AUTHORED_WORKFLOW_TOOL = Symbol.for("teve.authored-workflow-tool");
+export function defineRemoteAgent(config) {
+    return { ...config, kind: "remote" };
+}
 export const defineAgent = (config) => config;
 // eve's mark for a disabled tool. An agent's files import teve from the built package while tests
 // run teve from source, and both copies must read the same mark.

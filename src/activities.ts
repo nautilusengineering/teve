@@ -637,6 +637,9 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
           memos: agent.dynamicConnectionSources.map((file) => [file, memos?.forSource(file)]),
         }
       : undefined;
+    const delegation = agent.manifest.tasks?.dynamic && (tool.workflow === "agent" || tool.workflow === "program")
+      ? agent.manifest.tasks.targets.filter((target) => tool.workflow === "program" || target.name === tool.name)
+      : undefined;
     const deferredMeta =
       deferredEntries !== undefined && deferredEntries.length > 0
         ? dynamicConnectionMeta !== undefined
@@ -655,7 +658,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       version: offeringVersion(
         declaration, source, memos?.forSource(source), sourceDigest, skills,
         bundleDigest === undefined && policyDigest === undefined ? undefined : executable,
-        deferredMeta,
+        delegation ?? deferredMeta,
       ),
     };
   }
@@ -941,7 +944,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
     const added = await Promise.all(
       [...tools].map(async ([toolName, tool]) => {
         const { $schema: _dialect, ...inputSchema } = (await tool.schema.jsonSchema) as Record<string, unknown>;
-        const endsTurn = tool.definition.endsTurn === true && agent.specialist === undefined;
+        const endsTurn = tool.definition.endsTurn === true && agent.specialist === undefined && agent.dynamicSpecialist === undefined;
         return {
           name: toolName,
           description: endsTurnDescription(tool.definition.description, endsTurn),

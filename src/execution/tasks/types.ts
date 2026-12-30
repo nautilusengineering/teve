@@ -6,6 +6,8 @@ import type { InteractionOutcome } from "../../vendor/eve/protocol/session-event
 import type { SessionAuthContext } from "../../channels/shims/channel.js";
 
 export interface TaskTarget {
+  specialistModel?: string;
+  route?: string;
   name: string;
   description: string;
   agent: string;
@@ -15,6 +17,7 @@ export interface TaskTarget {
 export interface TaskCatalog {
   version: 1;
   targets: TaskTarget[];
+  dynamic?: true;
   historyBytes?: number;
 }
 
@@ -24,6 +27,8 @@ export interface ParentSession {
 }
 
 export interface ChildBinding {
+  specialistModel?: string;
+  route?: string;
   version: 1;
   parent: ParentSession;
   taskId: string;

@@ -2057,8 +2057,9 @@ export async function agentSession(input) {
                 if (manifest.program.mode === "execute" && (steered > 0 || heldSteers.length > 0)) {
                     throw new Error("The program was interrupted by a steering message.");
                 }
+                const targets = taskCatalog?.targets ?? [];
                 return await executeProgramTool(manifest.program, value.js, request, {
-                    runtime: tasks, identity: taskIdentity, targets: taskCatalog?.targets ?? [], schedule: taskSchedule,
+                    runtime: tasks, identity: taskIdentity, targets, schedule: taskSchedule,
                     ask: (call, question) => tools.ask({ ...call, ...(wf.patched("clean-up-program-prompts") && { program: true }) }, question, true),
                     publish: events.publish,
                     cancelled: () => running?.cancelledBy !== undefined,
@@ -2070,7 +2071,7 @@ export async function agentSession(input) {
                         wf.patched("retain-background-program-offering") && { pinOffering: pinProgramOffering }),
                     ...(request.approval !== undefined && {
                         async callAgent(callId, host) {
-                            const target = taskCatalog?.targets.find(({ name }) => name === host.target);
+                            const target = targets.find(({ name }) => name === host.target);
                             if (target === undefined)
                                 throw new Error("This subagent is unavailable.");
                             let started = false;
@@ -3883,7 +3884,7 @@ export async function agentSession(input) {
                             throw new Error("Managed subagents require the native harness.");
                         }
                     }
-                    if ((hasProgram || tasks !== undefined || agent.tasks?.targets.some(({ exposed }) => exposed)) &&
+                    if ((hasProgram || tasks !== undefined || agent.tasks?.dynamic || agent.tasks?.targets.some(({ exposed }) => exposed)) &&
                         new Set(batchCallers.map(taskOwner)).size <= 1) {
                         tasks ??= new TaskRuntime(undefined, info, publishTask);
                         taskIdentity = turnIdentity(messageCaller(batch[batch.length - 1]));
@@ -4274,6 +4275,8 @@ export async function agentSession(input) {
                                                 } }),
                                         })),
                                     };
+                                    if (taskCatalog?.dynamic)
+                                        taskCatalog = effective.tasks;
                                     protect(effective);
                                     const stepAnnouncements = pendingUserInstructions(effective.userInstructions);
                                     if (stepAnnouncements.length > 0) {

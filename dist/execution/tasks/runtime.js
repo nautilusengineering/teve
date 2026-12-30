@@ -228,8 +228,10 @@ export class TaskRuntime {
             throw new Error("A delegated request needs a message.");
         const started = input.taskId === undefined;
         const task = started ? oneShot ?? this.create(target, callId, owner, initiator, request.agent) : this.owned(input.taskId, identity, target.name);
-        if (task === undefined || task.target.agent !== target.agent || (!started && task.oneShot))
+        if (task === undefined || task.target.agent !== target.agent || (!started && task.oneShot) ||
+            task.binding.route !== target.route || task.binding.specialistModel !== target.specialistModel) {
             throw new Error("UNKNOWN_TASK: no matching task is available.");
+        }
         if (!started && this.hasQueuedResult(task.binding.taskId))
             throw new Error("The task has an unread result. Wait for it before resuming.");
         if (!started && this.idleExpired(task)) {
@@ -296,6 +298,8 @@ export class TaskRuntime {
         return {
             binding: {
                 version: 1, taskId, childId,
+                ...(target.route !== undefined && { route: target.route }),
+                ...(target.specialistModel !== undefined && { specialistModel: target.specialistModel }),
                 parent: { sessionId: this.info.workflowId, callId },
                 parentRunId: this.info.firstExecutionRunId,
                 workflowId: taskWorkflowId(this.info.firstExecutionRunId, childId),
