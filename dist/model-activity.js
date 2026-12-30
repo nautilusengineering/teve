@@ -521,7 +521,6 @@ export async function streamModel(model, options, streamingTopic, credential) {
         try {
             const stream = __addDisposableResource(env_2, WorkflowStreamClient.fromWithinActivity({ batchInterval: "100 milliseconds" }), true);
             const events = stream.topic(streamingTopic);
-            // A retry streams the step again from its start. Readers drop what the earlier attempts streamed.
             if (context.info.attempt > 1 || credential?.restart)
                 events.publish(encoder.encode(JSON.stringify({ type: MODEL_RESTART })));
             const { visible, check, flush } = modelStreamGuard(credential, (part) => events.publish(encoder.encode(JSON.stringify(part))));
@@ -540,9 +539,6 @@ export async function streamModel(model, options, streamingTopic, credential) {
             const textMetadata = new Map();
             const noteText = (part) => textMetadata.set(part.id, mergeMetadata(textMetadata.get(part.id), part.providerMetadata));
             const reasoning = new Map();
-            // A provider can put a reasoning block's metadata on any of its parts. Anthropic sends the thinking
-            // signature on a delta and redacted data on the start, and nothing on the end. The next call needs both
-            // to replay the block.
             const reasoningMetadata = new Map();
             const noteReasoning = (part) => reasoningMetadata.set(part.id, mergeMetadata(reasoningMetadata.get(part.id), part.providerMetadata));
             for await (const part of streamed.stream) {
@@ -616,7 +612,6 @@ export async function streamModel(model, options, streamingTopic, credential) {
                         break;
                 }
             }
-            // The error is untyped, so the retry policy decides, as it does for an error that `doGenerate` throws.
             if (failure !== undefined) {
                 throw ApplicationFailure.retryable(`Model stream emitted an error part${finished ? "" : " and ended without a finish part"}: ${failure.error}`);
             }
