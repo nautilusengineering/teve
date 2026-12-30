@@ -10,7 +10,7 @@ import { contextScopeValue, withContextScopeValue } from "../sandbox/shims/conte
 import { buildInvocationAttributes } from "../vendor/eve/execution/invocation/metadata.js";
 import { textOf } from "./deliver.js";
 import { answerDeliveryId } from "./session-lines.js";
-import { SessionNotActiveError, } from "./shims/channel.js";
+import { SessionNotActiveError, turnPolicyInput, } from "./shims/channel.js";
 // Share the route's async context between the compiled package and modules loaded directly from source.
 const SESSION_HOST = Symbol.for("teve.session-host-storage");
 export const withSessionHost = (host, route) => withContextScopeValue(SESSION_HOST, host, route);
@@ -117,7 +117,7 @@ export function sessionOperations(host) {
                     ...(options.clientToolsAllowedByChannel && { clientToolsAllowedByChannel: true }),
                     ...(options.context !== undefined && { context: options.context }),
                     ...(options.ephemeralContext !== undefined && { ephemeralContext: options.ephemeralContext }),
-                    ...(options.turnPolicy !== undefined && { turnPolicy: options.turnPolicy }),
+                    ...turnPolicyInput(options.turnPolicy),
                     ...(options.interactionTransport === "http" && {
                         interactionTransport: "http",
                         ...(options.admissionOnly !== false && { admissionOnly: true }),
@@ -325,7 +325,7 @@ export function sessionOperations(host) {
                     ...(input.input?.clientToolsAllowedByChannel && { clientToolsAllowedByChannel: true }),
                     ...(input.input?.context !== undefined && { context: input.input.context }),
                     ...(input.input?.ephemeralContext !== undefined && { ephemeralContext: input.input.ephemeralContext }),
-                    ...(input.input?.turnPolicy !== undefined && { turnPolicy: input.input.turnPolicy }),
+                    ...turnPolicyInput(input.input?.turnPolicy),
                     ...(input.interactionTransport === "http" && {
                         interactionTransport: "http",
                         ...(input.admissionOnly !== false && { admissionOnly: true }),

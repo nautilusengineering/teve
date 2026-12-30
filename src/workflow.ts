@@ -4059,9 +4059,11 @@ export async function agentSession(input: SessionInput): Promise<void> {
 
       // Other verified senders in the same task scope can steer without owning its tasks or interactions.
       const owner = taskIdentity?.current;
-      const collaborator = (held ?? running?.prospectiveApproval)?.delegatedSteering !== undefined &&
-        identified(owner) && identified(auth) && !samePrincipal(owner, auth) && sameTaskAuthScope(owner, auth) &&
-        asked === undefined && signIns.size === 0;
+      const retained = outsideTaskOwner && message.retainTurnCaller === true && !explicitTurn && !duringApproval;
+      const collaborator = identified(owner) && identified(auth) && asked === undefined && signIns.size === 0 &&
+        ((retained && wf.patched("steer-retaining-turn-caller")) ||
+          ((held ?? running?.prospectiveApproval)?.delegatedSteering !== undefined &&
+            !samePrincipal(owner, auth) && sameTaskAuthScope(owner, auth)));
       if (message.turnPolicy === "idle" || (outsideTaskOwner && !collaborator && !typedLocalApproval) ||
           (taskIdentity !== undefined && JSON.stringify(message.schedule) !== JSON.stringify(taskSchedule))) {
         deferred.push(message);

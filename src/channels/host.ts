@@ -53,6 +53,7 @@ import {
   type RouteDefinition,
   type RouteHandlerArgs,
   SessionNotActiveError,
+  turnPolicyInput,
 } from "./shims/channel.js";
 
 const log = createLogger("channels");
@@ -228,9 +229,8 @@ export function channelFrom(
       },
       async send(message, sent = {}) {
         const policy = sent.turnPolicy ?? handoff?.turnPolicy ?? registry.get(agent).channels.get(channel)?.turnPolicy;
-        const mode = typeof policy === "object" ? policy.mode : policy;
-        const matchCaller = handoff !== undefined && mode !== "queue" &&
-          !(typeof policy === "object" && policy.mode === "steer" && policy.principal === "retain");
+        const turn = turnPolicyInput(policy);
+        const matchCaller = handoff !== undefined && turn.turnPolicy !== "queue" && turn.retainTurnCaller === undefined;
         const history = validateSessionHistory(sent.history);
         if (history?.some((entry) => entry.text === undefined)) {
           throw new InvalidSessionHistoryError("teve session history supports plain text entries only.");
@@ -241,7 +241,7 @@ export function channelFrom(
           channel: { name: channel, state: sent.state, auth: sent.auth ?? null },
           ...(sent.context !== undefined && { context: sent.context }),
           ...(sent.ephemeralContext !== undefined && { ephemeralContext: sent.ephemeralContext }),
-          ...(mode !== undefined && { turnPolicy: mode }),
+          ...turn,
           ...(matchCaller && { matchSteeringCaller: true }),
           ...(sent.metadata !== undefined && { metadata: sent.metadata }),
           ...(schedule !== undefined && { schedule }),

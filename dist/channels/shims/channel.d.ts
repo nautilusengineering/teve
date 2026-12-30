@@ -93,6 +93,7 @@ export type ChannelTurnPolicy = TurnPolicy | {
     readonly mode: "steer";
     readonly principal?: "match" | "retain";
 };
+export declare function turnPolicyInput(policy: ChannelTurnPolicy | undefined): Pick<MessageInput, "turnPolicy" | "retainTurnCaller">;
 export type ChannelHandoffOptions = Pick<ChannelSendOptions, "context" | "history" | "idempotencyKey" | "metadata" | "outputSchema" | "title" | "turnPolicy"> & {
     readonly auth: SessionAuthContext | null;
 };
@@ -146,7 +147,7 @@ export interface SessionSendOptions {
     /** Names the delivery. The session answers each name once, so a second send with it starts no second turn. */
     readonly deliveryId?: string;
     readonly idempotencyKey?: string;
-    readonly turnPolicy?: TurnPolicy;
+    readonly turnPolicy?: ChannelTurnPolicy;
     readonly history?: readonly SessionHistoryMessage[];
     readonly outputSchema?: JsonObject;
     readonly title?: string;
@@ -210,7 +211,7 @@ export interface RunInput {
         readonly outputSchema?: JsonObject;
         readonly context?: readonly string[];
         readonly ephemeralContext?: readonly string[];
-        readonly turnPolicy?: TurnPolicy;
+        readonly turnPolicy?: ChannelTurnPolicy;
     };
 }
 export interface RunHandle {

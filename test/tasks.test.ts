@@ -671,6 +671,33 @@ describe("managed tasks on a native session", () => {
     expect(await other.result()).toEqual({ type: "reply", text: "Other tenant's turn." });
   }, 25_000);
 
+  test("a retaining message joins a task turn as input, and waits while an approval is open", async () => {
+    const retain = (session: string, text: string) =>
+      parent(session).startUpdate(MESSAGE_UPDATE, {
+        args: [{ id: crypto.randomUUID(), text, auth: bob, turnPolicy: "steer", retainTurnCaller: true }],
+        waitForStage: "ACCEPTED",
+      });
+    const observed: SessionOutput[] = [];
+    const initial = send("retain", "delegate:hold-retain", alice, (event) => observed.push(event));
+    await expect.poll(() => sawHold(observed), { timeout: 10_000 }).toBe(true);
+    const joined = await retain("retain", "correct");
+    await expect.poll(() => observed.some((event) => event.type === "message.user" && event.text === "correct"), { timeout: 5_000 }).toBe(true);
+    await expect.poll(() => observed.some((event) => event.type === "tool.result" && typeof event.output === "string" && event.output.startsWith("Sent to task ")), { timeout: 5_000 }).toBe(true);
+    childReleases.get("hold-retain")!();
+    expect((await initial).flatMap((event) => event.type === "call.settled" && "output" in event ? [event.output] : [])).toContain("You said: correction request");
+    expect(await joined.result()).toMatchObject({ type: "reply" });
+
+    const ref = { agent: "main", session: "retain-approval" };
+    const paused = await send(ref.session, "delegate:call gated {}", alice, undefined, "main", true);
+    const opened = paused.find((event) => event.type === "interaction.opened")!;
+    const waiting = await retain(ref.session, "other");
+    expect(await pendingInteractions(env.client, ref, alice)).toEqual([
+      expect.objectContaining({ interactionId: opened.interactionId }),
+    ]);
+    await respond(env.client, { ...ref, auth: alice, answers: [{ interactionId: opened.interactionId, optionId: "deny" }] });
+    expect(await waiting.result()).toEqual({ type: "reply", text: "Other tenant's turn." });
+  }, 25_000);
+
   test("a held message stays in the conversation after its model step is cancelled", async () => {
     const session = "cancel-steer";
     const ref = { agent: "main", session };

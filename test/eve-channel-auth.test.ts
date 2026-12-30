@@ -4,7 +4,7 @@ import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime } from "@temporalio/worker";
 import { expect, test, vi } from "vitest";
 import { sessionOperations, withSessionHost } from "../src/channels/session.js";
-import { attachRouteSessionCreator, type RouteHandlerArgs } from "../src/channels/shims/channel.js";
+import { attachRouteSessionCreator, type RouteHandlerArgs, turnPolicyInput } from "../src/channels/shims/channel.js";
 import { temporalCliPath } from "../src/connect.js";
 import { DEFAULT_TASK_QUEUE } from "../src/types.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
@@ -93,6 +93,28 @@ test("onMessage sees the verified caller and may override or drop context before
   expect(captured).toHaveLength(2);
   expect(captured[0]).toMatchObject({ auth: caller, input: { ephemeralContext: ['{"trusted":true}'] } });
   expect(captured[1]).not.toHaveProperty("input.ephemeralContext");
+});
+
+test("only onMessage can let a message retain the turn's caller", async () => {
+  const caller = { authenticator: "app", principalId: "verified", principalType: "user", attributes: {} };
+  const retain = { mode: "steer", principal: "retain" } as const;
+  const route = createRoute(eveChannel({
+    auth: () => caller,
+    onMessage: (ctx, message) => ({ auth: defaultEveAuth(ctx), ...(message === "trusted" && { turnPolicy: retain }) }),
+  }));
+  const captured: unknown[] = [];
+  const args = attachRouteSessionCreator({} as RouteHandlerArgs, async (input) => {
+    captured.push(input.input?.turnPolicy);
+    return { sessionId: "eve-test" };
+  });
+  const host = { agent: "test", channel: "eve", taskQueue: DEFAULT_TASK_QUEUE, client: {} as never };
+  for (const message of ["trusted", "untrusted"]) {
+    const request = new Request("http://localhost/eve/v1/session", { method: "POST", body: JSON.stringify({ message, turnPolicy: retain }) });
+    expect((await withSessionHost(host, () => route.handler(request, args))).status).toBe(200);
+  }
+  expect(captured).toEqual([retain, undefined]);
+  expect(turnPolicyInput(retain)).toEqual({ turnPolicy: "steer", retainTurnCaller: true });
+  expect(turnPolicyInput({ mode: "steer" })).toEqual({ turnPolicy: "steer" });
 });
 
 test("HTTP approval and turn controls use verified issuer and responder identities", async () => {

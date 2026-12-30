@@ -268,7 +268,7 @@ The input and output schemas accept objects, arrays, strings, numbers, integers,
 - `endsTurn(output)` ends the turn after all calls finish only if it returns `true`. If it throws, the turn continues. Only `endsTurn: true` adds a model hint. Calls fail while a task works. Ending a structured turn without an answer fails. Claude Code refuses it.
 
 - A delegated tool reads its parent from `ctx.session.parent`. Teve's tool session has no `predecessor` or `schedule` field.
-- eve starts a turn of its own for a message from another caller. In teve, such a message [joins the turn that runs](#a-message-during-a-turn). `session.auth.current` is the new sender from the moment that the message arrives. On turns that pin the requester for approvals, client tools, or tasks, tool calls keep the pinned identity. `session.turn.id` and `session.turn.sequence` stay the same.
+- eve starts a turn of its own for a message from another caller. In teve, such a message [can join the turn that runs](#a-message-during-a-turn). `session.auth.current` is then the new sender. On turns that pin the requester for approvals, client tools, or tasks, tool calls keep the pinned identity. `session.turn.id` and `session.turn.sequence` stay the same.
 - `session.turn.id` is the ID of the turn's first message. It is not the `turn_<n>` ID that [a cancel](#cancel-a-turn) takes. `session.turn.sequence` is the `<n>` of that ID.
 - In `teve dev`, a connection counts a message with no sender as a development user. `session.auth.current` is `null` for that message.
 - Only a tool reads the session's real `initiator` and `sequence`. The callbacks of a connection and the handlers of a channel get the current sender as `initiator` and `0` as `sequence`.
@@ -454,7 +454,7 @@ The paths of the routes are fixed, so one process serves the channel for one age
 
 - eve supplies the channel to a deployed agent that has no `channels/eve.ts`. teve supplies it only in `teve dev`.
 - Teve adds the `clientTools` body field and the pending, claim, and result routes above. Use `@nautilusengineering/teve/http-client` or `useTeveAgent` from `@nautilusengineering/teve/react` to call them.
-- `eveChannel` takes `auth`, `turnPolicy`, and teve's `allowClientTools`. eve's other options, such as `cors`, `uploadPolicy`, `onMessage`, `events`, and `fetchFile`, are not in teve.
+- `eveChannel` takes `auth`, `onMessage`, `turnPolicy`, and teve's `allowClientTools`. It lacks `cors`, `uploadPolicy`, `events`, and `fetchFile`.
 - The caller that the policy accepts is the sender of each message that the caller sends. A [user-scoped connection](#connections) gets a token for that caller. A tool of your own reads the caller as [`ctx.session.auth.current`](#definetool).
 - eve writes its events to the session's log. teve keeps its own, smaller events and translates them into eve's on each read. A line's index is one more than the offset of its item in the session's stream, so the indexes have gaps, and a `position` record moves a reader past each gap.
 - A line has the time of its event. A line of streamed text, and the line of an event that an earlier version of teve published, has the time of the read.
@@ -2392,6 +2392,8 @@ Each caller of `sendMessage` gets the outputs of a turn from its own message on.
 | `"queue"` | The message waits, and starts the next turn. It ends a `sleep` and withdraws a question that waits. |
 | `"idle"` | The message waits until the session has no turn and no other message that waits. It then starts a turn of its own. It ends no `sleep`, it withdraws no question, and it is never the answer to a question. |
 
+A turn that pins its sender takes `"steer"` only from the same identity and attributes. A channel's `send` or the HTTP channel's `onMessage` can pass `{ mode: "steer", principal: "retain" }` to let another sender join. The turn keeps its sender. An open request blocks it.
+
 A message that joins a turn ends a `sleep` and withdraws a question that waits. Its caller gets the outputs from its own `message.user` value to where that turn stops, and both callers get the same end of the turn.
 
 A message does not stop a running model call. A long answer finishes first, and the turn ends, so a message that arrives during it starts the next turn.
@@ -2678,7 +2680,7 @@ A turn that offers delegation also offers `eve__task_wait({ timeoutSeconds? })`
 and `eve__task_cancel({ taskId })`. Task results reach the model as
 `<task_result>` messages in the current turn. A turn stays open while its
 tasks work. An eligible steering message wakes a waiting turn. A message
-from another principal waits for a separate turn.
+from another principal [waits by default](#a-message-during-a-turn).
 
 The stream emits `task.started`, `call.started`, `child.opened`, `call.settled`,
 and `task.ended`. The immediate `tool.result` contains the receipt.

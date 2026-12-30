@@ -56,6 +56,7 @@ import {
   readRouteSessionCreator,
   type SessionAuthContext,
   SessionNotActiveError,
+  type ChannelTurnPolicy,
   type TurnPolicy,
 } from "./shims/channel.js";
 
@@ -76,7 +77,7 @@ export interface EveMessageContext {
 export interface EveMessageResult {
   readonly auth: SessionAuthContext | null;
   readonly clientContext?: ClientContextValue;
-  readonly turnPolicy?: TurnPolicy;
+  readonly turnPolicy?: ChannelTurnPolicy;
 }
 
 export const defaultEveAuth = (ctx: EveMessageContext) => ctx.eve.caller;
@@ -421,7 +422,7 @@ function sessionRoutes(input: EveChannelConfig) {
       return invalid("clientContext requires a message or answers.");
     }
     const requested = isTurnPolicy(body.turnPolicy) ? body.turnPolicy : undefined;
-    let turnPolicy = requested ?? input.turnPolicy;
+    let turnPolicy: ChannelTurnPolicy | undefined = requested ?? input.turnPolicy;
     let outputSchema: JsonObject | undefined;
     if (body.outputSchema !== undefined) {
       try {
