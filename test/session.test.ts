@@ -583,3 +583,22 @@ test("parallel calls, typed and structured answers, and cancellation before appr
   });
   await save("");
 });
+
+test("a length-limited reply continues in the same turn", async () => {
+  const before = mock.model.doStreamCalls.length;
+  const outputs = await turn("length-limit", "short answer limit");
+  expect(mock.model.doStreamCalls.length - before).toBe(2);
+  expect(streamedText(outputs)).toBe("part two");
+  expect(events(outputs)).toEqual([
+    { type: "message.user", text: "short answer limit", id: expect.any(String) },
+    { type: "turn.end", text: "part two" },
+  ]);
+  expect(JSON.stringify(lastPrompt())).toContain("Your previous response reached");
+});
+
+test("repeated length limits stop after two continuations", async () => {
+  const before = mock.model.doStreamCalls.length;
+  const outputs = await turn("length-cap", "keep hitting limit");
+  expect(mock.model.doStreamCalls.length - before).toBe(3);
+  expect(outputs.at(-1)).toEqual({ type: "turn.end", text: "part part part " });
+});

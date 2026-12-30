@@ -4550,6 +4550,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
           >();
           const capturedSegments: ModelMessage[] = [];
           let recallAt = heard;
+          let lengthContinuations = 0;
+          let partialReply = "";
           const checkTaskTurnCancellation = () => {
             if (taskIdentity !== undefined && turn.cancelledBy !== undefined) {
               throw new wf.CancelledFailure("The turn was cancelled.");
@@ -4935,7 +4937,14 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 : fromProvider
                   ? providerAnswer(outputSchema, steps.at(-1)?.text)
                   : steps.at(-1)?.toolResults.find((made) => made.toolName === REPLY_TOOL_NAME);
-            if (!hold && outputSchema !== undefined && reply === undefined) throw new Error(OUTPUT_SCHEMA_NOT_FULFILLED);
+            const silent = await endsWithoutReply(offered)({ steps });
+            if (steps.some((step) => step.toolCalls.length > 0)) {
+              partialReply = "";
+              lengthContinuations = 0;
+            }
+            const resumeLength = !hold && !silent && reply === undefined && steps.at(-1)?.finishReason === "length" &&
+              stepBase + steps.length < agent.maxSteps && lengthContinuations < 2 && wf.patched("continue-length-limited-reply");
+            if (!hold && !resumeLength && outputSchema !== undefined && reply === undefined) throw new Error(OUTPUT_SCHEMA_NOT_FULFILLED);
             const taken = (step: (typeof steps)[number]) => [
               ...(step.experimental_steeringMessages ?? []), ...(injected.get(stepBase + step.stepNumber) ?? []),
             ];
@@ -4969,7 +4978,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
                 measured = compaction;
               }
             }
-            if (hold || holds()) {
+            if (resumeLength || hold || holds()) {
               if (steps.length === 0 || stepBase + steps.length >= agent.maxSteps) {
                 throw new Error("The turn reached its model step limit while waiting for delegated work.");
               }
@@ -4979,12 +4988,15 @@ export async function agentSession(input: SessionInput): Promise<void> {
               finished.length = 0;
               injected.clear();
               pendingAnnouncements.clear();
-              if (heldSteers.length === 0) await waitForTask();
+              if (resumeLength) {
+                lengthContinuations++;
+                partialReply += last?.text ?? "";
+                messages.push({ role: "user", content: "Your previous response reached the single-step output length limit before finishing. Continue directly from where it stopped. Keep large writes in smaller steps. Do not repeat completed work or mention this notice." });
+              } else if (heldSteers.length === 0) await waitForTask();
               return steps.length;
             }
             awaitingTasks = false;
-            const silent = await endsWithoutReply(offered)({ steps });
-            const text = silent || reply !== undefined ? "" : (steps.at(-1)?.text ?? "");
+            const text = silent || reply !== undefined ? "" : partialReply + (last?.text ?? "");
             const answer = reply === undefined ? {} : { data: reply.input as unknown };
             events.publish({ type: "turn.end", text, ...answer });
             ended = { type: "reply", text, ...answer };

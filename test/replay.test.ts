@@ -15,6 +15,7 @@ beforeAll(() => {
 // baseline 3a31ebd.
 test.each([
   ["overflow-recovery.json.gz", "teve:compactor:overflow-tools"],
+  ["before-length-continuation.json.gz", "teve:weather:length-limit"],
   ["review-before-approval-fixes.json.gz", "teve:waiter:t4-before-client-tools"],
   ["session-with-approvals.json.gz", "teve:waiter:parallel-approval"],
   ["session-before-approvals-pending.json.gz", "teve:waiter:before-approvals"],
