@@ -1,3 +1,5 @@
+import { ActivityState, withActivityState, withoutWorkflowStepState, WorkflowStepStateError } from "./activity-state.js";
+import { STATE_TOOL_FAILURE } from "./session-state.js";
 import { readProjectInstructions } from "./extensions.js";
 import { clientToolValue } from "./client-tool-schema.js";
 import { APPROVAL_INPUT_BYTES, approvalMemoryKey, checkApprovalDefinition, evaluateApproval, parsePositiveDuration } from "./approval/evaluation.js";
@@ -90,7 +92,11 @@ async function runWorkflowToolExecution(definition, value, baseCtx, recorded, ca
             const previous = replay("step", name);
             if (previous !== undefined)
                 return structuredClone(previous.output);
-            const stepOutput = await fn();
+            const stepOutput = await Promise.resolve().then(() => withoutWorkflowStepState(fn)).catch((error) => {
+                if (error instanceof WorkflowStepStateError)
+                    throw ApplicationFailure.nonRetryable(error.message);
+                throw error;
+            });
             if (suspended !== undefined)
                 return never();
             const normalized = normalizeJournalJson(stepOutput, `ctx.step("${name}") output`);
@@ -475,17 +481,18 @@ export function createActivities(registry, options = {}) {
             const descriptor = recorded.dynamicDefinitions;
             if (descriptor?.channel === undefined)
                 throw new DynamicDefinitionError("The recorded offering has no channel projection.");
+            const channel = descriptor.channel;
             const frame = await readFrame(definitionSnapshot);
             const sessionId = context.info.workflowExecution?.workflowId ?? "";
             const memos = dynamicMemos(sessionId, ref.revision, descriptor.memos, context.cancellationSignal, true);
             try {
-                const agent = await resolveRegistry(args.agent, frame, {
-                    context: dynamicContext(args.agent, sessionId, frame, descriptor.channel, definitionSnapshot),
+                const agent = await new ActivityState(frame.sessionState ?? {}).run(() => resolveRegistry(args.agent, frame, {
+                    context: dynamicContext(args.agent, sessionId, frame, channel, definitionSnapshot),
                     memo: memos.memo,
                     log: registry.log,
                     optedIn: true,
                     restore: { source: ref.source, model: recorded.model, sandbox: recorded.sandbox },
-                }, current);
+                }, current));
                 return await verifyRestored(agent, frame, (rebuilt) => {
                     const restored = referenceOf(rebuilt, agent, ref.snapshotId, ref.revision, memos, ref);
                     return { ...restored, ...(ref.definitionSnapshotId && { definitionSnapshotId: ref.definitionSnapshotId }) };
@@ -843,11 +850,21 @@ export function createActivities(registry, options = {}) {
             container.set(SandboxKey, { get: getSandbox });
         }
         const patch = async () => await tracker?.patch();
+        const state = args.sessionState === undefined ? undefined : new ActivityState(args.sessionState);
+        const stateChange = () => {
+            if (context.cancellationSignal.aborted)
+                return undefined;
+            const change = state?.change();
+            if (!authorization.safeOutput(change)) {
+                throw ApplicationFailure.nonRetryable("The tool put a credential in session state. Store data fetched with the credential instead.");
+            }
+            return change;
+        };
         // Temporal delivers cancellation with the reply to a heartbeat. Calls
         // scheduled before unsandboxed tools gained a heartbeat keep their old cadence.
         try {
             return await withHeartbeat(async () => {
-                const result = await contextStorage.run(container, () => withModelCall(async () => {
+                const run = () => contextStorage.run(container, () => withModelCall(async () => {
                     const baseCtx = {
                         agent: args.agent,
                         sessionId,
@@ -904,7 +921,11 @@ export function createActivities(registry, options = {}) {
                     }, { target, signal: context.cancellationSignal, allowProjection: authorization.safeOutput }));
                     return { ...auth, views };
                 }));
-                return { ...result, sandbox: await patch() };
+                const result = await (state === undefined ? run() : state.run(run));
+                const change = result.error === undefined && result.workflowSuspend === undefined &&
+                    !result.inlineAuth?.request && !result.inlineAuth?.started &&
+                    result.inlineAuth?.signedIn?.ok !== false ? stateChange() : undefined;
+                return { ...result, sandbox: await patch(), ...(change !== undefined && { stateChange: change }) };
             }, { enabled: Boolean(context.info.heartbeatTimeoutMs) });
         }
         catch (error) {
@@ -916,9 +937,24 @@ export function createActivities(registry, options = {}) {
                 return { ...auth, sandbox: await patch() };
             }
             const safe = authorization.redactError(error);
-            if (!stopped && (!sandboxed || !tool.builtin) && auth.inlineAuth === undefined)
-                throw safe;
-            return { ...auth, error: safe instanceof Error ? safe.message : String(safe), sandbox: await patch() };
+            const change = auth.inlineAuth?.signedIn?.ok === false ? undefined : stateChange();
+            if (!stopped && (!sandboxed || !tool.builtin) && auth.inlineAuth === undefined) {
+                if (change === undefined)
+                    throw safe;
+                const failure = ApplicationFailure.fromError(safe);
+                throw ApplicationFailure.create({
+                    message: failure.message,
+                    type: STATE_TOOL_FAILURE,
+                    nonRetryable: failure.nonRetryable ?? undefined,
+                    nextRetryDelay: failure.nextRetryDelay ?? undefined,
+                    category: failure.category ?? undefined,
+                    details: [change],
+                });
+            }
+            return {
+                ...auth, error: safe instanceof Error ? safe.message : String(safe), sandbox: await patch(),
+                ...(change !== undefined && { stateChange: change }),
+            };
         }
         finally {
             await tracker?.close();
@@ -934,13 +970,67 @@ export function createActivities(registry, options = {}) {
             throw ApplicationFailure.nonRetryable(`Agent "${agent}" has no channel "${channel}".`);
         return definition;
     };
+    async function loadAgent(name, turn, snapshot, historyBytes, options, state) {
+        const child = options === true ? undefined : options;
+        const clientTools = options === true;
+        if (isInternalAgent(name)) {
+            const workflowId = Context.current().info.workflowExecution?.workflowId ?? "";
+            if (child === undefined || !validChildBinding(child, workflowId)) {
+                throw ApplicationFailure.nonRetryable("This agent is available only as a delegated session.");
+            }
+        }
+        const withTaskBudget = (agent) => agent.tasks === undefined || historyBytes === undefined ? agent :
+            { ...agent, tasks: { ...agent.tasks, historyBytes } };
+        const fixed = registry.get(name);
+        const durableState = fixed.resolve !== undefined && fixed.dynamic === undefined ? undefined : state;
+        return await withActivityState(durableState, async () => {
+            const catalogFor = (loaded) => clientTools ? {
+                deferred: [...loaded.deferred.keys()],
+                connectionPrefixes: loaded.connections.map(({ connectionName }) => `${connectionName}__`),
+                ...(loaded.approval && { policyRevision: loaded.approvalRevision() }),
+            } : undefined;
+            if (fixed.dynamic === undefined || turn === undefined || snapshot === undefined) {
+                const [agent, rawMemoryTools] = await Promise.all([
+                    agentFor(name, turn, child, fixed),
+                    turn === undefined || fixed.memory.size === 0
+                        ? Promise.resolve(undefined)
+                        : (() => {
+                            const context = Context.current();
+                            const sessionId = context.info.workflowExecution?.workflowId ?? "";
+                            return resolveMemoryTools(fixed.memory, name, sessionId, turn, context.cancellationSignal);
+                        })(),
+                ]);
+                const scoped = rawMemoryTools === undefined ? undefined : collectMemoryTools(agent, rawMemoryTools);
+                const profile = withTaskBudget(await profileManifest(agent, name, turn, scoped));
+                const clientToolCatalog = catalogFor(agent);
+                const manifest = clientToolCatalog === undefined ? profile : { ...profile, clientToolCatalog };
+                const toolProgram = manifest.tools.some(({ program }) => program?.tools === true);
+                if (snapshot === undefined || turn === undefined ||
+                    (!toolProgram && !manifest.approval && !manifest.tools.some((tool) => tool.approval || tool.clientOutputSchema)))
+                    return manifest;
+                const revision = fixed.approvalRevision();
+                const tools = manifest.tools.map((tool) => {
+                    if (!(toolProgram && callableInProgram(tool)) &&
+                        (approvalExempt(tool) || tool.providerTool || (!manifest.approval && !tool.approval && !tool.clientOutputSchema)))
+                        return tool;
+                    return { ...tool, offering: { ...referenceOf(tool, agent, snapshot, revision), scope: "turn" } };
+                });
+                const offered = { ...manifest, tools };
+                rememberOffering(snapshot, revision, { ...agent, tools: new Map([...agent.tools, ...(scoped ?? [])]) }, offered);
+                return offered;
+            }
+            return await withHeartbeat(async () => {
+                return withTaskBudget(await resolveDynamic(name, fixed, snapshot, "opening", historyBytes, child, clientTools));
+            });
+        });
+    }
     return {
         async runWorkflowProgramStep(input) {
             const { runWorkflowProgramStep } = await import("./execution/code-mode/sandbox.js");
             return runWorkflowProgramStep(input, Context.current().cancellationSignal);
         },
-        async receiveFromChannel({ agent, ...args }) {
-            return await receiveDelivery(channelOf(agent, args.channel.name), args);
+        async receiveFromChannel({ agent, sessionState, ...args }) {
+            return await withActivityState(sessionState, () => receiveDelivery(channelOf(agent, args.channel.name), args));
         },
         async prepareSubscription(input) {
             return await prepareChannelSubscription(registry.get(input.agent).channels, input);
@@ -1047,7 +1137,7 @@ export function createActivities(registry, options = {}) {
             await retireSubscriptions(Context.current().client, input);
         },
         /** Heartbeat the last delivered stream position so an Activity retry resumes without posting twice. */
-        async deliverToChannel({ agent, ...args }) {
+        async deliverToChannel({ agent, sessionState, ...args }) {
             const context = Context.current();
             const definition = channelOf(agent, args.channel.name);
             const reached = context.info.heartbeatDetails;
@@ -1059,13 +1149,14 @@ export function createActivities(registry, options = {}) {
                     ...(reached.begun && { begins: undefined }),
                 };
             let latest = reached;
-            return await withHeartbeat(() => Promise.race([
+            return await withActivityState(sessionState, (state) => withHeartbeat(() => Promise.race([
                 deliverSegment(definition, input, readSessionStream(context.client, args.sessionId, [EVENTS_TOPIC, MODEL_TOPIC], input.channel.offset, context.cancellationSignal), (checkpoint) => {
-                    latest = checkpoint;
-                    context.heartbeat(checkpoint);
+                    const stateChange = state();
+                    latest = { ...checkpoint, ...(stateChange !== undefined && { stateChange }) };
+                    context.heartbeat(latest);
                 }),
                 context.cancelled,
-            ]), { details: () => latest });
+            ]), { details: () => latest }), reached?.stateChange);
         },
         async runConnectionTool(args) {
             return await withHeartbeat(async (context) => {
@@ -1224,59 +1315,11 @@ export function createActivities(registry, options = {}) {
             const sessionId = Context.current().info.workflowExecution?.workflowId ?? "";
             return await startConnectionSignIn(connection, { sessionId, turnId: args.turnId, auth: args.auth }, { attemptId: args.attemptId, nonce: args.nonce, publicUrl: process.env[PUBLIC_URL_ENV] || registry.publicUrl });
         },
-        async loadAgent(name, turn, snapshot, historyBytes, options) {
-            const child = options === true ? undefined : options;
-            const clientTools = options === true;
-            if (isInternalAgent(name)) {
-                const workflowId = Context.current().info.workflowExecution?.workflowId ?? "";
-                if (child === undefined || !validChildBinding(child, workflowId)) {
-                    throw ApplicationFailure.nonRetryable("This agent is available only as a delegated session.");
-                }
-            }
-            const withTaskBudget = (agent) => agent.tasks === undefined || historyBytes === undefined ? agent :
-                { ...agent, tasks: { ...agent.tasks, historyBytes } };
-            const fixed = registry.get(name);
-            const catalogFor = (loaded) => clientTools ? {
-                deferred: [...loaded.deferred.keys()],
-                connectionPrefixes: loaded.connections.map(({ connectionName }) => `${connectionName}__`),
-                ...(loaded.approval && { policyRevision: loaded.approvalRevision() }),
-            } : undefined;
-            if (fixed.dynamic === undefined || turn === undefined || snapshot === undefined) {
-                const [agent, rawMemoryTools] = await Promise.all([
-                    agentFor(name, turn, child, fixed),
-                    turn === undefined || fixed.memory.size === 0
-                        ? Promise.resolve(undefined)
-                        : (() => {
-                            const context = Context.current();
-                            const sessionId = context.info.workflowExecution?.workflowId ?? "";
-                            return resolveMemoryTools(fixed.memory, name, sessionId, turn, context.cancellationSignal);
-                        })(),
-                ]);
-                const scoped = rawMemoryTools === undefined ? undefined : collectMemoryTools(agent, rawMemoryTools);
-                const profile = withTaskBudget(await profileManifest(agent, name, turn, scoped));
-                const clientToolCatalog = catalogFor(agent);
-                const manifest = clientToolCatalog === undefined ? profile : { ...profile, clientToolCatalog };
-                const toolProgram = manifest.tools.some(({ program }) => program?.tools === true);
-                if (snapshot === undefined || turn === undefined ||
-                    (!toolProgram && !manifest.approval && !manifest.tools.some((tool) => tool.approval || tool.clientOutputSchema)))
-                    return manifest;
-                const revision = fixed.approvalRevision();
-                const tools = manifest.tools.map((tool) => {
-                    if (!(toolProgram && callableInProgram(tool)) &&
-                        (approvalExempt(tool) || tool.providerTool || (!manifest.approval && !tool.approval && !tool.clientOutputSchema)))
-                        return tool;
-                    return { ...tool, offering: { ...referenceOf(tool, agent, snapshot, revision), scope: "turn" } };
-                });
-                const offered = { ...manifest, tools };
-                rememberOffering(snapshot, revision, { ...agent, tools: new Map([...agent.tools, ...(scoped ?? [])]) }, offered);
-                return offered;
-            }
-            return await withHeartbeat(async () => {
-                return withTaskBudget(await resolveDynamic(name, fixed, snapshot, "opening", historyBytes, child, clientTools));
-            });
+        async loadAgent(name, turn, snapshot, historyBytes, options, state) {
+            return { ...await loadAgent(name, turn, snapshot, historyBytes, options, state), sessionStateProtocol: true };
         },
-        async resolveModelStep(name, _revision, snapshot, previous, needsReply = false) {
-            return await withHeartbeat(async (context) => {
+        async resolveModelStep(name, _revision, snapshot, previous, needsReply = false, state) {
+            return await withActivityState(state, () => withHeartbeat(async (context) => {
                 try {
                     const fixed = registry.get(name);
                     const recorded = await readSnapshotValue(previous, "recorded");
@@ -1324,24 +1367,25 @@ export function createActivities(registry, options = {}) {
                 catch (error) {
                     return failDynamic(error);
                 }
-            });
+            }));
         },
-        async stopModelStep(name, _revision, snapshot) {
-            return await withHeartbeat(async (context) => {
+        async stopModelStep(name, _revision, snapshot, state) {
+            const result = await withActivityState(state, () => withHeartbeat(async (context) => {
                 try {
                     const fixed = registry.get(name);
                     if (fixed.stopWhen === undefined)
-                        return false;
+                        return { stop: false };
                     const steps = await readDynamicPages(snapshot, "steps");
                     const stop = await fixed.stopWhen({ steps, abortSignal: context.cancellationSignal });
                     if (typeof stop !== "boolean")
                         throw new DynamicDefinitionError("stopWhen must return a boolean.");
-                    return stop;
+                    return { stop };
                 }
                 catch (error) {
                     return failDynamic(error);
                 }
-            });
+            }));
+            return result.stateChange === undefined ? result.stop : result;
         },
         async recallMemory({ agent: name, turn, sequence, input }) {
             const context = Context.current();
@@ -1511,7 +1555,7 @@ export function createActivities(registry, options = {}) {
         },
         async runTool(args) {
             const result = await execute(args);
-            if (args.workflowTool !== undefined)
+            if (args.workflowTool !== undefined || args.sessionState !== undefined)
                 return result;
             if (args.inlineAuthMode === "v2")
                 return { ...result, inlineAuthResult: "v2" };
@@ -1594,7 +1638,7 @@ export function createActivities(registry, options = {}) {
             await sandboxOf(args.agent, args.session)?.end(args.sandboxSession, args.session, args.reason);
         },
         async runHookLines(args) {
-            return await withHeartbeat(async (context) => {
+            return await withActivityState(args.sessionState, () => withHeartbeat(async (context) => {
                 const loaded = registry.get(args.agent);
                 const sessionId = context.info.workflowExecution?.workflowId ?? "";
                 const sandbox = loaded.sandbox;
@@ -1634,7 +1678,7 @@ export function createActivities(registry, options = {}) {
                 finally {
                     await tracker.close();
                 }
-            });
+            }));
         },
         async runTurnHooks(args) {
             const context = Context.current();
@@ -1645,7 +1689,7 @@ export function createActivities(registry, options = {}) {
             const subscription = readSessionStream(context.client, sessionId, [EVENTS_TOPIC, MODEL_TOPIC], startOffset, context.cancellationSignal);
             let latest = prior;
             try {
-                return await withHeartbeat(() => Promise.race([
+                return await withActivityState(args.sessionState, (delta) => withHeartbeat(() => Promise.race([
                     runTurnHooksSegment(loaded.hooks, sessionId, hookChannelOf(loaded, args), args, subscription, {
                         abortSignal: context.cancellationSignal,
                         prior,
@@ -1656,12 +1700,13 @@ export function createActivities(registry, options = {}) {
                                 .catch(() => undefined);
                         },
                         checkpoint: (state) => {
-                            latest = state;
-                            context.heartbeat(state);
+                            const stateChange = delta();
+                            latest = { ...state, ...(stateChange !== undefined && { stateChange }) };
+                            context.heartbeat(latest);
                         },
                     }),
                     context.cancelled,
-                ]), { details: () => latest });
+                ]), { details: () => latest }), prior?.stateChange);
             }
             finally {
                 void subscription.return(undefined);

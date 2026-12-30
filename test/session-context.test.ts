@@ -1,15 +1,17 @@
 import { rmSync } from "node:fs";
 import { setTimeout } from "node:timers/promises";
-import { Client } from "@temporalio/client";
+import { randomUUID } from "node:crypto";
+import { Client, WithStartWorkflowOperation } from "@temporalio/client";
+import type { Workflow } from "@temporalio/common";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { afterAll, beforeAll, expect, test } from "vitest";
-import { getMessages, type SessionOutput, sendMessage, sessionWorkflowId, submitMessage } from "../src/client.js";
+import { cancelTurn, clearSession, getMessages, type SessionOutput, sendMessage, sessionStreamOffset, sessionWorkflowId, streamTurn, submitMessage } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
 import type { ToolSession } from "../src/define.js";
-import { EVENTS_QUERY } from "../src/types.js";
+import { DEFAULT_TASK_QUEUE, EVENTS_QUERY, MESSAGE_UPDATE, SESSION_WORKFLOW, type MessageInput, type TurnOutcome } from "../src/types.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
-import { copyFixture } from "./helpers.js";
+import { copyFixture, waitForSessionEvent } from "./helpers.js";
 import { createMockProvider } from "./mock-model.js";
 
 const mock = createMockProvider();
@@ -38,10 +40,10 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  worker.shutdown();
+  worker?.shutdown();
   await running;
-  await environment.teardown();
-  rmSync(root, { recursive: true, force: true });
+  await environment?.teardown();
+  if (root !== undefined) rmSync(root, { recursive: true, force: true });
 });
 
 const user = (principalId: string) => ({ attributes: {}, authenticator: "test", principalId, principalType: "user" });
@@ -261,4 +263,115 @@ test("a repeat after continue-as-new ends with the first send's outcome", async 
 
   expect(await send(ref.agent, ref.session, { text: "hello", deliveryId: "delivery-later" })).toEqual([first.at(-1)]);
   expect(await getMessages(client, ref)).toEqual(messages);
+});
+
+const countsIn = (outputs: SessionOutput[]) =>
+  outputs.flatMap((output) => output.type === "tool.result" && output.tool === "counter" ? [output.output] : []);
+
+test("authored state survives Continue-As-New and clear, and a new session starts fresh", async () => {
+  const ref = { agent: "state", session: "durable" };
+  const sendCounter = (operation: string) => send(ref.agent, ref.session, { text: `call counter ${JSON.stringify({ operation })}` });
+  expect(countsIn(await sendCounter("add"))).toEqual([1]);
+  const firstRun = await runId(ref.agent, ref.session);
+  for (let i = 0; i < 5 && await runId(ref.agent, ref.session) === firstRun; i++) {
+    expect(countsIn(await sendCounter("read"))).toEqual([1]);
+  }
+  await expect.poll(() => runId(ref.agent, ref.session)).not.toBe(firstRun);
+  await clearSession(client, ref);
+  expect(countsIn(await sendCounter("read"))).toEqual([1]);
+  expect(countsIn(await send(ref.agent, "fresh", { text: 'call counter {"operation":"read"}' }))).toEqual([0]);
+});
+
+test("parallel state writes preserve independent slots and surface conflicts on a shared slot", async () => {
+  const ref = { agent: "state", session: "parallel-state" };
+  const both = (a: string, b: string) => send(ref.agent, ref.session, {
+    text: "parallel " + JSON.stringify([["counter", { operation: a }], ["counter", { operation: b }]]),
+  });
+  expect(countsIn(await both("add", "other"))).toEqual([1, 1]);
+  const conflict = await both("add", "add");
+  expect(JSON.stringify(conflict)).toContain("Session state conflict");
+  expect(countsIn(conflict).filter((output) => output === 2)).toEqual([2]);
+  expect(countsIn(await send(ref.agent, ref.session, { text: 'call counter {"operation":"read"}' }))).toEqual([2]);
+});
+
+test("a terminal tool error preserves its state", async () => {
+  const ref = { agent: "state", session: "failed-state" };
+  const failed = await send(ref.agent, ref.session, { text: 'call counter {"operation":"fail"}' });
+  expect(JSON.stringify(failed)).toContain("failed after writing");
+  expect(countsIn(await send(ref.agent, ref.session, { text: 'call counter {"operation":"read"}' }))).toEqual([1]);
+});
+
+test("channel delivery, opening hooks, dynamic callbacks, and settled hooks share session state", async () => {
+  const ref = { agent: "state", session: "callback-state" };
+  const observe = async () => {
+    const workflowId = sessionWorkflowId(ref);
+    const offset = await sessionStreamOffset(client, ref).catch(() => 0);
+    const id = randomUUID();
+    const update = await client.workflow.startUpdateWithStart<Workflow, TurnOutcome, [MessageInput]>(MESSAGE_UPDATE, {
+      args: [{ id, text: "call state_view {}", channel: { name: "test" } }],
+      updateId: id,
+      waitForStage: "ACCEPTED",
+      startWorkflowOperation: new WithStartWorkflowOperation(SESSION_WORKFLOW, {
+        workflowId,
+        taskQueue: DEFAULT_TASK_QUEUE,
+        args: [{ agent: ref.agent }],
+        workflowIdConflictPolicy: "USE_EXISTING",
+      }),
+    });
+    const outputs: SessionOutput[] = [];
+    for await (const output of streamTurn(client, ref, offset, id)) outputs.push(output);
+    await update.result();
+    return outputs.find((event) => event.type === "tool.result" && event.tool === "state_view");
+  };
+  expect(await observe()).toMatchObject({ output: { configured: 1, delivered: 1, opened: 1, prepared: 1, settled: 0 } });
+  expect(await observe()).toMatchObject({ output: { configured: 2, delivered: 2, opened: 2, prepared: 3, settled: 1 } });
+});
+
+test("workflow tool continuations commit once and reject state access inside ctx.step", async () => {
+  const ref = { agent: "state", session: "workflow-state" };
+  const call = (step: boolean) => send(ref.agent, ref.session, { text: `call durable_counter {"step":${step}}` });
+  const first = await call(false);
+  expect(first.find((event) => event.type === "tool.result" && event.tool === "durable_counter")).toMatchObject({ output: 1 });
+  expect(JSON.stringify(await call(true))).toContain("unavailable inside a ctx.step() function");
+});
+
+test("a retry commits its successful attempt once and cancelling a later call discards its private writes", async () => {
+  const ref = { agent: "state", session: "retry-state" };
+  const initial = await send(ref.agent, ref.session, { text: 'call counter {"operation":"retry"}' });
+  expect(countsIn(initial)).toEqual([{ count: 1, attempt: 2 }]);
+  const waiting = send(ref.agent, ref.session, { text: 'call counter {"operation":"wait"}' });
+  await waitForSessionEvent(client, sessionWorkflowId(ref), (event) =>
+    event.type === "call.progress" && event.output === "waiting after writing");
+  await cancelTurn(client, ref);
+  await waiting;
+  expect(countsIn(await send(ref.agent, ref.session, { text: 'call counter {"operation":"read"}' }))).toEqual([1]);
+});
+
+test("a delegated copy starts fresh and cannot change the parent's state", async () => {
+  const ref = { agent: "state", session: "child-state" };
+  const parent = (text: string) => send(ref.agent, ref.session, { text });
+  expect(countsIn(await parent('call counter {"operation":"add"}'))).toEqual([1]);
+  expect(countsIn(await parent('call counter {"operation":"add"}'))).toEqual([2]);
+  const outputs = await parent("call agent " + JSON.stringify({ message: 'call counter {"operation":"add"}' }));
+  const child = outputs.find((event) => event.type === "tool.result" && event.tool === "agent");
+  expect(child?.type).toBe("tool.result");
+  await waitForSessionEvent(client, sessionWorkflowId(ref), (event) => {
+    if (event.type !== "call.settled" || child?.type !== "tool.result" || event.callId !== child.callId) return false;
+    expect(event).toMatchObject({ outcome: "completed", output: expect.stringContaining('"value":1') });
+    return true;
+  });
+  await clearSession(client, ref);
+  expect(countsIn(await parent('call counter {"operation":"read"}'))).toEqual([2]);
+});
+
+test("a fresh worker restores the same session state from Temporal history", async () => {
+  const ref = { agent: "state", session: "restart-state" };
+  expect(countsIn(await send(ref.agent, ref.session, { text: 'call counter {"operation":"add"}' }))).toEqual([1]);
+  worker.shutdown();
+  await running;
+  registry = new AgentRegistry(root);
+  expect(await registry.load()).toEqual([]);
+  worker = await createTeveWorker({ root, registry, connection: environment.nativeConnection, provider: mock.provider });
+  running = worker.run();
+  expect(countsIn(await send(ref.agent, ref.session, { text: 'call counter {"operation":"read"}' }))).toEqual([1]);
 });
