@@ -4,7 +4,7 @@ import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import type { ModelMessage } from "ai";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
-import { cancelTurn, clearSession, getMessages, type SessionOutput, sendMessage, sessionWorkflowId } from "../src/client.js";
+import { cancelTurn, clearSession, compactSession, getMessages, type SessionOutput, sendMessage, sessionWorkflowId } from "../src/client.js";
 import { CHECKPOINT_MARKER } from "../src/compaction.js";
 import { temporalCliPath } from "../src/connect.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
@@ -180,6 +180,35 @@ describe("a summary prepared beside the turn", () => {
     expect(settled(outputs)).toMatchObject({ outcome: "completed" });
     expect(checkpoints(await conversation("restarted"))).toBe(1);
     expect(summaries).toBe(1);
+  });
+
+  test("is reused by a manual compaction and survives replay on a new worker", async () => {
+    const ref = { agent, session: "manual-reuse" };
+    await turnsUntil(ref.session, () => summaries === 1);
+    await compactSession(client, ref);
+    expect(summaries).toBe(1);
+    const saved = await conversation(ref.session);
+    expect(checkpoints(saved)).toBe(1);
+    await restart();
+    expect(await conversation(ref.session)).toEqual(saved);
+    expect((await turn(ref.session, "next")).at(-1)).toEqual({ type: "turn.end", text: "You said: next" });
+  });
+
+  test("clearing during a manual summary cannot restore the old conversation", async () => {
+    const ref = { agent, session: "manual-clear" };
+    await turn(ref.session, "old history");
+    const release = holdSummaries();
+    const result = expect(compactSession(client, ref)).rejects.toMatchObject({ cause: { type: "CompactionFailed" } });
+    try {
+      await expect.poll(() => summaries).toBe(1);
+      await clearSession(client, ref);
+    } finally {
+      release();
+    }
+    await result;
+    expect(await conversation(ref.session)).toEqual([]);
+    expect((await turn(ref.session, "new")).at(-1)).toEqual({ type: "turn.end", text: "You said: new" });
+    expect(lastPrompt()).not.toContain("old history");
   });
 
   test("is dropped by a clear", async () => {

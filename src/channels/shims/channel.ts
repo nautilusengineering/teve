@@ -209,6 +209,7 @@ export interface Session {
   }): Promise<SessionReceipt>;
   clear(options?: { readonly auth?: SessionAuthContext | null; readonly interactionTransport?: "http" }): Promise<SessionReceipt>;
   emitData(kind: string, value: JsonValue, options?: { readonly id?: string; readonly auth?: SessionAuthContext | null }): Promise<void>;
+  compact(options?: { readonly auth?: SessionAuthContext | null }): Promise<SessionReceipt>;
   end(): Promise<void>;
   active(): Promise<boolean>;
   getTurnState(): Promise<ActiveTurnSnapshot>;

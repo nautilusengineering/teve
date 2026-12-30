@@ -23,7 +23,6 @@ export const defaultEveAuth = (ctx) => ctx.eve.caller;
 const HEARTBEAT_MS = 15_000;
 const json = (body, status = 200, headers = {}) => Response.json(body, { status, headers: { "cache-control": "no-store", ...headers } });
 const notActive = () => json({ ok: false, code: "session_not_active", error: "The session is no longer active." }, 409);
-const unsupported = (what) => json({ ok: false, code: "unsupported", error: `teve does not ${what}.` }, 501);
 const accepted = (sessionId, deliveryId, status = 200) => json({ ok: true, sessionId, ...(deliveryId !== undefined && { deliveryId }) }, status, { [EVE_SESSION_ID_HEADER]: sessionId });
 const EVE_INTERACTIONS_ROUTE = `${EVE_SESSION_ROUTE_PATTERN}/interactions`;
 const interactionErrors = {
@@ -477,6 +476,13 @@ function sessionRoutes(input) {
         const { status } = await withdrawMessage(client, { agent, session: sessionId, deliveryId, auth });
         return json({ ok: true, sessionId, deliveryId, status });
     });
+    const compact = forSession(async (sessionId, request, args, auth) => {
+        const body = await readBody(request);
+        if (body instanceof Response)
+            return body;
+        const receipt = await args.attachSession(sessionId).compact({ auth });
+        return accepted(sessionId, receipt.deliveryId);
+    });
     const clear = forSession(async (sessionId, request, args, auth) => {
         const body = await readBody(request);
         if (body instanceof Response)
@@ -554,7 +560,7 @@ function sessionRoutes(input) {
         endpoint("POST", EVE_SESSION_CANCEL_ROUTE_PATTERN, cancel),
         endpoint("POST", `${EVE_SESSION_ROUTE_PATTERN}/withdraw`, withdraw),
         endpoint("POST", EVE_SESSION_CLEAR_ROUTE_PATTERN, clear),
-        endpoint("POST", EVE_SESSION_COMPACT_ROUTE_PATTERN, async () => unsupported("compact a session")),
+        endpoint("POST", EVE_SESSION_COMPACT_ROUTE_PATTERN, compact),
     ];
 }
 export function createTeveRouteHandlers(options) {

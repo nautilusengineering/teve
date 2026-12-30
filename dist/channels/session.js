@@ -5,7 +5,7 @@ import { emitData, endSession, getTurnState, respond, sessionWorkflowId } from "
 import { identified, usesRespondUpdate } from "../interactions.js";
 import { channelFileUrl } from "../file-ref.js";
 import { ownerScopeKey } from "../subscriptions/identity.js";
-import { ANSWER_UPDATE, CANCEL_UPDATE, CLEAR_UPDATE, MESSAGE_UPDATE, OPEN_QUESTION_QUERY, REPLY_UPDATE, SESSION_WORKFLOW, } from "../types.js";
+import { ANSWER_UPDATE, CANCEL_UPDATE, CLEAR_UPDATE, COMPACT_UPDATE, MESSAGE_UPDATE, OPEN_QUESTION_QUERY, REPLY_UPDATE, SESSION_WORKFLOW, } from "../types.js";
 import { contextScopeValue, withContextScopeValue } from "../sandbox/shims/context.js";
 import { buildInvocationAttributes } from "../vendor/eve/execution/invocation/metadata.js";
 import { textOf } from "./deliver.js";
@@ -209,6 +209,13 @@ export function sessionOperations(host) {
                 }
                 await emitData(client, { agent: host.agent, session: sessionId, kind, value, id: options?.id, auth: options?.auth });
             },
+            compact: (options = {}) => active(async () => {
+                const deliveryId = `compact_${randomUUID()}`;
+                await handle.executeUpdate(COMPACT_UPDATE, {
+                    updateId: deliveryId, args: [{ auth: options.auth, admissionOnly: true }],
+                });
+                return { sessionId, deliveryId };
+            }),
             end: () => endSession(client, { agent: host.agent, session: sessionId }),
             getTurnState: () => getTurnState(client, { agent: host.agent, session: sessionId }),
             async active() {

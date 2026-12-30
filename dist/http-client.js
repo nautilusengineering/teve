@@ -30,6 +30,10 @@ export function createTeveHttpClient(options) {
             const { signal, turnPolicy, idempotencyKey, clientContext } = options;
             return request(sessionId === undefined ? EVE_SESSION_ROUTE_PATH : createEveSessionRoutePath(sessionId), { message, clientTools, turnPolicy, idempotencyKey, clientContext }, signal);
         },
+        async compactSession(sessionId, signal) {
+            const { deliveryId } = await client.sessions.attach(sessionId).compact({ signal });
+            return { sessionId, deliveryId };
+        },
         async withdrawMessage(sessionId, deliveryId, signal) {
             const { status } = await request(`${createEveSessionRoutePath(sessionId)}/withdraw`, { deliveryId }, signal);
             return { status };

@@ -197,3 +197,10 @@ limit applies before the next SDK turn or handoff. Claude Code contributes
 tokens without a dollar cost. Usage missing from provider reports, failed or
 abandoned activity attempts, and delegated work whose usage never reaches
 the parent are excluded.
+
+
+Manual compaction checks the same budget after the current turn finishes. An
+exhausted window settles the compact delivery as failed with
+`session-usage-limit`. It leaves the conversation and window intact and
+offers no continuation prompt. A successful summary adds its usage to the
+window.

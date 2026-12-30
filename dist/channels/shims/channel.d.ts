@@ -180,6 +180,9 @@ export interface Session {
         readonly id?: string;
         readonly auth?: SessionAuthContext | null;
     }): Promise<void>;
+    compact(options?: {
+        readonly auth?: SessionAuthContext | null;
+    }): Promise<SessionReceipt>;
     end(): Promise<void>;
     active(): Promise<boolean>;
     getTurnState(): Promise<ActiveTurnSnapshot>;

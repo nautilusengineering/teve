@@ -51,6 +51,23 @@ export function sessionLineTranslator(
     const facts: EveEvent[] = [];
     if (event.type === "session.ended") {
       facts.push({ type: "session.ended", data: { outcome: event.outcome, cause: { turnId: event.turnId }, error: event.error } });
+    } else if (event.type === "compact.delivery") {
+      const deliveryId = event.id;
+      if (event.outcome === undefined) {
+        facts.push({ type: "delivery.admitted", data: { deliveryId, source: { control: "compact" } } });
+      } else {
+        facts.push({ type: "delivery.settled", data: {
+          deliveryId, outcome: event.outcome, ...(event.outcome === "failed" && { reason: event.reason ?? "compaction-failed" }),
+        } });
+      }
+    } else if ((event.type === "context.started" || event.type === "context.settled") &&
+        event.kind === "compaction" && tables.deliveries[event.changeId] !== undefined) {
+      const { changeId, kind } = event;
+      if (event.type === "context.started") {
+        facts.push({ type: "context.started", data: { changeId, kind, cause: { deliveryId: changeId } } });
+      } else {
+        facts.push({ type: "context.settled", data: { changeId, kind, outcome: event.outcome } });
+      }
     } else if (event.type === "cancel.ignored") {
       facts.push(
         { type: "delivery.admitted", data: { deliveryId: event.id, source: SOURCE } },

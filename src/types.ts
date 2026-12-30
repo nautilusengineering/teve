@@ -50,6 +50,7 @@ export const SUBMIT_TOOL_RESULT_UPDATE = "submitToolResult";
 export const CANCEL_UPDATE = "cancelTurn";
 export const CLEAR_UPDATE = "clearSession";
 export const EMIT_DATA_UPDATE = "emitData";
+export const COMPACT_UPDATE = "compactSession";
 export const WITHDRAW_UPDATE = "withdrawMessage";
 export const SIGN_IN_UPDATE = "completeSignIn";
 export const MESSAGES_QUERY = "messages";
@@ -204,6 +205,11 @@ export interface EmitDataInput {
   data: DataEmittedData;
   firstExecutionRunId: string;
   auth?: SessionAuthContext | null;
+}
+
+export interface CompactInput {
+  auth?: SessionAuthContext | null;
+  admissionOnly?: true;
 }
 
 export interface ClearInput {
@@ -703,7 +709,14 @@ export interface KeepWarmState {
   ended?: KeepWarmEnd;
 }
 
-export type PublishedEvent = (SessionEvent | CancelIgnoredEvent | MessageWithdrawnEvent) & { at?: number; channelProjected?: true };
+export interface CompactDeliveryEvent {
+  type: "compact.delivery";
+  id: string;
+  outcome?: "applied" | "failed";
+  reason?: "session-usage-limit";
+}
+
+export type PublishedEvent = (SessionEvent | CancelIgnoredEvent | MessageWithdrawnEvent | CompactDeliveryEvent) & { at?: number; channelProjected?: true };
 
 export interface SessionInput {
   agent: string;

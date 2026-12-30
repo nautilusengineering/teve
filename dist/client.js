@@ -11,7 +11,7 @@ import { identified, principalTuple, responseSignature, } from "./interactions.j
 import { clientJson, clientToolDeclarations } from "./client-tool-schema.js";
 import { readSessionStream } from "./session-stream.js";
 import { CLIENT_TOOL_CLAIM_HEX, clientToolResultKind, createToolClaim } from "./shared.js";
-import { ANSWER_UPDATE, CANCEL_UPDATE, CLEAR_UPDATE, EMIT_DATA_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, WITHDRAW_UPDATE, DEFAULT_TASK_QUEUE, EVENTS_QUERY, EVENTS_TOPIC, MESSAGE_UPDATE, MESSAGES_QUERY, MODEL_RESTART, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, MODEL_TOPIC, SANDBOX_STATE_QUERY, SESSION_WORKFLOW, workflowIdOfSession, } from "./types.js";
+import { ANSWER_UPDATE, CANCEL_UPDATE, CLEAR_UPDATE, EMIT_DATA_UPDATE, COMPACT_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, WITHDRAW_UPDATE, DEFAULT_TASK_QUEUE, EVENTS_QUERY, EVENTS_TOPIC, MESSAGE_UPDATE, MESSAGES_QUERY, MODEL_RESTART, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, MODEL_TOPIC, SANDBOX_STATE_QUERY, SESSION_WORKFLOW, workflowIdOfSession, } from "./types.js";
 export { channelFileUrl } from "./file-ref.js";
 function modelOutput(data, decoder, reasoning = false) {
     const part = JSON.parse(decoder.decode(data));
@@ -56,7 +56,7 @@ async function* readTurn(client, workflowId, offset, begins, options = {}, signa
             continue;
         }
         const published = item.data;
-        if (published.type === "cancel.ignored")
+        if (published.type === "cancel.ignored" || published.type === "compact.delivery")
             continue;
         if (published.type === "message.withdrawn") {
             if (begun || published.id !== deliveryId)
@@ -110,7 +110,7 @@ async function streamOffsetOf(client, workflowId, offset, deliveryId, mine) {
     const handle = client.workflow.getHandle(workflowId);
     for (let from = offset;;) {
         const page = await handle.query(EVENTS_QUERY, from);
-        const found = page.events.find(([, event]) => event.type === "message.withdrawn" ? event.id === deliveryId : event.type !== "cancel.ignored" && mine(event));
+        const found = page.events.find(([, event]) => event.type === "message.withdrawn" ? event.id === deliveryId : event.type !== "cancel.ignored" && event.type !== "compact.delivery" && mine(event));
         if (found !== undefined)
             return found[0];
         if (page.next >= page.end || page.next <= from)
@@ -364,6 +364,11 @@ export async function clearSession(client, ref) {
 export async function getTurnState(client, ref) {
     const handle = client.workflow.getHandle(sessionWorkflowId(ref));
     return (await handle.query(TURN_STATE_QUERY).catch(ignoreNotFound)) ?? { status: "idle" };
+}
+export async function compactSession(client, ref) {
+    await client.workflow.getHandle(sessionWorkflowId(ref)).executeUpdate(COMPACT_UPDATE, {
+        args: [{ auth: ref.auth }],
+    });
 }
 /** The session's conversation so far, as AI SDK messages. */
 export const getMessages = (client, ref) => client.workflow.getHandle(sessionWorkflowId(ref)).query(MESSAGES_QUERY);

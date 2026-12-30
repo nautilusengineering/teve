@@ -144,6 +144,9 @@ import {
   CLEAR_UPDATE,
   EMIT_DATA_UPDATE,
   type EmitDataInput,
+  COMPACT_UPDATE,
+  type CompactInput,
+  type CompactDeliveryEvent,
   CLAIM_TOOL_UPDATE,
   SUBMIT_TOOL_RESULT_UPDATE,
   type CancelIgnoredEvent,
@@ -411,7 +414,7 @@ const MAX_WITHDRAWAL_BYTES = 64 * 1024;
 const EVENTS_PAGE_BYTES = 256 * 1024;
 
 interface Events {
-  publish(event: SessionEvent | CancelIgnoredEvent | MessageWithdrawnEvent, channelProjected?: true): void;
+  publish(event: SessionEvent | CancelIgnoredEvent | MessageWithdrawnEvent | CompactDeliveryEvent, channelProjected?: true): void;
 }
 
 interface SessionSandbox {
@@ -1618,7 +1621,15 @@ export async function agentSession(input: SessionInput): Promise<void> {
   let steered = 0;
   const hasUserQueued = () =>
     inbox.length > 0 || deferred.length > 0 || childInbox.length > 0 || subscriptionQueue.length > 0;
-  const hasQueued = () => hasUserQueued() || hookContinuation !== undefined || hookEndSession !== undefined;
+  type CompactRequest = {
+    id: string;
+    auth: SessionAuthContext | null;
+    scope?: wf.CancellationScope;
+    failure?: "compaction-failed" | "session-usage-limit";
+    cleared?: boolean;
+  };
+  let pendingCompact: CompactRequest | undefined;
+  const hasQueued = () => pendingCompact !== undefined || hasUserQueued() || hookContinuation !== undefined || hookEndSession !== undefined;
   const messageCaller = (message: Pick<Queued, "auth" | "channel">) =>
     message.channel === undefined ? message.auth ?? null : message.channel.auth ?? null;
   const matchesTaskCaller = (message: Pick<Queued, "auth" | "channel">) =>
@@ -3725,9 +3736,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
     overhead: number,
     during: CompactionMoment,
     turnCall?: CompactionTurnCall,
-    options?: { idle?: boolean; thresholdShare?: number; overflow?: boolean },
+    options?: { idle?: boolean; thresholdShare?: number; overflow?: boolean; deliveryId?: string },
   ): Promise<ModelMessage[]> => {
-    const changeId = wf.uuid4();
+    const changeId = options?.deliveryId ?? wf.uuid4();
     events.publish({
       type: "context.started",
       changeId,
@@ -3741,6 +3752,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       if (options?.overflow && result.messages.length === conversation.length && startsWithMessages(result.messages, conversation)) {
         throw new Error("Compaction left the overflowing conversation unchanged.");
       }
+      if (options?.deliveryId !== undefined && conversation.length === 0) throw new Error("The conversation was cleared.");
       compaction = afterCompaction(compaction, result.stage);
       events.publish({
         type: "context.settled",
@@ -3980,7 +3992,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
   });
 
   const canContinueAsNew = () =>
-    running === undefined && runningHooks === undefined && hookContinuation === undefined && hookEndSession === undefined &&
+    running === undefined && runningHooks === undefined && pendingCompact === undefined &&
+    hookContinuation === undefined && hookEndSession === undefined &&
     inbox.every((message) => message.id === undefined) && deferred.length === 0 &&
     (claude?.bytes ?? 0) < claudeLimitBytes && dynamicFrames.size === 0 &&
     (continueForDynamicBudget || background === undefined || background.outcome !== undefined) &&
@@ -4663,8 +4676,9 @@ export async function agentSession(input: SessionInput): Promise<void> {
     }
   );
 
-  const summarizeClaude = async (kept: ClaudeKept, ref: TurnRef, recent: number, agent?: AgentManifest): Promise<ClaudeKept> => {
-    const changeId = wf.uuid4();
+  const summarizeClaude = async (
+    kept: ClaudeKept, ref: TurnRef, recent: number, agent?: AgentManifest, changeId = wf.uuid4(),
+  ): Promise<ClaudeKept> => {
     const inputTokens = kept.contextTokens ?? Math.ceil(kept.bytes / 4);
     events.publish({ type: "context.started", changeId, kind: "compaction", inputTokens });
     try {
@@ -4679,6 +4693,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       });
       recordUsage(summaryUsage);
       if (text.trim() === "") throw new Error("The model returned an empty summary of the conversation.");
+      if (pendingCompact?.scope !== undefined && claude !== kept) throw new Error("The conversation was cleared.");
       const fresh = (claude = claudeKept(wf.uuid4(), [], text));
       releaseClaudeImages(kept);
       messages.splice(0, messages.length - recent, { role: "user", content: CHECKPOINT_MARKER }, { role: "assistant", content: text });
@@ -4826,7 +4841,34 @@ export async function agentSession(input: SessionInput): Promise<void> {
     return { status: "withdrawn" };
   });
 
+  wf.setHandler(wf.defineUpdate<void, [CompactInput?]>(COMPACT_UPDATE), async (options) => {
+    const auth = options?.auth ?? null;
+    if (child !== undefined || (initiator !== undefined && !sameSubscriptionCaller(initiator, auth))) {
+      throw wf.ApplicationFailure.nonRetryable("Only the session owner can compact this conversation.", "InteractionForbidden");
+    }
+    if (pendingCompact !== undefined || continuing || !acceptingEvents || hookEndSession !== undefined ||
+        (running !== undefined && initiator === undefined)) {
+      throw wf.ApplicationFailure.nonRetryable("The session cannot accept another compaction now.", "InteractionConflict");
+    }
+    const id = wf.currentUpdateInfo()?.id ?? wf.uuid4();
+    if (utf8Length(JSON.stringify([id, auth])) > SESSION_QUEUE_MAX_BYTES) {
+      throw wf.ApplicationFailure.nonRetryable("The compaction request is too large.", "InteractionInvalid");
+    }
+    const request: CompactRequest = { id, auth };
+    pendingCompact = request;
+    if (options?.admissionOnly) return;
+    await wf.condition(() => pendingCompact !== request);
+    if (request.failure === "session-usage-limit") {
+      throw wf.ApplicationFailure.nonRetryable(SESSION_USAGE_LIMIT_REACHED.message, "CompactionFailed", { reason: request.failure });
+    }
+    if (request.failure !== undefined) throw wf.ApplicationFailure.nonRetryable("Session compaction failed.", "CompactionFailed");
+  });
+
   const clearConversation = (id: string) => {
+    if (pendingCompact?.scope !== undefined) {
+      pendingCompact.cleared = true;
+      pendingCompact.scope.cancel();
+    }
     events.publish({ type: "context.started", changeId: id, kind: "clear" });
     tasks?.clear("parent conversation cleared");
     if (tracksMediaReferences()) releaseMedia([...toolMediaHandles(messages)]);
@@ -4871,6 +4913,97 @@ export async function agentSession(input: SessionInput): Promise<void> {
     }
   );
 
+  const installIdleCompaction = (agent: AgentManifest, base: ModelMessage[], mediaBefore: Set<string> | undefined) => {
+    const headLength = compactionHeadLength(base);
+    const activeUserInstructions = turnInstructions(agent);
+    const reannounced = pendingUserInstructions(activeUserInstructions, userMessageTexts(base));
+    const nextMessages =
+      reannounced.length === 0
+        ? base
+        : [...base.slice(0, headLength), ...reannounced.map(({ message }) => message), ...base.slice(headLength)];
+    messages.splice(0, messages.length, ...nextMessages);
+    if (mediaBefore !== undefined) {
+      const referenced = toolMediaHandles(messages);
+      releaseMedia([...mediaBefore].filter((handle) => !referenced.has(handle)));
+    }
+  };
+
+  const compactBetweenTurns = async (request: CompactRequest) => {
+    if (messages.length === 0) return;
+    const { id, auth } = request;
+    const ref: TurnRef = { id, auth, now: Date.now(), ...(channel !== undefined && { channel: channel.name }) };
+    const opening = `${id}:opening`;
+    const step = `${id}:model:0`;
+    const frame: DynamicFrame = {
+      turn: ref, identity: turnIdentity(auth), input: [], messages: messages.slice(), stepNumber: 0,
+      ...(Object.keys(snapshotState()).length > 0 && { sessionState: snapshotState() }),
+    };
+    dynamicFrames.set(opening, { frame, memos: dynamicMemos });
+    try {
+      const loaded = await runStateActivity((operation) =>
+        loadAgent(input.agent, ref, opening, wf.workflowInfo().historySize, undefined, snapshotState(), operation));
+      const { stateChange, ...manifest } = loaded;
+      commitState(stateChange);
+      let agent = manifest;
+      const budget = checkSessionUsageLimit(agent);
+      if (budget !== undefined && await budget !== undefined) {
+        request.failure = "session-usage-limit";
+        return;
+      }
+      if (agent.dynamicDefinitions?.perStep) {
+        dynamicFrames.get(opening)!.recorded = agent;
+        dynamicFrames.set(step, { frame, memos: dynamicMemos, steps: [] });
+        const revision = agent.dynamicDefinitions.revision;
+        const { delta, stateChange: preparedState } = await runStateActivity((operation) =>
+          resolveModelStep(input.agent, revision, step, opening, false, snapshotState(), operation));
+        commitState(preparedState);
+        if (delta !== undefined) agent = applyStepDelta(agent, step, delta);
+      }
+      if (agent.compaction === undefined || messages.length === 0) return;
+      if (harness === "claude-code") {
+        if (claude !== undefined && claude.bytes > 0) await summarizeClaude(claude, ref, 0, agent, id);
+        return;
+      }
+      if (agent.compaction.strategy === "native" && !canRunNativeCompaction(agent.modelProfile, messages)) return;
+      const overhead = estimateTokens({
+        system: agent.instructions,
+        tools: agent.tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+      });
+      const mediaBefore = tracksMediaReferences() ? toolMediaHandles(messages) : undefined;
+      const base = await compact(
+        agent, messages, compactionLimits(agent.compaction), overhead,
+        { turn: ref, sequence: turnEnds.length, input: [], step: 0 },
+        { ...modelCall(withTaskTools(agent), ref, undefined), caller: auth,
+          ...(agent.modelCredential && { credentialSnapshot: agent.dynamicDefinitions?.perStep ? step : opening }) },
+        { idle: true, deliveryId: id },
+      );
+      warm = undefined;
+      installIdleCompaction(agent, base, mediaBefore);
+      if (releasingMedia !== undefined) await releasingMedia;
+    } finally {
+      discardSnapshot(opening);
+      discardSnapshot(step);
+    }
+  };
+
+  const runCompact = async (request: CompactRequest) => {
+    const { id } = request;
+    events.publish({ type: "compact.delivery", id });
+    request.scope = new wf.CancellationScope();
+    try {
+      await request.scope.run(() => compactBetweenTurns(request));
+    } catch (error) {
+      request.failure = "compaction-failed";
+      if (wf.isCancellation(error) && !request.cleared) throw error;
+    } finally {
+      events.publish({
+        type: "compact.delivery", id, outcome: request.failure === undefined ? "applied" : "failed",
+        ...(request.failure === "session-usage-limit" && { reason: request.failure }),
+      });
+      pendingCompact = undefined;
+    }
+  };
+
   try {
     while (true) {
       if (hookEndSession !== undefined) {
@@ -4882,12 +5015,17 @@ export async function agentSession(input: SessionInput): Promise<void> {
         ending = "completed";
         return;
       }
-      if (!received && subscriptionQueue.length === 0) {
+      if (!received && subscriptionQueue.length === 0 && pendingCompact === undefined) {
         ending = "expired";
         return;
       }
 
       if (releasingMedia !== undefined) await releasingMedia;
+      if (pendingCompact !== undefined) {
+        await runCompact(pendingCompact);
+        if ((continueForDynamicBudget || wf.workflowInfo().continueAsNewSuggested) && canContinueAsNew()) await continueAsNew();
+        continue;
+      }
       const admission = childInbox.shift();
       let subscriptionEvent: SessionSubscriptionDelivery | undefined;
       let batch: Queued[];
@@ -6065,6 +6203,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       }
       if (
         postTurnCompaction !== undefined &&
+        pendingCompact === undefined &&
         clearedIds.length === 0 &&
         !hasUserQueued() &&
         wf.patched("compaction-after-turn")
@@ -6094,19 +6233,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   bg.turnCall,
                   { idle: true, thresholdShare: bgSettings.afterTurnThreshold },
                 );
-                const headLength = compactionHeadLength(base);
-                const activeUserInstructions = turnInstructions(bg.agent);
-                const reannounced = pendingUserInstructions(activeUserInstructions, userMessageTexts(base));
-                const nextMessages =
-                  reannounced.length === 0
-                    ? base
-                    : [...base.slice(0, headLength), ...reannounced.map(({ message }) => message), ...base.slice(headLength)];
-                messages.splice(0, messages.length, ...nextMessages);
-                if (mediaBefore !== undefined) {
-                  const referenced = toolMediaHandles(messages);
-                  releaseMedia([...mediaBefore].filter((handle) => !referenced.has(handle)));
-                  if (releasingMedia !== undefined) await releasingMedia;
-                }
+                installIdleCompaction(bg.agent, base, mediaBefore);
+                if (mediaBefore !== undefined && releasingMedia !== undefined) await releasingMedia;
               }
             } catch (error) {
               if (wf.isCancellation(error)) throw error;
@@ -6151,6 +6279,13 @@ export async function agentSession(input: SessionInput): Promise<void> {
     throw error;
   } finally {
     acceptingEvents = false;
+    if (pendingCompact !== undefined) {
+      const { id } = pendingCompact;
+      pendingCompact.failure = "compaction-failed";
+      events.publish({ type: "compact.delivery", id });
+      events.publish({ type: "compact.delivery", id, outcome: "failed" });
+      pendingCompact = undefined;
+    }
     if (!continuing && hookCursor !== undefined && hasSessionEndHooks(hookCursor.events)) {
       await wf.CancellationScope.nonCancellable(() =>
         runStateActivity((stateOperation) => runHookLines({
