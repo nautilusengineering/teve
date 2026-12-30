@@ -75,6 +75,9 @@ export function stepDelta(previous, next) {
     const channel = next.dynamicDefinitions?.channel;
     return {
         ...(revisionChanged && { revision }),
+        ...(next.tasks?.dynamicModels && !equal(previous.tasks?.targets, next.tasks.targets) && {
+            modelTaskTargets: next.tasks.targets,
+        }),
         ...(set.length > 0 && { settings: Object.fromEntries(set.map((key) => [key, next[key]])) }),
         ...(clear.length > 0 && { clearSettings: clear }),
         ...((tools.length > 0 || remove.length > 0 || order !== undefined) && {
@@ -99,6 +102,9 @@ export function applyStepDelta(previous, snapshotId, delta) {
         throw new Error("The preceding offering has no dynamic definitions descriptor.");
     const revision = delta.revision ?? descriptor.revision;
     const next = { ...previous, ...delta.settings };
+    if (next.tasks?.dynamicModels && delta.modelTaskTargets) {
+        next.tasks = { ...next.tasks, targets: delta.modelTaskTargets };
+    }
     for (const key of delta.clearSettings ?? [])
         Reflect.deleteProperty(next, key);
     const tools = new Map(previous.tools.map((tool) => [tool.name, tool]));

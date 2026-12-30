@@ -14,6 +14,7 @@ const agent = z.strictObject({
     input: z.strictObject({
         message: z.string(),
         model: nonBlank.optional(),
+        reasoning: nonBlank.optional(),
         outputSchema: z.record(z.string(), z.json()).optional(),
         files: z.array(file).optional(),
     }),

@@ -411,6 +411,7 @@ export interface DynamicStepDelta {
   tools?: { set?: ToolManifest[]; remove?: string[]; order?: string[] };
   memos?: { set?: Record<string, JSONValue>; remove?: string[] };
   channel?: DynamicChannel;
+  modelTaskTargets?: TaskCatalog["targets"];
 }
 
 export interface PreparedModelStep {

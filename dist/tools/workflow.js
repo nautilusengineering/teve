@@ -19,7 +19,7 @@ export function workflow(options = {}) {
         "Run an isolated async JavaScript function body and return a JSON value.",
         mode === "task" ? "Returns a task receipt. The result arrives in a <task_result> message." :
             "Runs in the foreground and returns the result directly.",
-        "Read ctx.agents for authorized targets. Use ctx.agent(name, { message, outputSchema?, files? }) to start a fresh agent. Files are HTTPS references with mediaType and optional filename.",
+        "Read ctx.agents for authorized targets. Use ctx.agent(name, { message, outputSchema?, files? }) to start a fresh agent. A configured root copy accepts model and, when offered, reasoning. Files are HTTPS references with mediaType and optional filename.",
         "Use ctx.ask({ prompt, title?, display?, options?, allowFreeform?, initialOptionId? }) for one question at a time, ctx.sleep(seconds) for a timer, and ctx.progress(update) for JSON progress.",
         ...(tools ? ["Use await tools.<name>(input) to call a tool. Use await search({ query }) to find tools in the current catalog. Approvals and sign-ins still apply."] : []),
         "Await every call. Use Promise.all for independent calls. Console logs are returned with the result when present.",

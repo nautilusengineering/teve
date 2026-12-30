@@ -4,6 +4,7 @@ import { FINAL_REPLY_TASK_SYSTEM_BLOCK, renderTaskWaitResult, TASK_SYSTEM_BLOCK 
 import { callableInProgram } from "./execution/code-mode/catalog.js";
 import { executeProgramTool } from "./execution/dynamic-workflow/execute.js";
 import { TaskRuntime, reportChildOutcome } from "./execution/tasks/runtime.js";
+import { agentModelValidationSchema } from "./execution/tasks/schema.js";
 import { sameChild, sameTaskAuthScope, taskOwner } from "./execution/tasks/table.js";
 import { approvalExempt, isManagedTaskTool } from "./execution/tasks/tools.js";
 import { validChildBinding } from "./execution/tasks/path.js";
@@ -270,8 +271,12 @@ function settleApprovalFailure(events, callId, error, cancelled) {
  * Sleep is adapted from tools/provided/sleep-workflow.ts in vercel/eve@08034cde67d2.
  * Copyright 2026 Vercel, Inc., Apache-2.0; see src/vendor/eve/LICENSE.
  */
-async function runWorkflowTool(manifest, input, callId, session, request, startTask, programTools, program) {
-    const problem = schemaProblem(manifest.inputSchema, input, "input");
+async function runWorkflowTool(manifest, input, callId, session, request, startTask, programTools, program, offeredTasks) {
+    const schema = manifest.workflow === "agent" && (offeredTasks?.dynamicModels ||
+        (manifest.name === "agent" && "model" in (manifest.inputSchema.properties ?? {}) &&
+            wf.patched("validate-delegated-model-at-admission")))
+        ? agentModelValidationSchema(manifest.inputSchema) : manifest.inputSchema;
+    const problem = schemaProblem(schema, input, "input");
     if (problem !== undefined)
         throw invalidInput(problem);
     switch (manifest.workflow) {
@@ -285,7 +290,7 @@ async function runWorkflowTool(manifest, input, callId, session, request, startT
         case "task-wait":
         case "task-cancel":
             if (session.runTaskTool !== undefined)
-                return await session.runTaskTool(manifest, request, startTask, programTools);
+                return await session.runTaskTool(manifest, request, startTask, programTools, offeredTasks);
             throw new Error("Managed tasks are unavailable in this turn.");
         case "no_reply":
             if (session.workingTasks?.())
@@ -641,7 +646,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
                 const output = manifest.subscription
                     ? await session.runSubscriptionTool(request)
                     : manifest.workflow
-                        ? await runWorkflowTool(manifest, input, call.callId, session, request, startTask, programTools, promptCall.program)
+                        ? await runWorkflowTool(manifest, input, call.callId, session, request, startTask, programTools, promptCall.program, agent.tasks?.dynamicModels ? agent.tasks : undefined)
                         : manifest.connection
                             ? await session.callConnection(promptCall, (extra) => runConnectionTool({ ...request, ...extra }), { turn: request.turn, offering: request.offering })
                             : manifest.authoredWorkflow
@@ -2047,7 +2052,10 @@ export async function agentSession(input) {
     };
     const tools = {
         workingTasks: () => tasks?.working() === true,
-        async runTaskTool(manifest, request, startTask, programTools) {
+        async runTaskTool(manifest, request, startTask, programTools, offeredTasks) {
+            const targets = offeredTasks?.targets ?? taskCatalog?.targets;
+            const offeredIdentity = offeredTasks?.dynamicModels ? taskIdentity : undefined;
+            const offeredSchedule = taskSchedule;
             const value = request.input;
             if (tasks === undefined || taskIdentity === undefined)
                 throw new Error("Managed tasks are unavailable in this turn.");
@@ -2060,7 +2068,7 @@ export async function agentSession(input) {
                     throw new Error("The program was interrupted by a steering message.");
                 }
                 return await executeProgramTool(manifest.program, value.js, request, {
-                    runtime: tasks, identity: taskIdentity, targets: taskCatalog?.targets ?? [], schedule: taskSchedule,
+                    runtime: tasks, identity: taskIdentity, targets: targets ?? [], schedule: taskSchedule,
                     ask: (call, question) => tools.ask({ ...call, ...(wf.patched("clean-up-program-prompts") && { program: true }) }, question, true),
                     publish: events.publish,
                     cancelled: () => running?.cancelledBy !== undefined,
@@ -2072,7 +2080,7 @@ export async function agentSession(input) {
                         wf.patched("retain-background-program-offering") && { pinOffering: pinProgramOffering }),
                     ...(request.approval !== undefined && {
                         async callAgent(callId, host) {
-                            const target = taskCatalog?.targets.find(({ name }) => name === host.target);
+                            const target = targets?.find(({ name }) => name === host.target);
                             if (target === undefined)
                                 throw new Error("This subagent is unavailable.");
                             let started = false;
@@ -2091,7 +2099,7 @@ export async function agentSession(input) {
                                 }, announce);
                                 if (tools.cancelled())
                                     throw new Error(CANCELLED_CALL_RESULT);
-                                return await tasks.callProgramChild(target, callId, host.input, taskIdentity, { ...request, input: null }, taskSchedule, (taskId) => {
+                                return await tasks.callProgramChild(target, callId, host.input, offeredIdentity ?? taskIdentity, { ...request, input: null }, offeredIdentity === undefined ? taskSchedule : offeredSchedule, (taskId) => {
                                     started = true;
                                     events.publish({ type: "call.started", callId, taskId, ...(clearance.clearedBy && { clearedBy: clearance.clearedBy }) });
                                 }, liveDelegation(), childTurnAuth);
@@ -2108,7 +2116,7 @@ export async function agentSession(input) {
                     }),
                 });
             }
-            const target = taskCatalog?.targets.find(({ name, exposed }) => exposed && name === manifest.name);
+            const target = targets?.find(({ name, exposed }) => exposed && name === manifest.name);
             if (target === undefined)
                 throw new Error("This subagent was not offered for the turn.");
             return await tasks.admit(target, request.callId, value, taskIdentity, request, taskSchedule, undefined, startTask, liveDelegation(), childTurnAuth);
@@ -3885,7 +3893,7 @@ export async function agentSession(input) {
                             throw new Error("Managed subagents require the native harness.");
                         }
                     }
-                    if ((hasProgram || tasks !== undefined || agent.tasks?.targets.some(({ exposed }) => exposed)) &&
+                    if ((hasProgram || tasks !== undefined || agent.tasks?.dynamicModels || agent.tasks?.targets.some(({ exposed }) => exposed)) &&
                         new Set(batchCallers.map(taskOwner)).size <= 1) {
                         tasks ??= new TaskRuntime(undefined, info, publishTask);
                         taskIdentity = turnIdentity(messageCaller(batch[batch.length - 1]));

@@ -401,6 +401,7 @@ export interface DynamicStepDelta {
         remove?: string[];
     };
     channel?: DynamicChannel;
+    modelTaskTargets?: TaskCatalog["targets"];
 }
 export interface PreparedModelStep {
     revision?: string;

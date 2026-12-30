@@ -1,4 +1,5 @@
 import type { JSONValue } from "ai";
+import type { DynamicModelSelection, ModelReasoning } from "../../define.js";
 import type { FileRef, SessionSchedule, TurnOutcome } from "../../types.js";
 import type { PendingInteraction } from "../../interactions.js";
 import type { Answer } from "../../vendor/eve/protocol/session-events/families/response.js";
@@ -10,13 +11,21 @@ export interface TaskTarget {
   description: string;
   agent: string;
   exposed: boolean;
-  models?: { key: string; description: string; revision: string }[];
+  models?: (RecordedModelOption & { description: string })[];
+  openModels?: "any" | "resolver";
+}
+
+interface RecordedModelOption {
+  key: string;
+  revision: string;
+  selection?: DynamicModelSelection;
 }
 
 export interface TaskCatalog {
   version: 1;
   targets: TaskTarget[];
   historyBytes?: number;
+  dynamicModels?: true;
 }
 
 export interface ParentSession {
@@ -31,7 +40,15 @@ export interface ChildBinding {
   childId: string;
   workflowId: string;
   parentRunId: string;
-  model?: string | { key: string; revision: string };
+  model?: string | RecordedModelOption | OpenModelBinding;
+}
+
+export interface OpenModelBinding {
+  open: true;
+  requested?: string;
+  reasoning?: ModelReasoning;
+  selection?: DynamicModelSelection;
+  resolver?: true;
 }
 
 export interface ChildSteering {

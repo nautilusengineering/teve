@@ -1,34 +1,59 @@
 import { Context } from "@temporalio/activity";
 import { ApplicationFailure, WorkflowNotFoundError } from "@temporalio/client";
+import type { ModelReasoning } from "../define.js";
+import { resolveDelegatedGatewayModel } from "../model-catalog.js";
 import type { RunToolInput } from "../activities.js";
 import type { AgentRegistry, LoadedAgent } from "../loader.js";
 import { SESSION_WORKFLOW } from "../types.js";
 import { isInternalAgent, requireNativeTasks } from "./discovery.js";
-import { sameChild } from "../execution/tasks/table.js";
+import { canonicalJson } from "../shared.js";
+import { sameChild, taskOwner } from "../execution/tasks/table.js";
 import { CHILD_ADMIT, CHILD_CLOSE, CHILD_PARENT_STEERING_QUERY, type ChildAdmission, type ChildBinding, type ChildCall, type ChildSteering } from "../execution/tasks/types.js";
 
 const MEMO = "teve.task.binding";
 
 export function delegatedActivities(registry: AgentRegistry, checkedOffering: (request: RunToolInput) => Promise<LoadedAgent>) {
+  async function offeredTarget(agent: string, request: RunToolInput) {
+    const parent = request.offering === undefined ? registry.get(request.agent) : await checkedOffering(request);
+    const program = parent.manifest.tools.find(({ name, workflow, program }) =>
+      request.tool === name && workflow === "program" && program?.version === 1);
+    const target = parent.manifest.tasks?.targets.find((candidate) => candidate.agent === agent &&
+      (program !== undefined || (candidate.exposed && candidate.name === request.tool)));
+    if (!target) throw ApplicationFailure.nonRetryable("This subagent is no longer available.");
+    return { parent, target };
+  }
+
   return {
+    async resolveChildModel(agent: string, model: string, reasoning: ModelReasoning | undefined, request: RunToolInput) {
+      const { target } = await offeredTarget(agent, request);
+      if (!target.openModels) throw ApplicationFailure.nonRetryable("The selected model is no longer available for delegation.");
+      try {
+        return await resolveDelegatedGatewayModel(model, reasoning, target.name);
+      } catch (error) {
+        throw ApplicationFailure.nonRetryable(error instanceof Error ? error.message : String(error));
+      }
+    },
+
     async admitChild(agent: string, admission: ChildAdmission, request: RunToolInput): Promise<void> {
       const { client, info } = Context.current();
       const { binding, sequence } = admission;
       if (binding.parent.sessionId !== info.workflowExecution?.workflowId || !isInternalAgent(agent)) {
         throw ApplicationFailure.nonRetryable("Invalid delegated session binding.");
       }
-      const parent = request.offering === undefined ? registry.get(request.agent) : await checkedOffering(request);
-      const program = parent.manifest.tools.find(({ name, workflow, program }) =>
-        request.tool === name && workflow === "program" && program?.version === 1);
-      const target = parent.manifest.tasks?.targets.find((candidate) => candidate.agent === agent &&
-        (program !== undefined || (candidate.exposed && candidate.name === request.tool)));
-      if (!target) {
+      const { parent, target } = await offeredTarget(agent, request);
+      const { model } = binding;
+      const dynamicCopy = parent.manifest.tasks?.dynamicModels && target.name === "agent";
+      if (dynamicCopy && taskOwner(request.turn?.auth ?? null) !== taskOwner(admission.auth)) {
         throw ApplicationFailure.nonRetryable("This subagent is no longer available.");
       }
-      const { model } = binding;
-      if (model !== undefined && (!target.models || (typeof model === "string"
-        ? sequence === 1 && model !== request.delegatingModel
-        : !target.models.some(({ key, revision }) => key === model.key && revision === model.revision)))) {
+      const recordedSelection = typeof model === "object" && model.selection !== undefined;
+      if (model !== undefined && (sequence === 1 || (!dynamicCopy && !recordedSelection)) &&
+          (typeof model === "object" && "open" in model
+            ? sequence === 1 && (!target.openModels || (model.resolver && target.openModels !== "resolver"))
+            : !target.models || (typeof model === "string"
+              ? sequence === 1 && model !== request.delegatingModel
+              : !target.models.some(({ key, revision, selection }) => key === model.key && revision === model.revision &&
+                canonicalJson(selection ?? null) === canonicalJson(model.selection ?? null))))) {
         throw ApplicationFailure.nonRetryable("The selected model is no longer available for delegation.");
       }
       requireNativeTasks(parent.manifest.harness);
