@@ -8,9 +8,10 @@ import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import type { PollInput } from "@temporalio/workflow-streams/workflow";
 import { afterAll, beforeAll, expect, test, vi } from "vitest";
+import { createTeveRouteHandlers, eveChannel } from "../src/channels/eve.js";
 import { createChannelHandler } from "../src/channels/host.js";
-import { sessionOperations } from "../src/channels/session.js";
-import { SessionNotActiveError } from "../src/channels/shims/channel.js";
+import { sessionOperations, withSessionHost } from "../src/channels/session.js";
+import { attachRouteSessionCreator, SessionNotActiveError, type RouteHandlerArgs } from "../src/channels/shims/channel.js";
 import { serveChannels } from "../src/channels/server.js";
 import { claimTool, emitData, getMessages, pendingInteractions, sendMessage, sessionStreamOffset, sessionWorkflowId, submitMessage, submitToolResult } from "../src/client.js";
 import { createTeveHttpClient, createToolClaim, type ClientToolDeclaration } from "../src/http-client.js";
@@ -22,7 +23,7 @@ import { openStreamBody } from "../src/vendor/eve/client/open-stream.js";
 import { EVE_MESSAGE_STREAM_VERSION, EVE_STREAM_VERSION_HEADER } from "../src/vendor/eve/protocol/session-http.js";
 import { DEVELOPMENT_WORKFLOW_SECRET_ENV } from "../src/vendor/eve/internal/application/dev-transport.js";
 import { stampDevelopmentClientAddress } from "../src/vendor/eve/internal/http/dev-client-address.js";
-import { localDev } from "../src/vendor/eve/public/channels/auth.js";
+import { localDev, none } from "../src/vendor/eve/public/channels/auth.js";
 import type { SessionStreamEvent } from "../src/vendor/eve/protocol/session-event.js";
 import { createStreamChecker } from "../src/vendor/eve/protocol/session-events/checker.js";
 import { activeTurn, data as dataRows, emptySessionView, foldEvents, latestData } from "../src/vendor/eve/public/events/index.js";
@@ -141,6 +142,118 @@ afterAll(async () => {
 });
 
 const typesOf = (events: SessionStreamEvent[]) => events.map((event) => event.type).filter((type) => type !== "content.delta");
+
+test("session data supports authenticated operation sessions and checks the caller scope", async () => {
+  const { session } = await eve.sessions.create({ operationId: "operation-data" });
+  const host = { client: environment.client, channel: "eve", agent: "weather", taskQueue: DEFAULT_TASK_QUEUE };
+  const server = sessionOperations(host).attachSession(session.id);
+  const other = { authenticator: "test", principalType: "user", principalId: "different-owner", attributes: {} };
+  await expect(server.emitData("note", "private", { auth: other })).rejects.toBeInstanceOf(SessionNotActiveError);
+  await server.emitData("note", "ready");
+  expect((await session.snapshot()).events.at(-1)).toMatchObject({
+    type: "data.emitted", data: { kind: "note", value: "ready" },
+  });
+});
+
+test("operationId retries a lost create response without sending a different first message", async () => {
+  const operationId = "lost-create-result";
+  const nativeFetch = globalThis.fetch;
+  let acceptedId: string | null = null;
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+    const response = await nativeFetch(url, init);
+    if (acceptedId === null && init?.method === "POST" && new URL(String(url)).pathname === "/eve/v1/session") {
+      acceptedId = response.headers.get("x-eve-session-id");
+      await response.body?.cancel();
+      throw new TypeError("Lost create response");
+    }
+    return response;
+  });
+  try {
+    await expect(eve.sessions.create({ message: "created once", operationId })).rejects.toThrow("Lost create response");
+  } finally {
+    fetch.mockRestore();
+  }
+  const { session, delivery } = await eve.sessions.create({ message: "a different body", operationId });
+  await expect(delivery.result()).resolves.toMatchObject({ reply: "You said: created once" });
+  expect(session.id).toBe(acceptedId);
+  expect(transcriptOf((await session.snapshot()).events).messages.map(({ text }) => text)).toEqual([
+    "created once", "You said: created once",
+  ]);
+});
+
+test("operationId gives concurrent first-message creates one delivery", async () => {
+  const body = { message: "concurrent first turn", operationId: "concurrent-create" };
+  const results = await Promise.all(Array.from({ length: 4 }, () => eve.sessions.create(body)));
+  const { session, delivery } = results[0]!;
+  expect(new Set(results.map((result) => result.session.id))).toEqual(new Set([session.id]));
+  expect(new Set(results.map((result) => result.delivery.deliveryId))).toEqual(new Set([delivery.deliveryId]));
+  await delivery.result();
+  expect((await session.snapshot()).events.filter(({ type }) => type === "delivery.consumed")).toHaveLength(1);
+});
+
+test("operationId retries an idle create before sending and can be reused after the session ends", async () => {
+  const operationId = "idle-retry";
+  const { session: idle } = await eve.sessions.create({ operationId });
+  const { session: reattached } = await eve.sessions.create({ operationId });
+  expect(reattached.id).toBe(idle.id);
+  const changedBody = await eve.sessions.create({ operationId, message: "a create retry cannot turn idle into a send" });
+  expect(changedBody.session.id).toBe(idle.id);
+  expect(transcriptOf((await idle.snapshot()).events).messages).toEqual([]);
+  await expect((await reattached.send("first actual message")).result()).resolves
+    .toMatchObject({ reply: "You said: first actual message" });
+  const handle = environment.client.workflow.getHandle(sessionWorkflowId({ agent: "weather", session: idle.id }));
+  const before = (await handle.describe()).runId;
+  expect((await fetch(`${baseUrl}/eve/v1/session/${idle.id}/end`, { method: "POST" })).status).toBe(200);
+  const { session: reopened, delivery } = await eve.sessions.create({ operationId, message: "fresh execution" });
+  const after = await environment.client.workflow.getHandle(sessionWorkflowId({ agent: "weather", session: reopened.id })).describe();
+  expect(after.runId).not.toBe(before);
+  await expect(delivery.result()).resolves.toMatchObject({ reply: "You said: fresh execution" });
+  expect(transcriptOf((await reopened.snapshot()).events).messages.map(({ text }) => text)).toEqual([
+    "fresh execution", "You said: fresh execution",
+  ]);
+});
+
+test("the bundled client creates an anonymous session when no operationId is configured", async () => {
+  const host = { client: environment.client, channel: "eve", agent: "weather", taskQueue: DEFAULT_TASK_QUEUE };
+  const route = eveChannel({ auth: none() }).routes.find(({ method, path }) => method === "POST" && path === "/eve/v1/session")!;
+  const operations = sessionOperations(host);
+  const args = attachRouteSessionCreator({} as RouteHandlerArgs, operations.createSession);
+  const anonymous = await serveChannels(async (request) => withSessionHost(host, () => route.handler(request, args)), 0, "127.0.0.1");
+  try {
+    const client = new EveClient({ baseUrl: urlOf(anonymous) });
+    const { session } = await client.sessions.create();
+    expect(session.id).toMatch(/^eve-[0-9a-f-]+$/);
+    await expect(client.sessions.create({ operationId: "requires-auth" })).rejects.toMatchObject({ status: 400 });
+  } finally {
+    anonymous.close();
+  }
+});
+
+test("operationId and the resulting session routes are scoped to the verified caller tuple", async () => {
+  let revoked = false;
+  const { POST, GET } = createTeveRouteHandlers({
+    agent: "weather",
+    client: environment.client,
+    auth: (request) => ({
+      authenticator: "test", principalType: "user", principalId: "shared-test-user",
+      issuer: request.headers.get("issuer") ?? "issuer-a", subject: "subject",
+      attributes: { tenant: request.headers.get("tenant") ?? "a" },
+    }),
+    sessions: { create: () => {}, canAccess: () => !revoked },
+  });
+  const url = "https://teve.test/eve/v1/session";
+  const create = (tenant: string, issuer = "issuer-a") => POST(new Request(url, {
+    method: "POST", headers: { tenant, issuer }, body: JSON.stringify({ operationId: "shared" }),
+  }));
+  const first = await create("a");
+  const sessionId = first.headers.get("x-eve-session-id")!;
+  expect((await create("a")).headers.get("x-eve-session-id")).toBe(sessionId);
+  expect((await create("b")).headers.get("x-eve-session-id")).not.toBe(sessionId);
+  expect((await create("a", "issuer-b")).headers.get("x-eve-session-id")).not.toBe(sessionId);
+  expect((await GET(new Request(`${url}/${sessionId}/stream?follow=false`, { headers: { tenant: "b" } }))).status).toBe(409);
+  revoked = true;
+  expect((await create("a")).status).toBe(409);
+});
 
 test("eve's client starts a session, and reads the tool call and the reply of its first message", async () => {
   const { session, delivery } = await eve.sessions.create({ message: "weather in Paris" });

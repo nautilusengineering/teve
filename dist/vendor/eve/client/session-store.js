@@ -20,6 +20,8 @@ export class SessionStore {
     #autoPrewarm;
     #followChildStreams;
     #followWhile;
+    #operationId;
+    #operationIdStartedIdle = false;
     #externalSession;
     #subscribers = new Set();
     #turnWaiters = new Set();
@@ -30,6 +32,7 @@ export class SessionStore {
     #attached = false;
     #mounted = false;
     #observers = 0;
+    #replacing = false;
     #streamingWhenDetached = false;
     #callbacks = {};
     #controller = new AbortController();
@@ -51,6 +54,7 @@ export class SessionStore {
         this.#autoPrewarm = init.prewarm ?? false;
         this.#followChildStreams = init.followAgents ?? false;
         this.#followWhile = init.followWhile ?? (() => true);
+        this.#operationId = init.operationId;
         this.#externalSession = init.session !== undefined;
         this.#client = this.#externalSession
             ? undefined
@@ -355,6 +359,7 @@ export class SessionStore {
         this.#publish();
     }
     newSession() {
+        this.#clearOperationId();
         this.#stop();
         this.#clearSessionState(!this.#externalSession);
         if (this.#attached)
@@ -363,6 +368,54 @@ export class SessionStore {
         this.#publish();
         if (this.#autoPrewarm && this.#attached)
             void this.prewarm().catch(() => { });
+    }
+    replaceSession(snapshot, options) {
+        if (this.#externalSession || this.#client === undefined) {
+            return Promise.reject(new Error("replaceSession() requires a store backed by an eve Client."));
+        }
+        let stagedConversation;
+        let stagedEvents;
+        let stagedSession;
+        try {
+            stagedConversation = new ConversationClient(() => this.#publish());
+            stagedEvents = snapshot.events.filter((event) => stagedConversation.hydrate(event));
+            const attached = this.#client.sessions.attach(snapshot.session.sessionId, {
+                streamIndex: snapshot.session.streamIndex,
+                inbox: snapshot.session.inbox,
+            });
+            stagedSession = createHttpSessionTransport(attached);
+        }
+        catch (error) {
+            return Promise.reject(toError(error));
+        }
+        this.#replacing = true;
+        try {
+            this.#clearOperationId();
+            this.#streamingWhenDetached = false;
+            this.#stop();
+            this.#clearSessionState(true);
+            this.#conversationClient = stagedConversation;
+            this.#events = stagedEvents;
+            this.#session = stagedSession;
+            this.#error = this.#recordedFailure();
+            if (this.#attached && !options?.resume)
+                this.#followAgents();
+        }
+        finally {
+            this.#replacing = false;
+        }
+        const lifetime = this.#controller;
+        this.#callbacks.onSessionChange?.(this.#sessionState);
+        if (lifetime !== this.#controller)
+            return Promise.resolve();
+        if (options?.resume)
+            return this.resume();
+        this.#publish();
+        return Promise.resolve();
+    }
+    #clearOperationId() {
+        this.#operationId = undefined;
+        this.#operationIdStartedIdle = false;
     }
     #clearSessionState(disposePrevious) {
         if (disposePrevious) {
@@ -386,6 +439,8 @@ export class SessionStore {
         this.#pending.clear();
         this.#posting = 0;
         this.#finishes = 0;
+        this.#messageSubmissions.discardUnconfirmed();
+        this.#conversationClient.discardUnacceptedAnswers();
         this.#abandonLine();
     }
     #abandonLine() {
@@ -409,9 +464,12 @@ export class SessionStore {
         const signal = input?.signal ?? lifetime.signal;
         const promise = (async () => {
             const activate = (session) => {
+                this.#clearOperationId();
                 this.#session = session;
                 this.#error = undefined;
                 this.#callbacks.onSessionChange?.(this.#sessionState);
+                if (lifetime !== this.#controller)
+                    return;
                 this.#followAgents();
                 this.#publish();
             };
@@ -431,14 +489,27 @@ export class SessionStore {
                 return undefined;
             }
             if (input?.message === undefined) {
-                const { session } = await client.sessions.create({ signal });
+                const operationId = this.#operationId;
+                if (operationId !== undefined)
+                    this.#operationIdStartedIdle = true;
+                const { session } = await client.sessions.create({ operationId, signal });
                 throwIfAborted(lifetime.signal);
                 activate(createHttpSessionTransport(session));
                 return undefined;
             }
+            if (this.#operationId !== undefined && this.#operationIdStartedIdle) {
+                const { session } = await client.sessions.create({ operationId: this.#operationId, signal });
+                throwIfAborted(lifetime.signal);
+                const transport = createHttpSessionTransport(session);
+                activate(transport);
+                throwIfAborted(signal);
+                this.#ensureStream(input);
+                return await transport.sendTurn(input);
+            }
             const { session, delivery } = await client.sessions.create({
                 ...input,
                 message: input.message,
+                operationId: this.#operationId,
                 signal,
             });
             throwIfAborted(lifetime.signal);
@@ -478,6 +549,7 @@ export class SessionStore {
             if (input.message === undefined)
                 throw new Error("Cannot answer before the session starts.");
             const delivery = await this.#create(input);
+            throwIfAborted(input.signal);
             this.#ensureStream(input);
             if (delivery === undefined)
                 throw new Error("The session was created without accepting a message.");
@@ -498,6 +570,17 @@ export class SessionStore {
             onEvent: (event, historical) => {
                 if (lifetime === this.#controller)
                     this.#acceptServerEvent(event, historical);
+            },
+            onPosition: (position) => {
+                if (lifetime !== this.#controller)
+                    return;
+                const before = this.#conversationClient.view.position;
+                this.#conversationClient.advancePosition(position);
+                if (this.#conversationClient.view.position === before)
+                    return;
+                this.#callbacks.onSessionChange?.(this.#sessionState);
+                if (lifetime === this.#controller && !this.#inLine)
+                    this.#publish();
             },
             onError: (error) => {
                 if (lifetime !== this.#controller)
@@ -673,6 +756,8 @@ export class SessionStore {
         });
     }
     #publish(force = false) {
+        if (this.#replacing)
+            return;
         if (this.#resumePromise !== undefined && !force)
             return;
         if (this.#inLine) {

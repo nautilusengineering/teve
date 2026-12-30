@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { type Client, WithStartWorkflowOperation, WorkflowNotFoundError } from "@temporalio/client";
+import { type Client, WithStartWorkflowOperation, WorkflowExecutionAlreadyStartedError, WorkflowNotFoundError } from "@temporalio/client";
 import { ApplicationFailure, type Workflow } from "@temporalio/common";
 import { emitData, endSession, getTurnState, respond, sessionWorkflowId } from "../client.js";
 import { identified, usesRespondUpdate } from "../interactions.js";
 import { channelFileUrl } from "../file-ref.js";
+import { ownerScopeKey } from "../subscriptions/identity.js";
 import {
   ANSWER_UPDATE,
   type AnswerInput,
@@ -32,6 +33,7 @@ import {
   type ChannelResolveSession,
   type RouteSessionCreator,
   type Session,
+  type SessionAuthContext,
   SessionNotActiveError,
 } from "./shims/channel.js";
 
@@ -45,6 +47,7 @@ export interface SessionHost {
   protectedInteractions?: boolean;
   runtimeInteractions?: boolean;
   beforeSessionStart?: (sessionId: string) => Promise<void>;
+  canReuseSession?: (sessionId: string) => Promise<boolean>;
 }
 
 // Share the route's async context between the compiled package and modules loaded directly from source.
@@ -60,10 +63,24 @@ export function currentSessionHost(): SessionHost {
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const OPERATION_TOKEN = /^eve:create:v1:([A-Za-z0-9_-]{32}):/;
+const OPERATION_SESSION = /^op-([A-Za-z0-9_-]{32})\.[A-Za-z0-9_-]{32}$/;
+const nameDigest = (token: string) => createHash("sha256").update(token, "utf8").digest("base64url").slice(0, 32);
+const operationOwner = (caller: SessionAuthContext) => nameDigest(ownerScopeKey(caller));
+
+export const operationSessionToken = (caller: SessionAuthContext, operationId: string): string =>
+  `eve:create:v1:${operationOwner(caller)}:${operationId}`;
+
+export const operationDeliveryId = (sessionId: string): string => `delivery_${sessionId}`;
 
 /** Restrict a caller-supplied session ID to this channel before attaching a workflow handle. */
-export const isOwnSession = (host: Pick<SessionHost, "channel">, sessionId: string): boolean =>
-  sessionId.startsWith(`${host.channel}-`) && UUID.test(sessionId.slice(host.channel.length + 1));
+export function isOwnSession(host: Pick<SessionHost, "channel">, sessionId: string, caller: SessionAuthContext): boolean {
+  if (!sessionId.startsWith(`${host.channel}-`)) return false;
+  const id = sessionId.slice(host.channel.length + 1);
+  if (UUID.test(id)) return true;
+  const owner = OPERATION_SESSION.exec(id)?.[1];
+  return owner !== undefined && identified(caller) && owner === operationOwner(caller);
+}
 
 const fileUrl = (data: unknown): URL | undefined =>
   data instanceof URL
@@ -108,8 +125,13 @@ export interface SessionOperations {
 export function sessionOperations(host: SessionHost): SessionOperations {
   const { client } = host;
   const workflowIdOf = (sessionId: string) => sessionWorkflowId({ agent: host.agent, session: sessionId });
-  const named = (token: string) =>
-    `${host.channel}-${createHash("sha256").update(token, "utf8").digest("base64url").slice(0, 32)}`;
+  const named = (token: string) => {
+    const owner = OPERATION_TOKEN.exec(token)?.[1];
+    return `${host.channel}-${owner === undefined ? "" : `op-${owner}.`}${nameDigest(token)}`;
+  };
+  const assertCanReuse = async (sessionId: string) => {
+    if (host.canReuseSession !== undefined && !await host.canReuseSession(sessionId)) throw new SessionNotActiveError();
+  };
 
   const active = async <T>(command: () => Promise<T>): Promise<T> => {
     try {
@@ -226,9 +248,17 @@ export function sessionOperations(host: SessionHost): SessionOperations {
           return { sessionId, deliveryId };
         }),
       async emitData(kind, value, options) {
-        const namedSession = sessionId.startsWith(`${host.channel}-`) &&
-          /^[A-Za-z0-9_-]{32}$/.test(sessionId.slice(host.channel.length + 1));
-        if (!isOwnSession(host, sessionId) && !namedSession) throw new SessionNotActiveError();
+        if (!sessionId.startsWith(`${host.channel}-`)) throw new SessionNotActiveError();
+        const localId = sessionId.slice(host.channel.length + 1);
+        if (OPERATION_SESSION.test(localId)) {
+          const auth = options?.auth;
+          if (auth !== undefined && (!identified(auth) || !isOwnSession(host, sessionId, auth))) {
+            throw new SessionNotActiveError();
+          }
+          await assertCanReuse(sessionId);
+        } else if (!UUID.test(localId) && !/^[A-Za-z0-9_-]{32}$/.test(localId)) {
+          throw new SessionNotActiveError();
+        }
         await emitData(client, { agent: host.agent, session: sessionId, kind, value, id: options?.id, auth: options?.auth });
       },
       end: () => endSession(client, { agent: host.agent, session: sessionId }),
@@ -249,46 +279,58 @@ export function sessionOperations(host: SessionHost): SessionOperations {
     attachSession,
     async resolveSession(token) {
       const session = attachSession(named(token));
-      return (await session.active()) ? session : undefined;
+      if (!await session.active()) return undefined;
+      if (OPERATION_TOKEN.test(token)) await assertCanReuse(session.id);
+      return session;
     },
     async createSession(input) {
-      const sessionId =
-        input.continuationToken === undefined ? `${host.channel}-${randomUUID()}` : named(input.continuationToken);
+      const token = input.continuationToken;
+      const operation = token !== undefined && OPERATION_TOKEN.test(token);
+      const sessionId = token === undefined ? `${host.channel}-${randomUUID()}` : named(token);
+      const deliveryId = operation ? operationDeliveryId(sessionId) : input.deliveryId;
+      const receipt = { sessionId, ...(operation && { deliveryId }) };
       if (host.beforeSessionStart) await host.beforeSessionStart(sessionId);
       const start = {
         workflowId: workflowIdOf(sessionId),
         taskQueue: host.taskQueue,
         args: [{ agent: host.agent } satisfies SessionInput] as [SessionInput],
-        workflowIdConflictPolicy: "USE_EXISTING" as const,
+        workflowIdConflictPolicy: operation ? "FAIL" as const : "USE_EXISTING" as const,
+        ...(operation && { workflowIdReusePolicy: "ALLOW_DUPLICATE" as const }),
         ...(input.externalInvocation !== undefined && { memo: buildInvocationAttributes(input.externalInvocation) }),
       };
       const message = input.input?.message;
-      if (message === undefined) {
-        await client.workflow.start(SESSION_WORKFLOW, start);
-        return { sessionId };
+      try {
+        if (message === undefined) {
+          await client.workflow.start(SESSION_WORKFLOW, start);
+          return receipt;
+        }
+        const first: MessageInput = {
+          id: deliveryId ?? `delivery_${randomUUID()}`,
+          ...messageParts(message, host),
+          ...(input.auth != null && { auth: input.auth }),
+          ...(input.input?.clientTools !== undefined && { clientTools: input.input.clientTools }),
+          ...(input.input?.clientToolsAllowedByChannel && { clientToolsAllowedByChannel: true as const }),
+          ...(input.input?.context !== undefined && { context: input.input.context }),
+          ...(input.input?.ephemeralContext !== undefined && { ephemeralContext: input.input.ephemeralContext }),
+          ...(input.input?.turnPolicy !== undefined && { turnPolicy: input.input.turnPolicy }),
+          ...(input.interactionTransport === "http" && {
+            interactionTransport: "http" as const,
+            ...(input.admissionOnly !== false && { admissionOnly: true as const }),
+          }),
+        };
+        const update = await client.workflow.startUpdateWithStart<Workflow, TurnOutcome, [MessageInput]>(MESSAGE_UPDATE, {
+          args: [first],
+          updateId: first.id,
+          waitForStage: "ACCEPTED",
+          startWorkflowOperation: new WithStartWorkflowOperation(SESSION_WORKFLOW, start),
+        });
+        if (first.admissionOnly) await update.result();
+        return { sessionId, deliveryId: first.id };
+      } catch (error) {
+        if (!operation || !(error instanceof WorkflowExecutionAlreadyStartedError)) throw error;
+        await assertCanReuse(sessionId);
+        return receipt;
       }
-      const first: MessageInput = {
-        id: input.deliveryId ?? `delivery_${randomUUID()}`,
-        ...messageParts(message, host),
-        ...(input.auth != null && { auth: input.auth }),
-        ...(input.input?.clientTools !== undefined && { clientTools: input.input.clientTools }),
-        ...(input.input?.clientToolsAllowedByChannel && { clientToolsAllowedByChannel: true as const }),
-        ...(input.input?.context !== undefined && { context: input.input.context }),
-        ...(input.input?.ephemeralContext !== undefined && { ephemeralContext: input.input.ephemeralContext }),
-        ...(input.input?.turnPolicy !== undefined && { turnPolicy: input.input.turnPolicy }),
-        ...(input.interactionTransport === "http" && {
-          interactionTransport: "http" as const,
-          ...(input.admissionOnly !== false && { admissionOnly: true as const }),
-        }),
-      };
-      const update = await client.workflow.startUpdateWithStart<Workflow, TurnOutcome, [MessageInput]>(MESSAGE_UPDATE, {
-        args: [first],
-        updateId: first.id,
-        waitForStage: "ACCEPTED",
-        startWorkflowOperation: new WithStartWorkflowOperation(SESSION_WORKFLOW, start),
-      });
-      if (first.admissionOnly) await update.result();
-      return { sessionId, deliveryId: first.id };
     },
   };
 }

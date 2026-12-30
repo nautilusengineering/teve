@@ -32,7 +32,7 @@ export class ClientSession {
     static async create(context, input) {
         const startedAt = Date.now();
         const canStreamInline = input.signal === undefined;
-        const response = await postTurn(context, EVE_SESSION_ROUTE_PATH, input, true, input.stubs, undefined, undefined, canStreamInline ? 0 : undefined);
+        const response = await postTurn(context, EVE_SESSION_ROUTE_PATH, input, true, input.stubs, undefined, undefined, canStreamInline ? 0 : undefined, input.operationId);
         const acceptedAt = Date.now();
         const { deliveryId, early, sessionId } = await acceptTurnResponse(context, response);
         const session = new ClientSession(context, { sessionId, streamIndex: 0 });
@@ -206,6 +206,10 @@ export class ClientSession {
             headers: options?.headers,
             opened: options?.opened,
             onCaughtUp: options?.onCaughtUp,
+            onPosition: (position) => {
+                this.#advanceStreamIndex(position);
+                options?.onPosition?.(position);
+            },
             resolveHeaders: options?.resolveHeaders,
             resolveReconnectPolicy: options?.resolveReconnectPolicy,
             signal: options?.signal,
@@ -225,6 +229,7 @@ export class ClientSession {
     #readStream(input) {
         return followStreamIterable({
             onCaughtUp: input.onCaughtUp,
+            onPosition: input.onPosition,
             opened: input.opened,
             follow: input.follow,
             baseUrl: this.#context.baseUrl,
@@ -245,7 +250,7 @@ export function sendFollowedClientSession(session, input) {
 export function followClientSession(session, options) {
     return session[followSession](options);
 }
-async function postSessionSend(context, path, input, retrySessionNotReady, inbox, onSent, streamStartIndex) {
+async function postSessionSend(context, path, input, retrySessionNotReady, inbox, onSent, streamStartIndex, operationId) {
     const startedAt = Date.now();
     const readyDeadline = startedAt + SESSION_SEND_READY_TIMEOUT_MS;
     let retryDelayMs = SESSION_SEND_RETRY_BASE_DELAY_MS;
@@ -271,7 +276,8 @@ async function postSessionSend(context, path, input, retrySessionNotReady, inbox
 }
 async function postCreateSession(context, options) {
     const headers = await context.resolveHeaders(options.headers);
-    const body = options.stubs === undefined ? undefined : JSON.stringify({ stubs: options.stubs });
+    const payload = { stubs: options.stubs, operationId: options.operationId };
+    const body = Object.values(payload).every((value) => value === undefined) ? undefined : JSON.stringify(payload);
     if (body !== undefined)
         headers.set("content-type", "application/json");
     const response = await fetch(createClientUrl(context.baseUrl, EVE_SESSION_ROUTE_PATH), {
@@ -290,7 +296,7 @@ async function postCreateSession(context, options) {
 function isSessionNotReady(error) {
     return SessionNotActiveError.is(error) && error.retryable;
 }
-async function postTurn(context, path, input, requireMessage, stubs, inbox, onSent, streamStartIndex) {
+async function postTurn(context, path, input, requireMessage, stubs, inbox, onSent, streamStartIndex, operationId) {
     const body = createMessageBody(input, requireMessage);
     if (body === null) {
         throw new Error(requireMessage
@@ -299,6 +305,8 @@ async function postTurn(context, path, input, requireMessage, stubs, inbox, onSe
     }
     if (stubs !== undefined)
         body.stubs = stubs;
+    if (operationId !== undefined)
+        body.operationId = operationId;
     if (inbox !== undefined)
         body.inbox = inbox;
     const headers = await context.resolveHeaders(input.headers);

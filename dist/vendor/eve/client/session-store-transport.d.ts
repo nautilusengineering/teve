@@ -9,6 +9,7 @@ export interface SessionStoreStreamOpenOptions {
     readonly resolveHeaders: () => Readonly<Record<string, string>> | undefined;
     readonly resolveReconnectPolicy: () => SessionStreamOptions["reconnect"];
     readonly onCaughtUp: () => void;
+    readonly onPosition?: (position: number) => void;
 }
 export interface SessionStoreTransport {
     readonly id: string;

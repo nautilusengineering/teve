@@ -1,5 +1,5 @@
 // Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/types.ts.
-// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths and backported Eve 1.31 session lifecycle behavior.
 import type { SessionStreamEvent } from "../protocol/session-event.js";
 import type { MessageContent } from "../shared/message-content.js";
 import type { StandardJSONSchemaV1 } from "@standard-schema/spec";
@@ -105,6 +105,7 @@ export interface SendTurnInput<TOutput = unknown> extends SendTurnOptions<TOutpu
 
 /** Request options for creating a conversation session before its first turn. */
 export interface CreateSessionOptions {
+  readonly operationId?: string;
   /**
    * Tool stubs stay fixed for this session and its local subagents.
    * The server must authorize their use.

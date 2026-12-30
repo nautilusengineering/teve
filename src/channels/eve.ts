@@ -40,7 +40,7 @@ import type { Answer } from "../vendor/eve/shared/input.js";
 import type { MessageContent } from "../vendor/eve/shared/message-content.js";
 import { readBoundedRequestBytes } from "./server.js";
 import { matchPath, scoped } from "./routing.js";
-import { currentSessionHost, isOwnSession, sessionOperations, withSessionHost, type SessionHost } from "./session.js";
+import { currentSessionHost, isOwnSession, operationDeliveryId, operationSessionToken, sessionOperations, withSessionHost, type SessionHost } from "./session.js";
 import { sessionLineTranslator } from "./session-lines.js";
 import {
   attachRouteSessionCreator,
@@ -97,8 +97,8 @@ const notActive = (): Response =>
 const unsupported = (what: string): Response =>
   json({ ok: false, code: "unsupported", error: `teve does not ${what}.` }, 501);
 
-const accepted = (sessionId: string, deliveryId?: string): Response =>
-  json({ ok: true, sessionId, ...(deliveryId !== undefined && { deliveryId }) }, 200, { [EVE_SESSION_ID_HEADER]: sessionId });
+const accepted = (sessionId: string, deliveryId?: string, status = 200): Response =>
+  json({ ok: true, sessionId, ...(deliveryId !== undefined && { deliveryId }) }, status, { [EVE_SESSION_ID_HEADER]: sessionId });
 
 const EVE_INTERACTIONS_ROUTE = `${EVE_SESSION_ROUTE_PATTERN}/interactions`;
 
@@ -273,7 +273,7 @@ const forSession =
   (route: (sessionId: string, ...rest: Parameters<Route>) => Promise<Response>): Route =>
   async (request, args, caller) => {
     const sessionId = args.params.sessionId as string;
-    return isOwnSession(currentSessionHost(), sessionId) ? route(sessionId, request, args, caller) : notActive();
+    return isOwnSession(currentSessionHost(), sessionId, caller) ? route(sessionId, request, args, caller) : notActive();
   };
 
 function serverError(error: unknown): Response {
@@ -425,6 +425,18 @@ function sessionRoutes(input: EveChannelConfig) {
     if (body.clientContext !== undefined && body.message === undefined) {
       return json({ ok: false, code: "invalid_request", error: "clientContext requires a message when creating a session." }, 400);
     }
+    let continuationToken: string | undefined;
+    if (body.operationId !== undefined) {
+      if (typeof body.operationId !== "string" || !body.operationId) {
+        return json({ ok: false, error: "Expected 'operationId' to be a non-empty string." }, 400);
+      }
+      if (!identified(auth)) {
+        return json({ ok: false, error: "operationId requires an authenticated principal." }, 400);
+      }
+      continuationToken = operationSessionToken(auth, body.operationId);
+      const existing = await sessionOperations(currentSessionHost()).resolveSession(continuationToken);
+      if (existing !== undefined) return accepted(existing.id, operationDeliveryId(existing.id), 202);
+    }
     const prepared = await prepare(request, body, auth);
     if (prepared instanceof Response) return prepared;
     const { clientTools, ephemeralContext, turnPolicy } = prepared;
@@ -432,6 +444,7 @@ function sessionRoutes(input: EveChannelConfig) {
     if (createSession === undefined) throw new Error("This route works only inside teve's channel handler.");
     const created = await createSession({
       auth: prepared.auth,
+      ...(continuationToken !== undefined && { continuationToken }),
       ...(body.message !== undefined && {
         ...deliveryTransport(body),
         input: {
@@ -442,7 +455,7 @@ function sessionRoutes(input: EveChannelConfig) {
         },
       }),
     });
-    return accepted(created.sessionId, created.deliveryId);
+    return accepted(created.sessionId, created.deliveryId, continuationToken === undefined ? 200 : 202);
   };
 
   const send = forSession(async (sessionId, request, args, auth) => {
@@ -548,7 +561,7 @@ function sessionRoutes(input: EveChannelConfig) {
 
   const directChild: Route = async (request, { params }, caller) => {
     const { parentSessionId, callId, childSessionId } = params;
-    if (parentSessionId === undefined || !isOwnSession(currentSessionHost(), parentSessionId) ||
+    if (parentSessionId === undefined || !isOwnSession(currentSessionHost(), parentSessionId, caller) ||
         callId === undefined || childSessionId === undefined) return notActive();
     return await streamChild(parentSessionId, callId, childSessionId, request, caller);
   };
@@ -647,13 +660,14 @@ export function createTeveRouteHandlers(options: TeveRouteOptions) {
         if (!identified(caller)) return json({ ok: false, error: "Sign in to use this agent." }, 401);
         const sessionId = params.sessionId ?? params.parentSessionId;
         if (sessionId !== undefined) {
-          if (!isOwnSession({ channel: "eve" }, sessionId)) return notActive();
+          if (!isOwnSession({ channel: "eve" }, sessionId, caller)) return notActive();
           if (await options.sessions.canAccess({ request, caller, sessionId }) !== true) return notActive();
         }
         const host: SessionHost = {
           client: typeof client === "function" ? await client() : client,
           agent, channel: "eve", taskQueue, protectedInteractions: true,
           beforeSessionStart: async (id) => options.sessions.create({ request, caller, sessionId: id }),
+          canReuseSession: async (id) => await options.sessions.canAccess({ request, caller, sessionId: id }) === true,
         };
         const sessions = sessionOperations(host);
         const args = attachRouteSessionCreator({ params, attachSession: sessions.attachSession }, sessions.createSession);

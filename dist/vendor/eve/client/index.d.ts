@@ -15,7 +15,7 @@ export { MAX_MESSAGE_PARTS } from "../shared/message-content.js";
 export type { ClientAgentSession } from "./agent-session.js";
 export type { ClientSession } from "./session.js";
 export type { ClientSessions, CreatedClientSession, CreatedIdleClientSession, } from "./sessions.js";
-export type { CustomDataEvent, SessionStoreCallbacks, SessionStoreInit, SessionStoreSnapshot, SessionStoreStatus, PrepareSend, } from "./session-store.js";
+export type { CustomDataEvent, ReplaceSessionOptions, SessionStoreCallbacks, SessionStoreInit, SessionStoreSnapshot, SessionStoreStatus, PrepareSend, } from "./session-store.js";
 export type { AppDataMap } from "../protocol/session-projection/public-view.js";
 export type { AgentInfoEntry, AgentInfoChannelEntry, AgentInfoChannels, AgentInfoConnectionEntry, AgentInfoDynamicResolverEntry, AgentInfoHookEntry, AgentInfoInstructions, AgentInfoInstructionsEntry, AgentInfoResult, AgentInfoRemoteAgentEntry, AgentInfoSandboxEntry, AgentInfoScheduleEntry, AgentInfoSkillEntry, AgentInfoSource, AgentInfoSubagentEntry, AgentInfoToolEntry, AgentInfoTools, ClientAuth, ClientOptions, ClientRedirectPolicy, CreateSessionOptions, HeadersValue, HealthResult, RespondTurnOptions, SendTurnInput, SendTurnOptions, SendTurnPayload, SessionSnapshot, ClientSessionState, ReconnectOptions, TokenValue, TurnMode, } from "./types.js";
 export type { EveDataPart, EveInteractionPart, EveMessage, EveMessageMetadata, EveMessagePart, EveToolPart, } from "./message-types.js";

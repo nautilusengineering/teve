@@ -1,5 +1,5 @@
 // Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/optimistic-message-submissions.ts.
-// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths and drops a withdrawn message.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths and backported Eve 1.31 session lifecycle behavior and removes withdrawn messages.
 import type { LocalSubmission } from "./conversation.js";
 import { summarizeMessage } from "./session-store-helpers.js";
 import type { SendTurnPayload } from "./types.js";
@@ -22,6 +22,17 @@ export class OptimisticMessageSubmissions {
   reset(): void {
     this.#submissions.clear();
     this.#publish();
+  }
+
+  discardUnconfirmed(): void {
+    let changed = false;
+    for (const [id, submission] of this.#submissions) {
+      if (submission.deliveryId === undefined && submission.error === undefined) {
+        this.#submissions.delete(id);
+        changed = true;
+      }
+    }
+    if (changed) this.#publish();
   }
 
   submit(input: SendTurnPayload, turnId?: string): string | undefined {

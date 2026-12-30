@@ -16,7 +16,7 @@ import { HttpError, routeAuth } from "../vendor/eve/public/channels/auth.js";
 import { parseJsonObject } from "../vendor/eve/shared/json.js";
 import { readBoundedRequestBytes } from "./server.js";
 import { matchPath, scoped } from "./routing.js";
-import { currentSessionHost, isOwnSession, sessionOperations, withSessionHost } from "./session.js";
+import { currentSessionHost, isOwnSession, operationDeliveryId, operationSessionToken, sessionOperations, withSessionHost } from "./session.js";
 import { sessionLineTranslator } from "./session-lines.js";
 import { attachRouteSessionCreator, defineChannel, readRouteSessionCreator, SessionNotActiveError, } from "./shims/channel.js";
 export const defaultEveAuth = (ctx) => ctx.eve.caller;
@@ -24,7 +24,7 @@ const HEARTBEAT_MS = 15_000;
 const json = (body, status = 200, headers = {}) => Response.json(body, { status, headers: { "cache-control": "no-store", ...headers } });
 const notActive = () => json({ ok: false, code: "session_not_active", error: "The session is no longer active." }, 409);
 const unsupported = (what) => json({ ok: false, code: "unsupported", error: `teve does not ${what}.` }, 501);
-const accepted = (sessionId, deliveryId) => json({ ok: true, sessionId, ...(deliveryId !== undefined && { deliveryId }) }, 200, { [EVE_SESSION_ID_HEADER]: sessionId });
+const accepted = (sessionId, deliveryId, status = 200) => json({ ok: true, sessionId, ...(deliveryId !== undefined && { deliveryId }) }, status, { [EVE_SESSION_ID_HEADER]: sessionId });
 const EVE_INTERACTIONS_ROUTE = `${EVE_SESSION_ROUTE_PATTERN}/interactions`;
 const interactionErrors = {
     InteractionInvalid: [400, "invalid_response"],
@@ -195,7 +195,7 @@ async function stream(sessionId, request, childWorkflowId) {
 /** Reject foreign channel session IDs as missing to avoid revealing another caller's conversation. */
 const forSession = (route) => async (request, args, caller) => {
     const sessionId = args.params.sessionId;
-    return isOwnSession(currentSessionHost(), sessionId) ? route(sessionId, request, args, caller) : notActive();
+    return isOwnSession(currentSessionHost(), sessionId, caller) ? route(sessionId, request, args, caller) : notActive();
 };
 function serverError(error) {
     console.error("[teve] HTTP channel request failed", { type: error instanceof Error ? error.name : typeof error });
@@ -361,6 +361,19 @@ function sessionRoutes(input) {
         if (body.clientContext !== undefined && body.message === undefined) {
             return json({ ok: false, code: "invalid_request", error: "clientContext requires a message when creating a session." }, 400);
         }
+        let continuationToken;
+        if (body.operationId !== undefined) {
+            if (typeof body.operationId !== "string" || !body.operationId) {
+                return json({ ok: false, error: "Expected 'operationId' to be a non-empty string." }, 400);
+            }
+            if (!identified(auth)) {
+                return json({ ok: false, error: "operationId requires an authenticated principal." }, 400);
+            }
+            continuationToken = operationSessionToken(auth, body.operationId);
+            const existing = await sessionOperations(currentSessionHost()).resolveSession(continuationToken);
+            if (existing !== undefined)
+                return accepted(existing.id, operationDeliveryId(existing.id), 202);
+        }
         const prepared = await prepare(request, body, auth);
         if (prepared instanceof Response)
             return prepared;
@@ -370,6 +383,7 @@ function sessionRoutes(input) {
             throw new Error("This route works only inside teve's channel handler.");
         const created = await createSession({
             auth: prepared.auth,
+            ...(continuationToken !== undefined && { continuationToken }),
             ...(body.message !== undefined && {
                 ...deliveryTransport(body),
                 input: {
@@ -380,7 +394,7 @@ function sessionRoutes(input) {
                 },
             }),
         });
-        return accepted(created.sessionId, created.deliveryId);
+        return accepted(created.sessionId, created.deliveryId, continuationToken === undefined ? 200 : 202);
     };
     const send = forSession(async (sessionId, request, args, auth) => {
         const body = await readBody(request);
@@ -485,7 +499,7 @@ function sessionRoutes(input) {
     };
     const directChild = async (request, { params }, caller) => {
         const { parentSessionId, callId, childSessionId } = params;
-        if (parentSessionId === undefined || !isOwnSession(currentSessionHost(), parentSessionId) ||
+        if (parentSessionId === undefined || !isOwnSession(currentSessionHost(), parentSessionId, caller) ||
             callId === undefined || childSessionId === undefined)
             return notActive();
         return await streamChild(parentSessionId, callId, childSessionId, request, caller);
@@ -574,7 +588,7 @@ export function createTeveRouteHandlers(options) {
                     return json({ ok: false, error: "Sign in to use this agent." }, 401);
                 const sessionId = params.sessionId ?? params.parentSessionId;
                 if (sessionId !== undefined) {
-                    if (!isOwnSession({ channel: "eve" }, sessionId))
+                    if (!isOwnSession({ channel: "eve" }, sessionId, caller))
                         return notActive();
                     if (await options.sessions.canAccess({ request, caller, sessionId }) !== true)
                         return notActive();
@@ -583,6 +597,7 @@ export function createTeveRouteHandlers(options) {
                     client: typeof client === "function" ? await client() : client,
                     agent, channel: "eve", taskQueue, protectedInteractions: true,
                     beforeSessionStart: async (id) => options.sessions.create({ request, caller, sessionId: id }),
+                    canReuseSession: async (id) => await options.sessions.canAccess({ request, caller, sessionId: id }) === true,
                 };
                 const sessions = sessionOperations(host);
                 const args = attachRouteSessionCreator({ params, attachSession: sessions.attachSession }, sessions.createSession);

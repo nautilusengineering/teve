@@ -77,6 +77,7 @@ export interface SendTurnInput<TOutput = unknown> extends SendTurnOptions<TOutpu
 }
 /** Request options for creating a conversation session before its first turn. */
 export interface CreateSessionOptions {
+    readonly operationId?: string;
     /**
      * Tool stubs stay fixed for this session and its local subagents.
      * The server must authorize their use.

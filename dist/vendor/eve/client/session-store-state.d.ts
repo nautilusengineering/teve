@@ -57,12 +57,16 @@ export interface SessionStoreCallbacks<TData extends AppDataMap = AppDataMap> {
     readonly onSessionChange?: (session: ClientSessionState | undefined) => void;
     readonly prepareSend?: PrepareSend;
 }
+export interface ReplaceSessionOptions {
+    readonly resume?: boolean;
+}
 /**
  * Configuration for constructing an eve frontend session store. Pass connection
  * options or a configured `Client` for store-owned sessions, or an existing
  * `ClientSession`. Saved events must be an ordered prefix of the same session stream.
  */
 export interface SessionStoreInit {
+    readonly operationId?: string;
     readonly prewarm?: boolean;
     /** Configured client for store-owned sessions; replaces `baseUrl`, `auth`, and `headers`. */
     readonly client?: Client;
