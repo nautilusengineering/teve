@@ -58,15 +58,21 @@ export declare function carriedCompaction(prepared: PreparedCompaction | undefin
     profile: string;
     covers: number;
 } | undefined;
+type SummaryResponse = {
+    text: string;
+    finishReason: string;
+};
 export type Summarize = (prompt: {
     system: string;
     prompt: string;
-}) => Promise<string>;
+}) => Promise<string | SummaryResponse>;
 export declare class CompactionOverLimitError extends Error {
     name: string;
 }
 export declare function compactMessages(messages: readonly ModelMessage[], state: CompactionState, limits: CompactionLimits, summarize: Summarize, overhead?: number, options?: {
     idle?: boolean;
+    legacy?: boolean;
+    turnStart?: ModelMessage;
 }): Promise<{
     messages: ModelMessage[];
     stage: CompactionStage;
@@ -79,3 +85,4 @@ export declare function createCompactionPrompt(input: {
     system: string;
     prompt: string;
 };
+export {};

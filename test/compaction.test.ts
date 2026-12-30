@@ -148,6 +148,93 @@ describe("a compaction", () => {
     expect(second.messages.at(-1)).toEqual(user("next"));
   });
 
+  test("summarizes only older turns and preserves the active request, calls and exact tool outputs once", async () => {
+    const active: ModelMessage[] = [
+      user("publish the reviewed report"),
+      ...toolRound("publish", "receipt:" + "x".repeat(6_000) + ":end"),
+      {
+        role: "assistant",
+        content: [
+          { type: "reasoning", text: "checking", providerOptions: { anthropic: { signature: "active" } } },
+          { type: "tool-call", toolCallId: "verify", toolName: "verify", input: {} },
+        ],
+      },
+      {
+        role: "tool",
+        content: [{
+          type: "tool-result", toolCallId: "verify", toolName: "verify",
+          output: { type: "json", value: { receipt: "verified", count: 1 } },
+        }],
+      },
+    ];
+    const prompts: string[] = [];
+    const result = await compactMessages(
+      [...conversation().slice(0, 20), ...active],
+      { estimateRatio: 1 },
+      { threshold: 5_000, target: 1_000, summary: 8_000 },
+      async ({ prompt }) => {
+        prompts.push(prompt);
+        return { text: "Earlier work", finishReason: "stop" };
+      }
+    );
+
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("question 0");
+    expect(prompts[0]).not.toContain("publish");
+    expect(prompts[0]).not.toContain("receipt:");
+    expect(result.stage).toBe("tail");
+    expect(result.messages).toEqual([user(CHECKPOINT_MARKER), assistant("Earlier work"), ...active]);
+    for (const [index, message] of active.entries()) expect(result.messages[index + 2]).toBe(message);
+  });
+
+  test("keeps a fitting request beyond the tail budget even with a huge checkpoint", async () => {
+    const request = user("entire document " + words("contract", 10_000));
+    const result = await compactMessages(
+      [...conversation(), request],
+      { estimateRatio: 1 },
+      { threshold: 4_000, target: 2_000, summary: 8_000 },
+      async () => "summary ".repeat(4_000)
+    );
+    expect(result.messages.at(-1)).toBe(request);
+    expect(result.messages[1]?.content).toContain("chars omitted");
+    expect(shouldCompact(result.messages, { estimateRatio: 1 }, { ...limits, threshold: 4_000 })).toBe(false);
+  });
+
+  test("reserves space for another complete tool step including prompt overhead", async () => {
+    const settings = { threshold: 5_000, target: 500, summary: 8_000 };
+    const state = { estimateRatio: 1 };
+    const step = toolRound("second", words("receipt", 4_000));
+    const result = await compactMessages(
+      [...conversation(), user("process the next item"), ...toolRound("first", words("receipt", 4_000)), ...step],
+      state, settings, async () => "checkpoint ".repeat(4_000), 700
+    );
+    expect(result.messages.slice(-2)).toEqual(step);
+    expect(estimateTokens(result.messages.slice(0, 2))).toBeLessThanOrEqual((settings.threshold - 700) / 2);
+    expect(shouldCompact([...result.messages, ...step], state, settings, 700)).toBe(false);
+  });
+
+  test.each([
+    ["length", "some unfinished work", "incomplete summary"],
+    ["content-filter", "filtered output", "filtered"],
+    ["tool-calls", "calling a tool", "incomplete summary"],
+    ["error", "partial", "incomplete summary"],
+    ["unknown", "partial", "incomplete summary"],
+    ["stop", "  ", "empty summary"],
+  ])("rejects an invalid summary with finish reason %s", async (finishReason, text, error) => {
+    const messages = conversation();
+    const before = structuredClone(messages);
+    await expect(compactMessages(messages, {}, limits, async () => ({ text, finishReason }))).rejects.toThrow(error);
+    expect(messages).toEqual(before);
+  });
+
+  test("does not issue a completed tool request again after dropping the entire tail", async () => {
+    const messages = [...conversation(), user("publish it"), ...toolRound("publish", "already done")];
+    const result = await compactMessages(messages, { lastStage: "text-tail" }, limits, async () =>
+      ({ text: "Published.", finishReason: "other" })
+    );
+    expect(result.messages).toEqual([user(CHECKPOINT_MARKER), assistant("Published."), user(RESUMPTION_MESSAGE)]);
+  });
+
   test("never keeps a tool result without the call that it answers", async () => {
     const messages = [
       ...conversation().slice(0, 12),
@@ -192,8 +279,12 @@ describe("a compaction", () => {
     const result = await compactMessages([...conversation().slice(0, 8), question, ...rounds], {}, limits, summarize);
 
     expect(result.messages.filter((message) => message.content === question.content)).toHaveLength(1);
-    expect(result.messages.at(-1)).toBe(question);
-    expect(result.messages.at(-2)?.role).toBe("tool");
+    expect(result.messages[2]).toBe(question);
+    expect(result.messages.at(-1)?.role).toBe("tool");
+
+    const legacy = await compactMessages([...conversation().slice(0, 8), question, ...rounds], {}, limits, summarize, 0, { legacy: true });
+    expect(legacy.messages.at(-1)).toBe(question);
+    expect(legacy.messages.at(-2)?.role).toBe("tool");
   });
 
   test("ends with a request to continue when the conversation ends with the model's own message", async () => {
