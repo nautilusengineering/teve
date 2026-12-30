@@ -31,6 +31,9 @@ export interface SegmentInput {
      * first of them. Absent after a question, where the read starts at the exact place.
      */
     begins?: string[];
+    reply?: {
+        initiator: SessionAuthContext | null;
+    };
 }
 export type SegmentResult = Pick<ChannelRecord, "state" | "tables" | "offset">;
 export type SegmentCheckpoint = SegmentResult & {

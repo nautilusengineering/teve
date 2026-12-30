@@ -150,6 +150,7 @@ export type SessionReplyOptions = Pick<SessionSendOptions, "auth" | "idempotency
 export interface Session {
     readonly id: string;
     send(message: MessageContent, options?: SessionSendOptions): Promise<SessionReceipt>;
+    reply(text: string, options?: SessionReplyOptions): Promise<SessionReceipt>;
     respond(answers: readonly Answer[], options?: SessionRespondOptions): Promise<SessionReceipt>;
     cancel(options?: {
         readonly auth?: SessionAuthContext | null;

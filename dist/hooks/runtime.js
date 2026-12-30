@@ -186,7 +186,10 @@ export function createHookLineTranslator(options) {
             for (const [index, slug] of slugs.entries()) {
                 const deliveryId = index === 0 ? delivery.id : `${delivery.id}:${slug}`;
                 const source = slug === undefined ? { channel: channelSource } : { channel: channelSource, hook: slug };
-                facts.push({ type: "delivery.admitted", data: { deliveryId, source, ...(principal !== undefined && { principal }) } });
+                facts.push({
+                    type: "delivery.admitted",
+                    data: { deliveryId, source, ...(principal !== undefined && { principal }), ...(delivery.reply && { reply: true }) },
+                });
                 if (!turnOpen) {
                     const follows = turns > 0 && !cleared ? turnIdOf(turns - 1) : null;
                     cleared = false;
@@ -196,7 +199,7 @@ export function createHookLineTranslator(options) {
                 facts.push({
                     type: "delivery.consumed",
                     scope,
-                    data: { deliveryId, turnId, parts: [{ kind: "text", text: delivery.text }] },
+                    data: { deliveryId, turnId, parts: delivery.reply ? [] : [{ kind: "text", text: delivery.text }] },
                 });
                 openDeliveries.push(deliveryId);
             }
@@ -227,6 +230,10 @@ export function createHookLineTranslator(options) {
                 lines: [commit(atMs, { type: "delivery.admitted", data: { deliveryId: event.id, source: { channel: channelSource } } }, { type: "delivery.settled", data: { deliveryId: event.id, outcome: "ignored", reason: "withdrawn" } })],
                 ended: false,
             };
+        }
+        if (event.type === "message.reply") {
+            const delivery = { id: event.id, text: "", auth: options.auth.current, reply: true };
+            return { lines: openingLinesForDeliveries([delivery], atMs ?? Date.now()), ended: false };
         }
         if (event.type === "message.user") {
             const deliveryId = event.id ?? `message_${item.offset}`;

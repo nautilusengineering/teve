@@ -3,7 +3,10 @@ import type { Client } from "@temporalio/client";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { afterAll, beforeAll, expect, test } from "vitest";
-import { channelFileUrl, getMessages, sendMessage, sessionWorkflowId } from "../src/client.js";
+import { sessionOperations } from "../src/channels/session.js";
+import { SessionNotActiveError } from "../src/channels/shims/channel.js";
+import { DEFAULT_TASK_QUEUE, OPEN_QUESTION_QUERY } from "../src/types.js";
+import { channelFileUrl, getMessages, sendMessage, sessionWorkflowId, streamTurn } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
 import { AgentRegistry, type ChannelHandler, createChannelHandler, createTeveWorker } from "../src/worker.js";
 import type { Inbound, PlatformCall } from "./fixtures/project/lib/chat-adapter.js";
@@ -81,6 +84,70 @@ test("the next message in the thread continues the session, and a message that a
   await expect.poll(() => shown("test:t-1"), { timeout: 20_000 }).toEqual(["You said: hello", "You said: again"]);
   expect(mock.model.doStreamCalls.length).toBe(modelCalls + 1);
   expect(await getMessages(client, { agent: "waiter", session: "chat:test:t-1" })).toHaveLength(4);
+});
+
+const chatSession = (session: string) =>
+  sessionOperations({ client, agent: "waiter", channel: "chat", taskQueue: DEFAULT_TASK_QUEUE }).attachSession(session);
+
+test("Session.reply posts once without typing or a model call and stays in assistant history", async () => {
+  const thread = "test:literal";
+  const ref = { agent: "waiter", session: `chat:${thread}` };
+  await webhook({ kind: "message", thread, id: "before", text: "hello" });
+  await expect.poll(() => shown(thread), { timeout: 20_000 }).toEqual(["You said: hello"]);
+  const session = chatSession(ref.session);
+  const text = "Support here. Your refund went out today.";
+  const options = { auth: null, idempotencyKey: "refund" };
+  const before = mock.model.doStreamCalls.length;
+  const receipt = await session.reply(text, options);
+  expect(receipt).toEqual({ sessionId: ref.session, deliveryId: "refund" });
+  expect(await session.reply("duplicate", options)).toEqual(receipt);
+  const events = [];
+  for await (const event of streamTurn(client, ref, 0, receipt.deliveryId)) events.push(event);
+  expect(events).toEqual([
+    { type: "message.reply", id: "refund" },
+    { type: "turn.end", text },
+  ]);
+  await expect.poll(() => shown(thread), { timeout: 20_000 }).toEqual(["You said: hello", text]);
+  expect(callsIn(thread).filter((call) => call.method === "startTyping")).toHaveLength(1);
+  expect(mock.model.doStreamCalls).toHaveLength(before);
+  expect((await getMessages(client, ref)).slice(2)).toEqual([{ role: "assistant", content: text }]);
+  await webhook({ kind: "message", thread, id: "after", text: "thanks" });
+  await expect.poll(() => shown(thread).at(-1), { timeout: 20_000 }).toBe("You said: thanks");
+  const prompt = mock.model.doStreamCalls.at(-1)!.prompt;
+  expect(prompt.some((message) => message.role === "assistant" && JSON.stringify(message.content).includes(text))).toBe(true);
+});
+
+test("Session.reply queues separate turns without answering a pending question", async () => {
+  const thread = "test:literal-question";
+  const ref = { agent: "waiter", session: `chat:${thread}` };
+  const question = { question: "Which color?", options: [
+    { label: "Red", description: "A warm color." }, { label: "Blue", description: "A cool color." },
+  ] };
+  await webhook({ kind: "message", thread, id: "ask", text: `call ask_question ${JSON.stringify(question)}` });
+  await expect.poll(() => JSON.stringify(shown(thread)), { timeout: 20_000 }).toContain("eve_input:");
+  const session = chatSession(ref.session);
+  const handle = client.workflow.getHandle(sessionWorkflowId(ref));
+  const open = () => handle.query<string | null>(OPEN_QUESTION_QUERY);
+  const questionId = await open();
+  expect(questionId).toBeTruthy();
+  await session.reply("1");
+  await session.reply("Another update");
+  expect(await open()).toBe(questionId);
+  await webhook({ kind: "message", thread, id: "answer", text: "2" });
+  await expect.poll(() => shown(thread).slice(-2), { timeout: 20_000 }).toEqual(["1", "Another update"]);
+  expect(JSON.stringify(shown(thread))).toContain("Answered: Blue");
+  expect((await getMessages(client, ref)).slice(-2)).toEqual([
+    { role: "assistant", content: "1" },
+    { role: "assistant", content: "Another update" },
+  ]);
+});
+
+test("Session.reply validates text and idempotency keys and never starts a missing session", async () => {
+  const session = chatSession("chat:test:inactive");
+  await expect(session.reply("   ")).rejects.toThrow("reply() requires nonempty text.");
+  await expect(session.reply("hello", { idempotencyKey: "x".repeat(257) })).rejects.toThrow("idempotencyKey");
+  await expect(session.reply("hello")).rejects.toBeInstanceOf(SessionNotActiveError);
+  expect(await session.active()).toBe(false);
 });
 
 test("a question is a card with a button for each option, and a click answers it", async () => {

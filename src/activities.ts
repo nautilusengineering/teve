@@ -1575,7 +1575,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       );
     },
 
-    async loadAgent(name: string, turn?: TurnRef, snapshot?: string, historyBytes?: number, options?: true | ChildBinding): Promise<AgentManifest> {
+    async loadAgent(name: string, turn?: TurnRef | "reply", snapshot?: string, historyBytes?: number, options?: true | ChildBinding): Promise<AgentManifest> {
       const child = options === true ? undefined : options;
       const clientTools = options === true;
       if (isInternalAgent(name)) {
@@ -1588,6 +1588,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
         agent.tasks === undefined || historyBytes === undefined ? agent :
           { ...agent, tasks: { ...agent.tasks, historyBytes } };
       const fixed = registry.get(name);
+      if (turn === "reply") return fixed.manifest;
       const catalogFor = (loaded: LoadedAgent) => clientTools ? {
         deferred: [...loaded.deferred.keys()],
         connectionPrefixes: loaded.connections.map(({ connectionName }) => `${connectionName}__`),

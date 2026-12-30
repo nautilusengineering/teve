@@ -39,6 +39,7 @@ export const FIXED_SCHEDULE_WORKFLOW = "fixedSchedule";
 /** Older clients send a message with this signal. `sendMessage` uses `MESSAGE_UPDATE`. */
 export const MESSAGE_SIGNAL = "message";
 export const MESSAGE_UPDATE = "sendMessage";
+export const REPLY_UPDATE = "postReply";
 export const ANSWER_UPDATE = "answerQuestion";
 export const RESPOND_UPDATE = "respond";
 export const PENDING_INTERACTIONS_QUERY = "pendingInteractions";
@@ -146,6 +147,8 @@ export const taskWorkflowId = (parentRunId: string, childId: string) => `${TASK_
 export const isDelegatedWorkflowId = (workflowId: string | undefined) => workflowId?.startsWith(TASK_WORKFLOW_PREFIX) === true;
 
 export const replyMessageId = (id: string) => `${id}:reply`;
+
+export type ReplyInput = Pick<MessageInput, "id" | "text" | "auth">;
 
 export type { SessionHistoryMessage, SessionSchedule };
 
@@ -600,6 +603,7 @@ export type InteractionEvent =
 
 export type SessionEvent =
   | InteractionEvent
+  | { type: "message.reply"; id: string }
   | {
       type: "message.user";
       text: string;
@@ -716,6 +720,7 @@ export interface CarriedState {
    * continued has none, and it then runs on teve's own loop.
    */
   harness?: Harness | null;
+  claudeRepliesFrom?: number;
   claude?: { id: string; batches: ClaudeTranscriptBatch[]; summary?: string; contextTokens?: number };
   keepWarm?: KeepWarmState;
   hasToolArtifacts?: true;

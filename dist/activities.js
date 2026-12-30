@@ -1236,6 +1236,8 @@ export function createActivities(registry, options = {}) {
             const withTaskBudget = (agent) => agent.tasks === undefined || historyBytes === undefined ? agent :
                 { ...agent, tasks: { ...agent.tasks, historyBytes } };
             const fixed = registry.get(name);
+            if (turn === "reply")
+                return fixed.manifest;
             const catalogFor = (loaded) => clientTools ? {
                 deferred: [...loaded.deferred.keys()],
                 connectionPrefixes: loaded.connections.map(({ connectionName }) => `${connectionName}__`),

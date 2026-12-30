@@ -39,11 +39,12 @@ export function sessionLineTranslator(sessionId, turns = 0, options) {
         else if (event.type === "message.withdrawn") {
             facts.push({ type: "delivery.admitted", data: { deliveryId: event.id, source: SOURCE } }, { type: "delivery.settled", data: { deliveryId: event.id, outcome: "ignored", reason: "withdrawn" } });
         }
-        else if (event.type === "message.user") {
+        else if (event.type === "message.user" || event.type === "message.reply") {
             const deliveryId = event.id ?? `message_${item.offset}`;
-            if (event.answers !== undefined)
+            const reply = event.type === "message.reply";
+            if (!reply && event.answers !== undefined)
                 answeredByMessage.add(event.answers);
-            facts.push({ type: "delivery.admitted", data: { deliveryId, source: SOURCE } });
+            facts.push({ type: "delivery.admitted", data: { deliveryId, source: SOURCE, ...(reply && { reply: true }) } });
             if (turn === undefined) {
                 const turnId = turnIdOf(number);
                 const follows = number > 0 && !cleared ? turnIdOf(number - 1) : null;
@@ -57,7 +58,7 @@ export function sessionLineTranslator(sessionId, turns = 0, options) {
                 facts.push({ type: "turn.started", scope: { turnId }, data: { turnId, cause: { deliveryId }, follows } });
             }
             const turnId = turn.id;
-            facts.push({ type: "delivery.consumed", scope: { turnId }, data: { deliveryId, turnId, parts: [{ kind: "text", text: event.text }] } });
+            facts.push({ type: "delivery.consumed", scope: { turnId }, data: { deliveryId, turnId, parts: reply ? [] : [{ kind: "text", text: event.text }] } });
             turn.open.push(deliveryId);
         }
         else if (event.type === "data.emitted") {

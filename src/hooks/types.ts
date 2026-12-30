@@ -52,6 +52,7 @@ export interface HookAuth {
 }
 
 export interface HookDelivery {
+  readonly reply?: true;
   readonly id: string;
   readonly text: string;
   readonly auth: SessionAuthContext | null;
