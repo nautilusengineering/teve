@@ -107,6 +107,14 @@ test("a session keeps its conversation when the worker restarts", async () => {
   expect(lastPrompt().map((message) => message.role)).toEqual(["system", "user", "assistant", "user"]);
 });
 
+test("a reply's model call has a heartbeat timeout, so a dead worker does not hold the turn", async () => {
+  await turn("heartbeat-timeout", "hello");
+  const { events } = await client.workflow.getHandle(sessionWorkflowId({ agent: "weather", session: "heartbeat-timeout" })).fetchHistory();
+  const calls = events?.flatMap(({ activityTaskScheduledEventAttributes: activity }) =>
+    activity?.activityType?.name === "invokeModelStreaming" ? [Number(activity.heartbeatTimeout?.seconds ?? 0)] : []);
+  expect(calls).toEqual([30]);
+});
+
 test("each agent in the project answers with its own instructions", async () => {
   const outputs = await turn("hello", "hi", "echo");
 

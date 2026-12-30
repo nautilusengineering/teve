@@ -1952,6 +1952,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
   }, recordUsage);
   const turnProvider = activityModels({
     ...modelOptions,
+    heartbeatTimeout: "30 seconds",
     streamingTopic: MODEL_TOPIC,
     allowEmptyStop: child === undefined,
     recovery,
