@@ -30,6 +30,7 @@ export class SessionStore {
     #attached = false;
     #mounted = false;
     #observers = 0;
+    #replacing = false;
     #streamingWhenDetached = false;
     #callbacks = {};
     #controller = new AbortController();
@@ -364,6 +365,49 @@ export class SessionStore {
         if (this.#autoPrewarm && this.#attached)
             void this.prewarm().catch(() => { });
     }
+    replaceSession(snapshot, options) {
+        if (this.#externalSession || this.#client === undefined) {
+            return Promise.reject(new Error("replaceSession() requires a store backed by an eve Client."));
+        }
+        let stagedConversation;
+        let stagedEvents;
+        let stagedSession;
+        try {
+            stagedConversation = new ConversationClient(() => this.#publish());
+            stagedEvents = snapshot.events.filter((event) => stagedConversation.hydrate(event));
+            const attached = this.#client.sessions.attach(snapshot.session.sessionId, {
+                streamIndex: snapshot.session.streamIndex,
+                inbox: snapshot.session.inbox,
+            });
+            stagedSession = createHttpSessionTransport(attached);
+        }
+        catch (error) {
+            return Promise.reject(toError(error));
+        }
+        this.#replacing = true;
+        try {
+            this.#streamingWhenDetached = false;
+            this.#stop();
+            this.#clearSessionState(true);
+            this.#conversationClient = stagedConversation;
+            this.#events = stagedEvents;
+            this.#session = stagedSession;
+            this.#error = this.#recordedFailure();
+            if (this.#attached && !options?.resume)
+                this.#followAgents();
+        }
+        finally {
+            this.#replacing = false;
+        }
+        const lifetime = this.#controller;
+        this.#callbacks.onSessionChange?.(this.#sessionState);
+        if (lifetime !== this.#controller)
+            return Promise.resolve();
+        if (options?.resume)
+            return this.resume();
+        this.#publish();
+        return Promise.resolve();
+    }
     #clearSessionState(disposePrevious) {
         if (disposePrevious) {
             const previous = this.#session;
@@ -673,6 +717,8 @@ export class SessionStore {
         });
     }
     #publish(force = false) {
+        if (this.#replacing)
+            return;
         if (this.#resumePromise !== undefined && !force)
             return;
         if (this.#inLine) {

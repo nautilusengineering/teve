@@ -1,5 +1,5 @@
 // Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/frameworks/react/use-eve-agent.ts.
-// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths and backported replaceSession from vercel/eve#8049.
 import type { Delivery } from "../../../shared/delivery.js";
 import type { SessionStreamEvent } from "../../../protocol/session-event.js";
 import type { AppDataMap } from "../../../protocol/session-projection/public-view.js";
@@ -9,6 +9,7 @@ import {
   attachSessionStore,
   detachSessionStore,
   SessionStore,
+  type ReplaceSessionOptions,
   type SessionStoreCallbacks,
   type SessionStoreInit,
   type SessionStoreSnapshot,
@@ -23,10 +24,11 @@ import type {
   HeadersValue,
   RespondTurnOptions,
   SendTurnOptions,
+  SessionSnapshot,
   ClientSessionState,
 } from "../../types.js";
 
-export type { PrepareSend };
+export type { PrepareSend, ReplaceSessionOptions, SessionSnapshot };
 
 /**
  * Outstanding work this binding has observed or still owes. Failures are reported separately in
@@ -70,6 +72,7 @@ export interface UseEveAgentReturn<
   readonly prewarm: () => Promise<void>;
   /** Resets the session: detaches any local stream and clears events and projected data. */
   readonly newSession: () => void;
+  readonly replaceSession: (snapshot: SessionSnapshot, options?: ReplaceSessionOptions) => Promise<void>;
   /** Retires the server-side session; call newSession() to prepare a fresh conversation. */
   readonly end: () => Promise<Delivery>;
   readonly clear: () => Promise<Delivery>;
@@ -245,7 +248,9 @@ export function useEveAgent<TData extends AppDataMap = AppDataMap>(
     const finish = () => {
       if (active) setAutoResumePending(false);
     };
-    const timeout = setTimeout(() => void store.resume().then(finish, finish), 0);
+    const timeout = setTimeout(() => {
+      if (resumeOnMountRef.current) void store.resume().then(finish, finish);
+    }, 0);
     return () => {
       active = false;
       clearTimeout(timeout);
@@ -257,9 +262,23 @@ export function useEveAgent<TData extends AppDataMap = AppDataMap>(
   const clear = useCallback(() => store.clear(), [store]);
   const compact = useCallback(() => store.compact(), [store]);
   const newSession = useCallback(() => {
+    resumeOnMountRef.current = false;
+    setAutoResumePending(false);
     store.newSession();
     setPrewarmResetGeneration((generation) => generation + 1);
   }, [store]);
+  const replaceSession = useCallback(
+    (nextSnapshot: SessionSnapshot, replaceOptions?: ReplaceSessionOptions) => {
+      const previous = store.snapshot;
+      const result = store.replaceSession(nextSnapshot, replaceOptions);
+      if (store.snapshot !== previous) {
+        resumeOnMountRef.current = false;
+        setAutoResumePending(false);
+      }
+      return result;
+    },
+    [store],
+  );
   const prewarm = useCallback(() => store.prewarm(), [store]);
   const resume = useCallback(() => store.resume(), [store]);
   const follow = useCallback(
@@ -291,6 +310,7 @@ export function useEveAgent<TData extends AppDataMap = AppDataMap>(
       clear,
       compact,
       newSession,
+      replaceSession,
       prewarm,
       end,
       respond,
@@ -304,6 +324,7 @@ export function useEveAgent<TData extends AppDataMap = AppDataMap>(
       compact,
       follow,
       newSession,
+      replaceSession,
       prewarm,
       end,
       respond,

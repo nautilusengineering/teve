@@ -8,6 +8,8 @@ import { createEveSessionRoutePath, EVE_SESSION_ROUTE_PATH } from "./vendor/eve/
 import type { MessageContent } from "./vendor/eve/shared/message-content.js";
 import type { ClientContextValue } from "./channels/eve.js";
 
+export { SessionStore, type ReplaceSessionOptions } from "./vendor/eve/client/session-store.js";
+export type { SessionSnapshot } from "./vendor/eve/client/types.js";
 export type { ClientToolDeclaration, ClientToolReceipt, ClientToolResult, PendingInteraction };
 
 export interface ClientToolMessageOptions {

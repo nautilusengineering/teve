@@ -1,10 +1,10 @@
 import type { AppDataMap } from "../protocol/session-projection/public-view.js";
-import type { SessionStoreCallbacks, SessionStoreInit, SessionStoreSnapshot } from "./session-store-state.js";
+import type { ReplaceSessionOptions, SessionStoreCallbacks, SessionStoreInit, SessionStoreSnapshot } from "./session-store-state.js";
 import { type Delivery } from "./delivery.js";
 import type { SessionHandle } from "../shared/session.js";
 import type { DeliveryReceipt } from "../protocol/delivery.js";
-import type { SendTurnPayload } from "./types.js";
-export type { CustomDataEvent, SessionStoreCallbacks, SessionStoreInit, SessionStoreSnapshot, SessionStoreStatus, PrepareSend, } from "./session-store-state.js";
+import type { SendTurnPayload, SessionSnapshot } from "./types.js";
+export type { CustomDataEvent, ReplaceSessionOptions, SessionStoreCallbacks, SessionStoreInit, SessionStoreSnapshot, SessionStoreStatus, PrepareSend, } from "./session-store-state.js";
 declare const detachStore: unique symbol;
 declare const attachStore: unique symbol;
 declare const bindHandle: unique symbol;
@@ -44,6 +44,7 @@ export declare class SessionStore<TData extends AppDataMap = AppDataMap> {
     [attachStore](): void;
     [detachStore](): void;
     newSession(): void;
+    replaceSession(snapshot: SessionSnapshot, options?: ReplaceSessionOptions): Promise<void>;
     [bindHandle](options: {
         readonly createSession?: () => Promise<SessionHandle>;
         readonly session?: SessionHandle;

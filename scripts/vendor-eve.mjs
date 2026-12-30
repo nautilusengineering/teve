@@ -59,6 +59,8 @@ const ENTRIES = [
   "shared/delivery.ts",
   "shared/resolve-text.ts",
   "client/index.ts",
+  "client/session-store.ts",
+  "client/session-store-state.ts",
   "client/frameworks/react/use-eve-agent.ts",
   "public/channels/auth.ts",
   "channel/auth/result.ts",
@@ -196,11 +198,114 @@ const SHIMS = {
   "dynamic/definition.ts": "hooks/shims/dynamic.ts",
 };
 
+const replaceSessionChange = "the import paths and backported replaceSession from vercel/eve#8049";
+const replaceSessionExport = ["  CustomDataEvent,\n", "  CustomDataEvent,\n  ReplaceSessionOptions,\n"];
+
 const SOURCE_EDITS = {
   "client/optimistic-message-submissions.ts": {
-    from: "if (row?.consumedAt !== undefined) this.#submissions.delete(id);",
-    to: 'if (row?.consumedAt !== undefined || row?.reason === "withdrawn") this.#submissions.delete(id);',
+    replacements: [[
+      "if (row?.consumedAt !== undefined) this.#submissions.delete(id);",
+      'if (row?.consumedAt !== undefined || row?.reason === "withdrawn") this.#submissions.delete(id);',
+    ]],
     changed: "the import paths and drops a withdrawn message",
+  },
+  "client/index.ts": {
+    changed: replaceSessionChange,
+    replacements: [replaceSessionExport],
+  },
+  "client/session-store-state.ts": {
+    changed: replaceSessionChange,
+    replacements: [[
+      "  readonly prepareSend?: PrepareSend;\n}",
+      `  readonly prepareSend?: PrepareSend;
+}
+
+export interface ReplaceSessionOptions {
+  readonly resume?: boolean;
+}`,
+    ]],
+  },
+  "client/session-store.ts": {
+    changed: replaceSessionChange,
+    replacements: [
+      replaceSessionExport,
+      ["ClientSessionState, SendTurnPayload }", "ClientSessionState, SendTurnPayload, SessionSnapshot }"],
+      ["readonly #conversationClient:", "#conversationClient:"],
+      ["  #observers = 0;", "  #observers = 0;\n  #replacing = false;"],
+      ["  #publish(force = false): void {", "  #publish(force = false): void {\n    if (this.#replacing) return;"],
+      ["  #clearSessionState(disposePrevious:", `  replaceSession(snapshot: SessionSnapshot, options?: ReplaceSessionOptions): Promise<void> {
+    if (this.#externalSession || this.#client === undefined) {
+      return Promise.reject(
+        new Error("replaceSession() requires a store backed by an eve Client."),
+      );
+    }
+    let stagedConversation: ConversationClient;
+    let stagedEvents: SessionStreamEvent[];
+    let stagedSession: SessionStoreTransport;
+    try {
+      stagedConversation = new ConversationClient(() => this.#publish());
+      stagedEvents = snapshot.events.filter((event) => stagedConversation.hydrate(event));
+      const attached = this.#client.sessions.attach(snapshot.session.sessionId, {
+        streamIndex: snapshot.session.streamIndex,
+        inbox: snapshot.session.inbox,
+      });
+      stagedSession = createHttpSessionTransport(attached);
+    } catch (error) {
+      return Promise.reject(toError(error));
+    }
+    this.#replacing = true;
+    try {
+      this.#streamingWhenDetached = false;
+      this.#stop();
+      this.#clearSessionState(true);
+      this.#conversationClient = stagedConversation;
+      this.#events = stagedEvents;
+      this.#session = stagedSession;
+      this.#error = this.#recordedFailure();
+      if (this.#attached && !options?.resume) this.#followAgents();
+    } finally {
+      this.#replacing = false;
+    }
+    const lifetime = this.#controller;
+    this.#callbacks.onSessionChange?.(this.#sessionState);
+    if (lifetime !== this.#controller) return Promise.resolve();
+    if (options?.resume) return this.resume();
+    this.#publish();
+    return Promise.resolve();
+  }
+
+  #clearSessionState(disposePrevious:`],
+    ],
+  },
+  "client/frameworks/react/use-eve-agent.ts": {
+    changed: replaceSessionChange,
+    replacements: [
+      ["  type SessionStoreCallbacks,", "  type ReplaceSessionOptions,\n  type SessionStoreCallbacks,"],
+      ["  SendTurnOptions,", "  SendTurnOptions,\n  SessionSnapshot,"],
+      ["export type { PrepareSend };", "export type { PrepareSend, ReplaceSessionOptions, SessionSnapshot };"],
+      ["  readonly newSession: () => void;", `  readonly newSession: () => void;
+  readonly replaceSession: (snapshot: SessionSnapshot, options?: ReplaceSessionOptions) => Promise<void>;`],
+      ["    const timeout = setTimeout(() => void store.resume().then(finish, finish), 0);", `    const timeout = setTimeout(() => {
+      if (resumeOnMountRef.current) void store.resume().then(finish, finish);
+    }, 0);`],
+      ["    store.newSession();", `    resumeOnMountRef.current = false;
+    setAutoResumePending(false);
+    store.newSession();`],
+      ["  const prewarm = useCallback", `  const replaceSession = useCallback(
+    (nextSnapshot: SessionSnapshot, replaceOptions?: ReplaceSessionOptions) => {
+      const previous = store.snapshot;
+      const result = store.replaceSession(nextSnapshot, replaceOptions);
+      if (store.snapshot !== previous) {
+        resumeOnMountRef.current = false;
+        setAutoResumePending(false);
+      }
+      return result;
+    },
+    [store],
+  );
+  const prewarm = useCallback`],
+      ["      newSession,\n", "      newSession,\n      replaceSession,\n"],
+    ],
   },
 };
 
@@ -275,11 +380,11 @@ function vendor(file) {
     }
   );
   const edit = SOURCE_EDITS[relative];
-  if (edit) {
-    if (!source.includes(edit.from)) {
-      throw new Error(`${relative} no longer contains ${edit.from}. Update SOURCE_EDITS in scripts/vendor-eve.mjs.`);
+  for (const [from, to] of edit?.replacements ?? []) {
+    if (!source.includes(from)) {
+      throw new Error(`${relative} no longer contains ${from}. Update SOURCE_EDITS in scripts/vendor-eve.mjs.`);
     }
-    source = source.replace(edit.from, edit.to);
+    source = source.replaceAll(from, to);
   }
   copied.set(relative, header(`packages/eve/src/${relative}`, edit?.changed) + source);
 }

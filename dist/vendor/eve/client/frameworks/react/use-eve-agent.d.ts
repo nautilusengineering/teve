@@ -1,11 +1,11 @@
 import type { Delivery } from "../../../shared/delivery.js";
 import type { SessionStreamEvent } from "../../../protocol/session-event.js";
 import type { AppDataMap } from "../../../protocol/session-projection/public-view.js";
-import { type SessionStoreCallbacks, type SessionStoreInit, type SessionStoreSnapshot, type SessionStoreStatus, type PrepareSend } from "../../session-store.js";
+import { type ReplaceSessionOptions, type SessionStoreCallbacks, type SessionStoreInit, type SessionStoreSnapshot, type SessionStoreStatus, type PrepareSend } from "../../session-store.js";
 import type { ClientSession } from "../../session.js";
 import type { MessageContent } from "../../../shared/message-content.js";
-import type { ClientAuth, HeadersValue, RespondTurnOptions, SendTurnOptions, ClientSessionState } from "../../types.js";
-export type { PrepareSend };
+import type { ClientAuth, HeadersValue, RespondTurnOptions, SendTurnOptions, SessionSnapshot, ClientSessionState } from "../../types.js";
+export type { PrepareSend, ReplaceSessionOptions, SessionSnapshot };
 /**
  * Outstanding work this binding has observed or still owes. Failures are reported separately in
  * `error`.
@@ -43,6 +43,7 @@ export interface UseEveAgentReturn<TData extends AppDataMap = AppDataMap> extend
     readonly prewarm: () => Promise<void>;
     /** Resets the session: detaches any local stream and clears events and projected data. */
     readonly newSession: () => void;
+    readonly replaceSession: (snapshot: SessionSnapshot, options?: ReplaceSessionOptions) => Promise<void>;
     /** Retires the server-side session; call newSession() to prepare a fresh conversation. */
     readonly end: () => Promise<Delivery>;
     readonly clear: () => Promise<Delivery>;

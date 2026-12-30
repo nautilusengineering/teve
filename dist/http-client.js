@@ -2,6 +2,7 @@ import { clientJson, clientToolDeclarations } from "./client-tool-schema.js";
 import { createToolClaim } from "./shared.js";
 import { Client } from "./vendor/eve/client/client.js";
 import { createEveSessionRoutePath, EVE_SESSION_ROUTE_PATH } from "./vendor/eve/protocol/routes.js";
+export { SessionStore } from "./vendor/eve/client/session-store.js";
 /** Make one secret for each interaction and retain it through retries. */
 export { createToolClaim };
 /** The client-tool routes use the same auth and header resolution as eve's HTTP client. */

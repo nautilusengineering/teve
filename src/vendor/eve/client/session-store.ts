@@ -1,11 +1,12 @@
 // Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/session-store.ts.
-// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths and backported replaceSession from vercel/eve#8049.
 import type { AppDataMap } from "../protocol/session-projection/public-view.js";
 import type { SessionStreamEvent } from "../protocol/session-event.js";
 import { throwIfAborted } from "./abort-signal.js";
 import { Client } from "./client.js";
 import type {
   CustomDataEvent,
+  ReplaceSessionOptions,
   SessionStoreCallbacks,
   SessionStoreInit,
   SessionStoreSnapshot,
@@ -35,10 +36,11 @@ import { recordedFailure, SessionFailedError } from "./recorded-failure-error.js
 import type { DeliveryReceipt } from "../protocol/delivery.js";
 import { toError } from "../shared/errors.js";
 import { waitWithSignal } from "../shared/wait-with-signal.js";
-import type { ClientSessionState, SendTurnPayload } from "./types.js";
+import type { ClientSessionState, SendTurnPayload, SessionSnapshot } from "./types.js";
 
 export type {
   CustomDataEvent,
+  ReplaceSessionOptions,
   SessionStoreCallbacks,
   SessionStoreInit,
   SessionStoreSnapshot,
@@ -59,13 +61,14 @@ export class SessionStore<TData extends AppDataMap = AppDataMap> {
   #externalSession: boolean;
   readonly #subscribers = new Set<() => void>();
   readonly #turnWaiters = new Set<() => void>();
-  readonly #conversationClient: ConversationClient;
+  #conversationClient: ConversationClient;
   readonly #messageSubmissions: OptimisticMessageSubmissions;
   readonly #pending = new Set<Promise<string | undefined>>();
   readonly #accepted = new Set<string>();
   #attached = false;
   #mounted = false;
   #observers = 0;
+  #replacing = false;
   #streamingWhenDetached = false;
   #callbacks: SessionStoreCallbacks<TData> = {};
   #controller = new AbortController();
@@ -413,6 +416,47 @@ export class SessionStore<TData extends AppDataMap = AppDataMap> {
     if (this.#autoPrewarm && this.#attached) void this.prewarm().catch(() => {});
   }
 
+  replaceSession(snapshot: SessionSnapshot, options?: ReplaceSessionOptions): Promise<void> {
+    if (this.#externalSession || this.#client === undefined) {
+      return Promise.reject(
+        new Error("replaceSession() requires a store backed by an eve Client."),
+      );
+    }
+    let stagedConversation: ConversationClient;
+    let stagedEvents: SessionStreamEvent[];
+    let stagedSession: SessionStoreTransport;
+    try {
+      stagedConversation = new ConversationClient(() => this.#publish());
+      stagedEvents = snapshot.events.filter((event) => stagedConversation.hydrate(event));
+      const attached = this.#client.sessions.attach(snapshot.session.sessionId, {
+        streamIndex: snapshot.session.streamIndex,
+        inbox: snapshot.session.inbox,
+      });
+      stagedSession = createHttpSessionTransport(attached);
+    } catch (error) {
+      return Promise.reject(toError(error));
+    }
+    this.#replacing = true;
+    try {
+      this.#streamingWhenDetached = false;
+      this.#stop();
+      this.#clearSessionState(true);
+      this.#conversationClient = stagedConversation;
+      this.#events = stagedEvents;
+      this.#session = stagedSession;
+      this.#error = this.#recordedFailure();
+      if (this.#attached && !options?.resume) this.#followAgents();
+    } finally {
+      this.#replacing = false;
+    }
+    const lifetime = this.#controller;
+    this.#callbacks.onSessionChange?.(this.#sessionState);
+    if (lifetime !== this.#controller) return Promise.resolve();
+    if (options?.resume) return this.resume();
+    this.#publish();
+    return Promise.resolve();
+  }
+
   #clearSessionState(disposePrevious: boolean): void {
     if (disposePrevious) {
       const previous = this.#session;
@@ -724,6 +768,7 @@ export class SessionStore<TData extends AppDataMap = AppDataMap> {
   }
 
   #publish(force = false): void {
+    if (this.#replacing) return;
     if (this.#resumePromise !== undefined && !force) return;
     if (this.#inLine) {
       if (this.#error === undefined && !this.#hasLocalObligation) return;

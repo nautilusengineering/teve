@@ -1,5 +1,5 @@
 // Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/session-store-state.ts.
-// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
+// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths and backported replaceSession from vercel/eve#8049.
 import type { SessionStreamEvent } from "../protocol/session-event.js";
 import type { Scope } from "../protocol/session-events/envelope.js";
 import type { Client } from "./client.js";
@@ -70,6 +70,10 @@ export interface SessionStoreCallbacks<TData extends AppDataMap = AppDataMap> {
   readonly onFinish?: (snapshot: SessionStoreSnapshot<TData>) => void;
   readonly onSessionChange?: (session: ClientSessionState | undefined) => void;
   readonly prepareSend?: PrepareSend;
+}
+
+export interface ReplaceSessionOptions {
+  readonly resume?: boolean;
 }
 
 /**
