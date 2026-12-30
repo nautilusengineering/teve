@@ -21,6 +21,7 @@ import { EPHEMERAL_CONTEXT_MAX_BYTES, EPHEMERAL_CONTEXT_MAX_ITEMS, rootMessage, 
 import { clientToolDeclarations, clientToolValue } from "./client-tool-schema.js";
 import { withClientTools } from "./client-tool-turn.js";
 import { activityModels } from "./workflow-model.js";
+import { MAX_MODEL_STREAM_ATTEMPTS } from "./model-retry.js";
 import { hasClearHooks, hasOpeningHooks, hasSessionEndHooks, HOOK_ACTION_SIGNAL, } from "./hooks/types.js";
 import { applyStepDelta, carriedDynamicMemos, dynamicPage, DYNAMIC_CARRY_BYTES, DYNAMIC_FRAME_BYTES, DYNAMIC_RUN_BYTES, DYNAMIC_SNAPSHOT_LIMIT, DYNAMIC_SNAPSHOT_PAGED, DYNAMIC_TURN_BYTES, } from "./dynamic-state.js";
 import { APPROVAL_ID_PREFIX, APPROVAL_OPTIONS, APPROVAL_TIMEOUT_MS, RELAY_ID_PREFIX, identified, Interactions, samePrincipal, CLIENT_TOOL_TIMEOUT_MS, } from "./interactions.js";
@@ -185,12 +186,11 @@ function applySandboxPatch(record, patch) {
     else if (patch.running !== undefined)
         record.running = patch.running;
 }
-const provider = activityModels({
-    streamingTopic: MODEL_TOPIC,
+const modelOptions = {
     startToCloseTimeout: "10 minutes",
-    retry: { maximumAttempts: 3 },
     cancellationType: wf.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
-});
+};
+const provider = activityModels({ ...modelOptions, retry: { maximumAttempts: 3 } });
 /**
  * Keep retained event offsets stable across Continue-As-New and bound the carry to the Temporal payload
  * limit.
@@ -919,6 +919,12 @@ export async function agentSession(input) {
     const child = input.child;
     if (child !== undefined && !validChildBinding(child, info.workflowId))
         throw new Error("Invalid delegated session binding.");
+    const turnProvider = activityModels({
+        ...modelOptions,
+        streamingTopic: MODEL_TOPIC,
+        allowEmptyStop: child === undefined,
+        retry: { maximumAttempts: MAX_MODEL_STREAM_ATTEMPTS, maximumInterval: "8 seconds" },
+    });
     const publishTask = (event) => {
         if (event.type === "task.ended")
             interactions.closeRelays(event.taskId);
@@ -4220,7 +4226,8 @@ export async function agentSession(input) {
                             experimental_steering: steering,
                             // A workflow cannot download a file. The worker reads each file when it calls the model.
                             experimental_download: async (requests) => requests.map(() => null),
-                            model: provider.languageModel(agent.model),
+                            model: turnProvider.languageModel(agent.model),
+                            maxRetries: 0,
                             ...(!perStep && agent.reasoning !== undefined && { reasoning: agent.reasoning }),
                             ...(!perStep && agent.maxOutputTokens !== undefined && { maxOutputTokens: agent.maxOutputTokens }),
                             system: call.system,
@@ -4358,7 +4365,7 @@ export async function agentSession(input) {
                                         delete call.tools[name];
                                     Object.assign(call.tools, current.tools);
                                     settings = {
-                                        model: provider.languageModel(resolved.model),
+                                        model: turnProvider.languageModel(resolved.model),
                                         instructions: current.system,
                                         providerOptions: current.providerOptions,
                                         maxOutputTokens: resolved.maxOutputTokens,

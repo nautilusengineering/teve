@@ -5,6 +5,7 @@ import { ApplicationFailure } from "@temporalio/common";
 import type { WorkerOptions } from "@temporalio/worker";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import type { wrapProvider } from "ai";
+import { nextModelRetry, readModelRetryState, type EmptyResponseNudge } from "./model-retry.js";
 import { MODEL_RESTART } from "./types.js";
 
 /** An AI SDK provider. It resolves a model ID to a model. */
@@ -23,12 +24,35 @@ type ProviderMetadata = NonNullable<Extract<ModelPart, { type: "reasoning-end" }
  */
 export interface ModelActivities {
   invokeModel(args: { modelId: string; options: ModelCall }): Promise<ModelResult>;
-  invokeModelStreaming(args: { modelId: string; options: ModelCall; streamingTopic: string }): Promise<ModelResult>;
+  invokeModelStreaming(args: { modelId: string; options: ModelCall; streamingTopic: string; allowEmptyStop?: boolean }): Promise<ModelResult>;
 }
 
 const HEARTBEAT_INTERVAL_MS = 2_000;
 
 const encoder = new TextEncoder();
+
+function retryEmptyResponse(options: ModelCall, nudge: EmptyResponseNudge | undefined): ModelCall {
+  if (nudge === undefined) return options;
+  const isLength = nudge.reason === "length";
+  const toolList = nudge.truncatedToolNames?.join(", ");
+  let instruction: string;
+  if (isLength && toolList) {
+    instruction = `Your previous step hit the single-step output length limit while generating a tool call (${toolList}), so that call was truncated and not executed. Split the work into smaller modular files or write a compact skeleton first and append incrementally in smaller tool calls.`;
+  } else if (isLength) {
+    instruction = "Your previous step hit the single-step output length limit before emitting a tool call or reply. Keep your reasoning concise and split any large writes or outputs into smaller incremental steps.";
+  } else {
+    instruction = "Your previous reply was empty and was not delivered. Continue the current user request. Reuse completed results when they satisfy the request. If existing results are stale or insufficient, use the appropriate read tools to get fresh results.";
+  }
+  const text = instruction + " Do not repeat writes or other side effects that already completed. Do not mention this notice.";
+  const prompt = options.prompt.slice();
+  const lastAssistant = prompt.at(-1)?.role === "tool" ? prompt.findLast((message) => message.role === "assistant") : undefined;
+  if (lastAssistant?.content.some((part) => part.type === "tool-call" && part.providerExecuted)) {
+    prompt.unshift({ role: "system", content: text });
+  } else {
+    prompt.push({ role: "user", content: [{ type: "text", text }] });
+  }
+  return { ...options, prompt, ...(isLength && { reasoning: "low" as const }) };
+}
 
 function mergeMetadata(existing: ProviderMetadata | undefined, incoming: ProviderMetadata | undefined) {
   if (incoming === undefined) return existing;
@@ -46,17 +70,23 @@ export function createModelActivities(provider: ModelProvider): ModelActivities 
     },
 
     /** Publishes each part of the stream to the workflow's stream, and returns the assembled result. */
-    async invokeModelStreaming({ modelId, options, streamingTopic }) {
+    async invokeModelStreaming({ modelId, options, streamingTopic, allowEmptyStop = true }) {
       const context = Context.current();
+      const retry = readModelRetryState(context.info.heartbeatDetails);
+      let providerTool = false;
+      let emptyResponse: { error: ApplicationFailure; nudge: EmptyResponseNudge } | undefined;
       // Temporal delivers cancellation with the reply to a heartbeat. A heartbeat per part alone would not see
       // a stop while the provider still processes the prompt.
-      const heartbeat = setInterval(() => context.heartbeat(), HEARTBEAT_INTERVAL_MS);
+      const heartbeat = setInterval(() => context.heartbeat(retry), HEARTBEAT_INTERVAL_MS);
       try {
         await using stream = WorkflowStreamClient.fromWithinActivity({ batchInterval: "100 milliseconds" });
         const events = stream.topic(streamingTopic);
         // A retry streams the step again from its start. Readers drop what the earlier attempts streamed.
         if (context.info.attempt > 1) events.publish(encoder.encode(JSON.stringify({ type: MODEL_RESTART })));
-        const streamed = await provider.languageModel(modelId).doStream({ ...options, abortSignal: context.cancellationSignal });
+        const streamed = await provider.languageModel(modelId).doStream({
+          ...retryEmptyResponse(options, retry.nudge),
+          abortSignal: context.cancellationSignal,
+        });
 
         const content: ModelResult["content"] = [];
         const warnings: ModelResult["warnings"] = [];
@@ -68,6 +98,7 @@ export function createModelActivities(provider: ModelProvider): ModelActivities 
         let response: Pick<NonNullable<ModelResult["response"]>, "id" | "timestamp" | "modelId"> | undefined;
         let finished = false;
         let failure: { error: unknown } | undefined;
+        const unfinishedTools = new Map<string, string>();
         const text = new Map<string, string>();
         const textMetadata = new Map<string, ProviderMetadata | undefined>();
         const noteText = (part: { id: string; providerMetadata?: ProviderMetadata }) =>
@@ -81,10 +112,16 @@ export function createModelActivities(provider: ModelProvider): ModelActivities 
           reasoningMetadata.set(part.id, mergeMetadata(reasoningMetadata.get(part.id), part.providerMetadata));
 
         for await (const part of streamed.stream) {
-          context.heartbeat();
+          context.heartbeat(retry);
           events.publish(encoder.encode(JSON.stringify(part)));
 
           switch (part.type) {
+            case "tool-input-start":
+              if (part.providerExecuted) providerTool = true;
+              if (options.tools?.some((tool) => tool.name === part.toolName)) {
+                unfinishedTools.set(part.id, part.toolName);
+              }
+              break;
             case "stream-start":
               warnings.push(...part.warnings);
               break;
@@ -139,6 +176,10 @@ export function createModelActivities(provider: ModelProvider): ModelActivities 
               break;
             case "tool-call":
             case "tool-result":
+              if (part.type === "tool-call") unfinishedTools.delete(part.toolCallId);
+              if (part.type === "tool-result" || part.providerExecuted) providerTool = true;
+              content.push(part);
+              break;
             case "file":
             case "source":
             case "reasoning-file":
@@ -156,14 +197,40 @@ export function createModelActivities(provider: ModelProvider): ModelActivities 
           );
         }
 
+        const reason = finishReason.unified;
+        const usable = content.some((part) =>
+          part.type === "tool-call" || part.type === "tool-result" || part.type === "tool-approval-request" ||
+          part.type === "file" || (part.type === "text" && part.text.trim() !== "")
+        );
+        if (!finished || (!usable && !(allowEmptyStop && reason === "stop"))) {
+          const message = finished ? `The model returned an empty response (${reason}).` : "The model stream ended without a finish part.";
+          const nudge: EmptyResponseNudge = reason === "length"
+            ? { reason: "length", truncatedToolNames: [...new Set(unfinishedTools.values())] }
+            : { reason: "empty" };
+          const error = ApplicationFailure.create({ message, type: "EmptyModelResponse", nextRetryDelay: 1 });
+          emptyResponse = { error, nudge };
+          throw error;
+        }
+
         return {
           content,
           finishReason,
           usage,
           warnings,
-          request: streamed.request,
+          request: retry.nudge === undefined ? streamed.request : undefined,
           response: response ? { ...response, ...streamed.response } : streamed.response,
         };
+      } catch (error) {
+        if (context.cancellationSignal.aborted || (error instanceof ApplicationFailure && error.nonRetryable)) throw error;
+        if (providerTool) {
+          throw ApplicationFailure.nonRetryable("The model stream failed after a provider tool may have run.", "IncompleteProviderTool");
+        }
+        const nudge = emptyResponse !== undefined && emptyResponse.error === error ? emptyResponse.nudge : undefined;
+        const next = nextModelRetry(retry, nudge);
+        if (next === undefined) throw ApplicationFailure.fromError(error, { nonRetryable: true });
+        clearInterval(heartbeat);
+        context.heartbeat(next);
+        throw error;
       } finally {
         clearInterval(heartbeat);
       }

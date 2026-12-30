@@ -55,9 +55,36 @@ import { fileURLToPath } from "node:url";
 import { Context } from "@temporalio/activity";
 import { ApplicationFailure } from "@temporalio/common";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
+import { nextModelRetry, readModelRetryState } from "./model-retry.js";
 import { MODEL_RESTART } from "./types.js";
 const HEARTBEAT_INTERVAL_MS = 2_000;
 const encoder = new TextEncoder();
+function retryEmptyResponse(options, nudge) {
+    if (nudge === undefined)
+        return options;
+    const isLength = nudge.reason === "length";
+    const toolList = nudge.truncatedToolNames?.join(", ");
+    let instruction;
+    if (isLength && toolList) {
+        instruction = `Your previous step hit the single-step output length limit while generating a tool call (${toolList}), so that call was truncated and not executed. Split the work into smaller modular files or write a compact skeleton first and append incrementally in smaller tool calls.`;
+    }
+    else if (isLength) {
+        instruction = "Your previous step hit the single-step output length limit before emitting a tool call or reply. Keep your reasoning concise and split any large writes or outputs into smaller incremental steps.";
+    }
+    else {
+        instruction = "Your previous reply was empty and was not delivered. Continue the current user request. Reuse completed results when they satisfy the request. If existing results are stale or insufficient, use the appropriate read tools to get fresh results.";
+    }
+    const text = instruction + " Do not repeat writes or other side effects that already completed. Do not mention this notice.";
+    const prompt = options.prompt.slice();
+    const lastAssistant = prompt.at(-1)?.role === "tool" ? prompt.findLast((message) => message.role === "assistant") : undefined;
+    if (lastAssistant?.content.some((part) => part.type === "tool-call" && part.providerExecuted)) {
+        prompt.unshift({ role: "system", content: text });
+    }
+    else {
+        prompt.push({ role: "user", content: [{ type: "text", text }] });
+    }
+    return { ...options, prompt, ...(isLength && { reasoning: "low" }) };
+}
 function mergeMetadata(existing, incoming) {
     if (incoming === undefined)
         return existing;
@@ -74,11 +101,14 @@ export function createModelActivities(provider) {
             return await provider.languageModel(modelId).doGenerate({ ...options, abortSignal: Context.current().cancellationSignal });
         },
         /** Publishes each part of the stream to the workflow's stream, and returns the assembled result. */
-        async invokeModelStreaming({ modelId, options, streamingTopic }) {
+        async invokeModelStreaming({ modelId, options, streamingTopic, allowEmptyStop = true }) {
             const context = Context.current();
+            const retry = readModelRetryState(context.info.heartbeatDetails);
+            let providerTool = false;
+            let emptyResponse;
             // Temporal delivers cancellation with the reply to a heartbeat. A heartbeat per part alone would not see
             // a stop while the provider still processes the prompt.
-            const heartbeat = setInterval(() => context.heartbeat(), HEARTBEAT_INTERVAL_MS);
+            const heartbeat = setInterval(() => context.heartbeat(retry), HEARTBEAT_INTERVAL_MS);
             try {
                 const env_1 = { stack: [], error: void 0, hasError: false };
                 try {
@@ -87,7 +117,10 @@ export function createModelActivities(provider) {
                     // A retry streams the step again from its start. Readers drop what the earlier attempts streamed.
                     if (context.info.attempt > 1)
                         events.publish(encoder.encode(JSON.stringify({ type: MODEL_RESTART })));
-                    const streamed = await provider.languageModel(modelId).doStream({ ...options, abortSignal: context.cancellationSignal });
+                    const streamed = await provider.languageModel(modelId).doStream({
+                        ...retryEmptyResponse(options, retry.nudge),
+                        abortSignal: context.cancellationSignal,
+                    });
                     const content = [];
                     const warnings = [];
                     let finishReason = { unified: "other", raw: undefined };
@@ -98,6 +131,7 @@ export function createModelActivities(provider) {
                     let response;
                     let finished = false;
                     let failure;
+                    const unfinishedTools = new Map();
                     const text = new Map();
                     const textMetadata = new Map();
                     const noteText = (part) => textMetadata.set(part.id, mergeMetadata(textMetadata.get(part.id), part.providerMetadata));
@@ -108,9 +142,16 @@ export function createModelActivities(provider) {
                     const reasoningMetadata = new Map();
                     const noteReasoning = (part) => reasoningMetadata.set(part.id, mergeMetadata(reasoningMetadata.get(part.id), part.providerMetadata));
                     for await (const part of streamed.stream) {
-                        context.heartbeat();
+                        context.heartbeat(retry);
                         events.publish(encoder.encode(JSON.stringify(part)));
                         switch (part.type) {
+                            case "tool-input-start":
+                                if (part.providerExecuted)
+                                    providerTool = true;
+                                if (options.tools?.some((tool) => tool.name === part.toolName)) {
+                                    unfinishedTools.set(part.id, part.toolName);
+                                }
+                                break;
                             case "stream-start":
                                 warnings.push(...part.warnings);
                                 break;
@@ -165,6 +206,12 @@ export function createModelActivities(provider) {
                                 break;
                             case "tool-call":
                             case "tool-result":
+                                if (part.type === "tool-call")
+                                    unfinishedTools.delete(part.toolCallId);
+                                if (part.type === "tool-result" || part.providerExecuted)
+                                    providerTool = true;
+                                content.push(part);
+                                break;
                             case "file":
                             case "source":
                             case "reasoning-file":
@@ -178,12 +225,24 @@ export function createModelActivities(provider) {
                     if (failure !== undefined) {
                         throw ApplicationFailure.retryable(`Model stream emitted an error part${finished ? "" : " and ended without a finish part"}: ${failure.error}`);
                     }
+                    const reason = finishReason.unified;
+                    const usable = content.some((part) => part.type === "tool-call" || part.type === "tool-result" || part.type === "tool-approval-request" ||
+                        part.type === "file" || (part.type === "text" && part.text.trim() !== ""));
+                    if (!finished || (!usable && !(allowEmptyStop && reason === "stop"))) {
+                        const message = finished ? `The model returned an empty response (${reason}).` : "The model stream ended without a finish part.";
+                        const nudge = reason === "length"
+                            ? { reason: "length", truncatedToolNames: [...new Set(unfinishedTools.values())] }
+                            : { reason: "empty" };
+                        const error = ApplicationFailure.create({ message, type: "EmptyModelResponse", nextRetryDelay: 1 });
+                        emptyResponse = { error, nudge };
+                        throw error;
+                    }
                     return {
                         content,
                         finishReason,
                         usage,
                         warnings,
-                        request: streamed.request,
+                        request: retry.nudge === undefined ? streamed.request : undefined,
                         response: response ? { ...response, ...streamed.response } : streamed.response,
                     };
                 }
@@ -196,6 +255,20 @@ export function createModelActivities(provider) {
                     if (result_1)
                         await result_1;
                 }
+            }
+            catch (error) {
+                if (context.cancellationSignal.aborted || (error instanceof ApplicationFailure && error.nonRetryable))
+                    throw error;
+                if (providerTool) {
+                    throw ApplicationFailure.nonRetryable("The model stream failed after a provider tool may have run.", "IncompleteProviderTool");
+                }
+                const nudge = emptyResponse !== undefined && emptyResponse.error === error ? emptyResponse.nudge : undefined;
+                const next = nextModelRetry(retry, nudge);
+                if (next === undefined)
+                    throw ApplicationFailure.fromError(error, { nonRetryable: true });
+                clearInterval(heartbeat);
+                context.heartbeat(next);
+                throw error;
             }
             finally {
                 clearInterval(heartbeat);
