@@ -1,3 +1,4 @@
+import type { StateChange, StateSnapshot } from "./session-state.js";
 import type { InteractionCarry } from "./interactions.js";
 import type { Scope } from "./vendor/eve/protocol/session-events/envelope.js";
 import type { CallRequestedData, CallSettledData, CallStartedData } from "./vendor/eve/protocol/session-events/families/call.js";
@@ -365,6 +366,7 @@ export interface TurnIdentity {
 }
 export declare const DYNAMIC_FRAME_QUERY = "teve.dynamic.frame.v1";
 export interface DynamicFrame {
+    sessionState?: StateSnapshot;
     turn: TurnRef;
     identity: TurnIdentity;
     input: MessagePart<string>[];
@@ -403,6 +405,7 @@ export interface DynamicStepDelta {
     channel?: DynamicChannel;
 }
 export interface PreparedModelStep {
+    stateChange?: StateChange;
     revision?: string;
     delta?: DynamicStepDelta;
     directive?: StepPreparation;
@@ -456,6 +459,8 @@ export interface ToolManifest {
  * next message without changing workflow code.
  */
 export interface AgentManifest {
+    sessionStateProtocol?: true;
+    stateChange?: StateChange;
     allowClientTools?: true;
     clientToolCatalog?: {
         deferred: string[];
@@ -718,6 +723,7 @@ export interface CarriedPreparedCompaction {
     covers: number;
 }
 export interface CarriedState {
+    sessionState?: StateSnapshot;
     messages: ModelMessage[];
     inbox: string[];
     stream: WorkflowStreamState;
