@@ -269,7 +269,7 @@ export type TurnOutcome =
   | ({ type: "awaiting-input" } & TurnPausedData)
   /** `data` is the answer of a turn whose message had an `outputSchema`. `text` is then empty. */
   | { type: "reply"; text: string; data?: unknown }
-  | { type: "error"; message: string }
+  | { type: "error"; message: string; code?: string }
   | { type: "cancelled"; withdrawn?: true }
   | ({ type: "question" } & AskedQuestion)
   | ({ type: "sign-in" } & AskedSignIn);
@@ -618,7 +618,7 @@ export type SessionEvent =
   | { type: "tool.result"; callId: string; tool: string; output: unknown }
   | { type: "tool.error"; callId: string; tool: string; message: string }
   | { type: "turn.end"; text: string; data?: unknown }
-  | { type: "turn.error"; message: string }
+  | { type: "turn.error"; message: string; code?: string }
   /**
    * A cancel stopped the turn, or a clear did. `id` is the ID of the update
    * that stopped it. `clear` is true when that update was a clear, and the

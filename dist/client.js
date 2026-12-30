@@ -81,8 +81,10 @@ function outcomeEvent(outcome) {
             const { type: _type, ...ended } = outcome;
             return { type: "turn.end", ...ended };
         }
-        case "error":
-            return { type: "turn.error", message: outcome.message };
+        case "error": {
+            const { type: _type, ...error } = outcome;
+            return { type: "turn.error", ...error };
+        }
         case "cancelled":
             return { type: "turn.cancelled" };
         case "question": {

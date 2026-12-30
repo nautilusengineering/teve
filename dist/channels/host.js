@@ -39,7 +39,7 @@ function delivery(client, sessionId, deliveryId, update, turn) {
                 data: outcome.type === "reply" ? outcome.data : undefined,
                 interactions: [],
                 ...(outcome.type === "error"
-                    ? { outcome: "failed", status: "failed", error: { code: "TURN_FAILED", message: outcome.message } }
+                    ? { outcome: "failed", status: "failed", error: { code: outcome.code ?? "TURN_FAILED", message: outcome.message } }
                     : outcome.type === "cancelled"
                         ? { outcome: "cancelled", status: "cancelled" }
                         : { outcome: "completed", status: outcome.type === "reply" ? "completed" : "waiting" }),

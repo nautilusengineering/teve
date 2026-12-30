@@ -482,7 +482,7 @@ export function translator(input, tables, options) {
                 return { lines: [commit(...facts)], ends: true };
             }
             case "turn.error": {
-                const error = { code: "TURN_FAILED", message: event.message };
+                const error = { code: event.code ?? "TURN_FAILED", message: event.message };
                 if (!modelEvents) {
                     return {
                         lines: [commit(...retire(), { type: "turn.settled", scope, data: { turnId, outcome: "failed", error } })],
