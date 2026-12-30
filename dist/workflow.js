@@ -464,7 +464,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
             return result;
         };
         const runInSandbox = (call) => {
-            if (!hasToolProgram && !session.serializeSandbox?.())
+            if (!hasToolProgram)
                 return invokeInSandbox(call);
             const scope = wf.CancellationScope.current();
             const pending = (sandbox.toolQueue ?? Promise.resolve()).then(() => {
@@ -2245,7 +2245,6 @@ export async function agentSession(input) {
             return source;
         },
         pinToolWork,
-        serializeSandbox: () => beginForeground !== undefined && (tasks?.programs.size ?? 0) > 0,
         foregroundTasks() {
             if (beginForeground === undefined)
                 return;

@@ -501,7 +501,6 @@ interface SessionTools {
   clientResult(call: Pick<RunToolInput, "callId" | "tool">, input: JSONValue, outputSchema: JsonSchema, started: () => void): Promise<JSONValue>;
   protocolTurnId(): string;
   workingTasks?(): boolean;
-  serializeSandbox?(): boolean;
   foregroundTasks?(): { runtime: TaskRuntime; identity: TurnIdentity } | undefined;
   pinToolWork?(request: RunToolInput): () => void;
   runTaskTool?(manifest: ToolManifest, request: RunToolInput, startTask?: StartTaskCall, programTools?: ProgramTools, offeredTasks?: AgentManifest["tasks"]): Promise<unknown>;
@@ -767,7 +766,7 @@ function toolRuns(
       };
 
       const runInSandbox = (call: RunToolInput) => {
-        if (!hasToolProgram && !session.serializeSandbox?.()) return invokeInSandbox(call);
+        if (!hasToolProgram) return invokeInSandbox(call);
         const scope = wf.CancellationScope.current();
         const pending = (sandbox.toolQueue ?? Promise.resolve()).then(() => {
           if (scope.consideredCancelled) throw new wf.CancelledFailure("Sandbox tool cancelled before dispatch.");
@@ -2568,7 +2567,6 @@ export async function agentSession(input: SessionInput): Promise<void> {
       return source;
     },
     pinToolWork,
-    serializeSandbox: () => beginForeground !== undefined && (tasks?.programs.size ?? 0) > 0,
     foregroundTasks() {
       if (beginForeground === undefined) return;
       if (taskIdentity === undefined) beginForeground();
