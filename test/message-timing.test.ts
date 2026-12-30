@@ -81,20 +81,23 @@ test("every message gets an answer while sessions continue as new, whatever the 
       const turnPolicy = random.pick(["steer", "steer", "queue", undefined] as const);
       const delayed = `hello after ${Math.floor(random.next() * 1_800)} ms`;
       const text = random.pick([`say ${i}`, 'call sleep {"seconds":1}', delayed, delayed]);
-      const answer = throughChannel
-        ? conversation.send(text, { auth, turnPolicy }).then((delivery) => delivery.result())
-        : (async () => {
-          for await (const _ of sendMessage(client, { ...ref, auth, turnPolicy, text, signal: AbortSignal.timeout(45_000) }));
-        })();
+      const id = `message-${i}`;
+      const answered = async () => {
+        if (throughChannel) return (await (await conversation.send(text, { auth, turnPolicy, idempotencyKey: id })).result()).outcome;
+        let last: string | undefined;
+        const signal = AbortSignal.timeout(45_000);
+        for await (const { type } of sendMessage(client, { ...ref, auth, turnPolicy, text, deliveryId: id, signal })) last = type;
+        return last?.startsWith("turn.") ? last : undefined;
+      };
       const label = `${ref.session} #${i} ${auth.principalId} ${turnPolicy}: ${text}`;
       work.push(Promise.race([
-        answer.then(() => true, (error: unknown) => {
-          if (error instanceof Error && error.message.includes("Failed to query Workflow")) return true;
-          if (error instanceof Error && error.name === "TimeoutError") return false;
+        answered().catch((error: unknown) => {
+          if (error instanceof Error && error.message.includes("Failed to query Workflow")) return answered();
+          if (error instanceof Error && error.name === "TimeoutError") return undefined;
           throw error;
         }),
-        sleep(45_000).then(() => false),
-      ]).then((answered) => { if (!answered) unanswered.push(label); }));
+        sleep(45_000).then(() => undefined),
+      ]).then((outcome) => { if (outcome === undefined) unanswered.push(label); }));
       if (random.next() < 0.05) work.push(cancelTurn(client, ref).catch(() => undefined));
       await sleep(random.next() * (random.next() < 0.5 ? 60 : 700));
     }
