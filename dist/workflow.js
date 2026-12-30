@@ -646,8 +646,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
                 };
                 if (projectStartLabel && !gated) {
                     const readsWorkflow = request.offering !== undefined || agent.dynamicDefinitions !== undefined || turn.parent !== undefined;
-                    const resolveLabel = readsWorkflow && wf.patched("resolve-dynamic-tool-label-in-activity")
-                        ? resolveToolStartLabel : resolveToolStartLabelLocally;
+                    const resolveLabel = readsWorkflow ? resolveToolStartLabel : resolveToolStartLabelLocally;
                     startLabel = await resolveLabel(request).catch((error) => {
                         if (wf.isCancellation(error))
                             throw error;

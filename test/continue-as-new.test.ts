@@ -7,7 +7,7 @@ import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { sessionOperations, withSessionHost } from "../src/channels/session.js";
 import { readOwnedInvocationRun } from "../src/channels/shims/session.js";
-import { getMessages, type SessionOutput, sendMessage, sessionWorkflowId } from "../src/client.js";
+import { getMessages, type SessionOutput, sendMessage, sessionWorkflowId, streamTurn, submitMessage } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
 import { readSessionStream } from "../src/session-stream.js";
 import {
@@ -370,4 +370,42 @@ test("literal replies and custom data survive active compaction and Continue-As-
     { kind: "phase", value: "compacting", id: "job", scope: undefined },
     { kind: "phase", value: "resumed", id: "job", scope: undefined },
   ]);
+});
+
+test.each(["with", "without"] as const)("a delayed streamTurn %s a delivery ID stays on its turn's run", async (kind) => {
+  const ref = { agent: "waiter", session: `delayed-stream-${kind}` };
+  const auth = { authenticator: "test", principalType: "user", principalId: "alice", attributes: { tenant: "one" } };
+  const { deliveryId } = await submitMessage(client, { ...ref, auth, text: 'call sleep {"seconds":60}' });
+  const received: SessionOutput[] = [];
+  const reader = streamTurn(client, ref, 0, kind === "with" ? deliveryId : undefined, { signal: AbortSignal.timeout(20_000) });
+  for await (const event of reader) {
+    received.push(event);
+    if (event.type !== "tool.call") continue;
+    const first = await runId(ref.agent, ref.session);
+    const other = { ...auth, principalId: "bob", attributes: { tenant: "two" } };
+    for (let i = 0; i < 6; i++) {
+      for await (const _ of sendMessage(client, { ...ref, auth: other, turnPolicy: "queue", text: "say other caller" }));
+    }
+    expect(await runId(ref.agent, ref.session)).not.toBe(first);
+  }
+  expect(JSON.stringify(received)).not.toContain("other caller");
+  expect(received.at(-1)).toMatchObject({ type: "turn.end", text: expect.stringContaining("Stopped early") });
+});
+
+test("streamTurn follows the session to the run that takes its message", async () => {
+  const ref = { agent: "waiter", session: "early-stream" };
+  for await (const _ of sendMessage(client, { ...ref, text: "say before" }));
+  const first = await runId(ref.agent, ref.session);
+  const received: SessionOutput[] = [];
+  const reading = (async () => {
+    for await (const event of streamTurn(client, ref, 0, "later", { signal: AbortSignal.timeout(20_000) })) received.push(event);
+  })();
+  for (let i = 0; i < 12 && await runId(ref.agent, ref.session) === first; i++) {
+    for await (const _ of sendMessage(client, { ...ref, text: `say filler ${i}` }));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  expect(await runId(ref.agent, ref.session)).not.toBe(first);
+  await submitMessage(client, { ...ref, text: "say after", deliveryId: "later" });
+  await reading;
+  expect(received.at(-1)).toMatchObject({ type: "turn.end", text: "after" });
 });

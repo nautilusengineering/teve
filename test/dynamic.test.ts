@@ -582,6 +582,14 @@ test("legacy, explicit turn, and static step agents schedule no step resolution"
   }
 });
 
+test("a tool offered by a step snapshot shows its start label when the call is requested", async () => {
+  const outputs = await turn("start-label", 'call labeled {"project":"Atlas"}', "static-step");
+  expect(outputs.find((event) => event.type === "call.requested")).toMatchObject({
+    capability: { name: "labeled", label: "Building Atlas" },
+  });
+  expect(outputs.find((event) => event.type === "tool.result")).toMatchObject({ output: { project: "Atlas" } });
+});
+
 const settledTurns = (ref: { agent: string; session: string }) =>
   (globalThis as { endsTurnSettled?: Record<string, unknown[]> }).endsTurnSettled?.[sessionWorkflowId(ref)];
 
