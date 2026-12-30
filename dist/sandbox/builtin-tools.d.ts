@@ -9,4 +9,7 @@ export declare function flattenToolModelOutput(shown: ToolModelOutput): unknown;
 export declare function adapt<INPUT, OUTPUT>(tool: EveToolDefinition<INPUT, OUTPUT>): ToolDefinition;
 export declare const requiresSandbox: (definition: ToolDefinition | ClientToolDefinition) => boolean;
 export declare function sandboxTool<INPUT, OUTPUT>(tool: EveToolDefinition<INPUT, OUTPUT>): ToolDefinition<INPUT, OUTPUT>;
+export declare const readFileTool: ToolDefinition<import("../vendor/eve/tools/provided/read-file.js").ReadFileToolInput, import("../vendor/eve/tools/provided/read-file.js").ReadFileToolOutput> & {
+    readOnly: boolean;
+};
 export declare const SANDBOX_TOOLS: ReadonlyArray<readonly [name: string, tool: ToolDefinition]>;

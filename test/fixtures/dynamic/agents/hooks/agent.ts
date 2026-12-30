@@ -34,6 +34,8 @@ export default defineAgent({
     }
     if (ctx.steps[0]?.toolResults[0]?.output !== "saved") throw new Error("Missing prior result.");
     if (ctx.session.name === "hard-cap") return { activeTools: ["echo"] };
+    if (ctx.session.name === "text-only" || ctx.session.name === "text-blocked") return { toolChoice: "none" };
+    if (ctx.session.name === "text-subset") return { activeTools: ["echo"], toolChoice: "none" };
     return { activeTools: [], toolChoice: "none" };
   },
   stopWhen({ steps }) {

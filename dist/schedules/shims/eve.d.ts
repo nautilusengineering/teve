@@ -1,12 +1,11 @@
 import type { Client } from "@temporalio/client";
-import type { Channel, Delivery, SessionAuthContext, SessionSendOptions } from "../../channels/shims/channel.js";
+import type { Channel, Delivery, InferReceiveTarget, Runtime, SessionAuthContext, SessionSendOptions } from "../../channels/shims/channel.js";
 import { ContextKey } from "../../vendor/eve/context/key.js";
-import type { ScheduleDelivery, ScheduleProviderContext } from "../../vendor/eve/public/schedules/provider-types.js";
-import type { ScheduleScopeValue } from "../../vendor/eve/public/schedules/subscription.js";
-import type { InferReceiveTarget } from "../../vendor/eve/channel/receive-target.js";
-import type { ExactDefinition } from "../../vendor/eve/public/definitions/exact.js";
+import type { ScheduleDelivery, ScheduleProviderContext } from "../../vendor/eve/schedules/provider-types.js";
+import type { ScheduleScopeValue } from "../../vendor/eve/schedules/subscription.js";
+import type { ExactDefinition } from "../../vendor/eve/definitions/authoring/exact.js";
 import type { MessageContent } from "../../vendor/eve/shared/message-content.js";
-import type { GenericScheduleDefinition, GenericScheduleDefinitionFields, GenericScheduleRunHandler } from "../../vendor/eve/shared/schedule-definition.js";
+import type { GenericScheduleDefinition, GenericScheduleDefinitionFields, GenericScheduleRunHandler } from "../../vendor/eve/definitions/authoring/schedule-definition.js";
 import { temporalScheduleProvider } from "../temporal.js";
 export interface ScheduleHost {
     readonly client: Client;
@@ -36,9 +35,13 @@ export declare const requireCompiledBundle: (_context: unknown) => {
 export declare const installedDurableHost: () => {
     createRuntime(input: unknown): never;
 } | undefined;
+export declare const installedInProcessRuntime: () => Runtime | undefined;
+export declare const activeSessionRuntime: (_input: {
+    readonly compiledArtifactsSource: undefined;
+}) => Runtime;
 export declare const vercelScheduleProvider: typeof temporalScheduleProvider;
 export type ChannelReference<_TContext = unknown> = Channel<any, any, any>;
-export type { InferReceiveTarget, TypedReceiveTarget } from "../../vendor/eve/channel/receive-target.js";
+export type { InferReceiveTarget, TypedReceiveTarget } from "../../channels/shims/channel.js";
 export type ScheduleToFn = <TChannel extends ChannelReference>(channel: TChannel, target: InferReceiveTarget<TChannel>) => {
     send(message: MessageContent, options: SessionSendOptions & {
         readonly auth: SessionAuthContext | null;
@@ -53,6 +56,7 @@ export type ScheduleRunHandler = GenericScheduleRunHandler<ScheduleHandlerArgs>;
 export type ScheduleDefinition = GenericScheduleDefinition<ScheduleHandlerArgs>;
 export declare function defineSchedule<TSchedule extends ScheduleDefinition>(definition: ExactDefinition<TSchedule, GenericScheduleDefinitionFields<ScheduleHandlerArgs>>): TSchedule;
 export type { AgentPromptCacheDefinition, AnthropicPromptCacheTtl } from "../../prompt-cache.js";
+export type PublicAgentStaticModelDefinition = unknown;
 export type AgentToolExposure = boolean | "deferred";
 export type Approval = never;
 export type ApprovalContext = never;

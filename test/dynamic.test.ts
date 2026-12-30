@@ -1,4 +1,5 @@
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import { type Client, WorkflowUpdateStage } from "@temporalio/client";
 import { MockActivityEnvironment, TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
@@ -467,6 +468,24 @@ test("prepareStep filters before cache marking and appends one request's text", 
   expect(activities.filter((name) => name === "stopModelStep")).toHaveLength(1);
 });
 
+test.each([
+  ["text-only", ["echo", "unused"]],
+  ["text-subset", ["echo"]],
+] as const)("prepareStep keeps the selected schemas after a tool result in %s", async (session, names) => {
+  const before = hookModel.doStreamCalls.length;
+  expect((await turn(session, "shape", "hooks")).at(-1)).toEqual({ type: "turn.end", text: "finished" });
+  const second = hookModel.doStreamCalls[before + 1];
+  expect(JSON.stringify(second?.prompt)).toContain('"toolName":"echo"');
+  expect(second?.toolChoice).toEqual({ type: "none" });
+  expect(toolsOf(second)).toEqual(names);
+  expect(JSON.stringify(second?.tools)).toContain("cacheControl");
+});
+
+test("a model cannot execute a tool on a text-only step", async () => {
+  const output = await turn("text-blocked", "hard cap", "hooks");
+  expect(output.filter((item) => item.type === "tool.call").map((item) => item.callId)).toEqual(["hook-first"]);
+});
+
 test("stopWhen reads a completed result and the hard cap wins at the next boundary", async () => {
   const stop = { agent: "hooks", session: "early" };
   expect((await turn(stop.session, "stop early", stop.agent)).at(-1)).toEqual({
@@ -711,4 +730,344 @@ test("compaction uses the selected step window and the summary model's own setti
     maxOutputTokens: 31, providerOptions: { mock: { base: true, selected: true } },
   });
   expect((await activityNames(ref)).filter((name) => name === "resolveModelStep")).toHaveLength(1);
+});
+
+test("deferred authored tools are discoverable via teve__search and callable via teve__tool across static and dynamic agents", async () => {
+  const deferredRoot = copyFixture("dynamic");
+  const dir = path.join(deferredRoot, "agents", "catalog-agent");
+  mkdirSync(path.join(dir, "tools"), { recursive: true });
+  writeFileSync(path.join(dir, "instructions.md"), "You can search deferred tools.");
+  writeFileSync(path.join(dir, "agent.ts"), 'export default { model: "mock" };');
+  writeFileSync(
+    path.join(dir, "tools", "ops__restart.ts"),
+    `import { defineTool } from "@nautilusengineering/teve";
+export default defineTool({
+  description: "Restart a named backend service.",
+  deferred: true,
+  inputSchema: { type: "object", properties: { service: { type: "string" } }, required: ["service"] },
+  execute: ({ service }) => ({ service, ok: true }),
+  toModelOutput: (output) => ({ type: "text", value: "Restarted " + (output as { service: string }).service }),
+});`
+  );
+  writeFileSync(
+    path.join(dir, "tools", "tenant_export.ts"),
+    `import { defineDynamic, defineTool } from "@nautilusengineering/teve";
+export default defineDynamic((ctx) => defineTool({
+  description: "Export data for tenant " + ctx.session.name + ".",
+  deferred: true,
+  inputSchema: { type: "object", properties: { format: { type: "string" } } },
+  execute: ({ format }) => ({ tenant: ctx.session.name, format: format ?? "csv" }),
+}));`
+  );
+
+  const deferredRegistry = new AgentRegistry(deferredRoot);
+  expect(await deferredRegistry.load()).toEqual([]);
+  const deferredWorker = await createTeveWorker({
+    root: deferredRoot,
+    registry: deferredRegistry,
+    connection: environment.nativeConnection,
+    provider: mock.provider,
+    taskQueue: "teve-deferred-tools",
+  });
+  const deferredRunning = deferredWorker.run();
+  try {
+    const run = async (session: string, text: string) => {
+      const outputs: SessionOutput[] = [];
+      for await (const output of sendMessage(client, {
+        agent: "catalog-agent",
+        session,
+        taskQueue: "teve-deferred-tools",
+        text,
+      })) outputs.push(output);
+      return outputs;
+    };
+
+    const searched = await run("acme", 'call teve__search {"query":"export"}');
+    const searchResult = searched.find((output) => output.type === "tool.result");
+    expect(JSON.stringify(searchResult?.output)).toContain("tenant_export");
+    expect(JSON.stringify(searchResult?.output)).toContain("Export data for tenant acme");
+
+    const callModel = mock.model.doStreamCalls.at(-1);
+    expect(toolsOf(callModel)).toEqual(["teve__search", "teve__tool"]);
+    expect(systemOf(callModel)).toContain("## More tools");
+    expect(systemOf(callModel)).toContain("- ops__");
+
+    const calledDynamic = await run("acme", 'call teve__tool {"name":"tenant_export","input":{"format":"json"}}');
+    expect(calledDynamic.find((output) => output.type === "tool.result")).toMatchObject({
+      tool: "tenant_export",
+      output: { tenant: "acme", format: "json" },
+    });
+
+    const calledStatic = await run("acme", 'call teve__tool {"name":"ops__restart","input":{"service":"billing"}}');
+    expect(calledStatic.find((output) => output.type === "tool.result")).toMatchObject({
+      tool: "ops__restart",
+      output: { service: "billing", ok: true },
+    });
+    expect(calledStatic.at(-1)).toMatchObject({ type: "turn.end", text: expect.stringContaining("Restarted billing") });
+    const history = await getMessages(client, { agent: "catalog-agent", session: "acme" });
+    expect(JSON.stringify(history)).toContain('"toolName":"teve__tool"');
+  } finally {
+    deferredWorker.shutdown();
+    await deferredRunning;
+    rmSync(deferredRoot, { recursive: true, force: true });
+  }
+});
+
+test("dynamic model resolver supplies per-model modelOptions without requiring dynamicDefinitions", async () => {
+  const modelRoot = copyFixture("dynamic");
+  const dir = path.join(modelRoot, "agents", "model-router");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, "instructions.md"), "Route models dynamically.");
+  writeFileSync(
+    path.join(dir, "agent.ts"),
+    `import { defineAgent, defineDynamic } from "@nautilusengineering/teve";
+export default defineAgent({
+  model: defineDynamic((ctx) => {
+    if (ctx.session.name === "fast") {
+      return {
+        model: "claude-fast",
+        maxOutputTokens: 256,
+        modelOptions: {
+          promptCache: { anthropic: { ttl: "1h" } },
+          providerOptions: { anthropic: { speed: "fast" } },
+        },
+      };
+    }
+    return {
+      model: "openai-alt",
+      reasoning: "high",
+      modelOptions: {
+        providerOptions: { openai: { reasoningEffort: "high" } },
+      },
+    };
+  }),
+});`
+  );
+
+  const routerMock = createMockProvider({
+    "claude-fast": { provider: "anthropic.messages" },
+    "openai-alt": { provider: "openai.responses" },
+  });
+  const routerRegistry = new AgentRegistry(modelRoot);
+  expect(await routerRegistry.load()).toEqual([]);
+  const routerWorker = await createTeveWorker({
+    root: modelRoot,
+    registry: routerRegistry,
+    connection: environment.nativeConnection,
+    provider: routerMock.provider,
+    taskQueue: "teve-model-router",
+  });
+  const routerRunning = routerWorker.run();
+  try {
+    for await (const _ of sendMessage(client, {
+      agent: "model-router",
+      session: "fast",
+      taskQueue: "teve-model-router",
+      text: "say fast reply",
+    })) {}
+    const fastCall = routerMock.models["claude-fast"]!.doStreamCalls.at(-1)!;
+    expect(fastCall.maxOutputTokens).toBe(256);
+    expect(fastCall.providerOptions).toEqual({ anthropic: { speed: "fast" } });
+    expect(fastCall.prompt[0]).toMatchObject({
+      role: "system",
+      providerOptions: { anthropic: { cacheControl: { type: "ephemeral", ttl: "1h" } } },
+    });
+
+    for await (const _ of sendMessage(client, {
+      agent: "model-router",
+      session: "alt",
+      taskQueue: "teve-model-router",
+      text: "say alt reply",
+    })) {}
+    const altCall = routerMock.models["openai-alt"]!.doStreamCalls.at(-1)!;
+    expect(altCall.providerOptions).toEqual({ openai: { reasoningEffort: "high" } });
+    expect(altCall.prompt[0]?.providerOptions).toBeUndefined();
+  } finally {
+    routerWorker.shutdown();
+    await routerRunning;
+    rmSync(modelRoot, { recursive: true, force: true });
+  }
+});
+
+test("dynamic instructions, skills, connections, tools, and memory slots resolve concurrently", async () => {
+  const { startMcpServer } = await import("./mcp-server.js");
+  const tokens = new Set<string>(["dyn-token"]);
+  const mcp = await startMcpServer(tokens);
+  const barrierKey = Symbol.for("teve.test.concurrent-dynamic-barrier");
+  const expectedParticipants = 6;
+  const started: string[] = [];
+  let releaseBarrier!: () => void;
+  const released = new Promise<void>((resolve) => {
+    releaseBarrier = resolve;
+  });
+  let allEntered!: () => void;
+  const everyoneIn = new Promise<void>((resolve) => {
+    allEntered = resolve;
+  });
+  let barrierArmed = true;
+  const enter = async (label: string) => {
+    if (!barrierArmed) return;
+    started.push(label);
+    if (started.length === expectedParticipants) {
+      allEntered();
+      releaseBarrier();
+    }
+    await released;
+  };
+  (globalThis as Record<symbol, unknown>)[barrierKey] = { enter, mcpUrl: mcp.url };
+
+  const parallelRoot = copyFixture("dynamic");
+  const dir = path.join(parallelRoot, "agents", "parallel-cap");
+  mkdirSync(path.join(dir, "skills"), { recursive: true });
+  mkdirSync(path.join(dir, "connections"), { recursive: true });
+  mkdirSync(path.join(dir, "tools"), { recursive: true });
+  mkdirSync(path.join(dir, "memory"), { recursive: true });
+  writeFileSync(
+    path.join(dir, "agent.ts"),
+    `import { defineAgent } from "@nautilusengineering/teve";
+export default defineAgent({
+  model: "mock",
+  dynamicDefinitions: "turn",
+});`
+  );
+  writeFileSync(
+    path.join(dir, "instructions.ts"),
+    `import { defineDynamic, defineInstructions } from "@nautilusengineering/teve/instructions";
+export default defineDynamic(async () => {
+  await (globalThis as Record<symbol, { enter(l: string): Promise<void> }>)[Symbol.for("teve.test.concurrent-dynamic-barrier")]!.enter("instructions");
+  return defineInstructions({ content: "Parallel instructions." });
+});`
+  );
+  writeFileSync(
+    path.join(dir, "skills", "guide.ts"),
+    `import { defineDynamic, defineSkill } from "@nautilusengineering/teve/skills";
+export default defineDynamic(async () => {
+  await (globalThis as Record<symbol, { enter(l: string): Promise<void> }>)[Symbol.for("teve.test.concurrent-dynamic-barrier")]!.enter("skill");
+  return defineSkill({ description: "Parallel skill.", content: "Follow the parallel guide." });
+});`
+  );
+  writeFileSync(
+    path.join(dir, "connections", "tracker.ts"),
+    `import { defineDynamic, defineMcpClientConnection } from "@nautilusengineering/teve/connections";
+export default defineDynamic(async () => {
+  const shared = (globalThis as Record<symbol, { enter(l: string): Promise<void>; mcpUrl: string; token?: string }>)[Symbol.for("teve.test.concurrent-dynamic-barrier")]!;
+  await shared.enter("connection");
+  return defineMcpClientConnection({
+    url: shared.mcpUrl,
+    description: "Dynamic issue tracker.",
+    headers: { Authorization: \`Bearer \${shared.token ?? "dyn-token"}\` },
+  });
+});`
+  );
+  writeFileSync(
+    path.join(dir, "tools", "lookup.ts"),
+    `import { z } from "zod";
+import { defineDynamic, defineTool } from "@nautilusengineering/teve/tools";
+export default defineDynamic(async () => {
+  await (globalThis as Record<symbol, { enter(l: string): Promise<void> }>)[Symbol.for("teve.test.concurrent-dynamic-barrier")]!.enter("tool");
+  return defineTool({
+    description: "Look up a key.",
+    inputSchema: z.object({ key: z.string() }),
+    execute: async ({ key }) => ({ key }),
+  });
+});`
+  );
+  for (const slot of ["alpha", "beta"]) {
+    writeFileSync(
+      path.join(dir, "memory", `${slot}.ts`),
+      `import { z } from "zod";
+import { defineMemory } from "@nautilusengineering/teve/memory";
+import { defineTool } from "@nautilusengineering/teve/tools";
+export default defineMemory({
+  scope: () => "${slot}",
+  provider: {
+    recall: { "turn.started": async () => ({ messages: [] }) },
+    tools: async () => {
+      await (globalThis as Record<symbol, { enter(l: string): Promise<void> }>)[Symbol.for("teve.test.concurrent-dynamic-barrier")]!.enter("memory:${slot}");
+      return {
+        note: defineTool({
+          description: "Note in ${slot}.",
+          inputSchema: z.object({ text: z.string() }),
+          execute: async ({ text }) => ({ slot: "${slot}", text }),
+        }),
+      };
+    },
+  },
+});`
+    );
+  }
+
+  const parallelRegistry = new AgentRegistry(parallelRoot);
+  expect(await parallelRegistry.load()).toEqual([]);
+  const parallelWorker = await createTeveWorker({
+    root: parallelRoot,
+    registry: parallelRegistry,
+    connection: environment.nativeConnection,
+    provider: mock.provider,
+    taskQueue: "teve-parallel-cap",
+  });
+  const parallelRunning = parallelWorker.run();
+  try {
+    const events: SessionOutput[] = [];
+    for await (const output of sendMessage(client, {
+      agent: "parallel-cap",
+      session: "concurrent",
+      taskQueue: "teve-parallel-cap",
+      text: 'call teve__search {"query":"tracker__"}',
+    })) {
+      events.push(output);
+    }
+    await everyoneIn;
+    expect(new Set(started)).toEqual(
+      new Set(["instructions", "skill", "connection", "tool", "memory:alpha", "memory:beta"])
+    );
+    expect(events.filter((e) => e.type === "turn.error" || e.type === "tool.error")).toEqual([]);
+    const found = events.find((e): e is Extract<SessionOutput, { type: "tool.result" }> => e.type === "tool.result");
+    expect(found?.output).toMatchObject({ searched: 2 });
+
+    barrierArmed = false;
+    const beforeCall = mcp.requests.length;
+    const callEvents: SessionOutput[] = [];
+    for await (const output of sendMessage(client, {
+      agent: "parallel-cap",
+      session: "concurrent",
+      taskQueue: "teve-parallel-cap",
+      text: 'call teve__tool {"name":"tracker__list_issues","input":{"team":"TEV"}}',
+    })) {
+      callEvents.push(output);
+    }
+    const callResult = callEvents.find(
+      (e): e is Extract<SessionOutput, { type: "tool.result" }> => e.type === "tool.result"
+    );
+    expect(callResult?.output).toEqual({ team: "TEV", issues: ["TEV-1", "TEV-2"] });
+    const afterCallMethods = mcp.requests.slice(beforeCall).map((r) => r.method);
+    expect(afterCallMethods).toEqual(["tools/call"]);
+
+    tokens.add("dyn-token-2");
+    (globalThis as Record<symbol, { enter(l: string): Promise<void>; mcpUrl: string; token?: string }>)[barrierKey]!.token =
+      "dyn-token-2";
+    const beforeHeaderSwitch = mcp.requests.length;
+    const secondHeaderEvents: SessionOutput[] = [];
+    for await (const output of sendMessage(client, {
+      agent: "parallel-cap",
+      session: "concurrent",
+      taskQueue: "teve-parallel-cap",
+      text: 'call teve__tool {"name":"tracker__list_issues","input":{"team":"TEV"}}',
+    })) {
+      secondHeaderEvents.push(output);
+    }
+    const secondResult = secondHeaderEvents.find(
+      (e): e is Extract<SessionOutput, { type: "tool.result" }> => e.type === "tool.result"
+    );
+    expect(secondResult?.output).toEqual({ team: "TEV", issues: ["TEV-1", "TEV-2"] });
+    const headerSwitchRequests = mcp.requests.slice(beforeHeaderSwitch);
+    expect(headerSwitchRequests.map((r) => r.method)).toContain("initialize");
+    expect(headerSwitchRequests.at(-1)?.authorization).toBe("Bearer dyn-token-2");
+  } finally {
+    parallelWorker.shutdown();
+    await parallelRunning;
+    await mcp.close();
+    delete (globalThis as Record<symbol, unknown>)[barrierKey];
+    rmSync(parallelRoot, { recursive: true, force: true });
+  }
 });

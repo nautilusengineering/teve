@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test, vi } from "vitest";
-import type { Interaction } from "../../src/vendor/eve/protocol/session-projection/reader.ts";
+import type { Interaction } from "../../src/vendor/eve/protocol/session-projection/tables.ts";
 import { ClientToolCard, ClientToolCardContent } from "./ClientToolCard.tsx";
 import type { PendingInteraction } from "../../src/http-client.ts";
 import { ApprovalCard } from "./ApprovalCard.tsx";
@@ -24,7 +24,7 @@ vi.mock("react", async (load) => {
       mocks.hooks ? mocks.hooks.effect(setup, deps) : react.useEffect(setup, deps),
   };
 });
-vi.mock("../../src/vendor/eve/react/use-eve-agent.js", () => ({ useEveAgent: mocks.eveAgent }));
+vi.mock("../../src/vendor/eve/client/frameworks/react/use-eve-agent.js", () => ({ useEveAgent: mocks.eveAgent }));
 
 const pending: Interaction = {
   interactionId: "approval_1",

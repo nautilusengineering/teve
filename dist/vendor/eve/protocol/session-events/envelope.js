@@ -8,6 +8,10 @@ export function classifyRecord(value) {
     const record = value;
     if (typeof record.$eve === "string") {
         switch (record.$eve) {
+            case "progress":
+                return record.progress !== null && typeof record.progress === "object"
+                    ? { kind: "transport", record: { $eve: "progress", progress: record.progress } }
+                    : { kind: "unknown-transport", name: record.$eve };
             case "position":
                 return typeof record.next === "number" && Number.isSafeInteger(record.next)
                     ? { kind: "transport", record: { $eve: "position", next: record.next } }
@@ -28,6 +32,9 @@ export function classifyRecord(value) {
     }
     return { kind: "invalid", value };
 }
+export function isLiveProgress(line) {
+    return "$eve" in line && line.$eve === "progress";
+}
 export function isStoredLine(value) {
     const { kind } = classifyRecord(value);
     return kind === "commit" || kind === "progress";
@@ -38,8 +45,8 @@ export function encodeLine(line) {
 export const MAX_SESSION_LINE_BYTES = 8 * 1024 * 1024;
 export class SessionLineTooLargeError extends Error {
     bytes;
-    constructor(bytes) {
-        super(`Session commit is ${bytes} bytes; the limit is ${MAX_SESSION_LINE_BYTES}. ` +
+    constructor(bytes, limit = MAX_SESSION_LINE_BYTES) {
+        super(`Session commit is ${bytes} bytes; the limit is ${limit}. ` +
             "A commit cannot be split. Reduce inline content or use a supported value reference.");
         this.name = "SessionLineTooLargeError";
         this.bytes = bytes;

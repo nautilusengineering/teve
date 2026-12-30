@@ -9,8 +9,10 @@ import { checkEventInput, closestEventsHint, readEventCatalog } from "../subscri
 import { ANSWER_UPDATE, DEFAULT_TASK_QUEUE, EVENTS_TOPIC, MODEL_TOPIC, MESSAGE_UPDATE, OPEN_QUESTION_QUERY, SESSION_WORKFLOW, } from "../types.js";
 import { EVE_SESSION_ROUTE_PATH } from "../vendor/eve/protocol/routes.js";
 import { localDev, placeholderAuth, vercelOidc } from "../vendor/eve/public/channels/auth.js";
-import { validateSessionHistory } from "../vendor/eve/shared/session-history.js";
+import { InvalidSessionHistoryError } from "../vendor/eve/shared/session-history.js";
+import { validateSessionHistory } from "../vendor/eve/internal/session-history.js";
 import { sessionEvents } from "./deliver.js";
+import { matchPath, scoped } from "./routing.js";
 import { eveChannel } from "./eve.js";
 import { messageParts, sessionOperations, withSessionHost } from "./session.js";
 import { attachRouteSessionCreator, channelDefinition, SessionNotActiveError, } from "./shims/channel.js";
@@ -45,57 +47,6 @@ function delivery(client, sessionId, deliveryId, update, turn) {
         },
     };
 }
-const path = (value) => (value.length > 1 ? value.replace(/\/$/, "") : value);
-/**
- * The values of a route's `:name` segments in a request's path, or undefined
- * when the path is not the route's. Like eve, it decodes a value but leaves an
- * encoded `/` or `\` as it is, so no value gains a path separator.
- */
-function matchPath(route, pathname) {
-    const wanted = path(route).split("/");
-    const given = path(pathname).split("/");
-    if (wanted.length !== given.length)
-        return undefined;
-    const params = {};
-    for (const [index, segment] of wanted.entries()) {
-        const value = given[index];
-        if (!segment.startsWith(":")) {
-            if (segment !== value)
-                return undefined;
-            continue;
-        }
-        if (value === "")
-            return undefined;
-        try {
-            params[segment.slice(1)] = decodeURIComponent(value.replace(/%(2f|5c)/gi, "%25$1"));
-        }
-        catch {
-            return undefined;
-        }
-    }
-    return params;
-}
-/**
- * A response's body is read after its route returned. This keeps each read
- * inside the route's scope, where the code that streams the body finds its
- * session host.
- */
-function scoped(host, response) {
-    if (response.body === null)
-        return response;
-    const reader = response.body.getReader();
-    const body = new ReadableStream({
-        pull: (controller) => withSessionHost(host, async () => {
-            const chunk = await reader.read();
-            if (chunk.done)
-                controller.close();
-            else
-                controller.enqueue(chunk.value);
-        }),
-        cancel: (reason) => withSessionHost(host, () => reader.cancel(reason)),
-    });
-    return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
-}
 export function channelFrom(host, agent, channel, schedule) {
     const { registry, client, taskQueue } = host;
     return (address) => {
@@ -104,11 +55,15 @@ export function channelFrom(host, agent, channel, schedule) {
             async send(message, sent = {}) {
                 const policy = sent.turnPolicy ?? registry.get(agent).channels.get(channel)?.turnPolicy;
                 const history = validateSessionHistory(sent.history);
+                if (history?.some((entry) => entry.text === undefined)) {
+                    throw new InvalidSessionHistoryError("teve session history supports plain text entries only.");
+                }
                 const input = {
                     id: sent.idempotencyKey ?? randomUUID(),
                     ...messageParts(message, { agent, channel }),
                     channel: { name: channel, state: sent.state, auth: sent.auth ?? null },
                     ...(sent.context !== undefined && { context: sent.context }),
+                    ...(sent.ephemeralContext !== undefined && { ephemeralContext: sent.ephemeralContext }),
                     ...(policy !== undefined && { turnPolicy: policy }),
                     ...(schedule !== undefined && { schedule }),
                     ...(history !== undefined && history.length > 0 && { history }),
@@ -216,18 +171,18 @@ export function createChannelHandler(options) {
         const found = find(request.method, new URL(request.url).pathname);
         if (found === undefined)
             return undefined;
-        let checkedManifest;
-        const manifest = () => checkedManifest ??= registry.get(found.agent).manifest;
+        let checkedAgent;
+        const loaded = () => checkedAgent ??= registry.get(found.agent);
         const host = {
             client, agent: found.agent, channel: found.channel, taskQueue,
-            get allowClientTools() { return manifest().allowClientTools; },
-            get claudeCode() { return manifest().harness === "claude-code"; },
+            get allowClientTools() { return loaded().manifest.allowClientTools; },
+            get claudeCode() { return loaded().manifest.harness === "claude-code"; },
             get runtimeInteractions() {
-                const agent = manifest();
-                return agent.tasks !== undefined || agent.dynamicDefinitions !== undefined;
+                const { manifest, hasDynamicTools } = loaded();
+                return hasDynamicTools === true || manifest.tasks !== undefined || manifest.dynamicDefinitions !== undefined;
             },
             get protectedInteractions() {
-                const agent = manifest();
+                const agent = loaded().manifest;
                 return agent.approval === true || agent.tools.some((tool) => tool.approval || tool.clientOutputSchema !== undefined);
             },
         };

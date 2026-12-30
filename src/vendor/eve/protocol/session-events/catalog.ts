@@ -1,6 +1,6 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/protocol/session-events/catalog.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/protocol/session-events/catalog.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
-import type { CallOutcome } from "./families/call.js";
+import type { CallOutcome } from "./families/call-types.js";
 import type { ContextOutcome } from "./families/context.js";
 import type { DeliveryOutcome } from "./families/delivery.js";
 import type { InteractionOutcome } from "./families/interaction.js";
@@ -24,6 +24,7 @@ export type Family =
   | "response"
   | "child"
   | "context"
+  | "data"
   | "usage";
 
 /**
@@ -134,6 +135,7 @@ export const FACT_CATALOG: { readonly [TType in Fact["type"]]: FactDescriptor } 
   "content.completed": { family: "content", idField: "partId", role: "complete" },
   "context.settled": { family: "context", idField: "changeId", role: "terminal" },
   "context.started": { family: "context", idField: "changeId", role: "introduces" },
+  "data.emitted": { family: "data", idField: "", role: "record" },
   "delivery.admitted": { family: "delivery", idField: "deliveryId", role: "introduces" },
   "delivery.consumed": { family: "delivery", idField: "deliveryId", role: "updates" },
   "delivery.settled": { family: "delivery", idField: "deliveryId", role: "terminal" },

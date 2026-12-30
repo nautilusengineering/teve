@@ -1,4 +1,4 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/protocol/session-events/common.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/protocol/session-events/common.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import { z } from "zod";
 export function conforming() {
@@ -16,6 +16,7 @@ export const jsonValue = z.lazy(() => z.union([
     z.array(jsonValue),
     z.record(z.string(), jsonValue),
 ]));
+export const jsonObject = z.record(z.string(), jsonValue);
 export const scope = conforming()(z.object({
     changeId: id.optional(),
     runId: id.optional(),

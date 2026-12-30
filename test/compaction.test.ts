@@ -2,6 +2,7 @@ import type { ModelMessage } from "ai";
 import { describe, expect, test } from "vitest";
 import {
   afterCompaction,
+  carriedCompaction,
   CHECKPOINT_MARKER,
   CompactionOverLimitError,
   compactionLimits,
@@ -44,6 +45,8 @@ describe("when a session compacts", () => {
     });
     expect(compactionLimits({ threshold: 0.9 })).toEqual({ threshold: 100_000, target: 50_000, summary: 100_000 });
     expect(compactionLimits({ threshold: 0.9, contextWindow: 1_000_000, summaryContextWindow: 128_000 }).summary).toBe(128_000);
+    expect(compactionLimits({ threshold: 0.5, backgroundThreshold: 0.3, contextWindow: 200_000 }).background).toBe(60_000);
+    expect(compactionLimits({ threshold: 0.5, backgroundThreshold: 0.3 }).background).toBe(60_000);
   });
 
   test("an estimate counts four bytes for a token, and an image by its kind", () => {
@@ -79,6 +82,28 @@ describe("when a session compacts", () => {
     expect(shouldCompact(conversation(), {}, limits)).toBe(true);
     expect(shouldCompact([user("hi")], { inputTokens: 1_900, promptMessages: 0 }, limits)).toBe(true);
     expect(shouldCompact([], {}, limits)).toBe(false);
+  });
+});
+
+describe("a prepared compaction in the carried state", () => {
+  const prefix = conversation();
+  const prepared = (content: string) => ({ prefix, profile: "mock", outcome: { messages: [assistant(content)], stage: "tail" as const } });
+
+  test("moves to the next run while the conversation starts with what it covers", () => {
+    const messages = [...prefix, assistant("later")];
+    expect(carriedCompaction(prepared("summary"), messages)).toEqual({
+      messages: [assistant("summary")],
+      stage: "tail",
+      profile: "mock",
+      covers: prefix.length,
+    });
+    expect(carriedCompaction(prepared("summary"), messages.slice(1))).toBeUndefined();
+  });
+
+  test("stays behind when it failed, is not ready, or is over 256 KiB", () => {
+    expect(carriedCompaction({ prefix, profile: "mock", outcome: "failed" }, prefix)).toBeUndefined();
+    expect(carriedCompaction({ prefix, profile: "mock" }, prefix)).toBeUndefined();
+    expect(carriedCompaction(prepared("é".repeat(131_072)), prefix)).toBeUndefined();
   });
 });
 

@@ -15,7 +15,7 @@ function isStandardSchema(schema) {
     return typeof schema["~standard"]?.validate === "function";
 }
 function isTeveSchema(schema) {
-    return typeof schema.jsonSchema === "object" && schema.jsonSchema !== null;
+    return "jsonSchema" in schema && typeof schema.jsonSchema === "object" && schema.jsonSchema !== null;
 }
 export async function checkEventInput(definition, value) {
     const schema = definition.inputSchema;

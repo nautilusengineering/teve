@@ -24,15 +24,21 @@ export interface SignInSurface {
     postChallenge(signIn: SignIn): Promise<string | undefined>;
     deliverPrivately?(signIn: SignIn): Promise<boolean>;
     post(text: string): Promise<string | undefined>;
-    postStatus?(signIn: SignIn, delivered: boolean): Promise<string | undefined>;
+    postStatus?(signIn: SignIn, delivered: boolean, alreadyPosted?: boolean): Promise<string | undefined>;
     edit?(messageId: string, text: string): Promise<void>;
     typing?(status: string): Promise<void>;
     readonly posted: {
         get(name: string): string | undefined;
         set(name: string, messageId: string | undefined): void;
     };
+    readonly formatEnded?: (signIn: SignIn, data: InteractionSettledData) => string;
+    readonly includeResponders?: boolean;
+    readonly postUnrecordedEnding?: boolean;
+    settlePrivate?(signIn: SignIn, text: string): Promise<void>;
 }
+export declare function showSignInPrompt(signIn: SignIn, surface: SignInSurface): Promise<void>;
 export declare function showSignIn(view: SessionView, interactionId: string, surface: SignInSurface): Promise<void>;
+export declare function settleSignInPrompt(signIn: SignIn, data: InteractionSettledData, surface: SignInSurface): Promise<void>;
 export declare function settleSignIn(view: SessionView, data: InteractionSettledData, surface: SignInSurface): Promise<void>;
 export declare function postedIn<K extends string>(state: {
     [P in K]?: Record<string, string> | undefined;

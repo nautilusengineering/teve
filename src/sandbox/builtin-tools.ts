@@ -1,3 +1,4 @@
+import { toolOutputOf } from "../tools/progress.js";
 import type { ClientToolDefinition, ToolContext, ToolDefinition } from "../define.js";
 import { invalidInput, type JsonSchema, schemaProblem } from "../json-schema.js";
 import type { WorkflowToolKind } from "../types.js";
@@ -6,6 +7,8 @@ import editFile from "../vendor/eve/tools/provided/edit-file.js";
 import readFile from "../vendor/eve/tools/provided/read-file.js";
 import writeFile from "../vendor/eve/tools/provided/write-file.js";
 import { defaultToolModelOutput, type ToolModelOutput } from "../vendor/eve/tools/model-output.js";
+import { toolOutput } from "../vendor/eve/tools/model-output-builders.js";
+import { toolMediaEnabled } from "../tools/read-file-media.js";
 import type { ToolDefinition as EveToolDefinition, ToolSchema } from "./shims/tools.js";
 
 // An agent's files import teve from the built package while tests run teve
@@ -76,9 +79,14 @@ export function adapt<INPUT, OUTPUT>(tool: EveToolDefinition<INPUT, OUTPUT>): To
   const definition: ToolDefinition = {
     ...raw,
     async execute(input, ctx: ToolContext) {
-      const output = await raw.execute(input, ctx);
+      const output = await toolOutputOf(raw.execute(input, ctx)) as OUTPUT;
       if (tool.toModelOutput === undefined) return output;
-      return flattenToolModelOutput(await tool.toModelOutput(output));
+      return flattenToolModelOutput(await tool.toModelOutput(output, {
+        callId: ctx.callId,
+        defaultModelOutput: defaultToolModelOutput,
+        getSandbox: () => ctx.getSandbox().catch(() => undefined),
+        toolName: ctx.toolName,
+      }));
     },
   };
   return Object.assign(definition, { [EVE_TOOL]: true });
@@ -91,13 +99,27 @@ export const requiresSandbox = (definition: ToolDefinition | ClientToolDefinitio
 
 export function sandboxTool<INPUT, OUTPUT>(tool: EveToolDefinition<INPUT, OUTPUT>): ToolDefinition<INPUT, OUTPUT> {
   const definition = rawTool(tool);
-  definition.toModelOutput = tool.toModelOutput ?? defaultToolModelOutput;
+  definition.toModelOutput = (tool.toModelOutput ?? defaultToolModelOutput) as ToolDefinition<INPUT, OUTPUT>["toModelOutput"];
   return Object.assign(definition, { [EVE_TOOL]: true, [SANDBOX_REQUIRED]: true });
 }
 
+export const readFileTool = Object.assign(
+  sandboxTool({
+    ...readFile,
+    description: readFile.description.replace(
+      "are sent as attachments.",
+      "are sent as attachments when tool artifact storage is enabled."
+    ),
+    toModelOutput: (output, context) => output.file && !toolMediaEnabled()
+      ? toolOutput.text(output.content)
+      : readFile.toModelOutput!(output, context),
+  }),
+  { readOnly: true }
+);
+
 export const SANDBOX_TOOLS: ReadonlyArray<readonly [name: string, tool: ToolDefinition]> = [
   ["bash", adapt(bash)],
-  ["read_file", Object.assign(adapt(readFile), { readOnly: true })],
+  ["read_file", readFileTool],
   ["write_file", adapt(writeFile)],
   ["edit_file", adapt(editFile)],
 ];

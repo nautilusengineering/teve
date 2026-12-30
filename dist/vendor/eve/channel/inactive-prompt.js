@@ -1,4 +1,4 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/channel/inactive-prompt.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/channel/inactive-prompt.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import { isUnanswerableResponseError } from "../../../channels/shims/channel.js";
 export const INACTIVE_REQUEST_NOTICE = "This request is no longer active. Send a new message to start again.";

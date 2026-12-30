@@ -1,11 +1,7 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/context/key.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/context/key.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
-const KEY_REGISTRY_GLOBAL_KEY = Symbol.for("eve.context-key-registry");
-const globalKeyRegistryContainer = globalThis;
-if (globalKeyRegistryContainer[KEY_REGISTRY_GLOBAL_KEY] === undefined) {
-    globalKeyRegistryContainer[KEY_REGISTRY_GLOBAL_KEY] = new Map();
-}
-const keyRegistry = globalKeyRegistryContainer[KEY_REGISTRY_GLOBAL_KEY];
+import { eveGlobal } from "../shared/eve-global.js";
+const keyRegistry = eveGlobal("eve.context-key-registry", () => new Map());
 export class ContextKey {
     name;
     codec;

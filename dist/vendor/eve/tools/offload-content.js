@@ -1,9 +1,8 @@
-// Copied from vercel/eve@372281a1debf, packages/eve/src/tools/offload-content.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/tools/offload-content.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
-// teve adapted the file listing for just-bash.
-import { runInternalCommand } from "../execution/sandbox/internal-shell.js";
 import { isObject } from "../shared/guards.js";
 import { defaultToolModelOutput, WARN_ONCE, } from "./model-output.js";
+import { MAX_SAVED_BYTES, sandboxFileStore } from "./sandbox-file-store.js";
 const RESULTS_DIRECTORY = "/tmp/.eve/tool-results";
 const SHAPE_LIMIT = 400;
 const TEXT_PREVIEW_LINES = 20;
@@ -11,10 +10,7 @@ const TEXT_PREVIEW_LINE_LIMIT = 200;
 const NESTED_KEYS_LIMIT = 120;
 const FILE_STEM_PART_LIMIT = 64;
 const DEFAULT_MAX_BYTES = 20_000;
-const MAX_SAVED_BYTES = 10 * 1024 * 1024;
-const MAX_DIRECTORY_BYTES = 100 * 1024 * 1024;
-const MAX_DIRECTORY_FILES = 100;
-const MAX_LISTING_BYTES = 64 * 1024;
+const store = sandboxFileStore({ directory: RESULTS_DIRECTORY, label: "tool results" });
 /**
  * Builds a `toModelOutput` that keeps a large tool result out of the model's
  * context. A result over `maxBytes` is written to a file under
@@ -71,11 +67,7 @@ export function offloadContent(options = {}) {
                 warn?.("offloadContent.no-sandbox", `offloadContent did not save a tool result because there is no sandbox that keeps files after the call (the agent has none, or the tool was invoked without a tool-session key), so the model gets ${given}.`, { toolName: ctx.toolName });
                 return notSaved();
             }
-            await sandbox.writeTextFile({ content: file.text, path });
-            await evictOldest(sandbox, path).catch(async (error) => {
-                await sandbox.removePath({ force: true, path });
-                throw error;
-            });
+            await store.save(sandbox, { path, text: file.text });
         }
         catch (error) {
             warn?.("offloadContent.save-failed", `offloadContent could not save a tool result, so the model gets ${given}.`, { error: error instanceof Error ? error.message : String(error), toolName: ctx.toolName });
@@ -83,35 +75,6 @@ export function offloadContent(options = {}) {
         }
         return { type: "text", value: note(true) };
     };
-}
-async function evictOldest(sandbox, keep) {
-    const { stdout } = await runInternalCommand(sandbox, {
-        command: `ls -1tr ${RESULTS_DIRECTORY} | while IFS= read -r name; do file="${RESULTS_DIRECTORY}/$name"; if [ -f "$file" ]; then printf "%s %s\\n" "$(wc -c < "$file")" "$file"; fi; done | head -c ${MAX_LISTING_BYTES}`,
-    });
-    if (Buffer.byteLength(stdout) >= MAX_LISTING_BYTES) {
-        throw new Error("too many saved tool results to measure");
-    }
-    const saved = [];
-    for (const line of stdout.split("\n")) {
-        const match = /^\s*(\d+) (.+)$/.exec(line);
-        if (match === null || !match[2].startsWith(`${RESULTS_DIRECTORY}/`))
-            continue;
-        saved.push({ bytes: Number(match[1]), path: match[2] });
-    }
-    if (!saved.some((entry) => entry.path === keep)) {
-        throw new Error("could not measure the saved tool results");
-    }
-    let bytes = saved.reduce((total, entry) => total + entry.bytes, 0);
-    let files = saved.length;
-    const oldestFirst = saved
-        .filter((entry) => entry.path !== keep);
-    for (const entry of oldestFirst) {
-        if (bytes <= MAX_DIRECTORY_BYTES && files <= MAX_DIRECTORY_FILES)
-            return;
-        await sandbox.removePath({ force: true, path: entry.path });
-        bytes -= entry.bytes;
-        files -= 1;
-    }
 }
 const DIRECT_CALL_CONTEXT = {
     callId: "direct",

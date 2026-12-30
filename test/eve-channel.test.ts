@@ -14,12 +14,16 @@ import { claimTool, getMessages, pendingInteractions, sendMessage, sessionStream
 import { createTeveHttpClient, createToolClaim, type ClientToolDeclaration } from "../src/http-client.js";
 import { temporalCliPath } from "../src/connect.js";
 import { CLEAR_UPDATE, MESSAGE_UPDATE, STREAM_ITEMS_QUERY } from "../src/types.js";
-import { Client as EveClient, transcriptOf } from "../src/vendor/eve/client/index.js";
+import { Client as EveClient, SessionStore, transcriptOf } from "../src/vendor/eve/client/index.js";
+import { detachSessionStore } from "../src/vendor/eve/client/session-store.js";
+import { openStreamBody } from "../src/vendor/eve/client/open-stream.js";
+import { EVE_MESSAGE_STREAM_VERSION, EVE_STREAM_VERSION_HEADER } from "../src/vendor/eve/protocol/session-http.js";
 import { DEVELOPMENT_WORKFLOW_SECRET_ENV } from "../src/vendor/eve/internal/application/dev-transport.js";
-import { stampDevelopmentClientAddress } from "../src/vendor/eve/internal/nitro/dev-client-address.js";
+import { stampDevelopmentClientAddress } from "../src/vendor/eve/internal/http/dev-client-address.js";
 import { localDev } from "../src/vendor/eve/public/channels/auth.js";
 import type { SessionStreamEvent } from "../src/vendor/eve/protocol/session-event.js";
 import { createStreamChecker } from "../src/vendor/eve/protocol/session-events/checker.js";
+import { activeTurn, latestData } from "../src/vendor/eve/public/events/index.js";
 import type { StoredLine } from "../src/vendor/eve/protocol/session-events/envelope.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
 import { copyFixture, waitForSessionEvent } from "./helpers.js";
@@ -48,6 +52,22 @@ beforeAll(async () => {
   process.env.TEVE_DEV = "1";
   root = copyFixture();
   writeFileSync(path.join(root, "agents/waiter/agent.ts"), 'export default { model: "mock", allowClientTools: true };');
+  const emitterDir = path.join(root, "agents/emitter/hooks");
+  mkdirSync(emitterDir, { recursive: true });
+  writeFileSync(path.join(root, "agents/emitter/agent.ts"), 'export default { model: "mock" };');
+  writeFileSync(path.join(root, "agents/emitter/instructions.md"), "You are a test agent.");
+  writeFileSync(
+    path.join(emitterDir, "follow-ups.ts"),
+    `import { defineHook } from "@nautilusengineering/teve/hooks";
+export default defineHook({
+  events: {
+    "turn.settled": (event, ctx) => {
+      if (event.data.outcome !== "completed") return;
+      ctx.emitData("follow_ups", { items: ["Ask about " + event.data.turnId] }, { id: "chips" });
+    },
+  },
+});`,
+  );
   const dynamic = path.join(root, "agents/dynamic-client");
   mkdirSync(path.join(dynamic, "tools"), { recursive: true });
   writeFileSync(path.join(dynamic, "instructions.md"), "Use the tool requested by the test.");
@@ -56,8 +76,17 @@ beforeAll(async () => {
     import { defineDynamic } from "@nautilusengineering/teve";
     export default defineDynamic(() => ({
       local_answer: { description: "An authored tool", inputSchema: { type: "object" }, execute: () => "authored" },
+      review_draft: {
+        description: "Review a draft.",
+        inputSchema: { type: "object", properties: { draft: { type: "string" } }, required: ["draft"] },
+        approval: () => "user-approval",
+        execute: ({ draft }) => ({ published: draft }),
+      },
     }));
   `);
+  const turnTools = path.join(root, "agents/turn-tools");
+  cpSync(dynamic, turnTools, { recursive: true });
+  writeFileSync(path.join(turnTools, "agent.ts"), 'export default { model: "mock", dynamicDefinitions: "turn" };');
   writeFileSync(path.join(root, "agents/waiter/tools/gate.ts"), `
     export default {
       description: "Keep a draft pending for review.",
@@ -139,6 +168,54 @@ test("eve's client starts a session, and reads the tool call and the reply of it
   ]);
   const streamed = events.flatMap((event) => (event.type === "content.delta" ? [event.data.delta] : [])).join("");
   expect(streamed).toContain('"city":"Paris"');
+});
+
+test("clientContext reaches every step of one eve turn without entering the transcript", async () => {
+  const before = mock.model.doStreamCalls.length;
+  const { session, delivery } = await eve.sessions.create({ message: "weather in Paris", clientContext: { route: "/weather" } });
+  await delivery.result();
+  const calls = mock.model.doStreamCalls.slice(before);
+  expect(calls).toHaveLength(2);
+  for (const { prompt } of calls) {
+    expect(prompt).toContainEqual(expect.objectContaining({
+      role: "user", content: [expect.objectContaining({ text: 'Client context:\n{"route":"/weather"}' })],
+    }));
+  }
+  await (await session.send("second", { clientContext: ["new page", "two tabs"] })).result();
+  const second = JSON.stringify(mock.model.doStreamCalls.at(-1)?.prompt);
+  expect(second).not.toContain("/weather");
+  expect(second).toContain("new page");
+  expect(second).toContain("two tabs");
+  await (await session.send("third")).result();
+  expect(JSON.stringify(mock.model.doStreamCalls.at(-1)?.prompt)).not.toContain("Client context:");
+  expect(JSON.stringify(await getMessages(environment.client, { agent: "weather", session: session.id }))).not.toContain("Client context:");
+});
+
+test("context sent with a question answer or approval applies to the resumed turn", async () => {
+  for (const message of ['call ask_question {"question":"Which city?"}', 'call gate {"draft":"review"}']) {
+    const { session, delivery } = await waiter.sessions.create({ message, clientContext: "before pause" });
+    const [open] = (await delivery.result()).interactions;
+    expect(open).toBeDefined();
+    const answer = open!.request.kind === "approval" ? { optionId: "approve" } : { text: "Paris" };
+    const response = await session.respond([{ interactionId: open!.interactionId, ...answer }], { clientContext: "resumed page" });
+    await response.result();
+    await waitForSessionEvent(environment.client, sessionWorkflowId({ agent: "waiter", session: session.id }), (event) => event.type === "turn.end");
+    const prompt = JSON.stringify(mock.model.doStreamCalls.at(-1)?.prompt);
+    expect(prompt).toContain("resumed page");
+    expect(prompt).toContain("before pause");
+    await (await session.send("another request")).result();
+    const users = mock.model.doStreamCalls.at(-1)?.prompt.filter(({ role }) => role === "user");
+    expect(JSON.stringify(users)).not.toContain("Client context:");
+  }
+});
+
+test.each([
+  { clientContext: true }, { clientContext: [""] }, { clientContext: ["ok", 2] },
+  { clientContext: "é".repeat(32768) }, { clientContext: Array(33).fill("ok") },
+  { clientContext: "test", ephemeralContext: ["duplicate"] },
+])("rejects invalid or ambiguous client context before session creation %#", async (context) => {
+  const response = await fetch(`${baseUrl}/eve/v1/session`, { method: "POST", body: JSON.stringify({ message: "test", ...context }) });
+  expect(response.status).toBe(400);
 });
 
 test("a second message continues the same session, and its result has the reply", async () => {
@@ -813,6 +890,36 @@ test("queued declarations occupy their own turns between ordinary queued deliver
   expect([before, queued, after].map(({ deliveryId }) => scopeOf(events, deliveryId))).toEqual(["turn_1", "turn_2", "turn_3"]);
 });
 
+test.each(["turn-tools", "dynamic-client"])("%s can request approval on HTTP session creation and follow-up messages", async (devAgent) => {
+  const dynamicServer = await serveChannels(createChannelHandler({
+    registry, client: environment.client, devAgent,
+  }), 0, "127.0.0.1");
+  try {
+    const client = new EveClient({ baseUrl: urlOf(dynamicServer) });
+    const { session, delivery } = await client.sessions.create({ message: 'call review_draft {"draft":"first"}' });
+    const ref = { agent: devAgent, session: session.id };
+    for (const optionId of ["approve", "deny"] as const) {
+      const sent = optionId === "approve" ? delivery : await session.send('call review_draft {"draft":"second"}');
+      const result = await sent.result();
+      expect(result.outcome).toBe("awaiting-input");
+      expect(result.interactions).toHaveLength(1);
+      const offset = await sessionStreamOffset(environment.client, ref);
+      const response = await session.respond([{ interactionId: result.interactions[0]!.interactionId, optionId }]);
+      await response.result();
+      await waitForSessionEvent(environment.client, sessionWorkflowId(ref), (event) => event.type === "turn.end", offset);
+    }
+
+    const { events } = await session.snapshot();
+    expect(events.filter((event) => event.type === "call.started")).toHaveLength(1);
+    expect(events.flatMap((event) => event.type === "call.settled" ? [event.data] : [])).toMatchObject([
+      { outcome: "completed", output: { published: "first" } },
+      { outcome: "rejected" },
+    ]);
+  } finally {
+    dynamicServer.close();
+  }
+});
+
 test("the HTTP route rejects agent opt-out and a dynamic collision fails before the model", async () => {
   await expect(createTeveHttpClient(eve).sendMessage(undefined, "hello", [localAnswer])).rejects.toMatchObject({ status: 403 });
   const invalid = await fetch(`${urlOf(waiterServer)}/eve/v1/session`, {
@@ -870,3 +977,86 @@ test("unhandled HTTP 500 errors return an opaque message without leaking interna
     spy.mockRestore();
   }
 });
+
+test("openStreamBody close does not cancel a stream whose reader holds the lock", async () => {
+  const body = new ReadableStream<Uint8Array>();
+  const cancel = vi.spyOn(body, "cancel");
+  const fetchSpy = vi
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValue(new Response(body, { headers: { [EVE_STREAM_VERSION_HEADER]: EVE_MESSAGE_STREAM_VERSION } }));
+  try {
+    const opened = await openStreamBody({
+      baseUrl: "https://eve.test",
+      path: "/eve/v1/session/s/stream",
+      resolveHeaders: async () => new Headers(),
+      startIndex: 0,
+    });
+    const reader = opened.response.body!.getReader();
+    opened.close();
+    expect(cancel).not.toHaveBeenCalled();
+    await reader.cancel();
+    reader.releaseLock();
+  } finally {
+    fetchSpy.mockRestore();
+  }
+});
+
+test("HTTP session stream delivers turn.settled ctx.emitData live and on resume", async () => {
+  const emitterServer = await serveChannels(
+    createChannelHandler({ registry, client: environment.client, devAgent: "emitter" }),
+    0,
+    "127.0.0.1",
+  );
+  const seenLive: unknown[] = [];
+  const store = new SessionStore({
+    baseUrl: urlOf(emitterServer),
+    followWhile: (view) =>
+      Boolean(activeTurn(view)) || latestData(view, "follow_ups", { turnId: "turn_0" }) === undefined,
+  });
+  store.setCallbacks({
+    onData: (item) => seenLive.push(item),
+  });
+  try {
+    await store.send({ message: "say hi" });
+    const deadline = Date.now() + 20_000;
+    while (seenLive.length === 0) {
+      if (Date.now() > deadline) throw new Error("Timed out waiting for live data.emitted.");
+      await setTimeout(25);
+    }
+    expect(seenLive).toEqual([
+      expect.objectContaining({
+        kind: "follow_ups",
+        id: "chips",
+        value: { items: ["Ask about turn_0"] },
+        scope: { turnId: "turn_0" },
+      }),
+    ]);
+    const assistant = store.snapshot.messages.find((message) => message.role === "assistant")!;
+    expect(assistant.parts.filter((part) => part.type === "data")).toEqual([
+      expect.objectContaining({
+        type: "data",
+        kind: "follow_ups",
+        id: "chips",
+        value: { items: ["Ask about turn_0"] },
+      }),
+    ]);
+
+    const sessionId = store.snapshot.session!.sessionId;
+    const settledIndex = store.snapshot.events.find((event) => event.type === "turn.settled")!.meta.position.line;
+    const emitterClient = new EveClient({ baseUrl: urlOf(emitterServer) });
+    const replayed: SessionStreamEvent[] = [];
+    for await (const event of emitterClient.sessions.attach(sessionId).stream({ follow: false, startIndex: settledIndex + 1 })) {
+      replayed.push(event);
+    }
+    expect(replayed).toContainEqual(
+      expect.objectContaining({
+        type: "data.emitted",
+        scope: { turnId: "turn_0" },
+        data: { kind: "follow_ups", id: "chips", value: { items: ["Ask about turn_0"] } },
+      }),
+    );
+  } finally {
+    detachSessionStore(store);
+    emitterServer.close();
+  }
+}, 60_000);

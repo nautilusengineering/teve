@@ -1,4 +1,4 @@
-// Copied from vercel/eve@372281a1debf, packages/eve/src/shared/web-search.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/shared/web-search.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 /** Web search providers that AI Gateway runs for any Gateway model. */
 export const WEB_SEARCH_FALLBACK_PROVIDERS = ["exa", "parallel", "browserbase", "tako"];

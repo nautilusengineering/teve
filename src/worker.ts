@@ -1,20 +1,34 @@
 import type { ToolArtifactStorage } from "./tool-artifacts.js";
+import { bindToolArtifactStorage } from "./sandbox-tool-artifacts.js";
 import { toolMediaMiddleware } from "./tool-media-middleware.js";
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { log } from "@temporalio/activity";
-import { type NativeConnection, Worker, type WorkerOptions } from "@temporalio/worker";
+import {
+  bundleWorkflowCode,
+  type Logger,
+  type NativeConnection,
+  Runtime,
+  Worker,
+  type WorkerOptions,
+} from "@temporalio/worker";
 import { gateway, wrapProvider } from "ai";
 import { type ActivityOptions, createActivities } from "./activities.js";
+import { closeIdleMcpClients } from "./connections/runtime.js";
 import { fileMiddleware } from "./files.js";
 import { AgentRegistry, loadConfig } from "./loader.js";
 import { createModelActivities, type Model, type ModelProvider, workflowBundlerOptions } from "./model-activity.js";
 import { gatewayContextWindow } from "./model-catalog.js";
 import { modelCacheProfile } from "./prompt-cache.js";
+import { setLogSink } from "./sandbox/shims/logging.js";
 import { refusalMiddleware } from "./refusal.js";
 import { requestBodyMiddleware, takesKeepWarm } from "./request-body.js";
 import { thinkingBindingMiddleware } from "./thinking-binding.js";
 import { providerToolMiddleware } from "./tools/provider-tools.js";
 import { CLAUDE_TRANSCRIPT_STORED_LIMIT_BYTES, DEFAULT_TASK_QUEUE } from "./types.js";
+
+setLogSink(() => Runtime.instance().logger);
 
 export { type ChannelHandler, type ChannelHandlerOptions, createChannelHandler } from "./channels/host.js";
 export { emitToSubscriptionRoute } from "./subscriptions/client.js";
@@ -23,6 +37,7 @@ export { serveChannels } from "./channels/server.js";
 export { connectionIndex } from "./connections/catalog.js";
 export { createConnectionCallbackRoutes } from "./connections/callback-route.js";
 export { AgentRegistry, loadConfig } from "./loader.js";
+export { workflowBundlerOptions } from "./model-activity.js";
 export { checkClaudeCredential } from "./claude-code/check.js";
 export type {
   ClaudeApiCredential,
@@ -38,8 +53,33 @@ export { createDevScheduleRoutes } from "./schedules/dev-route.js";
 export { type SyncedSchedules, type SyncSchedulesOptions, syncSchedules } from "./schedules/sync.js";
 
 export { localToolArtifactStore } from "./local-tool-artifacts.js";
-export { resolveToolArtifact } from "./tool-artifacts.js";
-export type { ToolArtifact, ToolArtifactObject, ToolArtifactQuota, ToolArtifactStorage, ToolArtifactStore } from "./tool-artifacts.js";
+export {
+  ArtifactBlobPreconditionError,
+  blobToolArtifactStore,
+  postgresToolArtifactStore,
+  resolveToolArtifact,
+  sandboxToolArtifactStore,
+  verifyToolArtifactStore,
+} from "./tool-artifacts.js";
+export type {
+  ArtifactBlobBackend,
+  ArtifactBlobDriver,
+  ArtifactBlobObject,
+  BlobToolArtifactStoreOptions,
+  PostgresPoolLike,
+  PostgresQueryClient,
+  PostgresQueryResult,
+  PostgresToolArtifactStoreOptions,
+  PostgresTransactionClient,
+  ResolvedArtifactSandbox,
+  SandboxToolArtifactStoreOptions,
+  ToolArtifact,
+  ToolArtifactObject,
+  ToolArtifactQuota,
+  ToolArtifactStorage,
+  ToolArtifactStore,
+  VerifyToolArtifactStoreOptions,
+} from "./tool-artifacts.js";
 
 export interface TeveWorkerOptions {
   root: string;
@@ -73,7 +113,7 @@ export interface TeveWorkerOptions {
    */
   shutdownGraceTime?: WorkerOptions["shutdownGraceTime"];
   /**
-   * Pre-built workflow bundle from `bundleWorkflowCode`. Avoids running webpack at worker startup.
+   * Pre-built workflow bundle from `bundleTeveWorkflows` or `bundleWorkflowCode`. Avoids running webpack at worker startup.
    */
   workflowBundle?: WorkerOptions["workflowBundle"];
   claudeSdk?: ActivityOptions["claudeSdk"];
@@ -83,6 +123,57 @@ export interface TeveWorkerOptions {
    * credential in the worker's environment.
    */
   claudeCredentials?: ActivityOptions["claudeCredentials"];
+}
+
+export interface BundleTeveWorkflowsOptions {
+  outputPath?: string;
+  workflowsPath?: string;
+  ignoreModules?: string[];
+  logger?: Logger;
+  payloadConverterPath?: string;
+  failureConverterPath?: string;
+  workflowInterceptorModules?: string[];
+  webpackConfigHook?: NonNullable<WorkerOptions["bundlerOptions"]>["webpackConfigHook"];
+}
+
+function defaultWorkflowsPath(): string {
+  const extension = import.meta.url.endsWith(".ts") ? "ts" : "js";
+  return fileURLToPath(new URL(`./workflow.${extension}`, import.meta.url));
+}
+
+export async function bundleTeveWorkflows(
+  options: BundleTeveWorkflowsOptions & { outputPath: string }
+): Promise<{ codePath: string }>;
+export async function bundleTeveWorkflows(
+  options?: BundleTeveWorkflowsOptions & { outputPath?: undefined }
+): Promise<{ code: string }>;
+export async function bundleTeveWorkflows(
+  options: BundleTeveWorkflowsOptions = {}
+): Promise<{ codePath: string } | { code: string }> {
+  const { outputPath, workflowsPath, webpackConfigHook, ...rest } = options;
+  if (outputPath !== undefined && outputPath.trim() === "") {
+    throw new Error("bundleTeveWorkflows: outputPath must be a non-empty file path.");
+  }
+  const baseHook = workflowBundlerOptions.webpackConfigHook;
+  const combinedHook: BundleTeveWorkflowsOptions["webpackConfigHook"] =
+    baseHook === undefined
+      ? webpackConfigHook
+      : webpackConfigHook === undefined
+        ? baseHook
+        : (config) => baseHook(webpackConfigHook(config));
+  const bundle = await bundleWorkflowCode({
+    ...workflowBundlerOptions,
+    ...rest,
+    workflowsPath: workflowsPath ?? defaultWorkflowsPath(),
+    ...(combinedHook !== undefined ? { webpackConfigHook: combinedHook } : {}),
+  });
+  if (outputPath !== undefined) {
+    const codePath = path.resolve(outputPath);
+    await mkdir(path.dirname(codePath), { recursive: true });
+    await writeFile(codePath, bundle.code, "utf8");
+    return { codePath };
+  }
+  return { code: bundle.code };
 }
 
 /**
@@ -99,6 +190,7 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
     await registry.prepareSandboxes();
   }
 
+  const toolArtifacts = bindToolArtifactStorage(options.toolArtifacts ?? config.toolArtifacts, registry);
   const provider = options.provider ?? config.provider;
   const base = provider ?? gateway;
   const own = options.models;
@@ -117,8 +209,7 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
         reason,
       })
     );
-  const extension = import.meta.url.endsWith(".ts") ? "ts" : "js";
-  return Worker.create({
+  const worker = await Worker.create({
     connection: options.connection,
     namespace: options.namespace ?? "default",
     taskQueue: options.taskQueue ?? config.taskQueue ?? DEFAULT_TASK_QUEUE,
@@ -127,7 +218,7 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
     ...(options.workflowBundle !== undefined
       ? { workflowBundle: options.workflowBundle }
       : {
-          workflowsPath: fileURLToPath(new URL(`./workflow.${extension}`, import.meta.url)),
+          workflowsPath: defaultWorkflowsPath(),
           bundlerOptions: workflowBundlerOptions,
         }),
     // Temporal delivers cancellation on heartbeat responses. Short throttle intervals keep model and tool
@@ -136,7 +227,7 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
     maxHeartbeatThrottleInterval: "2 seconds",
     activities: {
       ...createActivities(registry, {
-        ...(options.toolArtifacts !== undefined && { toolArtifacts: options.toolArtifacts }),
+        ...(toolArtifacts !== undefined && { toolArtifacts }),
         modelProfile: (modelId, promptCache) => {
           let model: ReturnType<NonNullable<typeof provider>["languageModel"]>;
           try {
@@ -169,7 +260,7 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
           provider: models,
           languageModelMiddleware: [
             fileMiddleware(registry),
-            toolMediaMiddleware(options.toolArtifacts),
+            toolMediaMiddleware(toolArtifacts),
             providerToolMiddleware(),
             refusalMiddleware(),
             thinkingBindingMiddleware(),
@@ -179,4 +270,13 @@ export async function createTeveWorker(options: TeveWorkerOptions): Promise<Work
       ),
     },
   });
+  const run = worker.run.bind(worker);
+  worker.run = async () => {
+    try {
+      return await run();
+    } finally {
+      await closeIdleMcpClients();
+    }
+  };
+  return worker;
 }

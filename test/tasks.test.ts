@@ -918,14 +918,15 @@ describe("managed tasks on a native session", () => {
           expect(events.some((event) => event.type === "interaction.opened")).toBe(true);
           const [row] = await pendingInteractions(clock.client, ref, alice);
           expect(row?.request.kind).toBe("approval");
-          const remaining = row!.expiresAt - (await clock.currentTimeMs());
+          expect(row?.expiresAt).toBeDefined();
+          const remaining = row!.expiresAt! - (await clock.currentTimeMs());
           expect(remaining).toBeLessThanOrEqual(APPROVAL_TIMEOUT_MS);
           expect(remaining).toBeGreaterThan(APPROVAL_TIMEOUT_MS - 5000);
           const offset = await sessionStreamOffset(clock.client, ref);
           await clock.sleep(TASK_CALL_MS + 1000);
           expect((await pendingInteractions(clock.client, ref, alice))[0]?.interactionId).toBe(row!.interactionId);
           if (expires) {
-            await clock.sleep(row!.expiresAt - (await clock.currentTimeMs()) + 1000);
+            await clock.sleep(row!.expiresAt! - (await clock.currentTimeMs()) + 1000);
           } else {
             await respond(clock.client, { ...ref, auth: alice, answers: [{ interactionId: row!.interactionId, optionId: "approve" }] });
           }
@@ -959,7 +960,7 @@ describe("managed tasks on a native session", () => {
         expect(marker).toBeDefined();
         await parent.terminate("Test an orphaned forwarded request");
         const child = clock.client.workflow.getHandle(binding.workflowId);
-        await clock.sleep(row!.expiresAt - (await clock.currentTimeMs()) + 1000);
+        await clock.sleep(row!.expiresAt! - (await clock.currentTimeMs()) + 1000);
         await child.result();
         expect(existsSync(path.join(cache, marker!))).toBe(false);
 

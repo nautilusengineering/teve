@@ -1,6 +1,7 @@
+import { type ProjectInstructions } from "./extensions.js";
 import type { ChildBinding } from "./execution/tasks/types.js";
 import { type ModelMessage, type Schema } from "ai";
-import { type AgentConfig, type DynamicContext, type TeveConfig, type ToolDefinition, type ClientToolDefinition } from "./define.js";
+import { type AgentConfig, type DynamicContext, type TeveConfig, type ToolDefinition, type ClientToolDefinition, type WorkflowToolDefinition } from "./define.js";
 import { type KeepWarmSettings } from "./keep-warm.js";
 import { type AgentPromptCacheDefinition } from "./prompt-cache.js";
 import { type ChannelDefinition } from "./channels/shims/channel.js";
@@ -17,7 +18,11 @@ export interface Skill {
     content: string;
     dir?: string;
 }
-type AuthoredTool = ToolDefinition | ClientToolDefinition;
+type AuthoredTool = ToolDefinition | WorkflowToolDefinition | ClientToolDefinition;
+type DeferredTool = LoadedTool & {
+    definition: ToolDefinition | WorkflowToolDefinition;
+    inputSchema: Record<string, unknown>;
+};
 export interface LoadedTool {
     definition: AuthoredTool;
     schema: Schema<unknown>;
@@ -33,18 +38,18 @@ export interface LoadedAgent {
     authRevision?: string;
     channels: Map<string, ChannelDefinition<any, any>>;
     connections: ResolvedConnectionDefinition[];
+    dynamicConnectionSources?: readonly string[];
     schedules: Map<string, LoadedSchedules>;
     fixedSchedules: Map<string, FixedSchedule>;
-    deferred: Map<string, LoadedTool & {
-        definition: ToolDefinition;
-        inputSchema: Record<string, unknown>;
-    }>;
+    deferred: Map<string, DeferredTool>;
     tools: Map<string, LoadedTool>;
     skills: Skill[];
     sandbox?: AgentSandbox;
     dynamicToolSandbox?: () => AgentSandbox;
+    hasDynamicTools?: true;
     memory: Map<string, MemoryDefinition>;
     hooks: LoadedHook[];
+    projectInstructions?: ProjectInstructions;
     promptCache?: AgentPromptCacheDefinition;
     keepWarm?: KeepWarmSettings;
     toolSourceDigest?: (source: string) => string | undefined;

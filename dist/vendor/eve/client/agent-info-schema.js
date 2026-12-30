@@ -1,7 +1,7 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/client/agent-info-schema.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/agent-info-schema.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import { z } from "zod";
-import { mountIdSchema } from "../shared/extension-mount.js";
+import { mountIdSchema } from "./extension-mount.js";
 export const AGENT_INFO_VERSION = 5;
 function openEnum(values) {
     return z.union([z.enum(values), z.string().transform(() => "unrecognized")]);

@@ -27,3 +27,9 @@ export declare function artifactLabel(part: {
     mediaType: string;
     filename?: string;
 }): string;
+export declare const claudeImageMarker: (handle: string, mediaType: string) => string;
+export declare function parseClaudeImageMarker(text: string): {
+    handle: string;
+    mediaType: string;
+} | undefined;
+export declare function claudeImageHandles(value: unknown): string[];

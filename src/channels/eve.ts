@@ -1,13 +1,13 @@
-import { WorkflowNotFoundError, WorkflowUpdateFailedError } from "@temporalio/client";
+import { type Client, WorkflowNotFoundError, WorkflowUpdateFailedError } from "@temporalio/client";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import { claimTool, pendingInteractions, submitToolResult } from "../client.js";
 import { clientJson, clientToolDeclarations, CLIENT_TOOL_BYTES } from "../client-tool-schema.js";
 import { identified, usesRespondUpdate } from "../interactions.js";
 import { readSessionStream } from "../session-stream.js";
 import { taskOwner } from "../execution/tasks/table.js";
-import { CLIENT_TOOL_CLAIM_HEX, clientToolResultKind } from "../shared.js";
+import { CLIENT_TOOL_CLAIM_HEX, clientToolResultKind, validateEphemeralContext } from "../shared.js";
 import { boundTask } from "../subagents/read.js";
-import { EVENTS_QUERY, READ_FROM_QUERY, type EventsPage, type ReadFrom } from "../types.js";
+import { DEFAULT_TASK_QUEUE, EVENTS_QUERY, READ_FROM_QUERY, type EventsPage, type ReadFrom } from "../types.js";
 import {
   EVE_OBSERVATION_KEY_HEADER, localObservationKey, type DescendantHop,
 } from "../vendor/eve/protocol/descendant-observation.js";
@@ -34,28 +34,48 @@ import {
   EVE_STREAM_TAIL_INDEX_HEADER,
   EVE_STREAM_VERSION_HEADER,
 } from "../vendor/eve/protocol/session-http.js";
-import { type AuthFn, routeAuth } from "../vendor/eve/public/channels/auth.js";
+import { type AuthFn, HttpError, routeAuth } from "../vendor/eve/public/channels/auth.js";
+import { type JsonObject, parseJsonObject } from "../vendor/eve/shared/json.js";
 import type { Answer } from "../vendor/eve/shared/input.js";
 import type { MessageContent } from "../vendor/eve/shared/message-content.js";
 import { readBoundedRequestBytes } from "./server.js";
-import { currentSessionHost, isOwnSession, sessionOperations } from "./session.js";
+import { matchPath, scoped } from "./routing.js";
+import { currentSessionHost, isOwnSession, sessionOperations, withSessionHost, type SessionHost } from "./session.js";
 import { sessionLineTranslator } from "./session-lines.js";
 import {
+  attachRouteSessionCreator,
   type Channel,
   defineChannel,
-  GET,
-  HEAD,
-  POST,
   type RouteDefinition,
-  type RouteHandlerArgs,
+  type SessionRouteArgs,
   readRouteSessionCreator,
   type SessionAuthContext,
   SessionNotActiveError,
   type TurnPolicy,
 } from "./shims/channel.js";
 
-/** Configures authentication and message delivery for the eve HTTP channel. */
+export type ClientContextValue = string | readonly string[] | JsonObject;
+
+export interface EveMessageContext {
+  readonly eve: {
+    readonly caller: SessionAuthContext;
+    readonly clientContext?: ClientContextValue;
+    readonly request: Request;
+    readonly sessionId?: string;
+    readonly turnPolicy?: TurnPolicy;
+  };
+}
+
+export interface EveMessageResult {
+  readonly auth: SessionAuthContext | null;
+  readonly clientContext?: ClientContextValue;
+  readonly turnPolicy?: TurnPolicy;
+}
+
+export const defaultEveAuth = (ctx: EveMessageContext) => ctx.eve.caller;
+
 export interface EveChannelConfig {
+  readonly onMessage?: (ctx: EveMessageContext, message: MessageContent) => EveMessageResult | Promise<EveMessageResult>;
   /** The first policy that authenticates the caller wins. The health route is public. */
   readonly auth: AuthFn<Request> | readonly AuthFn<Request>[];
   /** A request can override the default turn policy. */
@@ -99,6 +119,20 @@ function interactionError(error: unknown): Response | undefined {
 
 const isTurnPolicy = (value: unknown): value is TurnPolicy => value === "steer" || value === "queue";
 
+function parseClientContext(value: unknown): ClientContextValue | undefined {
+  if (value === undefined || value === "") return undefined;
+  if (typeof value === "string") return value;
+  if (!Array.isArray(value)) return parseJsonObject(value);
+  if (!value.every((entry) => typeof entry === "string" && entry.length > 0)) throw new TypeError();
+  return value.length ? value : undefined;
+}
+
+function contextEntries(value: ClientContextValue | undefined, fromClient: boolean): readonly string[] | undefined {
+  if (value === undefined) return undefined;
+  const entries = typeof value === "string" ? [value] : Array.isArray(value) ? value : [JSON.stringify(value)];
+  return fromClient ? entries.map((entry) => `Client context:\n${entry}`) : entries;
+}
+
 function isPart(value: unknown): boolean {
   if (typeof value !== "object" || value === null) return false;
   const { type, text, mediaType } = value as Record<string, unknown>;
@@ -133,7 +167,8 @@ async function readBody(request: Request, limit?: number): Promise<Record<string
   return json({ ok: false, error: "The request body must be a JSON object." }, 400);
 }
 
-async function stream(sessionId: string, url: URL, childWorkflowId?: string): Promise<Response> {
+async function stream(sessionId: string, request: Request, childWorkflowId?: string): Promise<Response> {
+  const url = new URL(request.url);
   const host = currentSessionHost();
   const workflowId = childWorkflowId ?? sessionOperations(host).workflowIdOf(sessionId);
   const reader = WorkflowStreamClient.create(host.client, workflowId);
@@ -149,7 +184,8 @@ async function stream(sessionId: string, url: URL, childWorkflowId?: string): Pr
     .getHandle(workflowId)
     .query<ReadFrom, [number]>(READ_FROM_QUERY, Math.max(0, from - 1));
   const abandoned = new AbortController();
-  const items = readSessionStream(host.client, workflowId, [], start, abandoned.signal);
+  const signal = AbortSignal.any([abandoned.signal, request.signal]);
+  const items = readSessionStream(host.client, workflowId, [], start, signal);
   const lineOf = sessionLineTranslator(childWorkflowId === undefined ? workflowId : sessionId, turns, { modelEvents: true });
   const follow = url.searchParams.get("follow") !== "false";
   const encoder = new TextEncoder();
@@ -197,7 +233,7 @@ async function stream(sessionId: string, url: URL, childWorkflowId?: string): Pr
             }
           }
         }
-        if (!reached) {
+        if (!reached && !signal.aborted) {
           write({ at: new Date().toISOString(), facts: [{ type: "session.ended", data: { outcome: "completed" } }] });
           write({ $eve: "stream.ended" });
         }
@@ -230,7 +266,7 @@ async function stream(sessionId: string, url: URL, childWorkflowId?: string): Pr
   });
 }
 
-type Route = (request: Request, args: RouteHandlerArgs, caller: SessionAuthContext) => Promise<Response>;
+type Route = (request: Request, args: SessionRouteArgs, caller: SessionAuthContext) => Promise<Response>;
 
 /** Reject foreign channel session IDs as missing to avoid revealing another caller's conversation. */
 const forSession =
@@ -240,27 +276,46 @@ const forSession =
     return isOwnSession(currentSessionHost(), sessionId) ? route(sessionId, request, args, caller) : notActive();
   };
 
+function serverError(error: unknown): Response {
+  console.error("[teve] HTTP channel request failed", { type: error instanceof Error ? error.name : typeof error });
+  return json({ ok: false, error: "Internal server error." }, 500);
+}
+
+async function runRoute(route: Route, request: Request, args: SessionRouteArgs, caller: SessionAuthContext): Promise<Response> {
+  try {
+    return await route(request, args, caller);
+  } catch (error) {
+    if (SessionNotActiveError.is(error) || error instanceof WorkflowNotFoundError) return notActive();
+    if (HttpError.is(error)) return error.response;
+    const handled = interactionError(error);
+    return handled ?? serverError(error);
+  }
+}
+
+const health = async () => json({ ok: true, status: "ready" });
+
 /** Defines the authenticated session routes under /eve/v1. */
 export function eveChannel(input: EveChannelConfig): EveChannel {
   if (input?.auth === undefined) throw new Error("eveChannel requires auth. Use none() for explicit public access.");
+  return defineChannel({
+    ...(input.turnPolicy !== undefined && { turnPolicy: input.turnPolicy }),
+    routes: [
+      { method: "GET", path: EVE_HEALTH_ROUTE_PATH, handler: health },
+      { method: "HEAD", path: EVE_HEALTH_ROUTE_PATH, handler: health },
+      ...sessionRoutes(input).map(({ method, path, route }): RouteDefinition => ({
+        method, path,
+        async handler(request, args) {
+          const caller = await routeAuth(request, input.auth);
+          if (caller instanceof Response) return caller;
+          return runRoute(route, request, args, sessionAuthFromResult(caller));
+        },
+      })),
+    ],
+  });
+}
 
-  const guarded =
-    (route: Route): RouteDefinition["handler"] =>
-    async (request, args) => {
-      const caller = await routeAuth(request, input.auth);
-      if (caller instanceof Response) return caller;
-      try {
-        return await route(request, args, sessionAuthFromResult(caller));
-      } catch (error) {
-        if (SessionNotActiveError.is(error) || error instanceof WorkflowNotFoundError) return notActive();
-        const handled = interactionError(error);
-        if (handled !== undefined) return handled;
-        console.error("[teve] Unhandled HTTP channel error:", error);
-        return json({ ok: false, error: "Internal server error." }, 500);
-      }
-    };
-
-  const declarations = (body: Record<string, unknown>, auth: SessionAuthContext) => {
+function sessionRoutes(input: EveChannelConfig) {
+  const declarations = (body: Record<string, unknown>, auth: SessionAuthContext | null) => {
     if (body.clientTools === undefined) return {};
     const host = currentSessionHost();
     if (host.claudeCode) return json({ ok: false, error: "Client tools require the native harness." }, 400);
@@ -316,19 +371,75 @@ export function eveChannel(input: EveChannelConfig): EveChannel {
     return json({ ok: true, ...receipt });
   });
 
+  const prepare = async (request: Request, body: Record<string, unknown>, caller: SessionAuthContext, sessionId?: string) => {
+    const invalid = (error: string) => json({ ok: false, code: "invalid_request", error }, 400);
+    if (body.clientContext !== undefined && body.ephemeralContext !== undefined) {
+      return invalid("Use either clientContext or ephemeralContext.");
+    }
+    const legacy = body.ephemeralContext !== undefined;
+    let clientContext: ClientContextValue | undefined;
+    let ephemeralContext: readonly string[] | undefined;
+    try {
+      if (legacy) {
+        const error = validateEphemeralContext(body.ephemeralContext);
+        if (error) return invalid(error);
+        ephemeralContext = clientContext = body.ephemeralContext as readonly string[];
+      } else {
+        clientContext = parseClientContext(body.clientContext);
+        ephemeralContext = contextEntries(clientContext, true);
+        if (ephemeralContext && validateEphemeralContext(ephemeralContext)) return invalid("clientContext exceeds the turn context limit.");
+      }
+    } catch {
+      return invalid("clientContext must be a string, an array of non-empty strings or a JSON object.");
+    }
+    if (!legacy && body.clientContext !== undefined && body.message === undefined && !(Array.isArray(body.answers) && body.answers.length)) {
+      return invalid("clientContext requires a message or answers.");
+    }
+    const requested = isTurnPolicy(body.turnPolicy) ? body.turnPolicy : undefined;
+    let turnPolicy = requested ?? input.turnPolicy;
+    let auth: SessionAuthContext | null = caller;
+    if (body.message !== undefined && input.onMessage) {
+      try {
+        const result = await input.onMessage({
+          eve: { caller, request, sessionId, clientContext, turnPolicy: requested },
+        }, body.message as MessageContent);
+        auth = result.auth === null ? null : sessionAuthFromResult(result.auth);
+        if (result.clientContext !== undefined) {
+          ephemeralContext = contextEntries(parseClientContext(result.clientContext), false);
+          if (ephemeralContext && validateEphemeralContext(ephemeralContext)) throw new TypeError();
+        }
+        turnPolicy = result.turnPolicy ?? turnPolicy;
+      } catch (error) {
+        if (HttpError.is(error)) return error.response;
+        return json({ ok: false, error: "onMessage handler failed." }, 500);
+      }
+    }
+    const clientTools = declarations(body, auth);
+    if (clientTools instanceof Response) return clientTools;
+    return { auth, clientTools, ephemeralContext, turnPolicy };
+  };
+
   const create: Route = async (request, args, auth) => {
     const body = await readBody(request);
     if (body instanceof Response) return body;
-    const clientTools = declarations(body, auth);
-    if (clientTools instanceof Response) return clientTools;
+    if (body.clientContext !== undefined && body.message === undefined) {
+      return json({ ok: false, code: "invalid_request", error: "clientContext requires a message when creating a session." }, 400);
+    }
+    const prepared = await prepare(request, body, auth);
+    if (prepared instanceof Response) return prepared;
+    const { clientTools, ephemeralContext, turnPolicy } = prepared;
     const createSession = readRouteSessionCreator(args);
     if (createSession === undefined) throw new Error("This route works only inside teve's channel handler.");
-    const turnPolicy = isTurnPolicy(body.turnPolicy) ? body.turnPolicy : input.turnPolicy;
     const created = await createSession({
-      auth,
+      auth: prepared.auth,
       ...(body.message !== undefined && {
         ...deliveryTransport(body),
-        input: { message: body.message as MessageContent, ...clientTools, ...(turnPolicy !== undefined && { turnPolicy }) },
+        input: {
+          message: body.message as MessageContent,
+          ...clientTools,
+          ...(ephemeralContext !== undefined && { ephemeralContext }),
+          ...(turnPolicy !== undefined && { turnPolicy }),
+        },
       }),
     });
     return accepted(created.sessionId, created.deliveryId);
@@ -337,15 +448,16 @@ export function eveChannel(input: EveChannelConfig): EveChannel {
   const send = forSession(async (sessionId, request, args, auth) => {
     const body = await readBody(request);
     if (body instanceof Response) return body;
-    const clientTools = declarations(body, auth);
-    if (clientTools instanceof Response) return clientTools;
+    const prepared = await prepare(request, body, auth, sessionId);
+    if (prepared instanceof Response) return prepared;
+    const { clientTools, ephemeralContext, turnPolicy } = prepared;
     const session = args.attachSession(sessionId);
     if (body.message !== undefined) {
-      const turnPolicy = isTurnPolicy(body.turnPolicy) ? body.turnPolicy : input.turnPolicy;
       const sent = await session.send(body.message as MessageContent, {
         ...clientTools,
-        auth,
+        auth: prepared.auth,
         ...deliveryTransport(body),
+        ...(ephemeralContext !== undefined && { ephemeralContext }),
         ...(typeof body.idempotencyKey === "string" && { idempotencyKey: body.idempotencyKey }),
         ...(turnPolicy !== undefined && { turnPolicy }),
       });
@@ -378,7 +490,7 @@ export function eveChannel(input: EveChannelConfig): EveChannel {
           (typeof idempotencyKey !== "string" || !idempotencyKey || idempotencyKey.length > 128)) {
         return json({ ok: false, code: "invalid_response", error: "The idempotency key must contain 1 to 128 characters." }, 400);
       }
-      const receipt = await session.respond(answers, { auth, interactionTransport: "http", idempotencyKey });
+      const receipt = await session.respond(answers, { auth, interactionTransport: "http", idempotencyKey, ephemeralContext });
       return accepted(sessionId, receipt.deliveryId);
     }
     return json({ ok: true, sessionId, status: (await session.active()) ? "ready" : "no_active_session" });
@@ -410,14 +522,14 @@ export function eveChannel(input: EveChannelConfig): EveChannel {
     return accepted(sessionId, receipt.deliveryId);
   });
 
-  const streamChild = async (parent: string, callId: string, childId: string, url: URL, caller: SessionAuthContext) => {
+  const streamChild = async (parent: string, callId: string, childId: string, request: Request, caller: SessionAuthContext) => {
     const host = currentSessionHost();
     const parentWorkflowId = sessionOperations(host).workflowIdOf(parent);
     const child = await boundTask(host.client, parentWorkflowId, {
       callId, childId, owner: taskOwner(caller),
     }).catch(() => undefined);
     if (child === undefined) return notActive();
-    const response = await stream(childId, url, child.binding.workflowId);
+    const response = await stream(childId, request, child.binding.workflowId);
     response.headers.set(EVE_OBSERVATION_KEY_HEADER, localObservationKey(childId));
     return response;
   };
@@ -426,7 +538,7 @@ export function eveChannel(input: EveChannelConfig): EveChannel {
     const { parentSessionId, callId, childSessionId } = params;
     if (parentSessionId === undefined || !isOwnSession(currentSessionHost(), parentSessionId) ||
         callId === undefined || childSessionId === undefined) return notActive();
-    return await streamChild(parentSessionId, callId, childSessionId, new URL(request.url), caller);
+    return await streamChild(parentSessionId, callId, childSessionId, request, caller);
   };
 
   const descendant = forSession(async (parent, request, _args, caller) => {
@@ -452,35 +564,94 @@ export function eveChannel(input: EveChannelConfig): EveChannel {
       .query<EventsPage, [number, number]>(EVENTS_QUERY, offset, offset + 1).catch(() => undefined);
     const entry = page?.events.find(([at]) => at === offset)?.[1];
     if (entry?.type !== "child.opened" || entry.sessionId !== hop.sessionId) return notActive();
-    return await streamChild(parent, entry.owner.callId, hop.sessionId, url, caller);
+    return await streamChild(parent, entry.owner.callId, hop.sessionId, request, caller);
   });
 
-  const health = async () => json({ ok: true, status: "ready" });
+  const endpoint = (method: "GET" | "POST", path: string, route: Route) => ({ method, path, route });
+  return [
+    endpoint("POST", EVE_SESSION_ROUTE_PATH, create),
+    endpoint("POST", EVE_SESSION_ROUTE_PATTERN, send),
+    endpoint("GET", EVE_INTERACTIONS_ROUTE, forSession(async (sessionId, _request, _args, auth) => {
+      const { client, agent } = currentSessionHost();
+      return json({ ok: true, sessionId, interactions: await pendingInteractions(client, { agent, session: sessionId }, auth) });
+    })),
+    endpoint("POST", `${EVE_INTERACTIONS_ROUTE}/:interactionId/claim`, fulfill("claim")),
+    endpoint("POST", `${EVE_INTERACTIONS_ROUTE}/:interactionId/result`, fulfill("result")),
+    endpoint("GET", EVE_SESSION_STREAM_ROUTE_PATTERN, forSession((id, request) => stream(id, request))),
+    endpoint("GET", EVE_SUBAGENT_STREAM_ROUTE_PATTERN, directChild),
+    endpoint("GET", EVE_DESCENDANT_STREAM_ROUTE_PATTERN, descendant),
+    endpoint("POST", EVE_SESSION_END_ROUTE_PATTERN, end),
+    endpoint("POST", EVE_SESSION_RESET_ROUTE_PATTERN, end),
+    endpoint("POST", EVE_SESSION_CANCEL_ROUTE_PATTERN, cancel),
+    endpoint("POST", EVE_SESSION_CLEAR_ROUTE_PATTERN, clear),
+    endpoint("POST", EVE_SESSION_COMPACT_ROUTE_PATTERN, async () => unsupported("compact a session")),
+  ];
+}
 
-  return defineChannel({
-    ...(input.turnPolicy !== undefined && { turnPolicy: input.turnPolicy }),
-    routes: [
-      GET(EVE_HEALTH_ROUTE_PATH, health),
-      HEAD(EVE_HEALTH_ROUTE_PATH, health),
-      POST(EVE_SESSION_ROUTE_PATH, guarded(create)),
-      POST(EVE_SESSION_ROUTE_PATTERN, guarded(send)),
-      GET(EVE_INTERACTIONS_ROUTE, guarded(forSession(async (sessionId, _request, _args, auth) => {
-        const { client, agent } = currentSessionHost();
-        return json({ ok: true, sessionId, interactions: await pendingInteractions(client, { agent, session: sessionId }, auth) });
-      }))),
-      POST(`${EVE_INTERACTIONS_ROUTE}/:interactionId/claim`, guarded(fulfill("claim"))),
-      POST(`${EVE_INTERACTIONS_ROUTE}/:interactionId/result`, guarded(fulfill("result"))),
-      GET(
-        EVE_SESSION_STREAM_ROUTE_PATTERN,
-        guarded(forSession((sessionId, request) => stream(sessionId, new URL(request.url))))
-      ),
-      GET(EVE_SUBAGENT_STREAM_ROUTE_PATTERN, guarded(directChild)),
-      GET(EVE_DESCENDANT_STREAM_ROUTE_PATTERN, guarded(descendant)),
-      POST(EVE_SESSION_END_ROUTE_PATTERN, guarded(end)),
-      POST(EVE_SESSION_RESET_ROUTE_PATTERN, guarded(end)),
-      POST(EVE_SESSION_CANCEL_ROUTE_PATTERN, guarded(cancel)),
-      POST(EVE_SESSION_CLEAR_ROUTE_PATTERN, guarded(clear)),
-      POST(EVE_SESSION_COMPACT_ROUTE_PATTERN, guarded(async () => unsupported("compact a session"))),
-    ],
-  });
+export interface SessionAccess {
+  readonly sessionId: string;
+  readonly caller: SessionAuthContext;
+  readonly request: Request;
+}
+
+export interface TeveRouteOptions extends EveChannelConfig {
+  readonly agent: string;
+  readonly client: Client | (() => Client | Promise<Client>);
+  readonly taskQueue?: string;
+  readonly basePath?: string;
+  readonly sessions: {
+    create(access: SessionAccess): void | Promise<void>;
+    canAccess(access: SessionAccess): boolean | Promise<boolean>;
+  };
+}
+
+export function createTeveRouteHandlers(options: TeveRouteOptions) {
+  if (!options.auth || typeof options.sessions?.create !== "function" || typeof options.sessions.canAccess !== "function") {
+    throw new Error("Provide auth, sessions.create and sessions.canAccess to protect the agent's conversations.");
+  }
+  const { agent, client, taskQueue = DEFAULT_TASK_QUEUE } = options;
+  if (!agent?.trim() || !taskQueue.trim()) throw new Error("Provide an agent name and a nonempty task queue.");
+  const prefix = (options.basePath ?? "").replace(/\/$/, "");
+  if (prefix && !/^(\/[\w-]+)+$/.test(prefix)) throw new Error("Use a basePath like /api/chat.");
+  const routes = sessionRoutes(options);
+  const handle = async (request: Request): Promise<Response> => {
+    const { pathname, origin } = new URL(request.url);
+    if (pathname === prefix + EVE_HEALTH_ROUTE_PATH && (request.method === "GET" || request.method === "HEAD")) {
+      return request.method === "HEAD" ? new Response(null, { headers: { "cache-control": "no-store" } }) : health();
+    }
+    for (const { method, path, route } of routes) {
+      if (method !== request.method) continue;
+      const params = matchPath(prefix + path, pathname);
+      if (!params) continue;
+      const source = request.headers.get("origin");
+      if (method === "POST" && source !== null && source !== origin) {
+        return json({ ok: false, error: "Cross-origin request denied." }, 403);
+      }
+      try {
+        const identity = await routeAuth(request, options.auth);
+        if (identity instanceof Response) return identity;
+        const caller = sessionAuthFromResult(identity);
+        if (!identified(caller)) return json({ ok: false, error: "Sign in to use this agent." }, 401);
+        const sessionId = params.sessionId ?? params.parentSessionId;
+        if (sessionId !== undefined) {
+          if (!isOwnSession({ channel: "eve" }, sessionId)) return notActive();
+          if (await options.sessions.canAccess({ request, caller, sessionId }) !== true) return notActive();
+        }
+        const host: SessionHost = {
+          client: typeof client === "function" ? await client() : client,
+          agent, channel: "eve", taskQueue, protectedInteractions: true,
+          beforeSessionStart: async (id) => options.sessions.create({ request, caller, sessionId: id }),
+        };
+        const sessions = sessionOperations(host);
+        const args = attachRouteSessionCreator({ params, attachSession: sessions.attachSession }, sessions.createSession);
+        const response = await withSessionHost(host, () => runRoute(route, request, args, caller));
+        return scoped(host, response);
+      } catch (error) {
+        if (HttpError.is(error)) return error.response;
+        return serverError(error);
+      }
+    }
+    return json({ ok: false, error: "Not found." }, 404);
+  };
+  return { GET: handle, HEAD: handle, POST: handle };
 }

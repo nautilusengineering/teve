@@ -25,6 +25,7 @@ export interface RespondInput {
     deliveryId: string;
     answers: readonly Answer[];
     auth: SessionAuthContext;
+    ephemeralContext?: readonly string[];
 }
 export interface RespondReceipt {
     deliveryId: string;
@@ -43,7 +44,7 @@ export type PendingInteraction = TeveInteractionOpenedData & {
     outputSchema?: Record<string, unknown>;
     /** Requester-only metadata. The claim secret and digest stay private. */
     claimed?: boolean;
-    expiresAt: number;
+    expiresAt?: number;
     turnId: string;
     toolName: string;
     input: JSONValue;
@@ -86,6 +87,7 @@ interface ClientToolRecord {
     kind: "client-tool";
     pending: PendingInteraction & {
         outputSchema: Record<string, unknown>;
+        expiresAt: number;
     };
     requester: SessionAuthContext;
     claim?: string;
@@ -143,7 +145,7 @@ export declare class Interactions {
         requester: SessionAuthContext;
         evaluation: EvaluatedApproval;
         generation: number;
-        expiresAt: number;
+        expiresAt?: number;
     }): ApprovalRecord;
     relay(id: string): RelayRecord | undefined;
     openRelay(row: RelayRecord): boolean;

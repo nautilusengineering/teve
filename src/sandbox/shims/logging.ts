@@ -1,5 +1,3 @@
-import { Runtime } from "@temporalio/worker";
-
 type LogFields = Readonly<Record<string, unknown>>;
 
 export interface Logger {
@@ -9,6 +7,12 @@ export interface Logger {
   error(message: string, fields?: LogFields): void;
 }
 
+let sink: () => Logger = () => console;
+
+export function setLogSink(logger: () => Logger): void {
+  sink = logger;
+}
+
 export function createLogger(namespace: string): Logger {
   const write =
     (level: keyof Logger) =>
@@ -16,7 +20,7 @@ export function createLogger(namespace: string): Logger {
       const meta = Object.fromEntries(
         Object.entries(fields).map(([key, value]) => [key, value instanceof Error ? value.message : value])
       );
-      Runtime.instance().logger[level](`[teve:${namespace}] ${message}`, meta);
+      sink()[level](`[teve:${namespace}] ${message}`, meta);
     };
   return { debug: write("debug"), info: write("info"), warn: write("warn"), error: write("error") };
 }

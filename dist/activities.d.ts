@@ -1,4 +1,4 @@
-import type { ApprovalResponse, ApprovalResponseDecision } from "./approval/definition.js";
+import type { ApprovalResponse, ApprovalResponseDecision, ConnectionToolAnnotations } from "./approval/definition.js";
 import { type ApprovalClearance, type ApprovalMemory, type EvaluatedApproval } from "./approval/evaluation.js";
 import { type ChildBinding } from "./execution/tasks/types.js";
 import { type InlineAuthOutcome, type InlineAuthPhase } from "./tool-auth-ref.js";
@@ -8,6 +8,7 @@ import type { ClaudeCredentials } from "./claude-code/credentials.js";
 import { type ClaudeSdk, type ClaudeTurnInput, type ClaudeTurnResult } from "./claude-code/turn.js";
 import { type CompletedSignIn, type ConnectionToolResult, type StartedSignIn } from "./connections/runtime.js";
 import type { ModelMessage } from "ai";
+import { type WorkflowToolState, type WorkflowToolSuspendResult } from "./workflow-tool.js";
 import type { ProgramStepInput } from "./execution/code-mode/types.js";
 import { type AgentRegistry } from "./loader.js";
 import { type HookLinesInput, type HookLinesResult, type HookTurnInput, type HookTurnResult } from "./hooks/types.js";
@@ -21,6 +22,12 @@ import { type CommitSubscriptionInput, type DeliverSubscriptionEventInput, type 
 import { type AgentManifest, type PreparedModelStep, type MessageInput, type SandboxPatch, type SandboxRecord, type ToolOutputMode, type ToolManifest, type ToolOfferingReference, type ToolResultViews, type ToolSessionRef, type TurnRef } from "./types.js";
 import type { Answer } from "./vendor/eve/shared/input.js";
 export interface RunToolInput {
+    connectionName?: string;
+    connectionOperation?: {
+        version: string;
+        annotations?: ConnectionToolAnnotations;
+    };
+    deferredSource?: string;
     agent: string;
     tool: string;
     input: unknown;
@@ -42,6 +49,7 @@ export interface RunToolInput {
     };
     inlineAuthMode?: "v1" | "v2";
     inlineAuthPhase?: InlineAuthPhase;
+    workflowTool?: WorkflowToolState;
 }
 export interface RecallMemoryInput {
     agent: string;
@@ -87,8 +95,10 @@ export interface SandboxToolResult {
      */
     error?: string;
     sandbox?: SandboxPatch;
+    workflowSuspend?: WorkflowToolSuspendResult;
 }
 export interface RunConnectionToolInput extends RunToolInput {
+    inspect?: true;
     turnId: string;
     auth: SessionAuthContext | null;
     completed?: CompletedSignIn[];
@@ -97,6 +107,8 @@ export interface StartSignInInput {
     agent: string;
     connection: string;
     turnId: string;
+    turn?: TurnRef;
+    offering?: ToolOfferingReference;
     auth: SessionAuthContext | null;
     attemptId: string;
     /** The secret part of the callback URL. The session accepts only a callback that has it. */

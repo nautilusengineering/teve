@@ -1,5 +1,5 @@
 import type { ToolArtifactStorage } from "./tool-artifacts.js";
-import { type NativeConnection, Worker, type WorkerOptions } from "@temporalio/worker";
+import { type Logger, type NativeConnection, Worker, type WorkerOptions } from "@temporalio/worker";
 import { type ActivityOptions } from "./activities.js";
 import { AgentRegistry } from "./loader.js";
 import { type Model, type ModelProvider } from "./model-activity.js";
@@ -10,13 +10,14 @@ export { serveChannels } from "./channels/server.js";
 export { connectionIndex } from "./connections/catalog.js";
 export { createConnectionCallbackRoutes } from "./connections/callback-route.js";
 export { AgentRegistry, loadConfig } from "./loader.js";
+export { workflowBundlerOptions } from "./model-activity.js";
 export { checkClaudeCredential } from "./claude-code/check.js";
 export type { ClaudeApiCredential, ClaudeCredential, ClaudeCredentialCheck, ClaudeCredentialRequest, ClaudeCredentials, ClaudeLimitReport, ClaudeLimitWindow, ClaudePlanCredential, } from "./claude-code/credentials.js";
 export { createDevScheduleRoutes } from "./schedules/dev-route.js";
 export { type SyncedSchedules, type SyncSchedulesOptions, syncSchedules } from "./schedules/sync.js";
 export { localToolArtifactStore } from "./local-tool-artifacts.js";
-export { resolveToolArtifact } from "./tool-artifacts.js";
-export type { ToolArtifact, ToolArtifactObject, ToolArtifactQuota, ToolArtifactStorage, ToolArtifactStore } from "./tool-artifacts.js";
+export { ArtifactBlobPreconditionError, blobToolArtifactStore, postgresToolArtifactStore, resolveToolArtifact, sandboxToolArtifactStore, verifyToolArtifactStore, } from "./tool-artifacts.js";
+export type { ArtifactBlobBackend, ArtifactBlobDriver, ArtifactBlobObject, BlobToolArtifactStoreOptions, PostgresPoolLike, PostgresQueryClient, PostgresQueryResult, PostgresToolArtifactStoreOptions, PostgresTransactionClient, ResolvedArtifactSandbox, SandboxToolArtifactStoreOptions, ToolArtifact, ToolArtifactObject, ToolArtifactQuota, ToolArtifactStorage, ToolArtifactStore, VerifyToolArtifactStoreOptions, } from "./tool-artifacts.js";
 export interface TeveWorkerOptions {
     root: string;
     toolArtifacts?: ToolArtifactStorage;
@@ -49,7 +50,7 @@ export interface TeveWorkerOptions {
      */
     shutdownGraceTime?: WorkerOptions["shutdownGraceTime"];
     /**
-     * Pre-built workflow bundle from `bundleWorkflowCode`. Avoids running webpack at worker startup.
+     * Pre-built workflow bundle from `bundleTeveWorkflows` or `bundleWorkflowCode`. Avoids running webpack at worker startup.
      */
     workflowBundle?: WorkerOptions["workflowBundle"];
     claudeSdk?: ActivityOptions["claudeSdk"];
@@ -60,6 +61,26 @@ export interface TeveWorkerOptions {
      */
     claudeCredentials?: ActivityOptions["claudeCredentials"];
 }
+export interface BundleTeveWorkflowsOptions {
+    outputPath?: string;
+    workflowsPath?: string;
+    ignoreModules?: string[];
+    logger?: Logger;
+    payloadConverterPath?: string;
+    failureConverterPath?: string;
+    workflowInterceptorModules?: string[];
+    webpackConfigHook?: NonNullable<WorkerOptions["bundlerOptions"]>["webpackConfigHook"];
+}
+export declare function bundleTeveWorkflows(options: BundleTeveWorkflowsOptions & {
+    outputPath: string;
+}): Promise<{
+    codePath: string;
+}>;
+export declare function bundleTeveWorkflows(options?: BundleTeveWorkflowsOptions & {
+    outputPath?: undefined;
+}): Promise<{
+    code: string;
+}>;
 /**
  * Creates a Temporal worker that serves every agent in a project. Call
  * `run()` on the result. Use this to host teve agents inside a worker process

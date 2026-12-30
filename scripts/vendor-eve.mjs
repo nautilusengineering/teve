@@ -1,20 +1,28 @@
 #!/usr/bin/env node
-// Regenerate Apache-2.0 eve sources with node scripts/vendor-eve.mjs <checkout> [--dry] [--add <entry>].
+// Regenerate Apache-2.0 eve sources with node scripts/vendor-eve.mjs <checkout> [--dry] [--add <entry>] [--extensions].
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const checkout = process.argv[2];
 const dry = process.argv.includes("--dry");
+const extensionsOnly = process.argv.includes("--extensions");
 const addIndex = process.argv.indexOf("--add");
 const add = addIndex === -1 ? undefined : process.argv[addIndex + 1];
 if (addIndex !== -1 && !add) throw new Error("Pass an eve source entry to --add.");
 if (!checkout) throw new Error("Pass the path to a vercel/eve checkout.");
-const eveSrc = path.join(path.resolve(checkout), "packages/eve/src");
+const eveRoot = path.resolve(checkout);
+const eveSrc = path.join(eveRoot, "packages/eve/src");
 const out = path.join(repo, "src/vendor/eve");
+
+const EXTENSION_ENTRIES = [
+  "public/extension/index.ts",
+  "public/internal/git.ts",
+  "extensions/code/sandbox.ts",
+  "extensions/git/tools.ts",
+];
 
 const ENTRIES = [
   "tools/model-output.ts",
@@ -27,13 +35,13 @@ const ENTRIES = [
   "public/sandbox/just-bash.ts",
   "sandbox/providers/default.ts",
   "sandbox/state.ts",
-  "execution/sandbox/session.ts",
-  "execution/sandbox/provider-files.ts",
-  "execution/sandbox/provider-identity.ts",
-  "execution/sandbox/truncate-output.ts",
-  "execution/sandbox/logging-session.ts",
+  "sandbox/runtime/session.ts",
+  "sandbox/runtime/provider-files.ts",
+  "sandbox/runtime/provider-identity.ts",
+  "sandbox/runtime/truncate-output.ts",
+  "sandbox/runtime/logging-session.ts",
   "shared/sandbox-provider.ts",
-  "shared/skill-paths.ts",
+  "sandbox/skill-paths.ts",
   "tools/provided/bash.ts",
   "tools/provided/read-file.ts",
   "tools/provided/write-file.ts",
@@ -49,38 +57,73 @@ const ENTRIES = [
   "protocol/session-events/authoring.ts",
   "protocol/session-projection/fold.ts",
   "shared/delivery.ts",
-  "channel/resolve-text.ts",
+  "shared/resolve-text.ts",
   "client/index.ts",
-  "react/use-eve-agent.ts",
+  "client/frameworks/react/use-eve-agent.ts",
   "public/channels/auth.ts",
   "channel/auth/result.ts",
   "public/channels/a2a.ts",
-  "runtime/connections/mcp-client.ts",
-  "runtime/connections/tool-result.ts",
-  "runtime/connections/principal.ts",
-  "runtime/connections/authorization-complete-page.ts",
-  "runtime/connections/authorization-tokens.ts",
+  "connections/runtime/mcp-client.ts",
+  "connections/runtime/mcp-client-pool.ts",
+  "connections/runtime/tool-result.ts",
+  "connections/runtime/principal.ts",
+  "connections/runtime/authorization-callback-page.ts",
+  "connections/runtime/authorization-tokens.ts",
   "shared/connection-types.ts",
   "shared/validate-authorization.ts",
   "connections/errors.ts",
-  "connections/ownership.ts",
+  "shared/connection-ownership.ts",
   "execution/catalog/search.ts",
   "execution/catalog/connection-auth.ts",
-  "public/experimental/schedules/index.ts",
-  "public/experimental/schedules/testing.ts",
+  "public/schedules/index.ts",
+  "public/schedules/dynamic.ts",
+  "public/schedules/testing.ts",
   "shared/schedule-collection-tools.ts",
   "shared/session-history.ts",
+  "internal/session-history.ts",
   "protocol/reply-tool.ts",
-  "public/schedules/index.ts",
-  "shared/schedule-definition.ts",
-  "harness/prompt-cache.ts",
-  "harness/model-profile.ts",
+  "definitions/authoring/schedule-definition.ts",
+  "execution/model-port/prompt-cache.ts",
+  "execution/model-port/model-profile.ts",
   "public/events/index.ts",
   "public/sessions/index.ts",
-  "public/memory/file/provider.ts",
-  "public/memory/file/backends/in-memory.ts",
+  "memory/file/provider.ts",
+  "memory/file/backends/in-memory.ts",
   "public/hooks/index.ts",
+  ...EXTENSION_ENTRIES,
 ];
+
+const EXTENSIONS = {
+  code: "packages/eve-code/extension",
+  git: "packages/eve-git/extension",
+};
+
+const EXTENSION_SHIMS = {
+  "eve/instructions": "extensions/shims/instructions.ts",
+  "eve/tools": "extensions/shims/tools.ts",
+  "eve/context": "sandbox/shims/context.ts",
+  "eve/internal/git": "vendor/eve/public/internal/git.ts",
+  "@opentelemetry/api": "extensions/shims/otel.ts",
+};
+
+const EXTENSION_PACKAGES = {
+  "eve/extension": "@nautilusengineering/teve/extension",
+  "eve/sandbox": "@nautilusengineering/teve/sandbox",
+  "eve/sandbox/docker": "@nautilusengineering/teve/sandbox/docker",
+  "eve/sandbox/vercel": "@nautilusengineering/teve/sandbox/vercel",
+  "eve/hooks": "@nautilusengineering/teve/hooks",
+  "eve/skills": "@nautilusengineering/teve/skills",
+  "eve/tools/approval": "@nautilusengineering/teve/tools/approval",
+  "eve/connections": "@nautilusengineering/teve/connections",
+};
+
+const EXTENSION_EDITS = {
+  "extensions/code/extension/lib/project-instructions.ts": {
+    from: 'head -c ${MAX_BYTES + 1} -- "$f"',
+    to: 'head -c ${MAX_BYTES + 1} < "$f"',
+    changed: "the import paths, and the head command to read standard input because just-bash rejects `head --`",
+  },
+};
 
 if (add && !ENTRIES.includes(add)) throw new Error(`Unknown eve entry "${add}".`);
 
@@ -89,46 +132,53 @@ const SHIMS = {
   "channel/channel-operations.ts": "channels/shims/channel.ts",
   "channel/routes.ts": "channels/shims/channel.ts",
   "channel/session.ts": "channels/shims/channel.ts",
-  "channel/session-not-active-error.ts": "channels/shims/channel.ts",
+  "shared/session-not-active-error.ts": "channels/shims/channel.ts",
   "channel/types.ts": "channels/shims/channel.ts",
-  "public/channels/chat-sdk/audience.ts": "channels/shims/chat-sdk.ts",
-  "tracing/eve/channel-delivery-span.ts": "channels/shims/chat-sdk.ts",
-  "public/definitions/channel.ts": "channels/shims/channel.ts",
+  "channels/chat-sdk/audience.ts": "channels/shims/chat-sdk.ts",
+  "instrumentation/tracing/eve/channel-delivery-span.ts": "channels/shims/chat-sdk.ts",
+  "definitions/authoring/channel.ts": "channels/shims/channel.ts",
   "shared/channel-context.ts": "channels/shims/channel.ts",
   "shared/channel-definition.ts": "channels/shims/channel.ts",
-  "internal/nitro/routes/channel-route-context.ts": "channels/shims/channel.ts",
-  "internal/invocation/owned-run.ts": "channels/shims/session.ts",
+  "shared/channel-subscriptions.ts": "channels/shims/channel.ts",
+  "channel/route-context.ts": "channels/shims/channel.ts",
+  "hosts/workflow/invocation/owned-run.ts": "channels/shims/session.ts",
   "execution/session-event-stream.ts": "channels/shims/session.ts",
   "context/container.ts": "sandbox/shims/context.ts",
   "context/keys.ts": "sandbox/shims/context.ts",
+  "hosts/workflow/retryable-error.ts": "sandbox/shims/environment.ts",
   "internal/application/dev-environment.ts": "sandbox/shims/environment.ts",
   "internal/application/paths.ts": "sandbox/shims/environment.ts",
   "internal/application/package.ts": "sandbox/shims/environment.ts",
   "internal/application/optional-package-import.ts": "sandbox/shims/optional-package.ts",
   "internal/application/optional-package-install.ts": "sandbox/shims/optional-package.ts",
-  "internal/logging.ts": "sandbox/shims/logging.ts",
-  "internal/package-name.ts": "sandbox/shims/environment.ts",
+  "context/logging.ts": "sandbox/shims/logging.ts",
+  "shared/package-name.ts": "sandbox/shims/environment.ts",
   "internal/user-agent.ts": "sandbox/shims/environment.ts",
   "public/tools/index.ts": "sandbox/shims/tools.ts",
   "tools/definition.ts": "sandbox/shims/tools.ts",
   "tools/schema.ts": "sandbox/shims/tools.ts",
   "tools/tool-label.ts": "sandbox/shims/tools.ts",
   "tools/provided/framework-tool.ts": "sandbox/shims/tools.ts",
-  "tools/provided/sleep-workflow.ts": "sandbox/shims/tools.ts",
+  "tools/provided/prepare-json-schema.ts": "sandbox/shims/tools.ts",
+  "hosts/workflow/tools/provided/sleep-workflow.ts": "sandbox/shims/tools.ts",
   "context/session-context.ts": "connections/shims/eve.ts",
   "context/turn-principals.ts": "connections/shims/eve.ts",
   "execution/catalog/connection-entry.ts": "connections/shims/eve.ts",
   "execution/catalog/skills.ts": "connections/shims/eve.ts",
+  "execution/catalog/subscription-tools.ts": "connections/shims/eve.ts",
   "harness/authorization.ts": "connections/shims/eve.ts",
   "harness/execute-tool.ts": "connections/shims/eve.ts",
-  "internal/mcp/forwarded-principal-header.ts": "connections/shims/eve.ts",
-  "runtime/connections/approval-scope.ts": "connections/shims/eve.ts",
-  "runtime/connections/events/actions.ts": "connections/shims/eve.ts",
-  "runtime/connections/mcp-tracing.ts": "connections/shims/eve.ts",
-  "runtime/connections/provided-arguments.ts": "connections/shims/eve.ts",
-  "runtime/connections/registry-types.ts": "connections/shims/eve.ts",
-  "runtime/connections/resolve-authorization.ts": "connections/shims/eve.ts",
-  "runtime/connections/scoped-authorization.ts": "connections/shims/eve.ts",
+  "channel/mcp-forwarded-principal-header.ts": "connections/shims/eve.ts",
+  "connections/runtime/approval-scope.ts": "connections/shims/eve.ts",
+  "connections/runtime/mcp-tool-catalog-cache.ts": "connections/shims/eve.ts",
+  "runtime/subscriptions/actions.ts": "connections/shims/eve.ts",
+  "runtime/subscriptions/tools.ts": "connections/shims/eve.ts",
+  "runtime/subscriptions/event-definitions.ts": "connections/shims/eve.ts",
+  "connections/runtime/mcp-tracing.ts": "connections/shims/eve.ts",
+  "connections/runtime/provided-arguments.ts": "connections/shims/eve.ts",
+  "shared/connection-registry.ts": "connections/shims/eve.ts",
+  "connections/runtime/resolve-authorization.ts": "connections/shims/eve.ts",
+  "connections/runtime/scoped-authorization.ts": "connections/shims/eve.ts",
   "runtime/types.ts": "connections/shims/eve.ts",
   "shared/connection-events.ts": "connections/shims/eve.ts",
   "protocol/catalog-tools.ts": "connections/catalog-tools.ts",
@@ -136,13 +186,13 @@ const SHIMS = {
   "channel/compiled-channel.ts": "schedules/shims/eve.ts",
   "execution/hosts.ts": "schedules/shims/eve.ts",
   "internal/authored-module.ts": "schedules/shims/eve.ts",
-  "public/definitions/schedule.ts": "schedules/shims/eve.ts",
-  "public/schedules/providers/vercel.ts": "schedules/shims/eve.ts",
-  "runtime/schedules/dispatch-occurrence.ts": "schedules/shims/eve.ts",
+  "definitions/authoring/schedule.ts": "schedules/shims/eve.ts",
+  "schedules/providers/vercel.ts": "schedules/shims/eve.ts",
+  "schedules/runtime/dispatch-occurrence.ts": "schedules/shims/eve.ts",
   "runtime/sessions/runtime-context-keys.ts": "schedules/shims/eve.ts",
   "shared/agent-definition.ts": "schedules/shims/eve.ts",
-  "public/memory/index.ts": "memory/shims/eve.ts",
-  "public/memory/file/backends/default.ts": "memory/shims/eve.ts",
+  "memory/index.ts": "memory/shims/eve.ts",
+  "memory/file/backends/default.ts": "memory/shims/eve.ts",
   "dynamic/definition.ts": "hooks/shims/dynamic.ts",
 };
 
@@ -159,11 +209,19 @@ const PACKAGES = {
 const commit = execFileSync("git", ["-C", checkout, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
 const copied = new Map();
 
+function mapExtensionRelative(relative) {
+  const match = /^extensions\/([^/]+)\/extension\/(.+)$/.exec(relative);
+  if (!match || !EXTENSIONS[match[1]]) return undefined;
+  return { name: match[1], sub: match[2], src: path.join(eveRoot, EXTENSIONS[match[1]], match[2]) };
+}
+
 function resolveEve(from, spec) {
   const base = spec.startsWith("#") ? path.join(eveSrc, spec.slice(1)) : path.resolve(path.dirname(from), spec);
   const file = base.replace(/\.(js|ts)$/, ".ts");
-  // A specifier that names no file is sample code in a comment. Leave it alone.
-  return statSync(file, { throwIfNoEntry: false })?.isFile() ? file : undefined;
+  if (statSync(file, { throwIfNoEntry: false })?.isFile()) return file;
+  const rel = path.relative(eveSrc, file);
+  const ext = mapExtensionRelative(rel);
+  return ext && statSync(ext.src, { throwIfNoEntry: false })?.isFile() ? ext.src : undefined;
 }
 
 const toSpecifier = (fromFile, toFile) => {
@@ -171,63 +229,102 @@ const toSpecifier = (fromFile, toFile) => {
   return relative.startsWith(".") ? relative : `./${relative}`;
 };
 
+const header = (sourcePath, changed = "the import paths") =>
+  `// Copied from vercel/eve@${commit.slice(0, 12)}, ${sourcePath}.\n` +
+  `// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed ${changed}.\n`;
+
+function relativeOf(file) {
+  for (const [name, dir] of Object.entries(EXTENSIONS)) {
+    const root = path.join(eveRoot, dir);
+    if (file === root || file.startsWith(root + path.sep)) {
+      return path.join("extensions", name, "extension", path.relative(root, file));
+    }
+  }
+  return path.relative(eveSrc, file);
+}
+
 function vendor(file) {
-  const relative = path.relative(eveSrc, file);
+  const relative = relativeOf(file);
   if (copied.has(relative)) return;
   copied.set(relative, "");
   const target = path.join(out, relative);
-  if (add && relative !== add && statSync(target, { throwIfNoEntry: false })?.isFile()) {
+  if (add && !extensionsOnly && relative !== add && statSync(target, { throwIfNoEntry: false })?.isFile()) {
     copied.delete(relative);
     return;
   }
-  let source = readFileSync(file, "utf8").replace(
+  const source = readFileSync(file, "utf8").replace(
     /(\bfrom\s+|\bimport\(\s*|^import\s+)"([^"]+)"/gm,
     (match, lead, spec) => {
       if (PACKAGES[spec]) return `${lead}"${PACKAGES[spec]}"`;
       if (!spec.startsWith("#") && !spec.startsWith(".")) return match;
       const resolved = resolveEve(file, spec);
       if (!resolved) return match;
-      const shim = SHIMS[path.relative(eveSrc, resolved)];
+      const resolvedRel = relativeOf(resolved);
+      const shim = SHIMS[resolvedRel];
       if (shim) return `${lead}"${toSpecifier(target, path.join(repo, "src", shim))}"`;
-      vendor(resolved);
-      return `${lead}"${toSpecifier(target, path.join(out, path.relative(eveSrc, resolved)))}"`;
+      if (!resolvedRel.startsWith("extensions/")) vendor(resolved);
+      return `${lead}"${toSpecifier(target, path.join(out, resolvedRel))}"`;
     }
   );
-  if (relative === "tools/offload-content.ts") {
-    // just-bash's stat prints %Y literally. Use ls for modification order and
-    // wc for sizes so the same retention works across sandbox providers.
-    source = source
-      .replace(/command: `find .*MAX_LISTING_BYTES\}`,/, () =>
-        'command: `ls -1tr ${RESULTS_DIRECTORY} | while IFS= read -r name; do file="${RESULTS_DIRECTORY}/$name"; if [ -f "$file" ]; then printf "%s %s\\\\n" "$(wc -c < "$file")" "$file"; fi; done | head -c ${MAX_LISTING_BYTES}`,')
-      .replace("readonly modified: number; ", "")
-      .replace('const match = /^(\\d+) (\\d+) (.+)$/.exec(line);', 'const match = /^\\s*(\\d+) (.+)$/.exec(line);')
-      .replaceAll("match[3]", "match[2]")
-      .replace("bytes: Number(match[2]), modified: Number(match[1])", "bytes: Number(match[1])")
-      .replace(/\n    \.sort\(\(a, b\) => a\.modified[^\n]+;/, ";");
-  }
-  copied.set(
-    relative,
-    `// Copied from vercel/eve@${commit.slice(0, 12)}, packages/eve/src/${relative}.\n` +
-      "// Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.\n" +
-      (relative === "tools/offload-content.ts" ? "// teve adapted the file listing for just-bash.\n" : "") +
-      source
-  );
+  copied.set(relative, header(`packages/eve/src/${relative}`) + source);
 }
 
-for (const entry of add ? [add] : ENTRIES) vendor(path.join(eveSrc, entry));
+function vendorExtension(name, dir) {
+  const root = path.join(eveRoot, dir);
+  const walk = (current) => {
+    for (const entry of readdirSync(current, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (/\.(test|spec)\./.test(entry.name) || entry.name.endsWith(".cjs")) continue;
+      const sub = path.relative(root, full);
+      const relative = path.join("extensions", name, "extension", sub);
+      const target = path.join(out, relative);
+      if (entry.name.endsWith(".md")) {
+        copied.set(relative, readFileSync(full, "utf8"));
+        continue;
+      }
+      if (!entry.name.endsWith(".ts")) continue;
+      let source = readFileSync(full, "utf8").replace(
+        /^import\s+([A-Za-z_$][\w$]*)\s+from\s+"([^"]+)\?raw";/gm,
+        (_match, ident, rawSpec) => {
+          const rawFile = path.resolve(path.dirname(full), rawSpec);
+          return `const ${ident} = ${JSON.stringify(readFileSync(rawFile, "utf8"))};`;
+        }
+      );
+      source = source.replace(
+        /(\bfrom\s+|\bimport\(\s*|^import\s+)"([^"]+)"/gm,
+        (match, lead, spec) => {
+          if (EXTENSION_PACKAGES[spec]) return `${lead}"${EXTENSION_PACKAGES[spec]}"`;
+          if (EXTENSION_SHIMS[spec]) return `${lead}"${toSpecifier(target, path.join(repo, "src", EXTENSION_SHIMS[spec]))}"`;
+          if (spec.startsWith(".")) return `${lead}"${spec.replace(/\.ts$/, ".js")}"`;
+          return match;
+        }
+      );
+      const edit = EXTENSION_EDITS[relative];
+      if (edit) {
+        if (!source.includes(edit.from)) {
+          throw new Error(`${dir}/${sub} no longer contains ${edit.from}. Update EXTENSION_EDITS in scripts/vendor-eve.mjs.`);
+        }
+        source = source.replace(edit.from, edit.to);
+      }
+      copied.set(relative, header(`${dir}/${sub}`, edit?.changed) + source);
+    }
+  };
+  walk(root);
+}
 
-// Apply the channel event search port before replacing any vendored files.
-const catalogPath = "execution/catalog/search.ts";
-if (copied.has(catalogPath)) {
-  const scratch = mkdtempSync(path.join(tmpdir(), "teve-eve-catalog-"));
-  const file = path.join(scratch, "search.ts");
-  try {
-    writeFileSync(file, copied.get(catalogPath));
-    execFileSync("git", ["apply", path.join(repo, "scripts/eve-subscription-search.patch")], { cwd: scratch });
-    copied.set(catalogPath, readFileSync(file, "utf8"));
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
-  }
+const partial = Boolean(add || extensionsOnly);
+if (extensionsOnly) {
+  for (const [name, dir] of Object.entries(EXTENSIONS)) vendorExtension(name, dir);
+  for (const entry of EXTENSION_ENTRIES) vendor(path.join(eveSrc, entry));
+} else if (add) {
+  vendor(path.join(eveSrc, add));
+} else {
+  for (const entry of ENTRIES) vendor(path.join(eveSrc, entry));
+  for (const [name, dir] of Object.entries(EXTENSIONS)) vendorExtension(name, dir);
 }
 
 const lines = [...copied.values()].reduce((sum, text) => sum + text.split("\n").length, 0);
@@ -235,12 +332,12 @@ console.log(`${copied.size} files, ${lines} lines, from eve ${commit.slice(0, 12
 if (dry) {
   for (const relative of [...copied.keys()].sort()) console.log(`  ${relative}`);
 } else {
-  if (!add) rmSync(out, { recursive: true, force: true });
+  if (!partial) rmSync(out, { recursive: true, force: true });
   for (const [relative, text] of copied) {
     mkdirSync(path.dirname(path.join(out, relative)), { recursive: true });
     writeFileSync(path.join(out, relative), text);
   }
-  for (const name of add ? [] : ["LICENSE", "NOTICE"]) {
+  for (const name of partial ? [] : ["LICENSE", "NOTICE"]) {
     writeFileSync(path.join(out, name), readFileSync(path.join(checkout, name)));
   }
 }

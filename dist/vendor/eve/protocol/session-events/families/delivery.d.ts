@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { Envelope, Principal, UserPart } from "../envelope.js";
+import type { Envelope, JsonObject, JsonValue, Principal, UserPart } from "../envelope.js";
 /**
  * Where a delivery came from: a channel (with the schedule or hook that sent it), a control, or a
  * sign-in callback. A hook's `ctx.continue()` names the hook's slug and the session's channel.
@@ -21,7 +21,51 @@ export interface DeliveryAdmittedData {
     /** Absent for deliveries without auth, such as a sign-in callback. */
     readonly principal?: Principal;
     readonly source?: DeliverySource;
+    /**
+     * Set when the delivery is literal reply text from `Session.reply()`. Its turn posts the text
+     * without a model call, and its `delivery.consumed` carries no parts.
+     */
+    readonly reply?: true;
 }
+/** A text part recorded on an {@link ImportedMessage}. */
+export interface ImportedTextPart {
+    readonly type: "text";
+    readonly text: string;
+}
+/**
+ * A file attachment recorded on an {@link ImportedMessage}. Holds display metadata only; inline
+ * bytes and framework-internal ref schemes are never written to the session stream.
+ */
+export interface ImportedFilePart {
+    readonly type: "file";
+    readonly mediaType: string;
+    readonly filename?: string;
+    readonly size?: number;
+    /** Public HTTP(S) URL when the imported file carried one. */
+    readonly url?: string;
+    /** Set when no public URL is recorded (for example inline data or a channel-private ref). */
+    readonly unavailable?: true;
+}
+/**
+ * A completed tool call recorded on an {@link ImportedMessage}. eve did not run it, so the stream
+ * has no `call.*` facts for it. Carries either `output` or `error`.
+ */
+export type ImportedToolPart = {
+    readonly type: "tool";
+    readonly name: string;
+    /** The call's JSON object input. Absent when omitted on import, which the model reads as `{}`. */
+    readonly input?: JsonObject;
+} & ({
+    /** The result the model reads for a completed call. */
+    readonly output: JsonValue;
+    readonly error?: never;
+} | {
+    readonly output?: never;
+    /** The error message the model reads for a failed call. */
+    readonly error: string;
+});
+/** One structured part recorded on an {@link ImportedMessage}. */
+export type ImportedPart = ImportedTextPart | ImportedFilePart | ImportedToolPart;
 /**
  * A message from conversation eve did not run, such as a transcript an app stored. It names no
  * turn or call, and records nothing eve ran.
@@ -30,8 +74,13 @@ export interface ImportedMessage {
     /** The app's own id for the message, when it gave one. eve never reads it. */
     readonly id?: string;
     readonly role: "user" | "assistant";
-    /** The message's plain text. */
+    /**
+     * The message's plain text. When `parts` is present, holds the message's text parts joined by
+     * newlines, or `""` for a file-only user entry or tool-only assistant entry.
+     */
     readonly text: string;
+    /** Ordered structured parts when the message was imported with `parts`. */
+    readonly parts?: readonly ImportedPart[];
 }
 /** The payload of `delivery.consumed`: a turn took in a delivery and what the person sent. */
 export interface DeliveryConsumedData {

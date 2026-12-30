@@ -10,12 +10,12 @@ import { temporalCliPath } from "../src/connect.js";
 import { ContextContainer, ContinuationTokenKey, contextStorage } from "../src/sandbox/shims/context.js";
 import { dispatchOccurrence, occurrenceHost, PermanentScheduleError, setScheduleCaller } from "../src/schedules/runtime.js";
 import type { ScheduleOccurrenceInput } from "../src/types.js";
-import { schedules } from "../src/vendor/eve/public/experimental/schedules/client.js";
+import { schedules } from "../src/vendor/eve/schedules/client.js";
 import type {
   DefinedDynamicSchedules,
   ScheduleOccurrenceEvent,
   ScheduleRecord,
-} from "../src/vendor/eve/public/schedules/subscription.js";
+} from "../src/vendor/eve/schedules/subscription.js";
 import {
   AgentRegistry,
   type ChannelHandler,

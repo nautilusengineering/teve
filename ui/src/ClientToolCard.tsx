@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { createToolClaim, type useTeveAgent } from "../../src/react.ts";
 import type { ClientToolResult, PendingInteraction } from "../../src/http-client.ts";
-import type { Interaction } from "../../src/vendor/eve/protocol/session-projection/reader.ts";
+import type { Interaction } from "../../src/vendor/eve/protocol/session-projection/tables.ts";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { readSessionStorage, writeSessionStorage } from "./session-storage.ts";
@@ -112,9 +112,11 @@ export function ClientToolCard({ interaction, agent }: { interaction: Interactio
         setBlocked("closed");
         return;
       }
-      const remaining = match.expiresAt - Date.now();
-      if (remaining <= 0) return expire();
-      expiration = setTimeout(expire, remaining);
+      if (match.expiresAt !== undefined) {
+        const remaining = match.expiresAt - Date.now();
+        if (remaining <= 0) return expire();
+        expiration = setTimeout(expire, remaining);
+      }
       setPending(match);
       if (match.claimed && !claim.current) setBlocked("claimed");
     }).catch((cause: unknown) => {
@@ -153,7 +155,10 @@ export function ClientToolCard({ interaction, agent }: { interaction: Interactio
       if ((!claimed && code === "interaction_conflict") || code === "stale_interaction") {
         claim.current = undefined;
         writeSessionStorage(claimKey);
-        setBlocked(code === "interaction_conflict" ? "claimed" : Date.now() >= pending.expiresAt ? "expired" : "closed");
+        setBlocked(
+          code === "interaction_conflict" ? "claimed"
+            : pending.expiresAt !== undefined && Date.now() >= pending.expiresAt ? "expired" : "closed"
+        );
       } else {
         setError(cause instanceof Error ? cause.message : "The client tool result could not be sent.");
       }

@@ -1,6 +1,7 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/protocol/session-lines.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/protocol/session-lines.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import { isFactType, isProgressType } from "./session-events/catalog.js";
+import { isLiveProgress, } from "./session-events/envelope.js";
 export function isKnownRecordType(type) {
     return isFactType(type) || isProgressType(type);
 }
@@ -48,11 +49,25 @@ export function eventsOfLine(line, position, progressAt) {
 }
 export function createEventReader(progressAt = new Date(0).toISOString()) {
     let lastAt = progressAt;
+    let progressIndex = 1;
     return {
         read(line, position) {
             if ("facts" in line)
                 lastAt = line.at;
-            return eventsOfLine(line, position, lastAt);
+            const events = eventsOfLine(line, position, lastAt);
+            if (isLiveProgress(line)) {
+                const event = events[0];
+                if (position < 0 || event === undefined || !isProgressType(event.type))
+                    return [];
+                return [
+                    {
+                        ...event,
+                        meta: { ...event.meta, position: { index: progressIndex++, line: position } },
+                    },
+                ];
+            }
+            progressIndex = "facts" in line ? line.facts.length : 1;
+            return events;
         },
     };
 }

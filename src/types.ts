@@ -1,5 +1,7 @@
 import type { InteractionCarry } from "./interactions.js";
+import type { Scope } from "./vendor/eve/protocol/session-events/envelope.js";
 import type { CallRequestedData, CallSettledData, CallStartedData } from "./vendor/eve/protocol/session-events/families/call.js";
+import type { DataEmittedData } from "./vendor/eve/protocol/session-events/families/data.js";
 import type { InteractionSettledData } from "./vendor/eve/protocol/session-events/families/interaction.js";
 import type { ResponseAdmittedData, ResponseSettledData, ResponseSubmittedData } from "./vendor/eve/protocol/session-events/families/response.js";
 import type { TurnPausedData } from "./vendor/eve/protocol/session-events/families/turn.js";
@@ -21,8 +23,7 @@ import type { KeepWarmSettings } from "./keep-warm.js";
 import type { ModelCacheProfile, ModelProviderOptions } from "./prompt-cache.js";
 import type { ToolQuestion } from "./sandbox/shims/tools.js";
 import type { SessionSchedule } from "./vendor/eve/context/session-schedule.js";
-import type { ReadFileStamp } from "./vendor/eve/execution/tools/file-state.js";
-import type { ScheduleExpression } from "./vendor/eve/public/schedules/subscription.js";
+import type { ScheduleExpression } from "./vendor/eve/schedules/subscription.js";
 import type { SessionHistoryMessage } from "./vendor/eve/shared/session-history.js";
 import type { WebSearchSelection } from "./vendor/eve/shared/web-search.js";
 import type { SandboxRunning, SandboxSessionState } from "./vendor/eve/sandbox/state.js";
@@ -79,6 +80,7 @@ export interface MessageInput {
   text: string;
   channel?: ChannelInput;
   context?: readonly string[];
+  ephemeralContext?: readonly string[];
   /**
    * "steer" joins the current turn. "queue" starts a later turn. "idle" waits for all other messages and
    * work.
@@ -168,6 +170,7 @@ export interface FileRef {
 export interface AnswerInput {
   callId: string;
   answer: string;
+  ephemeralContext?: readonly string[];
   channel?: ChannelInput;
   /** Who sent the answer, when it does not carry a `channel` block. */
   auth?: SessionAuthContext | null;
@@ -212,6 +215,7 @@ export interface EventsPage {
 /** A question that the session waits on. */
 export interface AskedQuestion {
   callId: string;
+  interactionId?: string;
   tool: string;
   question: ToolQuestion;
 }
@@ -312,6 +316,7 @@ export interface ClaudeSteer {
 
 export interface ClaudeToolOutcome {
   text: string;
+  content?: Extract<ToolModelResult, { type: "content" }>["value"];
   error?: boolean;
   endsTurn?: boolean;
   cancelled?: boolean;
@@ -386,8 +391,8 @@ export interface DynamicDefinitionsManifest {
 }
 
 export type DynamicStepSettings = Pick<AgentManifest,
-  "model" | "instructions" | "sandbox" | "reasoning" | "maxOutputTokens" | "inlineToolAuth" |
-  "compaction" | "modelProfile" | "providerOptions" | "summaryProviderOptions">;
+  "model" | "instructions" | "systemBlocks" | "userInstructions" | "sandbox" | "reasoning" | "maxOutputTokens" | "inlineToolAuth" |
+  "compaction" | "modelProfile" | "providerOptions" | "summaryProviderOptions" | "approvalTimeoutMs">;
 
 export interface DynamicStepDelta {
   revision?: string;
@@ -422,7 +427,12 @@ export interface ToolOfferingReference {
 export type ToolOutputMode = "views-v1";
 
 /** What the workflow knows about a tool. The `execute` function stays in the worker. */
+export type DeferredTarget = Pick<ToolManifest,
+  "name" | "timeout" | "retries" | "approval" | "authoredWorkflow" | "outputMode" | "readOnly"> & { source: string };
+
 export interface ToolManifest {
+  deferredTargets?: DeferredTarget[];
+  protectedConnections?: string[];
   subscription?: true;
   clientOutputSchema?: Record<string, unknown>;
   clientToolFromMessage?: true;
@@ -436,6 +446,7 @@ export interface ToolManifest {
   offering?: ToolOfferingReference;
   providerTool?: WebSearchSelection;
   workflow?: WorkflowToolKind;
+  authoredWorkflow?: true;
   program?: ProgramOptions;
   taskRead?: true;
   /** Hints that the tool is read-only and safe for Claude Code to run concurrently with other read-only calls. */
@@ -452,6 +463,7 @@ export interface AgentManifest {
   allowClientTools?: true;
   clientToolCatalog?: { deferred: string[]; connectionPrefixes: string[]; policyRevision?: string };
   approval?: true;
+  approvalTimeoutMs?: number | null;
   approvalExemptSignIns?: string[];
   name: string;
   model: string;
@@ -459,6 +471,8 @@ export interface AgentManifest {
   maxOutputTokens?: number;
   dynamicDefinitions?: DynamicDefinitionsManifest;
   instructions: string;
+  systemBlocks?: string[];
+  userInstructions?: { key: string; content: string }[];
   maxSteps: number;
   sessionTimeout: Duration;
   tools: ToolManifest[];
@@ -540,6 +554,12 @@ export interface SessionSandboxState extends SandboxSessionState {
   readonly running?: SandboxRunning;
 }
 
+export interface ReadFileStamp {
+  readonly byteLength: number;
+  readonly contentHash: string;
+  readonly filePath: string;
+}
+
 export interface SandboxRecord {
   session: SandboxSessionState | null;
   /**
@@ -597,9 +617,11 @@ export type SessionEvent =
       kind: "compaction";
       outcome: "completed" | "failed" | "cancelled";
       stage?: CompactionStage;
+      contextTokens?: number;
       message?: string;
     }
   | { type: "context.settled"; changeId: string; kind: "clear"; outcome: "completed" }
+  | ({ type: "data.emitted"; scope?: Scope } & DataEmittedData)
   | TaskEvent;
 
 export interface CancelIgnoredEvent {
@@ -644,6 +666,13 @@ export interface SessionInput {
   carried?: CarriedState;
 }
 
+export interface CarriedPreparedCompaction {
+  messages: ModelMessage[];
+  stage: CompactionStage;
+  profile: string;
+  covers: number;
+}
+
 export interface CarriedState {
   messages: ModelMessage[];
   inbox: string[];
@@ -655,9 +684,11 @@ export interface CarriedState {
   turnEnds?: number[];
   history?: [offset: number, event: PublishedEvent][];
   compaction?: CompactionState;
+  preparedCompaction?: CarriedPreparedCompaction;
   dynamicCompactionProfile?: string;
   initiator?: SessionAuthContext | null;
   dynamicMemos?: DynamicMemoBank;
+  announcedInstructions?: Record<string, string>;
   interactions?: InteractionCarry;
   tasks?: TaskCarry;
   subscriptions?: CarriedSessionSubscriptions;

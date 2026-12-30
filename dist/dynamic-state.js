@@ -50,8 +50,8 @@ export function dynamicPage(values, cursor = { index: 0, offset: 0 }) {
     return { json: chunks.join(""), ...(index < values.length && { next: { index, offset } }) };
 }
 const settings = [
-    "model", "instructions", "sandbox", "reasoning", "maxOutputTokens", "inlineToolAuth",
-    "compaction", "modelProfile", "providerOptions", "summaryProviderOptions",
+    "model", "instructions", "systemBlocks", "userInstructions", "sandbox", "reasoning", "maxOutputTokens", "inlineToolAuth",
+    "compaction", "modelProfile", "providerOptions", "summaryProviderOptions", "approvalTimeoutMs",
 ];
 const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 export function stepDelta(previous, next) {

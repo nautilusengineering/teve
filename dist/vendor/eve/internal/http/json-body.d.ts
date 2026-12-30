@@ -8,4 +8,4 @@ export type JsonBodyRead = {
 } | {
     readonly kind: "invalid-json";
 };
-export declare function readJsonBody(request: Request, maxBytes: number): Promise<JsonBodyRead>;
+export declare function readJsonBody(request: Pick<Request, "body" | "headers">, maxBytes: number): Promise<JsonBodyRead>;

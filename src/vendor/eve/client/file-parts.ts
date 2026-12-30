@@ -1,4 +1,4 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/client/file-parts.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/file-parts.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import type {
   MessageContent,
@@ -38,7 +38,8 @@ export function createTextWithFileContent(input: {
 export function messageForRequest(message: MessageContent): MessageContent {
   if (typeof message === "string") return message;
   return message.map((part) => {
-    if (part.type !== "file") return part;
+    if (part === null || typeof part !== "object" || part.type !== "file") return part;
+    if (part.data instanceof URL) return { ...part, data: part.data.href };
     if (!(part.data instanceof Uint8Array || part.data instanceof ArrayBuffer)) return part;
     const base64 = bytesToBase64(new Uint8Array(part.data));
     return { ...part, data: `data:${part.mediaType};base64,${base64}` };

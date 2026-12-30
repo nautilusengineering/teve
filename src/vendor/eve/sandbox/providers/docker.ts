@@ -1,23 +1,23 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/sandbox/providers/docker.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/sandbox/providers/docker.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
-import type { DockerCli } from "../../execution/sandbox/bindings/docker-cli.js";
-import type { DockerSandboxProviderOptions } from "../../execution/sandbox/bindings/docker.js";
+import type { DockerCli } from "../runtime/bindings/docker-cli.js";
+import type { DockerSandboxProviderOptions } from "../runtime/bindings/docker.js";
 import {
   createDockerSandboxProvider,
   DOCKER_PROVIDER_NAME,
-} from "../../execution/sandbox/bindings/local.js";
+} from "../runtime/bindings/local.js";
 import type {
   DockerSandboxEnvironmentOptions,
   DockerSandboxRuntimeOptions,
   DockerSandboxSession,
-} from "../../public/sandbox/docker-sandbox.js";
+} from "../contracts/docker-sandbox.js";
 import { defineSandboxProvider, type SandboxProvider } from "../../public/sandbox/provider.js";
-import type { SandboxEnvironment } from "../../shared/sandbox-environment.js";
+import type { SandboxEnvironment } from "../../context/sandbox-environment.js";
 
 export type {
   DockerSandboxEnvironmentOptions,
   DockerSandboxRuntimeOptions,
-} from "../../public/sandbox/docker-sandbox.js";
+} from "../contracts/docker-sandbox.js";
 
 type DockerfileEnvironmentInput = Omit<DockerSandboxEnvironmentOptions, "image">;
 

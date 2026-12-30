@@ -77,6 +77,16 @@ export function sessionLineTranslator(
       const turnId = turn.id;
       facts.push({ type: "delivery.consumed", scope: { turnId }, data: { deliveryId, turnId, parts: [{ kind: "text", text: event.text }] } });
       turn.open.push(deliveryId);
+    } else if (event.type === "data.emitted") {
+      facts.push({
+        type: "data.emitted",
+        ...(event.scope !== undefined && { scope: event.scope }),
+        data: {
+          kind: event.kind,
+          ...(event.id !== undefined && { id: event.id }),
+          value: event.value,
+        },
+      });
     } else if ((event.type === "context.started" || event.type === "context.settled") && event.kind === "clear") {
       const { changeId } = event;
       if (event.type === "context.started") {
@@ -91,6 +101,8 @@ export function sessionLineTranslator(
           { type: "delivery.settled", data: { deliveryId: changeId, outcome: "applied" } }
         );
       }
+    } else if (event.type === "call.progress") {
+      return turn?.lines(item).lines[0];
     } else if (turn !== undefined) {
       if (
         event.type === "tool.result" &&
@@ -99,6 +111,18 @@ export function sessionLineTranslator(
         !answeredByMessage.has(event.callId)
       ) {
         const deliveryId = answerDeliveryId(event.callId);
+        facts.push({ type: "delivery.admitted", data: { deliveryId, source: SOURCE } });
+        turn.open.push(deliveryId);
+      }
+      if (
+        event.type === "interaction.settled" &&
+        tables.interactions[event.interactionId]?.status === "open" &&
+        tables.interactions[event.interactionId]?.request.kind === "question" &&
+        event.outcome === "accepted" &&
+        event.cause === undefined &&
+        !answeredByMessage.has(event.interactionId)
+      ) {
+        const deliveryId = answerDeliveryId(event.interactionId);
         facts.push({ type: "delivery.admitted", data: { deliveryId, source: SOURCE } });
         turn.open.push(deliveryId);
       }

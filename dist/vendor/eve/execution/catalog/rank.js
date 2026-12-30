@@ -1,8 +1,8 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/execution/catalog/rank.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/execution/catalog/rank.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
-import { connectionToolName } from "../../connections/ownership.js";
+import { connectionToolName } from "../../shared/connection-ownership.js";
 import { isObject } from "../../shared/guards.js";
-import { followRefs } from "../../../../sandbox/shims/tools.js";
+import { followRefs } from "../../tools/json-schema-refs.js";
 export function rankCandidates(query, candidates) {
     const terms = tokenize(query);
     const scored = scoringTerms(terms);

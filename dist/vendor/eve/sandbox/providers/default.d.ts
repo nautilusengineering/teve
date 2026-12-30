@@ -1,7 +1,7 @@
-import type { DockerSandboxEnvironmentOptions } from "../../public/sandbox/docker-sandbox.js";
+import type { DockerSandboxEnvironmentOptions } from "../contracts/docker-sandbox.js";
 import type { SandboxSession } from "../../public/sandbox/index.js";
 import { type SandboxIdleTimeoutOption, type SandboxProvider } from "../../public/sandbox/provider.js";
-import type { VercelSandboxCreateOptions } from "../../public/sandbox/vercel-sandbox.js";
+import type { VercelSandboxCreateOptions } from "../contracts/vercel-sandbox.js";
 import type { SandboxNetworkOptions, SandboxNetworkPolicy } from "../../shared/sandbox-network-policy.js";
 /**
  * Options for a `DefaultSandbox` environment: a shared `prepare` and `idleTimeoutMs`, plus

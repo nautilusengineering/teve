@@ -6,8 +6,7 @@ import type { TaskOutcome } from "../session-events/families/task.js";
 import type { ModelOutcome } from "../session-events/families/model.js";
 import type { ContentKind, ContentPhase } from "../session-events/families/content.js";
 import type { RuntimeIdentity, SessionOutcome } from "../session-events/families/session.js";
-import type { Interaction } from "./reader.js";
-import type { CallState } from "./selectors.js";
+import type { CallState, Interaction } from "./ui-selectors.js";
 /** Wall-clock times reported by the facts, not storage positions. */
 export interface ObservationTiming {
     readonly startedAt?: string;
@@ -72,6 +71,8 @@ export interface DeliveryObservation extends ObservationTiming {
     readonly source?: DeliverySource;
     readonly principal?: Principal;
     readonly parts?: readonly UserPart[];
+    /** Set when the delivery is literal reply text from `Session.reply()`, posted without a model call. */
+    readonly reply?: true;
 }
 /** A background task started by a call, with whether it is still running and how it ended. */
 export interface TaskObservation extends ObservationTiming {
@@ -90,6 +91,7 @@ export interface RunObservation extends ObservationTiming {
     readonly turnId?: string;
     readonly status: "requested" | "running" | "settled";
     readonly modelId?: string;
+    readonly responseModelId?: string;
     readonly outcome?: ModelOutcome;
     readonly finishReason?: string;
     readonly error?: ErrorInfo;

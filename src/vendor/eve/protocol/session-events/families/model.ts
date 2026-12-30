@@ -1,4 +1,4 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/protocol/session-events/families/model.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/protocol/session-events/families/model.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import { z } from "zod";
 
@@ -46,6 +46,7 @@ export interface ModelSettledData {
   /** The provider's finish reason, as an open string: `stop`, `tool-calls`, `length`, …. */
   readonly finishReason?: string;
   readonly generationId?: string;
+  readonly responseModelId?: string;
   readonly error?: ErrorInfo;
 }
 
@@ -83,6 +84,7 @@ export const modelSchemas = {
         finishReason: z.string().optional(),
         generationId: z.string().optional(),
         outcome: known<ModelOutcome>(),
+        responseModelId: z.string().optional(),
         runId: id,
       }),
     ),

@@ -1,4 +1,4 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/channel/prompt-queue.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/channel/prompt-queue.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import { nextPrompt } from "../protocol/session-projection/public-view.js";
 import type { SessionView } from "../protocol/session-projection/session-view.js";

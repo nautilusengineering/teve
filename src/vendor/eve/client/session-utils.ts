@@ -1,4 +1,4 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/client/session-utils.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/client/session-utils.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import type { SessionEvent } from "../protocol/session-event.js";
 import { deliveryStatus, type RequestStatus } from "../protocol/session-projection/request-status.js";
@@ -10,7 +10,7 @@ import type { TurnOutcome } from "../protocol/session-events/families/turn.js";
 import type { ErrorInfo } from "../protocol/session-events/envelope.js";
 import { emptySessionView, foldReceivedEvent } from "../protocol/session-projection/fold.js";
 import { openInteractions } from "../protocol/session-projection/selectors.js";
-import { interaction, type Interaction } from "../protocol/session-projection/reader.js";
+import { interaction, type Interaction } from "../protocol/session-projection/ui-selectors.js";
 
 interface TurnEventSummary {
   readonly boundary: SessionEvent | undefined;

@@ -146,6 +146,10 @@ An agent can run its turns in Claude Code, on a Claude plan or on an API key. Th
 
 In this repo, `pnpm example:claude-code` runs such an agent. The [reference](docs/reference.md#claude-code-harness) says what Claude Code gets from the agent, what differs from teve's own loop, and what Anthropic's terms allow a plan token for.
 
+## Next.js
+
+[Serve the chat API from a Next.js route](docs/next.md) with `@nautilusengineering/teve/next`. The route uses your existing Temporal client. The worker can run anywhere it can poll Temporal.
+
 ## Deploy to Vercel
 
 `teve deploy` runs the worker on Vercel as a [Daemon](https://vercel.com/docs/daemons), a container that Vercel keeps running. You need a Temporal Cloud namespace that takes API keys, and a [Vercel CLI](https://vercel.com/docs/cli) that knows Daemons. Version 66.2.0 works.
@@ -184,6 +188,7 @@ In this repo, `pnpm example:claude-code` runs such an agent. The [reference](doc
 
 ## Read more
 
+- [Extensions](docs/extensions.md) shows how to mount eve’s code and git extensions or share your own tools and skills across agents.
 - [Reference](docs/reference.md): agent files, tool options, the sandbox, commands, environment variables, and the client and worker APIs.
 - [How teve works](docs/how-it-works.md): what a session is in Temporal, why an edit applies without a restart, how a sandbox runs, and the limits of this version.
 - [Contributing](CONTRIBUTING.md), [Agent guide](AGENTS.md), and [Security policy](SECURITY.md).

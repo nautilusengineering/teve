@@ -21,3 +21,12 @@ export function readSessionSchedule(context) {
         occurrenceId: context.get(OccurrenceIdKey),
     };
 }
+export function isUnattendedTurn(schedule) {
+    return schedule?.instance !== undefined;
+}
+export function turnCapabilities(capabilities, schedule) {
+    return {
+        ...capabilities,
+        requestInput: capabilities?.requestInput === true && !isUnattendedTurn(schedule),
+    };
+}

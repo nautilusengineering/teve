@@ -162,7 +162,7 @@ export function createChat(client, options) {
         const asked = question;
         question = undefined;
         await play(asked
-            ? answerQuestion(client, { ...options, callId: asked.callId, answer: chosen(asked, text) })
+            ? answerQuestion(client, { ...options, callId: asked.interactionId ?? asked.callId, answer: chosen(asked, text) })
             : sendMessage(client, { ...options, text }));
     };
     const run = async () => {

@@ -1,4 +1,4 @@
-// Copied from vercel/eve@53cecd7e58f1, packages/eve/src/tools/provided/no-reply.ts.
+// Copied from vercel/eve@c01bd20f4cd7, packages/eve/src/tools/provided/no-reply.ts.
 // Copyright 2026 Vercel, Inc. Apache-2.0; see src/vendor/eve/LICENSE. teve changed the import paths.
 import { defineTool } from "../../../../sandbox/shims/tools.js";
 const NO_REPLY_TOOL_DESCRIPTION = "End your turn without sending a reply. Use this when nothing needs to be said, such as when a scheduled check finds nothing to report or an action you already took is the whole answer.";

@@ -27,6 +27,18 @@ const ignoreNotFound = (error) => {
     throw error;
 };
 const refusal = (error) => error instanceof WorkflowUpdateFailedError && error.cause ? new Error(error.cause.message, { cause: error }) : error;
+async function beforeAbort(client, signal, run) {
+    if (signal === undefined)
+        return await run();
+    signal.throwIfAborted();
+    try {
+        return await client.connection.withAbortSignal(signal, run);
+    }
+    catch (error) {
+        signal.throwIfAborted();
+        throw error;
+    }
+}
 async function* readTurn(client, workflowId, offset, begins, options = {}, signal) {
     const decoder = new TextDecoder();
     let begun = begins === undefined;
@@ -98,9 +110,10 @@ async function streamOffsetOf(client, workflowId, offset, mine) {
  * Yields the turn that `read` reads, and stops the reader when the send fails or the caller leaves. A repeated send
  * reads with the reader that `repeated` gives instead.
  */
-async function* turnOutputs(update, read, repeated) {
+async function* turnOutputs(update, read, repeated, signal) {
+    const reader = (read) => read(signal === undefined ? reading.signal : AbortSignal.any([reading.signal, signal]));
     let reading = new AbortController();
-    let outputs = read(reading.signal);
+    let outputs = reader(read);
     const stop = () => {
         reading.abort();
         void outputs.return(undefined).catch(() => undefined);
@@ -116,13 +129,14 @@ async function* turnOutputs(update, read, repeated) {
             if ("read" in first) {
                 stop();
                 reading = new AbortController();
-                outputs = first.read(reading.signal);
+                outputs = reader(first.read);
                 repeat = never;
                 continue;
             }
             if ("error" in first)
                 throw first.error;
             if (first.done) {
+                signal?.throwIfAborted();
                 const failure = await failed;
                 if (failure !== undefined)
                     throw failure.error;
@@ -143,6 +157,7 @@ function messageInput(options) {
         ...((options.approvals || clientTools !== undefined) && { interactionTransport: "direct" }),
         ...(clientTools !== undefined && { clientTools }),
         ...(options.context !== undefined && { context: options.context }),
+        ...(options.ephemeralContext !== undefined && { ephemeralContext: options.ephemeralContext }),
         ...(options.turnPolicy !== undefined && { turnPolicy: options.turnPolicy }),
         ...(options.files !== undefined && { files: options.files }),
         ...(options.auth != null && { auth: options.auth }),
@@ -168,9 +183,12 @@ export async function* sendMessage(client, options) {
     const workflowId = sessionWorkflowId(options);
     const stream = WorkflowStreamClient.create(client, workflowId);
     const message = messageInput(options);
-    const description = await client.workflow.getHandle(workflowId).describe().catch(ignoreNotFound);
-    const offset = description?.status.name === "RUNNING" ? await stream.getOffset() : 0;
-    const update = await startMessage(client, workflowId, options, message);
+    const { offset, update } = await beforeAbort(client, options.signal, async () => {
+        const description = await client.workflow.getHandle(workflowId).describe().catch(ignoreNotFound);
+        const offset = description?.status.name === "RUNNING" ? await stream.getOffset() : 0;
+        options.signal?.throwIfAborted();
+        return { offset, update: await startMessage(client, workflowId, options, message) };
+    });
     let begun = false;
     const mine = (event) => (event.type === "message.user" && event.id === message.id) ||
         (event.type === "response.submitted" && event.deliveryId === message.id);
@@ -192,7 +210,7 @@ export async function* sendMessage(client, options) {
         const event = outcomeEvent(outcome);
         return async function* () { yield event; };
     }, () => undefined);
-    yield* turnOutputs(update, readFrom(offset), repeated);
+    yield* turnOutputs(update, readFrom(offset), repeated, options.signal);
 }
 /** Durably admits a message and releases its Update slot before the turn completes. */
 export async function submitMessage(client, options) {
@@ -201,10 +219,12 @@ export async function submitMessage(client, options) {
     await update.result().catch((error) => { throw refusal(error); });
     return { deliveryId: message.id };
 }
-export function streamTurn(client, ref, offset, deliveryId, options = {}) {
+export async function* streamTurn(client, ref, offset, deliveryId, options = {}) {
     const begins = deliveryId === undefined ? undefined : (event) => (event.type === "message.user" && event.id === deliveryId) ||
         (event.type === "response.submitted" && event.deliveryId === deliveryId);
-    return readTurn(client, sessionWorkflowId(ref), offset, begins, options);
+    options.signal?.throwIfAborted();
+    yield* readTurn(client, sessionWorkflowId(ref), offset, begins, options, options.signal);
+    options.signal?.throwIfAborted();
 }
 /** Returns the current durable stream offset. Capture it before submitting a response. */
 export function sessionStreamOffset(client, ref) {
@@ -219,7 +239,10 @@ export function pendingInteractions(client, ref, auth) {
 export async function respond(client, options) {
     if (!identified(options.auth))
         throw new Error("An identified responder is required.");
-    const input = { deliveryId: options.deliveryId ?? randomUUID(), answers: options.answers, auth: options.auth };
+    const input = {
+        deliveryId: options.deliveryId ?? randomUUID(), answers: options.answers, auth: options.auth,
+        ...(options.ephemeralContext !== undefined && { ephemeralContext: options.ephemeralContext }),
+    };
     const updateId = "respond_" + createHash("sha256").update(JSON.stringify([input.deliveryId, responseSignature(input)])).digest("hex");
     return client.workflow.getHandle(sessionWorkflowId(options))
         .executeUpdate(RESPOND_UPDATE, { args: [input], updateId });
@@ -257,18 +280,22 @@ export async function submitToolResult(client, options) {
 export async function* answerQuestion(client, options) {
     const workflowId = sessionWorkflowId(options);
     const stream = WorkflowStreamClient.create(client, workflowId);
-    const offset = await stream.getOffset();
-    const update = await client.workflow
-        .getHandle(workflowId)
-        .startUpdate(ANSWER_UPDATE, {
-        args: [{
-                callId: options.callId,
-                answer: options.answer,
-                ...(options.auth !== undefined && { auth: options.auth }),
-            }],
-        waitForStage: "ACCEPTED",
+    const { offset, update } = await beforeAbort(client, options.signal, async () => {
+        const offset = await stream.getOffset();
+        options.signal?.throwIfAborted();
+        const update = await client.workflow
+            .getHandle(workflowId)
+            .startUpdate(ANSWER_UPDATE, {
+            args: [{
+                    callId: options.callId,
+                    answer: options.answer,
+                    ...(options.auth !== undefined && { auth: options.auth }),
+                }],
+            waitForStage: "ACCEPTED",
+        });
+        return { offset, update };
     });
-    yield* turnOutputs(update, (signal) => readTurn(client, workflowId, offset, undefined, options, signal));
+    yield* turnOutputs(update, (signal) => readTurn(client, workflowId, offset, undefined, options, signal), undefined, options.signal);
 }
 /**
  * Acknowledges cancellation of the targeted turn immediately. Follow the stream for the terminal

@@ -1,4 +1,4 @@
-export { toolOutput, toolOutputPart } from "../../vendor/eve/tools/model-output.js";
+export { toolOutput, toolOutputPart } from "../../vendor/eve/tools/model-output-builders.js";
 export function defineJsonSchema(schema, check) {
     return { jsonSchema: schema, check };
 }
@@ -8,6 +8,7 @@ export function prepareJsonSchema(schema, prepare) {
 export const defineTool = (definition) => definition;
 export const frameworkTool = (definition) => definition;
 export const interactionOnly = (execute) => execute;
+export const promotesToTask = (execute) => execute;
 export const defineWorkflowTool = (definition) => definition;
 export async function executeSleepTool() {
     throw new Error("teve runs sleep in the session workflow.");
@@ -24,8 +25,13 @@ export function serializeOutputSchema(source) {
     throw new Error("A teve session takes no output schema.");
 }
 const isToolSchema = (source) => typeof source.jsonSchema === "object" && source.jsonSchema !== null;
+const isStandardJsonSchema = (source) => typeof source["~standard"]?.jsonSchema?.input === "function";
 export const toInputSchema = (source) => source;
-export const serializeInputSchema = (source) => isToolSchema(source) ? source.jsonSchema : source;
+export const serializeInputSchema = (source) => isToolSchema(source)
+    ? source.jsonSchema
+    : isStandardJsonSchema(source)
+        ? source["~standard"].jsonSchema.input({ target: "draft-2020-12" })
+        : source;
 /**
  * Copied from tools/schema.ts in vercel/eve@08034cde67d2.
  * Copyright 2026 Vercel, Inc., Apache-2.0; see src/vendor/eve/LICENSE.

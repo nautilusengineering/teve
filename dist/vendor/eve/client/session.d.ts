@@ -1,3 +1,4 @@
+import type { SessionHandle } from "../shared/session.js";
 import type { SessionStreamEvent } from "../protocol/session-event.js";
 import { ClientAgentSession } from "./agent-session.js";
 import { type Delivery } from "./delivery.js";
@@ -24,7 +25,7 @@ export interface ClientSessionContext {
     resolveHeaders(perRequest?: Readonly<Record<string, string>>): Promise<Headers>;
 }
 /** One fixed, ID-addressed conversation with an eve agent. */
-export declare class ClientSession {
+export declare class ClientSession implements SessionHandle {
     #private;
     /** Built by the eve client, which supplies the session's transport context. */
     constructor(context: ClientSessionContext, state: ClientSessionState);

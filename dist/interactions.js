@@ -2,7 +2,7 @@ import { ApplicationFailure } from "@temporalio/common";
 import { clientJson, clientToolValue, CLIENT_TOOL_TURN_BYTES } from "./client-tool-schema.js";
 import { taskOwner } from "./execution/tasks/table.js";
 import { RELAY_ID_PREFIX } from "./execution/tasks/types.js";
-import { CLIENT_TOOL_CLAIM_HEX, clientToolResultKind, utf8Length } from "./shared.js";
+import { CLIENT_TOOL_CLAIM_HEX, clientToolResultKind, utf8Length, validateEphemeralContext } from "./shared.js";
 export const CLIENT_TOOL_TIMEOUT_MS = 15 * 60 * 1000;
 export const APPROVAL_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 export const APPROVAL_ID_PREFIX = "approval_";
@@ -92,7 +92,8 @@ export class Interactions {
         const { call, evaluation, requester } = args;
         const toolName = call.programAgent?.target ?? call.tool;
         const pending = {
-            interactionId: args.id, turnId: args.turnId, toolName, expiresAt: args.expiresAt,
+            interactionId: args.id, turnId: args.turnId, toolName,
+            ...(args.expiresAt !== undefined && { expiresAt: args.expiresAt }),
             input: evaluation.input,
             request: {
                 kind: "approval", prompt: evaluation.prompt ?? `Approve ${toolName}?`,
@@ -250,6 +251,11 @@ export class Interactions {
         if (!identified(input.auth) || JSON.stringify(input.auth).length > 8 * 1024) {
             throw refusal("An identified responder is required.", "InteractionForbidden");
         }
+        if (input.ephemeralContext !== undefined) {
+            const error = validateEphemeralContext(input.ephemeralContext);
+            if (error)
+                throw refusal(error, "InteractionInvalid");
+        }
         const ids = new Set();
         for (const answer of input.answers) {
             if (!answer || typeof answer.interactionId !== "string" || !answer.interactionId || answer.interactionId.length > 128 ||
@@ -277,7 +283,8 @@ export class Interactions {
         }
         const rows = input.answers.map(({ interactionId }) => {
             const row = this.rows.get(interactionId);
-            if (row === undefined || row.kind === "client-tool" || (row.kind === "relay" && row.response?.result === "applied") || row.pending.expiresAt <= now)
+            if (row === undefined || row.kind === "client-tool" || (row.kind === "relay" && row.response?.result === "applied") ||
+                (row.pending.expiresAt !== undefined && row.pending.expiresAt <= now))
                 throw stale();
             if (row.kind === "relay" && row.response?.pending) {
                 throw refusal("An answer to this delegated request is still pending.", "InteractionConflict");
@@ -376,7 +383,8 @@ export class Interactions {
                 if (check.status === "rejected")
                     throw check.reason;
             for (const row of rows) {
-                if (this.rows.get(row.pending.interactionId) !== row || row.pending.expiresAt <= now())
+                if (this.rows.get(row.pending.interactionId) !== row ||
+                    (row.pending.expiresAt !== undefined && row.pending.expiresAt <= now()))
                     throw stale();
             }
             const responseIds = rows.map((row, index) => {

@@ -98,6 +98,7 @@ export interface ChannelSendOptions<TState = undefined> {
   readonly auth?: SessionAuthContext | null;
   readonly idempotencyKey?: string;
   readonly context?: readonly string[];
+  readonly ephemeralContext?: readonly string[];
   readonly turnPolicy?: TurnPolicy;
   readonly answerText?: string;
   readonly state?: Partial<TState>;
@@ -153,6 +154,7 @@ export interface SessionSendOptions {
   readonly admissionOnly?: false;
   readonly auth?: SessionAuthContext | null;
   readonly context?: readonly string[];
+  readonly ephemeralContext?: readonly string[];
   /** Names the delivery. The session answers each name once, so a second send with it starts no second turn. */
   readonly deliveryId?: string;
   readonly idempotencyKey?: string;
@@ -168,7 +170,9 @@ export interface SessionSendOptions {
 }
 
 /** Options for `Session.respond`. */
-export type SessionRespondOptions = Pick<SessionSendOptions, "auth" | "deliveryId" | "idempotencyKey" | "interactionTransport">;
+export type SessionRespondOptions = Pick<SessionSendOptions, "auth" | "deliveryId" | "idempotencyKey" | "interactionTransport" | "ephemeralContext">;
+
+export type SessionReplyOptions = Pick<SessionSendOptions, "auth" | "idempotencyKey">;
 
 /**
  * A handle on one session, as a channel gets it. `send`, `respond`, `cancel`, and `clear` resolve to a
@@ -204,6 +208,7 @@ export interface RunInput {
     readonly clientToolsAllowedByChannel?: true;
     readonly message?: MessageContent;
     readonly context?: readonly string[];
+    readonly ephemeralContext?: readonly string[];
     readonly turnPolicy?: TurnPolicy;
   };
 }
@@ -249,7 +254,9 @@ export interface RouteHandlerArgs<TState = undefined> {
 const SESSION_CREATOR = Symbol.for("teve.route-session-creator");
 type WithSessionCreator = { [SESSION_CREATOR]?: RouteSessionCreator };
 
-export function attachRouteSessionCreator<TArgs extends RouteHandlerArgs<any>>(
+export type SessionRouteArgs = Pick<RouteHandlerArgs, "attachSession" | "params">;
+
+export function attachRouteSessionCreator<TArgs extends SessionRouteArgs>(
   args: TArgs,
   createSession: RouteSessionCreator
 ): TArgs {
@@ -257,7 +264,7 @@ export function attachRouteSessionCreator<TArgs extends RouteHandlerArgs<any>>(
   return args;
 }
 
-export const readRouteSessionCreator = (args: RouteHandlerArgs<any>): RouteSessionCreator | undefined =>
+export const readRouteSessionCreator = (args: SessionRouteArgs): RouteSessionCreator | undefined =>
   (args as WithSessionCreator)[SESSION_CREATOR];
 
 export interface RouteDefinition<TState = undefined> {
@@ -335,6 +342,15 @@ export interface ChannelDefinition<
   readonly uploadPolicy?: unknown;
 }
 
+declare const receiveTargetMarker: unique symbol;
+
+export interface TypedReceiveTarget<TTarget = Record<string, unknown>> {
+  readonly [receiveTargetMarker]?: TTarget;
+}
+
+export type InferReceiveTarget<TChannel> =
+  TChannel extends TypedReceiveTarget<infer TTarget> ? TTarget : Record<string, unknown>;
+
 const CHANNEL = Symbol.for("teve.channel");
 
 /** What `defineChannel` returns. A file in `channels/` default-exports one. */
@@ -342,7 +358,7 @@ export interface Channel<
   TState = undefined,
   TReceiveTarget = Record<string, unknown>,
   TMetadata extends Record<string, unknown> = Record<string, unknown>,
-> {
+> extends TypedReceiveTarget<TReceiveTarget> {
   readonly [CHANNEL]: ChannelDefinition<TState, unknown, TReceiveTarget, TMetadata>;
   readonly routes: readonly RouteDefinition<TState>[];
   readonly receive?: ChannelDefinition<TState, unknown, TReceiveTarget, TMetadata>["receive"];

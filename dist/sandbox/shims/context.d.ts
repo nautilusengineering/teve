@@ -11,6 +11,7 @@ export declare class ContextContainer implements ContextAccessor {
     set<T>(key: ContextKey<T>, updater: T | ((current: T | undefined) => T)): T;
     setVirtualContext<T>(key: ContextKey<T>, value: T): T;
     ensure<T>(key: ContextKey<T>, create: () => T): T;
+    delete<T>(key: ContextKey<T>): boolean;
 }
 export type AlsContext = ContextContainer;
 export declare const contextStorage: AsyncLocalStorage<AlsContext>;
@@ -27,6 +28,7 @@ export interface SessionAuth {
 }
 export declare const InitiatorAuthKey: ContextKey<SessionAuthContext | null>;
 export declare const SteeredByKey: ContextKey<readonly SessionAuthContext[]>;
+export declare const TurnDeliveryIdsKey: ContextKey<readonly string[]>;
 export declare function setSteeredBy(container: ContextContainer, steeredBy: readonly SessionAuthContext[] | undefined, steeredByUnidentified?: true): void;
 export declare const SessionIdKey: ContextKey<string>;
 export declare const ContinuationTokenKey: ContextKey<string>;

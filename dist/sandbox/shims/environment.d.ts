@@ -8,3 +8,9 @@ export declare function resolveInstalledPackageInfo(): {
 };
 export declare const resolveSandboxCacheDirectory: (appRoot: string) => string;
 export declare function withPackageUserAgent(inner?: typeof globalThis.fetch): typeof globalThis.fetch;
+export declare class RetryableError extends Error {
+    readonly retryAfter?: Date;
+    constructor(message: string, options?: {
+        readonly retryAfter?: Date;
+    });
+}

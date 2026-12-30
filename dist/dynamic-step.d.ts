@@ -25,5 +25,5 @@ export declare function offeringVersion(declaration: Omit<ToolManifest, "offerin
 }[], executable?: {
     bundleDigest?: string;
     policyDigest?: string;
-}): string;
+}, deferred?: unknown): string;
 export declare function readStepPreparation(value: StepPreparation | void, tools: readonly string[], replyTool?: string): StepPreparation | undefined;

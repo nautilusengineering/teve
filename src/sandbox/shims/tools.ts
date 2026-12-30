@@ -1,9 +1,12 @@
+import type { StandardJSONSchemaV1, StandardSchemaV1 } from "@standard-schema/spec";
 import type { Approval } from "../../approval/definition.js";
+import type { ToolAnswer, ToolAskOptions, ToolQuestion, ToolQuestionOption } from "../../define.js";
 import type { SandboxSession } from "../../vendor/eve/shared/sandbox-session.js";
 
-import type { ToolModelOutput } from "../../vendor/eve/tools/model-output.js";
-export { toolOutput, toolOutputPart } from "../../vendor/eve/tools/model-output.js";
-export type { ToolModelOutput, ToolModelOutputPart } from "../../vendor/eve/tools/model-output.js";
+import type { ToolModelOutput, ToolModelOutputContext } from "../../vendor/eve/tools/model-output.js";
+export { toolOutput, toolOutputPart } from "../../vendor/eve/tools/model-output-builders.js";
+export type { ToolModelOutput, ToolModelOutputContext, ToolModelOutputPart } from "../../vendor/eve/tools/model-output.js";
+export type { ToolAnswer, ToolAskOptions, ToolQuestion, ToolQuestionOption };
 
 export interface ToolSchema<T> {
   readonly jsonSchema: Record<string, unknown>;
@@ -36,7 +39,7 @@ export interface ToolDefinition<INPUT = unknown, OUTPUT = unknown, CONTEXT = Too
   execute(input: INPUT, ctx: CONTEXT): Promise<OUTPUT> | OUTPUT;
   readonly endsTurn?: boolean;
   readonly availableInSubagents?: boolean;
-  toModelOutput?(output: OUTPUT): ToolModelOutput | Promise<ToolModelOutput>;
+  toModelOutput?(output: OUTPUT, ctx: ToolModelOutputContext): ToolModelOutput | Promise<ToolModelOutput>;
   readonly label?: { start?(input: INPUT): string } | false;
 }
 
@@ -47,23 +50,11 @@ export const frameworkTool = <T extends object>(definition: T): T => definition;
 
 export const interactionOnly = <T>(execute: T): T => execute;
 
-export interface ToolQuestion {
-  readonly prompt: string;
-  readonly title?: string;
-  readonly display?: "text" | "select";
-  readonly allowFreeform?: boolean;
-  readonly options?: readonly { readonly id: string; readonly label: string; readonly description?: string }[];
-  readonly initialOptionId?: string;
-}
-
-export type ToolAnswer =
-  | { readonly status: "answered"; readonly optionId?: string; readonly text?: string }
-  | { readonly status: "cancelled" }
-  | { readonly status: "unavailable" };
+export const promotesToTask = <T>(execute: T): T => execute;
 
 export interface WorkflowToolContext {
   readonly abortSignal?: AbortSignal;
-  ask(question: ToolQuestion): Promise<ToolAnswer>;
+  ask(question: ToolQuestion, options?: ToolAskOptions): Promise<ToolAnswer>;
 }
 
 export type WorkflowExecuteToolDefinition<INPUT = unknown, OUTPUT = unknown> = ToolDefinition<
@@ -91,15 +82,25 @@ export function serializeOutputSchema<T>(source: T): T extends null | undefined 
   throw new Error("A teve session takes no output schema.");
 }
 
-export type ToolSchemaSource = ToolSchema<unknown> | Record<string, unknown>;
+export type ToolSchemaSource =
+  | ToolSchema<unknown>
+  | Record<string, unknown>
+  | (StandardSchemaV1 & StandardJSONSchemaV1);
 
 const isToolSchema = (source: ToolSchemaSource): source is ToolSchema<unknown> =>
   typeof (source as ToolSchema<unknown>).jsonSchema === "object" && (source as ToolSchema<unknown>).jsonSchema !== null;
 
+const isStandardJsonSchema = (source: ToolSchemaSource): source is StandardSchemaV1 & StandardJSONSchemaV1 =>
+  typeof (source as Partial<StandardJSONSchemaV1>)["~standard"]?.jsonSchema?.input === "function";
+
 export const toInputSchema = <T extends ToolSchemaSource>(source: T): T => source;
 
 export const serializeInputSchema = (source: ToolSchemaSource): Record<string, unknown> =>
-  isToolSchema(source) ? source.jsonSchema : source;
+  isToolSchema(source)
+    ? source.jsonSchema
+    : isStandardJsonSchema(source)
+      ? source["~standard"].jsonSchema.input({ target: "draft-2020-12" })
+      : source;
 
 /**
  * Copied from tools/schema.ts in vercel/eve@08034cde67d2.

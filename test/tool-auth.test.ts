@@ -14,7 +14,7 @@ import { temporalCliPath } from "../src/connect.js";
 import { ConnectionAuthorizationRequiredError, type InteractiveAuthorizationDefinition } from "../src/connections/index.js";
 import { INLINE_SIGN_IN_REQUIRED } from "../src/tool-auth-ref.js";
 import { inlineToolAuthorization } from "../src/tools/inline-auth.js";
-import { withModelCall } from "../src/vendor/eve/runtime/connections/identity-hold.js";
+import { withModelCall } from "../src/vendor/eve/connections/runtime/identity-hold.js";
 import { DEFAULT_TASK_QUEUE, EVENTS_QUERY, MESSAGE_UPDATE, SESSION_WORKFLOW, type EventsPage, type MessageInput, type TurnOutcome } from "../src/types.js";
 import { AgentRegistry, createConnectionCallbackRoutes, createTeveWorker } from "../src/worker.js";
 import { copyFixture } from "./helpers.js";

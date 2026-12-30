@@ -1,7 +1,7 @@
 import { deliveryStatus } from "../protocol/session-projection/request-status.js";
 import { emptySessionView, foldReceivedEvent } from "../protocol/session-projection/fold.js";
 import { openInteractions } from "../protocol/session-projection/selectors.js";
-import { interaction } from "../protocol/session-projection/reader.js";
+import { interaction } from "../protocol/session-projection/ui-selectors.js";
 export function summarizeTurnEvents(events, deliveryId) {
     const summary = turnSummary(deliveryId);
     for (const event of events)

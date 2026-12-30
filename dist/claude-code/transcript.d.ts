@@ -16,6 +16,7 @@ export declare function foldedMessage(line: ClaudeTranscriptLine): string | unde
 export declare const lineBytes: (line: ClaudeTranscriptLine) => number;
 export interface TranscriptOptions {
     loaded: ClaudeTranscriptLine[];
+    dehydrate?(line: ClaudeTranscriptLine): Promise<ClaudeTranscriptLine>;
     send(lines: ClaudeTranscriptLine[], bytes: number): Promise<void>;
     onFailure(error: unknown): void;
     coalesceMs?: number;
@@ -51,5 +52,6 @@ export declare class WorkflowTranscript {
      */
     barrier(callId: string, timeoutMs: number): Promise<void>;
     private release;
+    private sendLines;
     private note;
 }

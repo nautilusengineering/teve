@@ -1,10 +1,13 @@
+import { msToNumber } from "@temporalio/common/lib/time.js";
 export const APPROVAL_INPUT_BYTES = 96 * 1024;
 const precedence = { "not-applicable": 0, approved: 1, "user-approval": 2, denied: 3 };
 export function approvalMemoryKey(call) {
     const name = call.programAgent?.target ?? call.tool;
+    if (call.connectionOperation)
+        return JSON.stringify(["connection", call.connectionOperation.version, name, "once"]);
     if (call.clientDeclaration !== undefined)
         return JSON.stringify(["declared-client", "message", name, "once"]);
-    const source = call.programAgent === undefined ? call.offering?.source ?? name : `task:${name}`;
+    const source = call.programAgent === undefined ? call.deferredSource ?? call.offering?.source ?? name : `task:${name}`;
     const kind = call.clientTool ? "authored-client"
         : source.startsWith("builtin:") ? "builtin"
             : source.startsWith("connection:") ? "connection"
@@ -40,14 +43,38 @@ function normalize(value) {
         throw new Error("Invalid approval reason.");
     return { status, ...(reason && { reason: reason.slice(0, 1024) }) };
 }
+export function parsePositiveDuration(value, label, orNull = false) {
+    let ms = Number.NaN;
+    if (typeof value === "number" || typeof value === "string") {
+        try {
+            ms = msToNumber(value);
+        }
+        catch {
+        }
+    }
+    if (!Number.isFinite(ms) || !(ms > 0)) {
+        throw new Error(`${label} must be a positive duration (such as "48 hours")${orNull ? " or null for no expiry" : ""}; received ${JSON.stringify(value)}.`);
+    }
+    return ms;
+}
+export function parseApprovalTimeout(value, label) {
+    if (value === undefined)
+        return undefined;
+    if (value === null)
+        return null;
+    return parsePositiveDuration(value, label, true);
+}
 export function checkApprovalDefinition(value, file, agent = false) {
     if (value === undefined || typeof value === "function")
         return;
     if (!agent && value !== null && typeof value === "object" &&
         "request" in value && typeof value.request === "function" &&
         (!("prompt" in value) || value.prompt === undefined || typeof value.prompt === "function") &&
-        (!("response" in value) || value.response === undefined || typeof value.response === "function"))
+        (!("response" in value) || value.response === undefined || typeof value.response === "function")) {
+        if ("timeout" in value)
+            parseApprovalTimeout(value.timeout, `${file}: "approval.timeout"`);
         return;
+    }
     throw new Error(`${file}: "approval" must be ${agent ? "a policy function" : "a policy function or a valid request configuration"}.`);
 }
 export async function evaluateApproval(agent, own, context, options = {}) {
@@ -82,10 +109,12 @@ export async function evaluateApproval(agent, own, context, options = {}) {
     }) ?? `Approve ${context.toolName}?`;
     if (typeof prompt !== "string" || !prompt.trim())
         throw new Error("Invalid approval prompt.");
+    const timeoutMs = parseApprovalTimeout(configuration?.timeout, '"approval.timeout"');
     return {
         ...chosen, prompt: prompt.slice(0, 4096),
         ...(configuration?.response && { customResponse: true }),
         ...(active.steered && { callerOnly: true }),
         ...(remember && { remember }),
+        ...(timeoutMs !== undefined && { timeoutMs }),
     };
 }

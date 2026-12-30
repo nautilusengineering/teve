@@ -1,4 +1,4 @@
-import { type SandboxEnvironment, type SandboxSelectorContext } from "../shared/sandbox-environment.js";
+import { type SandboxEnvironment, type SandboxSelectorContext } from "../context/sandbox-environment.js";
 import type { SandboxPreparedArtifact, SandboxProviderFiles } from "../shared/sandbox-provider.js";
 import type { SandboxProcess, SandboxRemovePathOptions, SandboxSession, SandboxWriteFilesOptions } from "../shared/sandbox-session.js";
 /** A JSON-compatible value: what a provider may return as an artifact or session state. */
