@@ -359,10 +359,9 @@ test("a model call that starts over, before or after its finish, posts its narra
   await webhook({ kind: "message", thread: "test:t-retry", id: "r-1", text: "check again" });
   await expect.poll(() => shown("test:t-retry").length, { timeout: 20_000 }).toBe(2);
   await webhook({ kind: "message", thread: "test:t-retry", id: "r-2", text: "check twice" });
-  await expect.poll(() => shown("test:t-retry").length, { timeout: 20_000 }).toBe(4);
 
-  const reply = expect.stringMatching(/^Tool said: /);
-  expect(shown("test:t-retry")).toEqual(["Let me check.", reply, "Let me check.", reply]);
+  const reply = expect.stringMatching(/^Tool said: .*}$/);
+  await expect.poll(() => shown("test:t-retry"), { timeout: 20_000 }).toEqual(["Let me check.", reply, "Let me check.", reply]);
 });
 
 test("a model call that starts over with new part IDs posts its text once", async () => {
@@ -373,10 +372,9 @@ test("a model call that starts over with new part IDs posts its text once", asyn
   await webhook({ kind: "message", thread: "test:t-retry-ids", id: "n-2", text: "check anew" });
   await expect.poll(() => shown("test:t-retry-ids").length, { timeout: 20_000 }).toBe(2);
   await webhook({ kind: "message", thread: "test:t-retry-ids", id: "n-3", text: "check anew twice" });
-  await expect.poll(() => shown("test:t-retry-ids").length, { timeout: 20_000 }).toBe(4);
 
-  const reply = expect.stringMatching(/^Tool said: /);
-  expect(shown("test:t-retry-ids")).toEqual(["Let me check.", reply, "Let me check.", reply]);
+  const reply = expect.stringMatching(/^Tool said: .*}$/);
+  await expect.poll(() => shown("test:t-retry-ids"), { timeout: 20_000 }).toEqual(["Let me check.", reply, "Let me check.", reply]);
 });
 
 test("channel.receive starts a conversation from your side, and its delivery has a result and a stream", async () => {
