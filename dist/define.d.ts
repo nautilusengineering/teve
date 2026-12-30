@@ -234,7 +234,7 @@ export interface ToolContext {
     getSandbox(): Promise<RuntimeSandboxSession>;
     getToken(provider: ToolAuthProvider, options?: ToolAuthOptions): Promise<TokenResult>;
     requireAuth(provider: ToolAuthProvider, options?: ToolAuthOptions): never;
-    readonly messages: readonly ModelMessage[];
+    messages(): Promise<readonly ModelMessage[]>;
     readonly channel: DynamicChannel;
     readonly to: ChannelTo;
 }

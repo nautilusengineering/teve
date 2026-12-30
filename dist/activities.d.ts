@@ -50,8 +50,8 @@ export interface RunToolInput {
     inlineAuthMode?: "v1" | "v2";
     inlineAuthPhase?: InlineAuthPhase;
     workflowTool?: WorkflowToolState;
-    stepMessages?: ModelMessage[] | null;
-    channel?: TurnIdentity["channel"];
+    stepSnapshotId?: string;
+    channel?: TurnIdentity["channel"] | null;
 }
 export interface RecallMemoryInput {
     agent: string;

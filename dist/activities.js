@@ -700,13 +700,18 @@ export function createActivities(registry, options = {}) {
         return to;
     }
     function toolStepContext(args, agent) {
+        let messages;
+        const snapshot = args.stepSnapshotId;
         return {
-            get messages() {
-                if (args.stepMessages === null)
-                    throw new Error("The tool's model step exceeds the 1024 KiB message snapshot limit.");
-                return args.stepMessages ?? [];
+            async messages() {
+                if (snapshot === undefined)
+                    return [];
+                messages ??= readDynamicPages(snapshot, "messages").then((items) => items.filter(({ role }) => role !== "system"));
+                return structuredClone(await messages);
             },
             get channel() {
+                if (args.channel === null)
+                    throw new Error("The tool's channel state exceeds the 32 KiB input limit.");
                 return projectDynamicChannel(args.channel === undefined ? undefined : agent.channels.get(args.channel.name), args.channel, args.turn?.schedule !== undefined);
             },
         };
@@ -896,7 +901,7 @@ export function createActivities(registry, options = {}) {
                 const result = await contextStorage.run(container, () => withModelCall(async () => {
                     const step = toolStepContext(args, agent);
                     const baseCtx = {
-                        get messages() { return step.messages; },
+                        messages: step.messages,
                         get channel() { return step.channel; },
                         agent: args.agent,
                         sessionId,
@@ -1191,7 +1196,7 @@ export function createActivities(registry, options = {}) {
                             try {
                                 const step = toolStepContext(args, agent);
                                 const output = await toolOutputOf(tool.definition.execute(checked ? checked.value : input, {
-                                    get messages() { return step.messages; },
+                                    messages: step.messages,
                                     get channel() { return step.channel; },
                                     agent: args.agent,
                                     sessionId,
