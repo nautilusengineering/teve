@@ -12,6 +12,8 @@ import {
   type CancelResult,
   CLEAR_UPDATE,
   type ClearInput,
+  COMPACT_UPDATE,
+  type CompactInput,
   type FileRef,
   MESSAGE_UPDATE,
   type MessageInput,
@@ -207,6 +209,14 @@ export function sessionOperations(host: SessionHost): SessionOperations {
           } else {
             await handle.startUpdate<void, [ClearInput]>(CLEAR_UPDATE, { ...update, args: [{ auth: options.auth }] });
           }
+          return { sessionId, deliveryId };
+        }),
+      compact: (options = {}) =>
+        active(async () => {
+          const deliveryId = `compact_${randomUUID()}`;
+          await handle.executeUpdate<void, [CompactInput]>(COMPACT_UPDATE, {
+            updateId: deliveryId, args: [{ auth: options.auth, admissionOnly: true }],
+          });
           return { sessionId, deliveryId };
         }),
       end: () => endSession(client, { agent: host.agent, session: sessionId }),

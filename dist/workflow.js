@@ -26,7 +26,7 @@ import { APPROVAL_ID_PREFIX, APPROVAL_OPTIONS, APPROVAL_TIMEOUT_MS, RELAY_ID_PRE
 import { KEEP_WARM_MAX_OUTPUT_TOKENS, keepWarmOptions, withoutLastAnswer } from "./keep-warm.js";
 import { canRunNativeCompaction, compactionHeadLength, hasNativeCompactionRecord, hasNativeCompactionTrigger, nativeCompactionProfileOf, nativeCompactionRecordIndex, prepareModelCompactionRequest, promptCaching, } from "./prompt-cache.js";
 import { invalidInput, schemaProblem } from "./json-schema.js";
-import { ANSWER_UPDATE, CACHE_TOPIC, CANCEL_UPDATE, CLEAR_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, WITHDRAW_UPDATE, CLAUDE_CALL_QUERY, CLAUDE_SESSION_QUERY, CLAUDE_TOOL_UPDATE, CLAUDE_TRANSCRIPT_LIMIT_BYTES, CLAUDE_TRANSCRIPT_SIGNAL, DYNAMIC_FRAME_QUERY, EVENTS_QUERY, EVENTS_TOPIC, MAX_TOOL_RESULT_CHARS, MESSAGE_SIGNAL, MESSAGE_UPDATE, MESSAGES_QUERY, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, OPEN_QUESTION_QUERY, MODEL_TOPIC, READ_FROM_QUERY, REPLY_TEXT_PLACEHOLDER, replyMessageId, SANDBOX_STATE_QUERY, SIGN_IN_UPDATE, STREAM_ITEMS_QUERY, turnIdOf, workflowIdOfSession, } from "./types.js";
+import { ANSWER_UPDATE, CACHE_TOPIC, CANCEL_UPDATE, CLEAR_UPDATE, COMPACT_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, WITHDRAW_UPDATE, CLAUDE_CALL_QUERY, CLAUDE_SESSION_QUERY, CLAUDE_TOOL_UPDATE, CLAUDE_TRANSCRIPT_LIMIT_BYTES, CLAUDE_TRANSCRIPT_SIGNAL, DYNAMIC_FRAME_QUERY, EVENTS_QUERY, EVENTS_TOPIC, MAX_TOOL_RESULT_CHARS, MESSAGE_SIGNAL, MESSAGE_UPDATE, MESSAGES_QUERY, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, OPEN_QUESTION_QUERY, MODEL_TOPIC, READ_FROM_QUERY, REPLY_TEXT_PLACEHOLDER, replyMessageId, SANDBOX_STATE_QUERY, SIGN_IN_UPDATE, STREAM_ITEMS_QUERY, turnIdOf, workflowIdOfSession, } from "./types.js";
 import { catalogCallName, CALL_TOOL_NAME } from "./connections/catalog-tools.js";
 import { WEB_SEARCH_TOOL_ID } from "./tools/provider-tool-id.js";
 import { defaultToolModelOutput } from "./vendor/eve/tools/model-output.js";
@@ -1054,7 +1054,8 @@ export async function agentSession(input) {
     let steering;
     let steered = 0;
     const hasUserQueued = () => inbox.length > 0 || deferred.length > 0 || childInbox.length > 0 || subscriptionQueue.length > 0;
-    const hasQueued = () => hasUserQueued() || hookContinuation !== undefined || hookEndSession !== undefined;
+    let pendingCompact;
+    const hasQueued = () => pendingCompact !== undefined || hasUserQueued() || hookContinuation !== undefined || hookEndSession !== undefined;
     const messageCaller = (message) => message.channel === undefined ? message.auth ?? null : message.channel.auth ?? null;
     const matchesTaskCaller = (message) => taskIdentity === undefined || taskOwner(messageCaller(message)) === taskOwner(taskIdentity.current);
     const hasMessage = () => {
@@ -2758,7 +2759,7 @@ export async function agentSession(input) {
         return { messages: joined, stage: outcome.stage };
     };
     const compact = async (agent, conversation, limits, overhead, during, turnCall, options) => {
-        const changeId = wf.uuid4();
+        const changeId = options?.deliveryId ?? wf.uuid4();
         events.publish({
             type: "context.started",
             changeId,
@@ -2768,6 +2769,8 @@ export async function agentSession(input) {
         try {
             const result = (background === undefined ? undefined : await takeBackgroundCompaction(background, agent, conversation, limits, overhead)) ??
                 (await condense(agent, conversation, compaction, limits, overhead, during, turnCall, options));
+            if (options?.deliveryId !== undefined && conversation.length === 0)
+                throw new Error("The conversation was cleared.");
             compaction = afterCompaction(compaction, result.stage);
             events.publish({
                 type: "context.settled",
@@ -2989,7 +2992,8 @@ export async function agentSession(input) {
             ...(hookCursor !== undefined && { hooks: hookCursor }),
         },
     });
-    const canContinueAsNew = () => running === undefined && runningHooks === undefined && hookContinuation === undefined && hookEndSession === undefined &&
+    const canContinueAsNew = () => running === undefined && runningHooks === undefined && pendingCompact === undefined &&
+        hookContinuation === undefined && hookEndSession === undefined &&
         inbox.every((message) => message.id === undefined) && deferred.length === 0 &&
         (claude?.bytes ?? 0) < claudeLimitBytes && dynamicFrames.size === 0 &&
         (continueForDynamicBudget || background === undefined || background.outcome !== undefined) &&
@@ -3553,8 +3557,7 @@ export async function agentSession(input) {
                 throw new Error("A later attempt of the turn's activity runs.");
         },
     });
-    const summarizeClaude = async (kept, ref, recent, agent) => {
-        const changeId = wf.uuid4();
+    const summarizeClaude = async (kept, ref, recent, agent, changeId = wf.uuid4()) => {
         const inputTokens = kept.contextTokens ?? Math.ceil(kept.bytes / 4);
         events.publish({ type: "context.started", changeId, kind: "compaction", inputTokens });
         try {
@@ -3569,6 +3572,8 @@ export async function agentSession(input) {
             });
             if (text.trim() === "")
                 throw new Error("The model returned an empty summary of the conversation.");
+            if (pendingCompact?.scope !== undefined && claude !== kept)
+                throw new Error("The conversation was cleared.");
             const fresh = (claude = claudeKept(wf.uuid4(), [], text));
             releaseClaudeImages(kept);
             messages.splice(0, messages.length - recent, { role: "user", content: CHECKPOINT_MARKER }, { role: "assistant", content: text });
@@ -3687,7 +3692,32 @@ export async function agentSession(input) {
         events.publish({ type: "message.withdrawn", id: deliveryId });
         return { status: "withdrawn" };
     });
+    wf.setHandler(wf.defineUpdate(COMPACT_UPDATE), async (options) => {
+        const auth = options?.auth ?? null;
+        if (child !== undefined || (initiator !== undefined && !sameSubscriptionCaller(initiator, auth))) {
+            throw wf.ApplicationFailure.nonRetryable("Only the session owner can compact this conversation.", "InteractionForbidden");
+        }
+        if (pendingCompact !== undefined || continuing || !acceptingSubscriptionEvents || hookEndSession !== undefined ||
+            (running !== undefined && initiator === undefined)) {
+            throw wf.ApplicationFailure.nonRetryable("The session cannot accept another compaction now.", "InteractionConflict");
+        }
+        const id = wf.currentUpdateInfo()?.id ?? wf.uuid4();
+        if (utf8Length(JSON.stringify([id, auth])) > SESSION_QUEUE_MAX_BYTES) {
+            throw wf.ApplicationFailure.nonRetryable("The compaction request is too large.", "InteractionInvalid");
+        }
+        const request = { id, auth };
+        pendingCompact = request;
+        if (options?.admissionOnly)
+            return;
+        await wf.condition(() => pendingCompact !== request);
+        if (request.failed)
+            throw wf.ApplicationFailure.nonRetryable("Session compaction failed.", "CompactionFailed");
+    });
     const clearConversation = (id) => {
+        if (pendingCompact?.scope !== undefined) {
+            pendingCompact.cleared = true;
+            pendingCompact.scope.cancel();
+        }
         events.publish({ type: "context.started", changeId: id, kind: "clear" });
         tasks?.clear("parent conversation cleared");
         if (tracksMediaReferences())
@@ -3729,6 +3759,78 @@ export async function agentSession(input) {
         unfinishedPolicy,
         validator: (clear) => { authorizeTurnStop(clear?.auth); },
     });
+    const installIdleCompaction = (agent, base, mediaBefore) => {
+        const headLength = compactionHeadLength(base);
+        const activeUserInstructions = agent.userInstructions ?? [];
+        const reannounced = pendingUserInstructions(activeUserInstructions, userMessageTexts(base));
+        const nextMessages = reannounced.length === 0
+            ? base
+            : [...base.slice(0, headLength), ...reannounced.map(({ message }) => message), ...base.slice(headLength)];
+        messages.splice(0, messages.length, ...nextMessages);
+        if (mediaBefore !== undefined) {
+            const referenced = toolMediaHandles(messages);
+            releaseMedia([...mediaBefore].filter((handle) => !referenced.has(handle)));
+        }
+    };
+    const compactBetweenTurns = async ({ id, auth }) => {
+        if (messages.length === 0)
+            return;
+        const ref = { id, auth, now: Date.now(), ...(channel !== undefined && { channel: channel.name }) };
+        const opening = `${id}:opening`;
+        const step = `${id}:model:0`;
+        const frame = { turn: ref, identity: turnIdentity(auth), input: [], messages: messages.slice(), stepNumber: 0 };
+        dynamicFrames.set(opening, { frame, memos: dynamicMemos });
+        try {
+            let agent = await loadAgent(input.agent, ref, opening, wf.workflowInfo().historySize);
+            if (agent.dynamicDefinitions?.perStep) {
+                dynamicFrames.get(opening).recorded = agent;
+                dynamicFrames.set(step, { frame, memos: dynamicMemos, steps: [] });
+                const { delta } = await resolveModelStep(input.agent, agent.dynamicDefinitions.revision, step, opening);
+                if (delta !== undefined)
+                    agent = applyStepDelta(agent, step, delta);
+            }
+            if (agent.compaction === undefined || messages.length === 0)
+                return;
+            if (harness === "claude-code") {
+                if (claude !== undefined && claude.bytes > 0)
+                    await summarizeClaude(claude, ref, 0, agent, id);
+                return;
+            }
+            if (agent.compaction.strategy === "native" && !canRunNativeCompaction(agent.modelProfile, messages))
+                return;
+            const overhead = estimateTokens({
+                system: agent.instructions,
+                tools: agent.tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+            });
+            const mediaBefore = tracksMediaReferences() ? toolMediaHandles(messages) : undefined;
+            const base = await compact(agent, messages, compactionLimits(agent.compaction), overhead, { turn: ref, sequence: turnEnds.length, input: [], step: 0 }, modelCall(withTaskTools(agent), ref, undefined), { idle: true, deliveryId: id });
+            warm = undefined;
+            installIdleCompaction(agent, base, mediaBefore);
+            if (releasingMedia !== undefined)
+                await releasingMedia;
+        }
+        finally {
+            discardSnapshot(opening);
+            discardSnapshot(step);
+        }
+    };
+    const runCompact = async (request) => {
+        const { id } = request;
+        events.publish({ type: "compact.delivery", id });
+        request.scope = new wf.CancellationScope();
+        try {
+            await request.scope.run(() => compactBetweenTurns(request));
+        }
+        catch (error) {
+            request.failed = true;
+            if (wf.isCancellation(error) && !request.cleared)
+                throw error;
+        }
+        finally {
+            events.publish({ type: "compact.delivery", id, outcome: request.failed ? "failed" : "applied" });
+            pendingCompact = undefined;
+        }
+    };
     try {
         while (true) {
             if (hookEndSession !== undefined) {
@@ -3740,12 +3842,18 @@ export async function agentSession(input) {
                 ending = "completed";
                 return;
             }
-            if (!received && subscriptionQueue.length === 0) {
+            if (!received && subscriptionQueue.length === 0 && pendingCompact === undefined) {
                 ending = "expired";
                 return;
             }
             if (releasingMedia !== undefined)
                 await releasingMedia;
+            if (pendingCompact !== undefined) {
+                await runCompact(pendingCompact);
+                if ((continueForDynamicBudget || wf.workflowInfo().continueAsNewSuggested) && canContinueAsNew())
+                    await continueAsNew();
+                continue;
+            }
             const admission = childInbox.shift();
             let subscriptionEvent;
             let batch;
@@ -4739,6 +4847,7 @@ export async function agentSession(input) {
                 return;
             }
             if (postTurnCompaction !== undefined &&
+                pendingCompact === undefined &&
                 clearedIds.length === 0 &&
                 !hasUserQueued() &&
                 wf.patched("compaction-after-turn")) {
@@ -4756,19 +4865,9 @@ export async function agentSession(input) {
                                 input: turnInput,
                                 step: bg.step,
                             }, bg.turnCall, { idle: true, thresholdShare: bgSettings.afterTurnThreshold });
-                            const headLength = compactionHeadLength(base);
-                            const activeUserInstructions = bg.agent.userInstructions ?? [];
-                            const reannounced = pendingUserInstructions(activeUserInstructions, userMessageTexts(base));
-                            const nextMessages = reannounced.length === 0
-                                ? base
-                                : [...base.slice(0, headLength), ...reannounced.map(({ message }) => message), ...base.slice(headLength)];
-                            messages.splice(0, messages.length, ...nextMessages);
-                            if (mediaBefore !== undefined) {
-                                const referenced = toolMediaHandles(messages);
-                                releaseMedia([...mediaBefore].filter((handle) => !referenced.has(handle)));
-                                if (releasingMedia !== undefined)
-                                    await releasingMedia;
-                            }
+                            installIdleCompaction(bg.agent, base, mediaBefore);
+                            if (mediaBefore !== undefined && releasingMedia !== undefined)
+                                await releasingMedia;
                         }
                         catch (error) {
                             if (wf.isCancellation(error))
@@ -4816,6 +4915,13 @@ export async function agentSession(input) {
     }
     finally {
         acceptingSubscriptionEvents = false;
+        if (pendingCompact !== undefined) {
+            const { id } = pendingCompact;
+            pendingCompact.failed = true;
+            events.publish({ type: "compact.delivery", id });
+            events.publish({ type: "compact.delivery", id, outcome: "failed" });
+            pendingCompact = undefined;
+        }
         if (!continuing && hookCursor !== undefined && hasSessionEndHooks(hookCursor.events)) {
             await wf.CancellationScope.nonCancellable(() => runHookLines({
                 ...hookContext(hookCursor),

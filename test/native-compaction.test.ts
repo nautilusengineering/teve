@@ -6,7 +6,7 @@ import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import type { ModelMessage } from "ai";
 import { convertArrayToReadableStream, MockLanguageModelV4, MockProviderV4 } from "ai/test";
 import { afterAll, beforeAll, expect, test } from "vitest";
-import { getMessages, type SessionOutput, sendMessage } from "../src/client.js";
+import { compactSession, getMessages, type SessionOutput, sendMessage } from "../src/client.js";
 import { CHECKPOINT_MARKER } from "../src/compaction.js";
 import { temporalCliPath } from "../src/connect.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
@@ -498,5 +498,29 @@ test("text compaction fallback after OpenAI native compaction keeps the native r
     expect(stored[2]).toEqual({ role: "assistant", content: "OpenAI text fallback summary." });
   } finally {
     openaiFailNative = false;
+  }
+});
+
+test("manual compaction resolves the current dynamic model and stores its native record without a continuation", async () => {
+  const settings = globalThis as Record<symbol, string>;
+  const key = Symbol.for("teve.test.native-compaction-switch-target");
+  const original = settings[key];
+  const ref = { agent: "switcher", session: "manual-switch" };
+  try {
+    settings[key] = "claude-sonnet-4-6";
+    await runTurn(ref.agent, ref.session, "first");
+    settings[key] = "openai/gpt-5.4";
+    const calls = openaiGatewayModel.doGenerateCalls.length;
+    await compactSession(client, ref);
+    expect(openaiGatewayModel.doGenerateCalls).toHaveLength(calls + 1);
+    expect(openaiGatewayModel.doGenerateCalls.at(-1)?.providerOptions).toMatchObject({
+      openai: { compactionTrigger: true }, gateway: { only: ["openai"] },
+    });
+    expect(await getMessages(client, ref)).toMatchObject([
+      { role: "assistant", content: [{ type: "custom", kind: "openai.compaction" }] },
+    ]);
+  } finally {
+    if (original === undefined) delete settings[key];
+    else settings[key] = original;
   }
 });

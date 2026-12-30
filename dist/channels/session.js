@@ -4,7 +4,7 @@ import { ApplicationFailure } from "@temporalio/common";
 import { endSession, respond, sessionWorkflowId } from "../client.js";
 import { identified, usesRespondUpdate } from "../interactions.js";
 import { channelFileUrl } from "../file-ref.js";
-import { ANSWER_UPDATE, CANCEL_UPDATE, CLEAR_UPDATE, MESSAGE_UPDATE, OPEN_QUESTION_QUERY, SESSION_WORKFLOW, } from "../types.js";
+import { ANSWER_UPDATE, CANCEL_UPDATE, CLEAR_UPDATE, COMPACT_UPDATE, MESSAGE_UPDATE, OPEN_QUESTION_QUERY, SESSION_WORKFLOW, } from "../types.js";
 import { contextScopeValue, withContextScopeValue } from "../sandbox/shims/context.js";
 import { buildInvocationAttributes } from "../vendor/eve/execution/invocation/metadata.js";
 import { textOf } from "./deliver.js";
@@ -154,6 +154,13 @@ export function sessionOperations(host) {
                 else {
                     await handle.startUpdate(CLEAR_UPDATE, { ...update, args: [{ auth: options.auth }] });
                 }
+                return { sessionId, deliveryId };
+            }),
+            compact: (options = {}) => active(async () => {
+                const deliveryId = `compact_${randomUUID()}`;
+                await handle.executeUpdate(COMPACT_UPDATE, {
+                    updateId: deliveryId, args: [{ auth: options.auth, admissionOnly: true }],
+                });
                 return { sessionId, deliveryId };
             }),
             end: () => endSession(client, { agent: host.agent, session: sessionId }),

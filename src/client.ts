@@ -26,6 +26,8 @@ import {
   type AnswerInput,
   CANCEL_UPDATE,
   CLEAR_UPDATE,
+  COMPACT_UPDATE,
+  type CompactInput,
   CLAIM_TOOL_UPDATE,
   SUBMIT_TOOL_RESULT_UPDATE,
   type CancelInput,
@@ -219,7 +221,7 @@ async function* readTurn(
       continue;
     }
     const published = item.data as PublishedEvent;
-    if (published.type === "cancel.ignored") continue;
+    if (published.type === "cancel.ignored" || published.type === "compact.delivery") continue;
     if (published.type === "message.withdrawn") {
       if (begun || published.id !== deliveryId) continue;
       yield { type: "turn.cancelled", id: published.id };
@@ -273,7 +275,7 @@ async function streamOffsetOf(client: Client, workflowId: string, offset: number
   for (let from = offset; ;) {
     const page = await handle.query<EventsPage, [number]>(EVENTS_QUERY, from);
     const found = page.events.find(([, event]) =>
-      event.type === "message.withdrawn" ? event.id === deliveryId : event.type !== "cancel.ignored" && mine(event));
+      event.type === "message.withdrawn" ? event.id === deliveryId : event.type !== "cancel.ignored" && event.type !== "compact.delivery" && mine(event));
     if (found !== undefined) return found[0];
     if (page.next >= page.end || page.next <= from) return undefined;
     from = page.next;
@@ -544,6 +546,12 @@ export async function clearSession(client: Client, ref: SessionRef & Pick<Cancel
   const handle = client.workflow.getHandle(sessionWorkflowId(ref));
   if (ref.auth === undefined) await handle.executeUpdate<void, []>(CLEAR_UPDATE);
   else await handle.executeUpdate<void, [Pick<CancelInput, "auth">]>(CLEAR_UPDATE, { args: [{ auth: ref.auth }] });
+}
+
+export async function compactSession(client: Client, ref: SessionRef & Pick<CompactInput, "auth">): Promise<void> {
+  await client.workflow.getHandle(sessionWorkflowId(ref)).executeUpdate<void, [CompactInput]>(COMPACT_UPDATE, {
+    args: [{ auth: ref.auth }],
+  });
 }
 
 /** The session's conversation so far, as AI SDK messages. */

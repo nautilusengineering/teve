@@ -50,6 +50,10 @@ export function createTeveHttpClient(options: ClientOptions | Client) {
       return request<DeliveryReceipt>(sessionId === undefined ? EVE_SESSION_ROUTE_PATH : createEveSessionRoutePath(sessionId),
         { message, clientTools, turnPolicy, idempotencyKey, clientContext }, signal);
     },
+    async compactSession(sessionId: string, signal?: AbortSignal): Promise<DeliveryReceipt> {
+      const { deliveryId } = await client.sessions.attach(sessionId).compact({ signal });
+      return { sessionId, deliveryId };
+    },
     async withdrawMessage(sessionId: string, deliveryId: string, signal?: AbortSignal): Promise<WithdrawResult> {
       const { status } = await request<WithdrawResult>(`${createEveSessionRoutePath(sessionId)}/withdraw`, { deliveryId }, signal);
       return { status };

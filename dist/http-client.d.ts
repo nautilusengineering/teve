@@ -22,6 +22,7 @@ export { createToolClaim };
 /** The client-tool routes use the same auth and header resolution as eve's HTTP client. */
 export declare function createTeveHttpClient(options: ClientOptions | Client): {
     sendMessage(sessionId: string | undefined, message: MessageContent, declarations: readonly ClientToolDeclaration[], options?: ClientToolMessageOptions): Promise<DeliveryReceipt>;
+    compactSession(sessionId: string, signal?: AbortSignal): Promise<DeliveryReceipt>;
     withdrawMessage(sessionId: string, deliveryId: string, signal?: AbortSignal): Promise<WithdrawResult>;
     pendingInteractions(sessionId: string, signal?: AbortSignal): Promise<PendingInteraction[]>;
     claimTool(sessionId: string, interactionId: string, claim: string, signal?: AbortSignal): Promise<ClientToolReceipt>;

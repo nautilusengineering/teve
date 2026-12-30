@@ -144,6 +144,7 @@ test("HTTP approval and turn controls use verified issuer and responder identiti
       expect((await call("POST", "", { ...payload, auth: { principalId: "requester", issuer: "expected" } }, "wrong-issuer", first.sessionId)).status).toBe(403);
       expect((await call("POST", "/cancel", { turnId: "turn_0" }, "wrong-issuer", first.sessionId)).status).toBe(403);
       expect((await call("POST", "/clear", {}, "wrong-issuer", first.sessionId)).status).toBe(403);
+      expect((await call("POST", "/compact", { auth: { issuer: "expected" } }, "wrong-issuer", first.sessionId)).status).toBe(403);
       expect((await call("POST", "/cancel", { turnId: "turn_1" }, "requester", first.sessionId)).status).toBe(200);
       expect((await call("POST", "", payload, "requester", first.sessionId)).status).toBe(200);
       expect((await call("POST", "", payload, "wrong-issuer", first.sessionId)).status).toBe(409);

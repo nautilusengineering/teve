@@ -27,7 +27,8 @@ import { activeTurn, latestData } from "../src/vendor/eve/public/events/index.js
 import type { StoredLine } from "../src/vendor/eve/protocol/session-events/envelope.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
 import { copyFixture, waitForSessionEvent } from "./helpers.js";
-import { createMockProvider } from "./mock-model.js";
+import { createMockProvider, NO_SUMMARY } from "./mock-model.js";
+import { CHECKPOINT_MARKER } from "../src/compaction.js";
 
 const mock = createMockProvider();
 let root: string;
@@ -561,14 +562,68 @@ test("eve's client clears a session while a turn runs, and the stream says that 
   ]);
 });
 
-test("a compaction on request is not built: the route answers 501", async () => {
+test("eve compacts below the threshold without creating a turn or changing the visible transcript", async () => {
   const { session, delivery } = await eve.sessions.create({ message: "hello" });
   await delivery.result();
+  const before = transcriptOf((await session.snapshot()).events).messages;
+  const compact = await session.compact();
+  const facts: SessionStreamEvent[] = [];
+  for await (const event of compact.stream()) facts.push(event);
+  const { deliveryId } = compact;
+  expect(facts.map((event) => [event.type, event.data])).toEqual([
+    ["delivery.admitted", { deliveryId, source: { control: "compact" } }],
+    ["context.started", { changeId: deliveryId, kind: "compaction", cause: { deliveryId } }],
+    ["context.settled", { changeId: deliveryId, kind: "compaction", outcome: "completed" }],
+    ["delivery.settled", { deliveryId, outcome: "applied" }],
+  ]);
+  const messages = await getMessages(environment.client, { agent: "weather", session: session.id });
+  expect(messages[0]).toEqual({ role: "user", content: CHECKPOINT_MARKER });
+  expect(transcriptOf((await session.snapshot()).events).messages).toEqual(before);
+  expect(await (await session.send("again")).result()).toMatchObject({ reply: "You said: again" });
+  expect(JSON.stringify(mock.model.doStreamCalls.at(-1)?.prompt)).toContain(CHECKPOINT_MARKER);
+  const all = await read(session.id, 0);
+  for (let index = 1; index <= all.tail + 1; index++) {
+    expect((await read(session.id, index)).lines).toEqual(all.lines.filter(([at]) => at >= index));
+  }
+});
 
-  const response = await fetch(`${baseUrl}/eve/v1/session/${session.id}/compact`, { method: "POST" });
+test("compacting an empty session settles without a context change or model request", async () => {
+  const { session } = await eve.sessions.create({});
+  const count = mock.model.doGenerateCalls.length;
+  const compact = await session.compact();
+  const facts: SessionStreamEvent[] = [];
+  for await (const event of compact.stream()) facts.push(event);
+  expect(typesOf(facts)).toEqual(["delivery.admitted", "delivery.settled"]);
+  expect(facts.at(-1)?.data).toMatchObject({ outcome: "applied" });
+  expect(mock.model.doGenerateCalls).toHaveLength(count);
+});
 
-  expect(response.status).toBe(501);
-  expect(await response.json()).toMatchObject({ ok: false, code: "unsupported" });
+test("a summary failure settles the control and leaves the session usable", async () => {
+  const { session, delivery } = await eve.sessions.create({ message: NO_SUMMARY });
+  await delivery.result();
+  const ref = { agent: "weather", session: session.id };
+  const before = await getMessages(environment.client, ref);
+  expect(await (await session.compact()).result()).toMatchObject({ outcome: "failed", status: "failed" });
+  expect(await getMessages(environment.client, ref)).toEqual(before);
+  expect(await (await session.send("again")).result()).toMatchObject({ reply: "You said: again" });
+});
+
+test("a single compact waits for a running turn without interrupting it", async () => {
+  const { session, delivery } = await waiter.sessions.create({ message: "hang" });
+  for await (const event of delivery.stream()) {
+    if (event.type === "content.delta") break;
+  }
+  const count = mock.model.doGenerateCalls.length;
+  const compact = await session.compact();
+  try {
+    const http = createTeveHttpClient(waiter);
+    await expect(http.compactSession(session.id)).rejects.toMatchObject({ status: 409 });
+    expect(mock.model.doGenerateCalls).toHaveLength(count);
+  } finally {
+    await session.cancel();
+  }
+  expect(await compact.result()).toMatchObject({ outcome: "applied" });
+  expect(mock.model.doGenerateCalls).toHaveLength(count + 1);
 });
 
 test("the routes reach only the sessions that the channel started", async () => {
@@ -581,7 +636,9 @@ test("the routes reach only the sessions that the channel started", async () => 
   const sent = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: '{"message":"from outside"}' });
   const ended = await fetch(`${path}/end`, { method: "POST" });
 
-  for (const response of [stream, sent, ended]) {
+  const compacted = await fetch(`${path}/compact`, { method: "POST" });
+
+  for (const response of [stream, sent, ended, compacted]) {
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({ code: "session_not_active" });
   }

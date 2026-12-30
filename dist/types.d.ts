@@ -42,6 +42,7 @@ export declare const CLAIM_TOOL_UPDATE = "claimTool";
 export declare const SUBMIT_TOOL_RESULT_UPDATE = "submitToolResult";
 export declare const CANCEL_UPDATE = "cancelTurn";
 export declare const CLEAR_UPDATE = "clearSession";
+export declare const COMPACT_UPDATE = "compactSession";
 export declare const WITHDRAW_UPDATE = "withdrawMessage";
 export declare const SIGN_IN_UPDATE = "completeSignIn";
 export declare const MESSAGES_QUERY = "messages";
@@ -170,6 +171,10 @@ export interface CancelInput {
      * turn is active.
      */
     turnId?: string | null;
+}
+export interface CompactInput {
+    auth?: SessionAuthContext | null;
+    admissionOnly?: true;
 }
 export interface ClearInput {
     auth?: SessionAuthContext | null;
@@ -701,7 +706,12 @@ export interface KeepWarmState {
     since: number;
     ended?: KeepWarmEnd;
 }
-export type PublishedEvent = (SessionEvent | CancelIgnoredEvent | MessageWithdrawnEvent) & {
+export interface CompactDeliveryEvent {
+    type: "compact.delivery";
+    id: string;
+    outcome?: "applied" | "failed";
+}
+export type PublishedEvent = (SessionEvent | CancelIgnoredEvent | MessageWithdrawnEvent | CompactDeliveryEvent) & {
     at?: number;
     channelProjected?: true;
 };

@@ -94,9 +94,6 @@ const json = (body: unknown, status = 200, headers: Record<string, string> = {})
 const notActive = (): Response =>
   json({ ok: false, code: "session_not_active", error: "The session is no longer active." }, 409);
 
-const unsupported = (what: string): Response =>
-  json({ ok: false, code: "unsupported", error: `teve does not ${what}.` }, 501);
-
 const accepted = (sessionId: string, deliveryId?: string): Response =>
   json({ ok: true, sessionId, ...(deliveryId !== undefined && { deliveryId }) }, 200, { [EVE_SESSION_ID_HEADER]: sessionId });
 
@@ -522,6 +519,13 @@ function sessionRoutes(input: EveChannelConfig) {
     return json({ ok: true, sessionId, deliveryId, status });
   });
 
+  const compact = forSession(async (sessionId, request, args, auth) => {
+    const body = await readBody(request);
+    if (body instanceof Response) return body;
+    const receipt = await args.attachSession(sessionId).compact({ auth });
+    return accepted(sessionId, receipt.deliveryId);
+  });
+
   const clear = forSession(async (sessionId, request, args, auth) => {
     const body = await readBody(request);
     if (body instanceof Response) return body;
@@ -597,7 +601,7 @@ function sessionRoutes(input: EveChannelConfig) {
     endpoint("POST", EVE_SESSION_CANCEL_ROUTE_PATTERN, cancel),
     endpoint("POST", `${EVE_SESSION_ROUTE_PATTERN}/withdraw`, withdraw),
     endpoint("POST", EVE_SESSION_CLEAR_ROUTE_PATTERN, clear),
-    endpoint("POST", EVE_SESSION_COMPACT_ROUTE_PATTERN, async () => unsupported("compact a session")),
+    endpoint("POST", EVE_SESSION_COMPACT_ROUTE_PATTERN, compact),
   ];
 }
 

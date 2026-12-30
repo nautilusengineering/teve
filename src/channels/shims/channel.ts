@@ -187,6 +187,7 @@ export interface Session {
     readonly turnId?: string | null;
   }): Promise<SessionReceipt>;
   clear(options?: { readonly auth?: SessionAuthContext | null; readonly interactionTransport?: "http" }): Promise<SessionReceipt>;
+  compact(options?: { readonly auth?: SessionAuthContext | null }): Promise<SessionReceipt>;
   end(): Promise<void>;
   active(): Promise<boolean>;
 }
