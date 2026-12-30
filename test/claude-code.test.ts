@@ -1295,6 +1295,7 @@ test("the runs of these sessions replay on this version's workflow", async () =>
       return found;
     };
     await expect.poll(async () => (await runs()).length, { timeout: 20_000 }).toBeGreaterThan(session === "long-session" ? 1 : 0);
+    await endSession(client, { agent: "coder", session });
     for (const runId of await runs()) {
       const history = await client.workflow.getHandle(workflowId, runId).fetchHistory();
       await expect(
@@ -1454,7 +1455,12 @@ export default defineTool({
     expect(writeStats.peak).toBe(1);
 
     const workflowId = sessionWorkflowId({ agent: "parallel-coder", session: "parallel-burst" });
-    const history = await client.workflow.getHandle(workflowId).fetchHistory();
+    const { raw } = await client.workflow.getHandle(workflowId).describe();
+    const runId = raw.workflowExecutionInfo?.firstRunId;
+    if (!runId) throw new Error("The concurrency test session has no first execution run ID.");
+    const history = await client.workflow.getHandle(workflowId, runId).fetchHistory();
+    expect(history.events?.filter(({ activityTaskScheduledEventAttributes: activity }) =>
+      activity?.activityType?.name === "runTool")).toHaveLength(6);
     await expect(
       Worker.runReplayHistory(
         {
