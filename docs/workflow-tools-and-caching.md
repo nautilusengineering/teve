@@ -128,6 +128,7 @@ export default defineTool({
 - `toModelOutput` and `availableInSubagents: false` work on deferred authored tools.
 - On the native harness, `defineWorkflowTool` can be deferred. Tool and agent approval policies see the target and its validated arguments. The session stream reports the target name and the tool’s result. The model keeps `teve__tool` in its history and receives any `toModelOutput` projection.
 - Approval runs before execution. Use `ctx.ask()` inside the workflow when a person needs to review a computed preview. Put side effects inside idempotent `ctx.step()` calls. Deferred client tools, built-in workflow tools, sandbox tools and code-mode programs remain unsupported.
+- If the model calls a known deferred authored tool or schedule operation by its exact name, the native harness can recover it through the active `teve__tool` route. Catalog calls keep their existing input validation, caller scope, and approval rules. Lazy MCP entries, including connection sign-in, still use explicit catalog calls, and a schedule name in a connection's namespace cannot be repaired.
 - Deploy all workers before enabling deferred approvals or workflow tools. Old histories without recorded targets retain their original dispatch path.
 
 ### Per-dynamic-model `modelOptions`

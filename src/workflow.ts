@@ -31,6 +31,7 @@ import {
   jsonSchema,
   type LogWarningsFunction,
   type ModelMessage,
+  NoSuchToolError,
   type PrepareStepResult,
   Output,
   type StopCondition,
@@ -38,6 +39,7 @@ import {
   stepCountIs,
   streamText,
   type SystemModelMessage,
+  type ToolCallRepairFunction,
   type ToolSet,
   tool,
 } from "ai";
@@ -91,6 +93,7 @@ import {
   type HookTurnResult,
 } from "./hooks/types.js";
 import type { ErrorInfo } from "./vendor/eve/protocol/session-events/envelope.js";
+import { isObject } from "./vendor/eve/shared/guards.js";
 import {
   applyStepDelta, carriedDynamicMemos, dynamicPage, type DynamicPageCursor,
   DYNAMIC_CARRY_BYTES, DYNAMIC_FRAME_BYTES, DYNAMIC_RUN_BYTES, DYNAMIC_SNAPSHOT_LIMIT, DYNAMIC_SNAPSHOT_PAGED,
@@ -194,7 +197,7 @@ import {
   type TurnRef,
   workflowIdOfSession,
 } from "./types.js";
-import { catalogCallName, CALL_TOOL_NAME } from "./connections/catalog-tools.js";
+import { catalogCallName, CALL_TOOL_NAME, SEARCH_TOOL_NAME } from "./connections/catalog-tools.js";
 import type { JsonValue as ProtocolJson } from "./vendor/eve/protocol/session-events/envelope.js";
 import { WEB_SEARCH_TOOL_ID } from "./tools/provider-tool-id.js";
 import { defaultToolModelOutput } from "./vendor/eve/tools/model-output.js";
@@ -642,6 +645,38 @@ type ToolRun = (input: unknown, callId: string, programOwner?: string) => Promis
 const deferredTarget = (manifest: ToolManifest, input: unknown) =>
   manifest.deferredTargets?.find((target) => target.name === catalogCallName(input));
 
+function deferredRoute(agent: AgentManifest, choice?: StepPreparation["toolChoice"]) {
+  if (choice === "none" || (typeof choice === "object" && choice.toolName !== CALL_TOOL_NAME)) return;
+  return agent.tools.find((tool) => tool.name === CALL_TOOL_NAME);
+}
+
+function repairDeferredToolCall(
+  route: () => ToolManifest | undefined,
+  authored: boolean,
+  schedules: boolean,
+): ToolCallRepairFunction<ToolSet> {
+  return async ({ toolCall, tools, error }) => {
+    const { toolName: name, providerExecuted } = toolCall;
+    const catalog = route();
+    if (!catalog || !NoSuchToolError.isInstance(error) || providerExecuted || Object.hasOwn(tools, name) ||
+        !Object.hasOwn(tools, catalog.name)) return null;
+    const target = authored ? deferredTarget(catalog, { name }) : undefined;
+    const schedule = schedules ? catalog.deferredScheduleTargets?.find((entry) => entry.name === name) : undefined;
+    if (schedule?.ambiguous || (schedule && target)) {
+      throw new Error(`"${name}" matches more than one catalog entry. Find an unambiguous name with ${SEARCH_TOOL_NAME}.`);
+    }
+    if (!target && !schedule) return null;
+    let input: unknown;
+    try {
+      input = toolCall.input.trim() === "" ? {} : JSON.parse(toolCall.input);
+    } catch {
+      return null;
+    }
+    if (!isObject(input)) return null;
+    return { ...toolCall, toolName: catalog.name, input: JSON.stringify({ name, input }) };
+  };
+}
+
 function toolRuns(
   agent: AgentManifest,
   events: Events,
@@ -945,7 +980,11 @@ function toolRuns(
           } else if (manifest.connection) {
             output = await session.callConnection(
               promptCall,
-              (extra) => runConnectionTool({ ...request, ...extra }),
+              (extra) => runConnectionTool({
+                ...request, ...extra,
+                ...(manifest.deferredScheduleTargets?.some((entry) => entry.name === name && !entry.ambiguous)
+                  && { deferredSchedule: true }),
+              }),
               { turn: request.turn, offering: request.offering },
             );
           } else {
@@ -4557,6 +4596,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
           let lastModelSnapshot = openingId;
           let effective = openingCatalog;
           const perStep = descriptor?.perStep === true;
+          const canRepair = perStep || openingCatalog.tools.some((tool) => tool.deferredTargets?.length);
           const prepares = perStep || descriptor?.prepare === true;
           if (descriptor !== undefined) {
             const matchingProfile = !perStep && dynamicCompactionProfile === compactionProfileOf(agent);
@@ -4600,8 +4640,15 @@ export async function agentSession(input: SessionInput): Promise<void> {
             suffix = new Set();
             rebased = undefined;
             steering = experimental_createSteering();
+            let directive: StepPreparation | undefined;
+            const repairAuthored = canRepair && wf.patched("repair-deferred-tool-calls");
+            const repairSchedules = (perStep || openingCatalog.tools.some((tool) => tool.deferredScheduleTargets?.length))
+              && wf.patched("repair-deferred-schedule-calls");
             const result = streamText({
               experimental_steering: steering,
+              repairToolCall: repairAuthored || repairSchedules
+                ? repairDeferredToolCall(() => deferredRoute(effective, directive?.toolChoice), repairAuthored, repairSchedules)
+                : undefined,
               // A workflow cannot download a file. The worker reads each file when it calls the model.
               experimental_download: async (requests) => requests.map(() => null),
               model: provider.languageModel(agent.model, onStreaming),
@@ -4650,7 +4697,6 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   compaction = withMeasurement(compaction, { inputTokens: previous.usage.inputTokens, prompt, overhead });
                 }
                 let settings: PrepareStepResult<ToolSet>;
-                let directive: StepPreparation | undefined;
                 if (prepares && descriptor !== undefined) {
                   for (const steer of experimental_steeringMessages ?? []) {
                     stepIdentity = steeringIdentities.get(steer) ?? stepIdentity;

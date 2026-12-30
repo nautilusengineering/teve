@@ -77,14 +77,16 @@ afterAll(async () => {
 
 let sent = 0;
 
-async function say(thread: string, text: string, user = "alice"): Promise<string> {
+async function say(
+  thread: string, text: string, user = "alice", reply = /^(Tool said: .*\}|You said: .*)$/s,
+): Promise<string> {
   const before = shown(thread).length;
   const body: Inbound = { kind: "message", thread, id: `m-${++sent}`, text, user };
   const response = await handler(new Request("http://localhost/eve/v1/plan", { method: "POST", body: JSON.stringify(body) }));
   expect(response?.status).toBe(200);
   await handler.settled();
   await expect.poll(() => shown(thread).length, { timeout: 20_000 }).toBeGreaterThan(before);
-  await expect.poll(() => shown(thread).at(-1), { timeout: 20_000 }).toMatch(/^(Tool said: .*\}|You said: .*)$/s);
+  await expect.poll(() => shown(thread).at(-1), { timeout: 20_000 }).toMatch(reply);
   return shown(thread).at(-1) as string;
 }
 
@@ -347,6 +349,48 @@ test('with `tool: "deferred"`, the model finds the schedule tools with a search 
   expect(listed.data.map((record) => record.name)).toEqual([created.name]);
   expect(await call("plan:t-7", "teve__tool", { name: "schedule__digests__get", input: {} })).toMatch(/Invalid input/);
   expect(await call("plan:t-7", "teve__tool", { name: "schedule__digests__nope" })).toMatch(/No tool named/);
+});
+
+test("a directly called deferred schedule uses the catalog, validates input, and respects caller scope", async () => {
+  const thread = "plan:repair-deferred-schedule";
+  const created = await call<ScheduleRecord>(thread, "schedule__digests__create", {
+    name: "repair", expression: { type: "cron", cron: "0 9 * * 5" }, payload: { topic: "Releases" },
+  });
+  expect(created).toMatchObject({ displayName: "repair", state: "active" });
+  expect(await call(thread, "schedule__digests__get", { name: created.name }, "bob")).toBeNull();
+  expect(await call(thread, "schedule__digests__get", {})).toMatch(/Invalid input/);
+  expect(await call(thread, "schedule__digests__nope", {})).toMatch(/schedule__digests__nope.*teve__search/);
+  expect(await call(thread, "schedule__digests__delete", { name: created.name })).toEqual({ deleted: true });
+
+  const history = await getMessages(client, { agent: "planner", session: "chat:" + thread });
+  expect(JSON.stringify(history)).toContain('"toolName":"teve__tool","input":{"name":"schedule__digests__create"');
+});
+
+test("a deferred schedule repair obeys step filtering and tool choice", async () => {
+  const file = path.join(root, "agents/planner/agent.ts");
+  const original = readFileSync(file, "utf8");
+  try {
+    writeFileSync(file, `import { defineAgent } from "@nautilusengineering/teve";
+      export default defineAgent({
+        model: "mock",
+        prepareStep(ctx) {
+          if (ctx.session.name.endsWith("filtered")) return { activeTools: ["teve__search"] };
+          if (ctx.session.name.endsWith("text-only")) return { toolChoice: "none" };
+          return { toolChoice: { type: "tool", toolName: "teve__search" } };
+        },
+      });`);
+    expect(await registry.load()).toEqual([]);
+    for (const [mode, error] of [
+      ["filtered", /AI_NoSuchToolError.*schedule__digests__list/],
+      ["text-only", /tool choice was none/],
+      ["forced", /did not contain a call to the required tool 'teve__search'/],
+    ] as const) {
+      await say(`plan:repair-${mode}`, "call schedule__digests__list {}", "alice", error);
+    }
+  } finally {
+    writeFileSync(file, original);
+    expect(await registry.load()).toEqual([]);
+  }
 });
 
 test("a schedule can be disabled, enabled, updated, and deleted", async () => {

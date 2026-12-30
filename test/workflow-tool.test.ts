@@ -12,6 +12,7 @@ import { serveChannels } from "../src/channels/server.js";
 import {
   answerQuestion,
   cancelTurn,
+  getMessages,
   pendingInteractions,
   respond,
   sendMessage,
@@ -366,6 +367,11 @@ export default defineWorkflowTool({
       export default {
         model: "mock",
         dynamicDefinitions: "turn",
+        prepareStep({ session }) {
+          if (session.name === "filtered") return { activeTools: ["teve__search"] };
+          if (session.name === "text-only") return { toolChoice: "none" };
+          if (session.name === "forced-search") return { toolChoice: { type: "tool", toolName: "teve__search" } };
+        },
         approval: ({ toolName, toolInput }) =>
           toolName === "submit" && toolInput.key === "ready" ? "user-approval" : "denied",
       };
@@ -775,12 +781,15 @@ export default defineWorkflowTool({
     ).rejects.toThrow("durable workflow tool execution");
   });
 
-  test("a deferred workflow uses the target for approval, journal steps, questions and projection", async () => {
-    const ref = { agent: "waiter", session: "deferred-confirm" };
-    const text = 'call teve__tool {"name":"deferred_release","input":{"version":"v1"}}';
+  test.each([
+    ["deferred-confirm", 'call teve__tool {"name":"deferred_release","input":{"version":"v1"}}'],
+    ["direct-confirm", 'call deferred_release {"version":"v1"}'],
+  ])("a deferred workflow uses the target for approval, journal steps, questions and projection in %s", async (session, text) => {
+    const ref = { agent: "waiter", session };
     const paused = await collect(sendMessage(client, { ...ref, text, auth, approvals: true }));
     expect(paused.at(-1)?.type).toBe("turn.paused");
-    expect(paused).toContainEqual(expect.objectContaining({ type: "tool.call", tool: "deferred_release", input: { version: "v1" } }));
+    const call = paused.find((event) => event.type === "tool.call");
+    expect(call).toMatchObject({ tool: "deferred_release", input: { version: "v1" } });
     expect(paused).toContainEqual(expect.objectContaining({
       type: "call.requested", capability: { kind: "tool", name: "deferred_release", label: "Apply v1" },
     }));
@@ -803,14 +812,47 @@ export default defineWorkflowTool({
     expect(completed.some((event) => event.type === "call.progress")).toBe(false);
     expect(completed.at(-1)).toMatchObject({ type: "turn.end", text: expect.stringContaining("Done by alice") });
     expect(counters()).toMatchObject({ preview: 1, apply: 1 });
+    expect(await getMessages(client, ref)).toContainEqual(expect.objectContaining({
+      role: "assistant",
+      content: expect.arrayContaining([expect.objectContaining({
+        type: "tool-call", toolCallId: call!.callId, toolName: "teve__tool", input: { name: "deferred_release", input: { version: "v1" } },
+      })]),
+    }));
   });
 
-  test.each([{ version: "denied" }, { version: 42 }])("a denied or invalid catalog target cannot execute %#", async (input) => {
-    const text = "call teve__tool " + JSON.stringify({ name: "deferred_release", input });
-    const out = await collect(sendMessage(client, { agent: "waiter", session: "reject-" + input.version, text, auth, approvals: true }));
+  test.each([
+    ["reject-denied", 'call teve__tool {"name":"deferred_release","input":{"version":"denied"}}'],
+    ["reject-42", 'call teve__tool {"name":"deferred_release","input":{"version":42}}'],
+    ["direct-denied", 'call deferred_release {"version":"denied"}'],
+    ["direct-invalid", 'call deferred_release {"version":42}'],
+  ])("a denied or invalid catalog target cannot execute in %s", async (session, text) => {
+    const out = await collect(sendMessage(client, { agent: "waiter", session, text, auth, approvals: true }));
     expect(out).toContainEqual(expect.objectContaining({ type: "tool.error", tool: "deferred_release" }));
     expect(out.some((event) => event.type === "call.progress")).toBe(false);
     expect(counters()).toMatchObject({ preview: 0, apply: 0 });
+  });
+
+  test.each([
+    ["filtered", "submit", '{"key":"ready"}'],
+    ["text-only", "submit", '{"key":"ready"}'],
+    ["forced-search", "submit", '{"key":"ready"}'],
+    ["unknown", "submit_other", '{"key":"ready"}'],
+    ["array", "submit", "[]"],
+  ])("an ineligible direct call stays unresolved in %s", async (session, toolName, input) => {
+    const ref = { agent: "catalog", session };
+    const text = "call " + toolName + " " + input;
+    const out = await collect(sendMessage(client, { ...ref, text, auth, approvals: true }));
+    expect(out.some((event) => event.type === "tool.call" || event.type === "turn.paused")).toBe(false);
+    if (session === "text-only" || session === "forced-search") {
+      const message = session === "text-only" ? "tool choice was none" : "required tool 'teve__search'";
+      expect(out.at(-1)).toMatchObject({ type: "turn.error", message: expect.stringContaining(message) });
+      return;
+    }
+    expect(out.at(-1)?.type).toBe("turn.end");
+    expect(await getMessages(client, ref)).toContainEqual(expect.objectContaining({
+      role: "assistant",
+      content: expect.arrayContaining([expect.objectContaining({ type: "tool-call", toolName })]),
+    }));
   });
 
   test("a malformed deferred wrapper reports a settled failure without running the target", async () => {

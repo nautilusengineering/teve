@@ -429,6 +429,10 @@ export type DeferredTarget = Pick<ToolManifest, "name" | "timeout" | "retries" |
 export interface ToolManifest {
     activityLabel?: "dynamic" | "hidden";
     deferredTargets?: DeferredTarget[];
+    deferredScheduleTargets?: {
+        name: string;
+        ambiguous?: true;
+    }[];
     protectedConnections?: string[];
     subscription?: true;
     clientOutputSchema?: Record<string, unknown>;
