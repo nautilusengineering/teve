@@ -117,6 +117,7 @@ test.each([
   ["t7-before-response-settlement-order.json.gz", "teve:main:eve-8853cf1c-8969-447c-9e94-79f7d6e72bcc"],
   // At cad618b a clear stops a program, interrupts two interactions, and rolls over after a queued turn.
   ["managed-before-clear-stream-retention.json.gz", "teve:managed:managed-clear"],
+  ["session-before-steer-requeue.json.gz", "teve:waiter:before-steer-requeue"],
   ["hooks-0.4.4-tool-turn.json.gz", "teve:observer:hook-persist-1"],
   ["hooks-0.4.4-cancelled-turn.json.gz", "teve:observer:hook-cancel-1"],
   ["hooks-0.4.4-opening-cancel.json.gz", "teve:redirector:hook-redirect-1"],
