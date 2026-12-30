@@ -1,3 +1,4 @@
+import { type StateChange, type StateSnapshot } from "./session-state.js";
 import type { ApprovalResponse, ApprovalResponseDecision, ConnectionToolAnnotations } from "./approval/definition.js";
 import { type ApprovalClearance, type ApprovalMemory, type EvaluatedApproval } from "./approval/evaluation.js";
 import { type ChildBinding } from "./execution/tasks/types.js";
@@ -24,6 +25,9 @@ import type { Answer } from "./vendor/eve/shared/input.js";
 export interface RunToolInput {
     conditionalEndsTurn?: true;
     delegatingModel?: string;
+    stateReadRunId?: string;
+    sessionState?: StateSnapshot;
+    stateOperation?: number;
     connectionName?: string;
     connectionOperation?: {
         version: string;
@@ -92,6 +96,7 @@ export interface RunSandboxToolInput extends RunToolInput {
 export interface SandboxToolResult {
     endsTurn?: boolean;
     label?: string;
+    stateChange?: StateChange;
     inlineAuthResult?: "v2";
     output?: unknown;
     views?: ToolResultViews;
@@ -132,6 +137,8 @@ export interface EndSandboxInput extends StopIdleSandboxInput {
     reason: SandboxSessionEndReason;
 }
 export interface ReceiveFromChannelInput {
+    sessionState?: StateSnapshot;
+    stateOperation?: number;
     agent: string;
     sessionId: string;
     turnId: string;
@@ -145,6 +152,8 @@ export interface ReceiveFromChannelInput {
 }
 export type DeliverToChannelInput = SegmentInput & {
     agent: string;
+    sessionState?: StateSnapshot;
+    stateOperation?: number;
 };
 export interface SendToSessionInput {
     agent: string;
@@ -160,9 +169,11 @@ export declare function createActivities(registry: AgentRegistry, options?: Acti
     readParentSteering(call: import("./execution/tasks/types.js").ChildCall, after: number): Promise<import("./execution/tasks/types.js").ChildSteering>;
     closeChild(binding: ChildBinding): Promise<void>;
     runWorkflowProgramStep(input: ProgramStepInput): Promise<import("./execution/code-mode/types.js").ProgramStepResult>;
-    receiveFromChannel({ agent, ...args }: ReceiveFromChannelInput): Promise<{
+    receiveFromChannel({ agent, sessionState, stateOperation, ...args }: ReceiveFromChannelInput): Promise<{
         state: unknown;
         message?: string;
+    } & {
+        stateChange?: StateChange;
     }>;
     prepareSubscription(input: PrepareSubscriptionInput): Promise<import("./subscriptions/types.js").PreparedSubscription>;
     commitSubscription({ prepared, ...registration }: CommitSubscriptionInput): Promise<import("./subscriptions/types.js").RegisterSubscriptionResult>;
@@ -176,12 +187,17 @@ export declare function createActivities(registry: AgentRegistry, options?: Acti
     deliverSubscriptionEvent({ route, binding, occurrence, deadlineAt }: DeliverSubscriptionEventInput): Promise<DeliverSubscriptionEventResult>;
     retireSessionSubscriptions(input: Parameters<typeof retireSubscriptions>[1]): Promise<void>;
     /** Heartbeat the last delivered stream position so an Activity retry resumes without posting twice. */
-    deliverToChannel({ agent, ...args }: DeliverToChannelInput): Promise<SegmentResult>;
+    deliverToChannel({ agent, sessionState, stateOperation, ...args }: DeliverToChannelInput): Promise<SegmentResult & {
+        stateChange?: StateChange;
+    }>;
     runConnectionTool(args: RunConnectionToolInput): Promise<ConnectionToolResult>;
     startSignIn(args: StartSignInInput): Promise<StartedSignIn>;
-    loadAgent(name: string, turn?: TurnRef | "reply", snapshot?: string, historyBytes?: number, options?: true | ChildBinding): Promise<AgentManifest>;
-    resolveModelStep(name: string, _revision: string, snapshot: string, previous: string, needsReply?: boolean): Promise<PreparedModelStep>;
-    stopModelStep(name: string, _revision: string, snapshot: string): Promise<boolean>;
+    loadAgent(name: string, turn?: TurnRef | "reply", snapshot?: string, historyBytes?: number, options?: true | ChildBinding, state?: StateSnapshot, stateOperation?: number): Promise<AgentManifest>;
+    resolveModelStep(name: string, _revision: string, snapshot: string, previous: string, needsReply?: boolean, state?: StateSnapshot, stateOperation?: number): Promise<PreparedModelStep>;
+    stopModelStep(name: string, _revision: string, snapshot: string, state?: StateSnapshot, stateOperation?: number): Promise<boolean | {
+        stop: boolean;
+        stateChange?: StateChange;
+    }>;
     recallMemory({ agent: name, turn, sequence, input }: RecallMemoryInput): Promise<ModelMessage[]>;
     captureMemory({ agent: name, phase, turn, sequence, input, messages, compaction, step }: CaptureMemoryInput): Promise<void>;
     evaluateToolApproval(args: RunToolInput, memory: ApprovalMemory, pending: readonly string[], recheck?: boolean): Promise<EvaluatedApproval>;
@@ -212,7 +228,17 @@ export declare function createActivities(registry: AgentRegistry, options?: Acti
      */
     sendToSession({ agent, workflowId, message }: SendToSessionInput): Promise<void>;
     endSandbox(args: EndSandboxInput): Promise<void>;
-    runHookLines(args: HookLinesInput): Promise<HookLinesResult>;
-    runTurnHooks(args: HookTurnInput): Promise<HookTurnResult>;
+    runHookLines(args: HookLinesInput & {
+        sessionState?: StateSnapshot;
+        stateOperation?: number;
+    }): Promise<HookLinesResult & {
+        stateChange?: StateChange;
+    }>;
+    runTurnHooks(args: HookTurnInput & {
+        sessionState?: StateSnapshot;
+        stateOperation?: number;
+    }): Promise<HookTurnResult & {
+        stateChange?: StateChange;
+    }>;
 };
 export type TeveActivities = ReturnType<typeof createActivities>;

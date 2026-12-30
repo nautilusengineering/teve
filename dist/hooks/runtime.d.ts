@@ -104,7 +104,7 @@ export declare function runHookLinesSegment(hooks: readonly LoadedHook[], sessio
 export declare function runTurnHooksSegment(hooks: readonly LoadedHook[], sessionId: string, channel: DynamicChannel | null, input: HookTurnInput, items: AsyncIterable<StreamItem>, options: {
     readonly abortSignal: AbortSignal;
     readonly onAction?: (action: HookActionSignal) => Promise<void> | void;
-    readonly checkpoint?: (state: HookCheckpoint) => void;
+    readonly checkpoint?: (state: HookCheckpoint) => unknown;
     readonly prior?: HookCheckpoint;
 }): Promise<HookTurnResult>;
 export {};

@@ -678,7 +678,7 @@ export async function deliverSegment(
   definition: AnyDefinition,
   input: SegmentInput,
   items: AsyncIterable<StreamItem>,
-  checkpoint: (reached: SegmentCheckpoint) => void = () => undefined
+  checkpoint: (reached: SegmentCheckpoint) => void | Promise<void> = () => undefined
 ): Promise<SegmentResult> {
   const state = (input.channel.state as Record<string, unknown> | undefined) ?? initialState(definition);
   const tables = restoreTables(input.channel.tables);
@@ -735,7 +735,7 @@ export async function deliverSegment(
     offset = item.offset + 1;
     begun ||= lines.length > 0;
     ended = ends && lines.some((line) => "facts" in line && line.facts.some((fact) => fact.type === "turn.settled"));
-    checkpoint({ state, tables: ended ? undefined : tables, offset, begun });
+    await checkpoint({ state, tables: ended ? undefined : tables, offset, begun });
     if (ends) break;
   }
   if (background.length > 0) {

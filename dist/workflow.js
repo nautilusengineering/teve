@@ -1,4 +1,5 @@
 import { TURN_STATE_QUERY, TurnParticipants } from "./active-turn.js";
+import { STATE_COMMIT_UPDATE, STATE_MAX_ACTIVE_OPERATIONS, STATE_TOOL_FAILURE, SessionState, stateReadResult, } from "./session-state.js";
 import { approvalMemoryKey } from "./approval/evaluation.js";
 import { assertWorkflowToolBudget, workflowToolJournalBytes } from "./workflow-tool.js";
 import { FINAL_REPLY_TASK_SYSTEM_BLOCK, renderTaskWaitResult, TASK_APPROVAL_GUIDANCE, TASK_SYSTEM_BLOCK } from "./execution/tasks/render.js";
@@ -457,6 +458,23 @@ function toolRuns(agent, events, sandbox, session, turn) {
             ...sandboxed, retry: { maximumAttempts: 1 },
         });
         const { runConnectionTool } = wf.proxyActivities({ ...options, heartbeatTimeout: "15 seconds" });
+        const recordState = async (args, run) => {
+            const running = agent.sessionStateProtocol !== "update-v1" ? run(args) :
+                session.runStateActivity((stateOperation) => run({
+                    ...args, stateOperation, stateReadRunId: wf.workflowInfo().originalExecutionRunId,
+                }));
+            const result = await running.catch((error) => {
+                const failure = error instanceof wf.ActivityFailure ? error.cause : undefined;
+                if (failure instanceof wf.ApplicationFailure && failure.type === STATE_TOOL_FAILURE &&
+                    !wf.CancellationScope.current().consideredCancelled) {
+                    session.commitState(failure.details?.[0]);
+                }
+                throw error;
+            });
+            if (!wf.CancellationScope.current().consideredCancelled)
+                session.commitState(result.stateChange);
+            return result;
+        };
         const invokeInSandbox = async (call) => {
             const invoke = call.inlineAuthPhase === undefined ? runSandboxTool : runSandboxToolOnce;
             const result = await invoke({ ...call, sandbox: sandbox.record, sandboxSession: sandbox.session });
@@ -480,6 +498,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
             let askIndex = 0;
             let cumulativeBytes = 0;
             const caller = session.toolSession();
+            const sessionState = agent.sessionStateProtocol ? session.stateSnapshot() : undefined;
             const invoke = !agent.sandbox && wf.patched("ws4-tool-heartbeats") ? runHeartbeatingTool : runTool;
             while (true) {
                 cumulativeBytes += workflowToolJournalBytes(entries);
@@ -490,12 +509,11 @@ function toolRuns(agent, events, sandbox, session, turn) {
                         ...request,
                         session: caller,
                         workflowTool,
+                        ...(sessionState !== undefined && { sessionState }),
                         ...(phase !== undefined && { inlineAuthPhase: phase }),
                     };
-                    if (agent.sandbox)
-                        return await runInSandbox(args);
                     const activity = phase === undefined ? invoke : runOnceWithoutSandbox;
-                    return (await activity(args));
+                    return await recordState(args, async (input) => agent.sandbox ? await runInSandbox(input) : await activity(input));
                 });
                 if (result.workflowSuspend === undefined)
                     return result;
@@ -518,15 +536,30 @@ function toolRuns(agent, events, sandbox, session, turn) {
                 assertWorkflowToolBudget(entries, cumulativeBytes);
             }
         };
+        const readToolResult = (result, args) => {
+            if (args.stateOperation !== undefined) {
+                const { originalExecutionRunId, runId } = wf.workflowInfo();
+                if (stateReadResult(result, originalExecutionRunId, args.stateOperation) ||
+                    stateReadResult(result, runId, args.stateOperation)) {
+                    return { output: result.output, stateChange: result.stateChange };
+                }
+            }
+            if (args.conditionalEndsTurn)
+                return result;
+            if ((args.inlineAuthPhase !== undefined || args.inlineAuthMode !== undefined) &&
+                isInlineToolResult(result, args.inlineAuthMode !== "v2"))
+                return result;
+            return { output: result };
+        };
         const runAuthoredTool = async (request, call) => {
             const caller = session.toolSession();
             const invoke = !agent.sandbox && wf.patched("ws4-tool-heartbeats") ? runHeartbeatingTool : runTool;
             const rawResults = wf.patched("raw-inline-tool-results");
             if (!rawResults && !agent.inlineToolAuth && !request.conditionalEndsTurn) {
-                const args = { ...request, session: caller };
-                if (!agent.sandbox)
+                const args = { ...request, session: caller, ...(agent.sessionStateProtocol && { sessionState: session.stateSnapshot() }) };
+                if (!agent.sandbox && args.sessionState === undefined)
                     return { output: await invoke(args) };
-                const result = await runInSandbox(args);
+                const result = await recordState(args, async (input) => agent.sandbox ? await runInSandbox(input) : readToolResult(await invoke(input), input));
                 if (result.error !== undefined)
                     throw new Error(result.error);
                 return result;
@@ -537,21 +570,17 @@ function toolRuns(agent, events, sandbox, session, turn) {
                 const envelope = manifest.activityLabel === "dynamic" && phase === undefined && !agent.sandbox ? "v2" : legacyMode;
                 const args = {
                     ...request, session: caller,
+                    ...(agent.sessionStateProtocol && { sessionState: session.stateSnapshot() }),
                     ...(envelope !== undefined && { inlineAuthMode: envelope }),
                     ...(phase !== undefined && { inlineAuthPhase: phase }),
                 };
                 if (agent.sandbox)
-                    return await runInSandbox(args);
+                    return await recordState(args, runInSandbox);
                 try {
                     const activity = phase === undefined ? invoke : legacyMode === undefined ? runOnceWithoutSandbox : runToolOnce;
-                    const result = await activity(args);
-                    if (request.conditionalEndsTurn)
-                        return result;
-                    if (phase !== undefined || envelope !== undefined) {
-                        if (isInlineToolResult(result, envelope !== "v2"))
-                            return result;
-                    }
-                    return { output: result };
+                    if (args.sessionState !== undefined)
+                        return await recordState(args, async (input) => readToolResult(await activity(input), input));
+                    return readToolResult(await activity(args), args);
                 }
                 catch (error) {
                     const failure = error instanceof wf.ActivityFailure ? error.cause : undefined;
@@ -648,7 +677,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
                     const readsWorkflow = request.offering !== undefined || agent.dynamicDefinitions !== undefined || turn.parent !== undefined;
                     const resolveLabel = readsWorkflow && wf.patched("resolve-dynamic-tool-label-in-activity")
                         ? resolveToolStartLabel : resolveToolStartLabelLocally;
-                    startLabel = await resolveLabel(request).catch((error) => {
+                    startLabel = await resolveLabel({ ...request, sessionState: session.stateSnapshot() }).catch((error) => {
                         if (wf.isCancellation(error))
                             throw error;
                         return undefined;
@@ -692,7 +721,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
                             throw new Error("Missing connection tool metadata.");
                     }
                     const clearance = await session.approve({
-                        ...request, session: session.toolSession(), ...(projectStartLabel && { projectStartLabel: true }),
+                        ...request, session: session.toolSession(), ...(projectStartLabel && { projectStartLabel: true, sessionState: session.stateSnapshot() }),
                     }, requested, programTaskId);
                     if (session.cancelled())
                         throw new Error(CANCELLED_CALL_RESULT);
@@ -1471,8 +1500,51 @@ export async function agentSession(input) {
     let hookEndSession;
     let hookContinuation;
     let sessionEndError;
+    const sessionState = new SessionState(input.carried?.sessionState);
+    const snapshotState = () => sessionState.snapshot();
+    const commitState = (change) => sessionState.commitAuthored(change);
+    let stateOperationSequence = 0;
+    const stateOperations = new Map();
+    const runStateActivity = async (run) => {
+        if (stateOperations.size >= STATE_MAX_ACTIVE_OPERATIONS)
+            throw new Error("Too many active session state operations.");
+        const id = ++stateOperationSequence;
+        stateOperations.set(id, { scope: wf.CancellationScope.current(), through: -1 });
+        try {
+            return await run(id);
+        }
+        finally {
+            stateOperations.delete(id);
+        }
+    };
+    wf.setHandler(wf.defineUpdate(STATE_COMMIT_UPDATE), (request) => {
+        const operation = stateOperations.get(request.operation);
+        if (operation === undefined || operation.scope.consideredCancelled)
+            return { status: "closed" };
+        const { part, change } = request;
+        if (!Number.isSafeInteger(part) || part < 0 || change.initialize === true) {
+            return { status: "rejected", message: "Invalid session state commit." };
+        }
+        const checkpoint = part > 0 && part < Number.MAX_SAFE_INTEGER;
+        if (part <= operation.through) {
+            return { status: "committed", slots: checkpoint ? snapshotState() : sessionState.select(Object.keys(change.write)) };
+        }
+        try {
+            const result = sessionState.tryCommit(change);
+            if (result.status === "committed") {
+                operation.through = part;
+                if (checkpoint)
+                    return { status: "committed", slots: snapshotState() };
+            }
+            return result;
+        }
+        catch (error) {
+            return { status: "rejected", message: rootMessage(error) };
+        }
+    });
     const hookContext = (cursor) => ({
         agent: input.agent,
+        sessionState: snapshotState(),
         cursor,
         auth: { current: currentTurnAuth(), initiator: initiator ?? null },
         ...(channel !== undefined && { channel: { name: channel.name, state: channel.state } }),
@@ -1499,12 +1571,16 @@ export async function agentSession(input) {
             const currentCursor = hookCursor;
             if (currentCursor === undefined)
                 break;
-            const result = await runHookLines({
+            const result = await runStateActivity((stateOperation) => runHookLines({
                 ...hookContext(currentCursor),
+                stateOperation,
                 kind: "clear",
                 changeId,
                 now: Date.now(),
                 afterOffset: streamEnd(),
+            })).then((result) => {
+                commitState(result.stateChange);
+                return result;
             }).catch((error) => {
                 if (wf.isCancellation(error))
                     throw error;
@@ -1528,12 +1604,13 @@ export async function agentSession(input) {
             const result = await active;
             hookCursor = result.cursor;
             publishData(result.emittedData);
+            commitState(result.stateChange);
             return result;
         }
         catch (error) {
             if (wf.isCancellation(error))
                 throw error;
-            wf.log.warn("teve could not run a turn's hooks", { error: rootMessage(error) });
+            wf.log.warn("teve could not finish a turn's hooks", { error: rootMessage(error) });
             return undefined;
         }
     };
@@ -1582,14 +1659,17 @@ export async function agentSession(input) {
         channel.auth = from.auth ?? null;
         try {
             const before = channel.state;
-            const received = await receiveFromChannel({
+            const received = await runStateActivity((stateOperation) => receiveFromChannel({
                 agent: input.agent,
+                stateOperation,
                 sessionId: info.workflowId,
                 turnId,
-                channel,
+                channel: channel,
                 delivery: { ...delivery, state: from.state },
-                auth: channel.auth,
-            });
+                auth: from.auth ?? null,
+                sessionState: snapshotState(),
+            }));
+            commitState(received.stateChange);
             channel.state = received.state;
             // The activity that delivers the turn has a copy of the state from before this delivery.
             // Keep what the delivery changed, to put it back when that activity returns its copy.
@@ -1614,6 +1694,7 @@ export async function agentSession(input) {
             return;
         const stretch = {
             agent: input.agent, sessionId: info.workflowId, turnId,
+            sessionState: snapshotState(),
             channel: running?.subscriptionEvent !== undefined || running?.deferredCaller !== undefined
                 ? { ...channel, auth: currentTurnAuth() }
                 : channel,
@@ -1622,7 +1703,7 @@ export async function agentSession(input) {
         };
         // A delivery tells the channel how its turn ended, also when a cancel ended it. So it runs in
         // the session's scope, where a cancel of the turn does not reach it.
-        delivering = new wf.CancellationScope({ cancellable: true, parent: sessionScope }).run(() => deliverToChannel(stretch));
+        delivering = new wf.CancellationScope({ cancellable: true, parent: sessionScope }).run(() => runStateActivity((stateOperation) => deliverToChannel({ ...stretch, stateOperation })));
         delivering.catch(() => undefined);
     };
     const finishDelivery = async () => {
@@ -1636,11 +1717,12 @@ export async function agentSession(input) {
             channel.tables = reached.tables;
             channel.offset = reached.offset;
             changed = {};
+            commitState(reached.stateChange);
         }
         catch (error) {
             if (wf.isCancellation(error))
                 throw error;
-            wf.log.warn("teve could not deliver a turn to its channel", { error: rootMessage(error) });
+            wf.log.warn("teve could not finish channel delivery", { error: rootMessage(error) });
         }
     };
     const sendAnswer = async (asker, outcome) => {
@@ -2630,6 +2712,9 @@ export async function agentSession(input) {
                 accepted.add(name);
             }
         },
+        stateSnapshot: snapshotState,
+        commitState,
+        runStateActivity,
         async runInlineStep(call, caller, run) {
             const accepted = new Set();
             let result = await run();
@@ -3183,6 +3268,7 @@ export async function agentSession(input) {
         ...(child !== undefined && { child }),
         carried: {
             messages,
+            ...(Object.keys(snapshotState()).length > 0 && { sessionState: snapshotState() }),
             inbox: inbox.map((message) => message.text),
             ...carryStream(state, turnEnds, history, eventHistoryBytes, includeApprovals && interactions.carry() !== undefined, includeApprovals && tasks !== undefined),
             ...(hasSandbox ? { sandbox: sandbox.record } : {}),
@@ -4177,16 +4263,17 @@ export async function agentSession(input) {
                     };
                     const openingId = `${ref.id}:opening`;
                     dynamicFrames.set(openingId, {
-                        frame: { turn: ref, identity: turnIdentity(), input: openingParts, messages: messages.slice(), stepNumber: 0 },
+                        frame: { turn: ref, identity: turnIdentity(), input: openingParts, messages: messages.slice(), stepNumber: 0,
+                            ...(Object.keys(snapshotState()).length > 0 && { sessionState: snapshotState() }),
+                        },
                         memos: dynamicMemos,
                     });
                     const historySize = wf.workflowInfo().historySize;
                     // Temporal does not compare activity inputs on replay. test/replay.test.ts covers histories recorded on e8a05a9.
-                    const agent = directReply !== undefined
+                    const { stateChange, ...agent } = directReply !== undefined
                         ? await loadAgent(input.agent, "reply")
-                        : child === undefined && clientDeclarations === undefined
-                            ? await loadAgent(input.agent, ref, openingId, historySize)
-                            : await loadAgent(input.agent, ref, openingId, historySize, child ?? true);
+                        : await runStateActivity((stateOperation) => loadAgent(input.agent, ref, openingId, historySize, child === undefined && clientDeclarations === undefined ? undefined : child ?? true, snapshotState(), stateOperation));
+                    commitState(stateChange);
                     const hasProgram = agent.tools.some(({ workflow, program }) => workflow === "program" && program?.version === 1);
                     if (hasProgram && (harness === "claude-code" || agent.harness === "claude-code")) {
                         throw new Error("workflow() requires the native harness.");
@@ -4302,7 +4389,8 @@ export async function agentSession(input) {
                         hasSandbox = true;
                     let projectInstructions;
                     if (agent.hooks !== undefined && wf.patched("agent-hooks")) {
-                        const hookEvents = agent.hooks.events;
+                        const hookConfig = agent.hooks;
+                        const hookEvents = hookConfig.events;
                         hookCursor = hookCursor === undefined
                             ? { offset: turnStartOffset, line: 0, turns: sequence, events: hookEvents }
                             : { ...hookCursor, events: hookEvents };
@@ -4316,16 +4404,17 @@ export async function agentSession(input) {
                                 model: agent.model,
                                 ...(deliveries !== undefined && { deliveries }),
                             };
-                            runningHooks = new wf.CancellationScope({ cancellable: true, parent: sessionScope }).run(() => runTurnHooks(turnInputForHooks));
+                            runningHooks = new wf.CancellationScope({ cancellable: true, parent: sessionScope }).run(() => runStateActivity((stateOperation) => runTurnHooks({ ...turnInputForHooks, stateOperation })));
                             runningHooks.catch(() => undefined);
                         };
                         const project = agent.hooks.project;
                         const needsProject = project !== undefined && !announcedInstructions.has(project);
                         if (hasOpeningHooks(hookEvents) || needsProject) {
                             const open = agent.hooks.sandbox ? runSandboxOpening : runHookLines;
-                            const opening = await open({
+                            const opening = await runStateActivity((stateOperation) => open({
                                 ...hookContext(hookCursor),
-                                ...(agent.hooks.sandbox && {
+                                stateOperation,
+                                ...(hookConfig.sandbox && {
                                     sandbox: {
                                         id: sandbox.session,
                                         session: sandbox.record.session,
@@ -4340,8 +4429,9 @@ export async function agentSession(input) {
                                 model: agent.model,
                                 deliveries: hookDeliveries,
                                 afterOffset: streamEnd(),
-                            });
+                            }));
                             applySandboxPatch(sandbox.record, opening.sandbox);
+                            commitState(opening.stateChange);
                             hookCursor = opening.cursor;
                             publishData(opening.emittedData);
                             if (agent.hooks.sandbox && wf.CancellationScope.current().consideredCancelled) {
@@ -4600,13 +4690,15 @@ export async function agentSession(input) {
                                         input: openingParts,
                                         messages: next,
                                         stepNumber,
+                                        ...(Object.keys(snapshotState()).length > 0 && { sessionState: snapshotState() }),
                                     };
                                     dynamicFrames.set(snapshot, { frame, memos: dynamicMemos, steps: summaries.slice() });
                                     const args = [input.agent, offered.dynamicDefinitions?.revision ?? descriptor.revision, snapshot, activeSnapshot, replies];
                                     if (legacyBudget)
                                         charge(args);
-                                    const prepared = await resolveModelStep(...args);
+                                    const prepared = await runStateActivity((stateOperation) => resolveModelStep(...args, snapshotState(), stateOperation));
                                     charge(prepared);
+                                    commitState(prepared.stateChange);
                                     if (prepared.revision !== undefined && dynamicMemos?.revision !== prepared.revision) {
                                         dynamicMemos = undefined;
                                     }
@@ -4827,9 +4919,12 @@ export async function agentSession(input) {
                                         const args = [input.agent, offered.dynamicDefinitions?.revision ?? descriptor.revision, snapshot];
                                         if (legacyBudget)
                                             charge(args);
-                                        const stop = await stopModelStep(...args);
+                                        const stop = await runStateActivity((stateOperation) => stopModelStep(...args, snapshotState(), stateOperation));
                                         charge(stop);
-                                        return stop;
+                                        if (typeof stop === "boolean")
+                                            return stop;
+                                        commitState(stop.stateChange);
+                                        return stop.stop;
                                     }
                                     catch (error) {
                                         failure = error;
@@ -5189,14 +5284,15 @@ export async function agentSession(input) {
     finally {
         acceptingEvents = false;
         if (!continuing && hookCursor !== undefined && hasSessionEndHooks(hookCursor.events)) {
-            await wf.CancellationScope.nonCancellable(() => runHookLines({
+            await wf.CancellationScope.nonCancellable(() => runStateActivity((stateOperation) => runHookLines({
                 ...hookContext(hookCursor),
+                stateOperation,
                 kind: "session.ended",
                 now: Date.now(),
                 outcome: sessionEndError !== undefined ? "failed" : "completed",
                 ...(hookEndSession !== undefined && { cause: { hook: hookEndSession.hook } }),
                 ...(sessionEndError !== undefined && { error: sessionEndError }),
-            })).catch((error) => {
+            }))).catch((error) => {
                 wf.log.warn("teve could not run session.ended hooks", { error: rootMessage(error) });
             });
         }
