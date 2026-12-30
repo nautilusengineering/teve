@@ -3,13 +3,13 @@ import type { ParentSession } from "./execution/tasks/types.js";
 import type { TokenResult, ToolAuthOptions, ToolAuthProvider } from "./tools/auth.js";
 import type { Duration } from "@temporalio/common";
 import type { FlexibleSchema, JSONValue, ModelMessage } from "ai";
-import type { SessionAuthContext } from "./channels/shims/channel.js";
+import type { Channel, ChannelSendOptions, Delivery, InferReceiveTarget, SessionAuthContext } from "./channels/shims/channel.js";
 import type { ModelProvider } from "./model-activity.js";
 import type { ToolArtifactStorage } from "./tool-artifacts.js";
 import type { CompactionStrategy } from "./compaction.js";
 import type { AgentModelOptionsDefinition } from "./prompt-cache.js";
 import type { Harness, StructuredOutput } from "./types.js";
-import type { MessagePart } from "./vendor/eve/shared/message-content.js";
+import type { MessageContent, MessagePart } from "./vendor/eve/shared/message-content.js";
 import type { RuntimeSandboxSession } from "./vendor/eve/shared/sandbox-session.js";
 import type { ToolModelOutput, ToolModelOutputContext } from "./vendor/eve/tools/model-output.js";
 export interface AgentConfig {
@@ -234,6 +234,11 @@ export interface ToolContext {
     getSandbox(): Promise<RuntimeSandboxSession>;
     getToken(provider: ToolAuthProvider, options?: ToolAuthOptions): Promise<TokenResult>;
     requireAuth(provider: ToolAuthProvider, options?: ToolAuthOptions): never;
+    to<TChannel extends Channel<any, any, any>>(channel: TChannel, target: InferReceiveTarget<TChannel>): {
+        send(message: MessageContent, options: Pick<ChannelSendOptions, "context" | "history" | "idempotencyKey" | "outputSchema" | "title" | "turnPolicy"> & {
+            readonly auth: SessionAuthContext | null;
+        }): Promise<Delivery>;
+    };
 }
 export interface ToolQuestionOption {
     readonly id: string;

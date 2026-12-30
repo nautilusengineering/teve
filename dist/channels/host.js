@@ -47,6 +47,18 @@ function delivery(client, sessionId, deliveryId, update, turn) {
         },
     };
 }
+export function receivingChannel(agent, reference) {
+    const definition = channelDefinition(reference);
+    const found = definition === undefined ? undefined : [...agent.channels].find(([, candidate]) => candidate === definition);
+    if (found === undefined) {
+        throw new Error("to(): the channel passed as the first argument is not one of this agent's channels. Import the default export of channels/<name>.ts and pass that value.");
+    }
+    const [name, channel] = found;
+    if (channel.receive === undefined) {
+        throw new Error(`to(): channel "${name}" does not implement receive().`);
+    }
+    return [name, channel];
+}
 export function channelFrom(host, agent, channel, schedule) {
     const { registry, client, taskQueue } = host;
     return (address) => {

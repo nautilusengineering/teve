@@ -9,7 +9,7 @@ import type { Workflow } from "@temporalio/common";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import { sessionWorkflowId } from "../client.js";
 import { readSessionStream } from "../session-stream.js";
-import type { AgentRegistry } from "../loader.js";
+import type { AgentRegistry, LoadedAgent } from "../loader.js";
 import { createLogger } from "../sandbox/shims/logging.js";
 import { emitToSubscriptionRoute } from "../subscriptions/client.js";
 import { checkEventInput, closestEventsHint, readEventCatalog } from "../subscriptions/events.js";
@@ -133,6 +133,24 @@ function delivery(
       } as never;
     },
   };
+}
+
+export function receivingChannel(
+  agent: LoadedAgent,
+  reference: unknown
+): [name: string, channel: ChannelDefinition<any, any> & { receive: NonNullable<ChannelDefinition<any, any>["receive"]> }] {
+  const definition = channelDefinition(reference);
+  const found = definition === undefined ? undefined : [...agent.channels].find(([, candidate]) => candidate === definition);
+  if (found === undefined) {
+    throw new Error(
+      "to(): the channel passed as the first argument is not one of this agent's channels. Import the default export of channels/<name>.ts and pass that value."
+    );
+  }
+  const [name, channel] = found;
+  if (channel.receive === undefined) {
+    throw new Error(`to(): channel "${name}" does not implement receive().`);
+  }
+  return [name, channel as ReturnType<typeof receivingChannel>[1]];
 }
 
 export function channelFrom(
