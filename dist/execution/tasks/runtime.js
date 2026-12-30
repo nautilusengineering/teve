@@ -160,11 +160,11 @@ export class TaskRuntime {
     listedWorking(identity) {
         return [...this.list(this.table.working(), identity), ...this.programs.listed(identity)];
     }
-    note(identity) {
+    note(identity, awaitingApproval) {
         const working = this.listedWorking(identity);
         const idle = this.list(this.table.idle().filter(({ binding }) => !this.hasQueuedResult(binding.taskId)), identity);
         if (working.length + idle.length > 0)
-            return { role: "user", content: renderTasksNote({ idle, working }) };
+            return { role: "user", content: renderTasksNote({ idle, working, awaitingApproval }) };
     }
     waitResult(identity, status) {
         const working = this.listedWorking(identity).map(({ id }) => id);

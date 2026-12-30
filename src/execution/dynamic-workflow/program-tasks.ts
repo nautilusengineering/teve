@@ -33,6 +33,13 @@ export class ProgramTasks {
 
   get size() { return this.running.size; }
 
+  approvalState(id: string): "background" | "detachable" | undefined {
+    const task = this.running.get(id);
+    if (task === undefined || task.reason !== undefined || task.scope.consideredCancelled) return;
+    if (task.background) return "background";
+    if (task.detach !== undefined) return "detachable";
+  }
+
   listed(identity?: TurnIdentity): ListedTask[] {
     return [...this.running.values()].filter((task) => task.background && (identity === undefined || this.owned(task, identity)))
       .map(({ id, name }) => ({ id, tool: name }));
@@ -68,7 +75,7 @@ export class ProgramTasks {
 
   async run<T>(
     name: string, callId: string, identity: TurnIdentity, options: ProgramOptions | { mode: "tool" },
-    drive: (programId: string, progress: (update: JSONValue) => void) => Promise<T>,
+    drive: (programId: string, progress: (update: JSONValue) => void, taskId: string) => Promise<T>,
     startTask?: (taskId: string) => void,
     project?: (output: T) => { client: unknown; model: unknown },
   ): Promise<T | string | null> {
@@ -97,7 +104,7 @@ export class ProgramTasks {
       try {
         const output = await drive(wf.uuid4(), (update) => this.publish({
           type: "call.progress", callId, output: update, ...(task.background && { taskId: id }),
-        }));
+        }), id);
         if (task.background) {
           const views = project?.(output) ?? { client: output, model: output };
           this.publish({ type: "call.settled", taskId: id, callId, outcome: "completed", output: views.client });

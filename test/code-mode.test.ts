@@ -1004,6 +1004,82 @@ describe("code mode in a Temporal session", () => {
     expect(Reflect.get(globalThis, key)).toBe(before + 1);
   }, 20_000);
 
+  test.each(["approve", "cancel"] as const)("steers Code Mode with an open inner approval and can %s it once", async (action) => {
+    const session = `steer-inner-approval-${action}`;
+    const key = Symbol.for("teve.test.program-executions");
+    const before = Number(Reflect.get(globalThis, key) ?? 0);
+    const initial = await run(session, "return await tools.guarded({});", "toolbox");
+    const outer = initial.find((event) => event.type === "tool.call")!;
+    const request = initial.find((event) => event.type === "interaction.opened")!;
+    const inner = initial.find((event) => event.type === "call.requested")!;
+    expect(outer.tool).toBe("toolbox");
+    expect(inner.capability.name).toBe("guarded");
+    expect(request).toMatchObject({ subject: { callId: inner.callId }, request: { kind: "approval" } });
+
+    const offset = await sessionStreamOffset(env.client, ref(session));
+    const followup = `say Steering before ${action}`;
+    const post = (text: string, turnPolicy: "steer" | "queue" = "steer") => parent(session).startUpdate(MESSAGE_UPDATE, {
+      args: [{ id: crypto.randomUUID(), text, auth: caller, interactionTransport: "direct", turnPolicy }],
+      waitForStage: "ACCEPTED",
+    });
+    const update = await post(followup);
+    const followupPrompt = () => rootModel.doStreamCalls.find(({ prompt }) => JSON.stringify(prompt).includes(followup));
+    await expect.poll(followupPrompt, { timeout: 8_000 }).toBeDefined();
+    const prompt = followupPrompt()!.prompt;
+    const receipt = prompt.flatMap((message) => message.role === "tool" ? message.content : [])
+      .find((part) => part.type === "tool-result" && part.toolCallId === outer.callId);
+    expect(receipt).toMatchObject({ output: { type: "text", value: expect.stringContaining("Started task ") } });
+    const taskId = /^Started task ([\w-]+)\. Its result will arrive in a <task_result> message\.$/
+      .exec(receipt?.type === "tool-result" && receipt.output.type === "text" ? receipt.output.value : "")![1]!;
+    const note = prompt.flatMap((message) => message.role === "user" ? message.content : [])
+      .find((part) => part.type === "text" && part.text.startsWith("[Tasks]"));
+    expect(note).toMatchObject({ text: expect.stringContaining(
+      `<task id="${taskId}" tool="toolbox" status="waiting_on_person" waitingOn="approval"/>`,
+    ) });
+    expect(await pendingInteractions(env.client, ref(session), caller)).toEqual([
+      expect.objectContaining({ interactionId: request.interactionId, subject: { callId: inner.callId } }),
+    ]);
+    expect(Number(Reflect.get(globalThis, key) ?? 0)).toBe(before);
+
+    const response = {
+      ...ref(session), auth: caller, deliveryId: `decision-${action}`,
+      answers: [{ interactionId: request.interactionId, optionId: "approve" }],
+    };
+    const queued = action === "approve" ? await post("say Queued after approval", "queue") : undefined;
+    if (action === "approve") {
+      await stopWorker();
+      await startWorker();
+      const receipt = await respond(env.client, response);
+      expect(await respond(env.client, response)).toEqual(receipt);
+    } else {
+      const cancel = await post(`call eve__task_cancel ${JSON.stringify({ taskId })}`);
+      await cancel.result();
+      await expect(respond(env.client, response)).rejects.toThrow();
+    }
+    await update.result();
+    const events = await collect(streamTurn(env.client, ref(session), offset));
+    if (queued !== undefined) {
+      expect(await queued.result()).toMatchObject({ type: "reply", text: "Queued after approval" });
+      expect(events).not.toContainEqual(expect.objectContaining({ type: "message.user", text: "say Queued after approval" }));
+    }
+    expect(events.filter((event) => event.type === "task.started")).toMatchObject([{ taskId }]);
+    expect(events.filter((event) => event.type === "interaction.settled" && event.interactionId === request.interactionId))
+      .toMatchObject([{ outcome: action === "approve" ? "accepted" : "interrupted" }]);
+    expect(events.filter((event) => event.type === "call.settled" && event.callId === inner.callId))
+      .toMatchObject([{ outcome: action === "approve" ? "completed" : "interrupted" }]);
+    expect(events.filter((event) => event.type === "call.settled" && event.callId === outer.callId))
+      .toMatchObject([{ taskId, outcome: action === "approve" ? "completed" : "interrupted" }]);
+    expect(events.filter((event) => event.type === "task.ended" && event.taskId === taskId))
+      .toMatchObject([{ outcome: action === "approve" ? "completed" : "cancelled" }]);
+    expect(await pendingInteractions(env.client, ref(session), caller)).toEqual([]);
+    expect(Number(Reflect.get(globalThis, key) ?? 0)).toBe(before + Number(action === "approve"));
+    const messages = await getMessages(env.client, ref(session));
+    const results = messages.filter(({ role, content }) => role === "user" && typeof content === "string" &&
+      content.startsWith(`<task_result id="${taskId}"`));
+    expect(results).toHaveLength(1);
+    expect(results[0]!.content).toContain(action === "approve" ? '"raw":42' : "cancelled by the parent model");
+  }, 20_000);
+
   test("only allowed tools appear in the program and sandbox activities serialize", async () => {
     const output = await run("program-catalog", `
       const matches = await search({ query: "current sandbox" });

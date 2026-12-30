@@ -6,6 +6,7 @@ export declare const TASK_CANCEL_DESCRIPTION = "Stop a task's current work (any 
 export declare const TASK_CANCEL_TASK_ID_DESCRIPTION = "Task id to stop, from its \"Started task\" receipt or [Tasks] note.";
 export declare const TASK_SYSTEM_BLOCK: string;
 export declare const FINAL_REPLY_TASK_SYSTEM_BLOCK: string;
+export declare const TASK_APPROVAL_GUIDANCE = "- status=\"waiting_on_person\" means the task is paused on a request the person answers in their own card (waitingOn names its kind). Don't redo or re-ask it; if the person asks about that work, tell them it is waiting on their answer.";
 export declare const AGENT_SERVE_TOOL_DESCRIPTION = "Runs asynchronously as a task with no prior conversation context. Batch independent calls before waiting; pass taskId only to follow up with an existing agent, or omit to start a new one.";
 export declare const TASK_ID_INPUT_DESCRIPTION = "Existing task id (from its \"Started task\" receipt or [Tasks] note) to continue; omit to start a new task.";
 export type TaskWaitResult = {
@@ -30,6 +31,7 @@ export interface ListedTask {
 export declare function renderTasksNote(input: {
     readonly idle: readonly ListedTask[];
     readonly working: readonly ListedTask[];
+    readonly awaitingApproval?: ReadonlySet<string>;
 }): string;
 export declare const TASK_RESULTS_MAX_BYTES: number;
 export declare const TASK_RESULTS_MAX_LINES = 2000;

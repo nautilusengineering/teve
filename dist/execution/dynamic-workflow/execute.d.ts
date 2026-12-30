@@ -7,7 +7,7 @@ import type { TaskRuntime } from "../tasks/runtime.js";
 import type { ChildTurnAuth, TaskTarget } from "../tasks/types.js";
 export interface ProgramTools {
     catalog: import("../code-mode/types.js").ProgramToolCatalog;
-    call(target: string, input: JSONValue, callId: string): Promise<JSONValue>;
+    call(target: string, input: JSONValue, callId: string, taskId: string): Promise<JSONValue>;
 }
 interface ProgramTurn {
     runtime: TaskRuntime;

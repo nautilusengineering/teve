@@ -65,6 +65,7 @@ interface ApprovalRecord {
     requester: SessionAuthContext;
     evaluation: EvaluatedApproval;
     generation: number;
+    programTaskId?: string;
     resolution?: InteractionResolution;
 }
 export interface ClaimToolInput {
@@ -133,6 +134,7 @@ export declare class Interactions {
     get busy(): boolean;
     resetTurn(): void;
     pending(auth?: SessionAuthContext | null): PendingInteraction[];
+    approvalProgram(interactionId: string): string | undefined;
     memoryFor(key: string): {
         memory: ApprovalMemory;
         pending: string[];
@@ -146,6 +148,7 @@ export declare class Interactions {
         evaluation: EvaluatedApproval;
         generation: number;
         expiresAt?: number;
+        programTaskId?: string;
     }): ApprovalRecord;
     relay(id: string): RelayRecord | undefined;
     openRelay(row: RelayRecord): boolean;
@@ -175,7 +178,7 @@ export declare class Interactions {
     hasRelays(): boolean;
     closeApproval(id: string, outcome: "withdrawn" | "expired"): boolean;
     withdrawApprovals(): void;
-    closeAll(outcome: "interrupted" | "withdrawn", closeRelay?: (route: RelayRecord["route"]) => void): void;
+    closeAll(outcome: "interrupted" | "withdrawn", closeRelay?: (route: RelayRecord["route"]) => void, keep?: (id: string) => boolean): void;
     validate(input: RespondInput, now: number): {
         signature: string;
         prior?: RespondReceipt;

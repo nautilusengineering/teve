@@ -1,6 +1,6 @@
 import { approvalMemoryKey } from "./approval/evaluation.js";
 import { assertWorkflowToolBudget, workflowToolJournalBytes } from "./workflow-tool.js";
-import { FINAL_REPLY_TASK_SYSTEM_BLOCK, renderTaskWaitResult, TASK_SYSTEM_BLOCK } from "./execution/tasks/render.js";
+import { FINAL_REPLY_TASK_SYSTEM_BLOCK, renderTaskWaitResult, TASK_APPROVAL_GUIDANCE, TASK_SYSTEM_BLOCK } from "./execution/tasks/render.js";
 import { callableInProgram } from "./execution/code-mode/catalog.js";
 import { executeProgramTool } from "./execution/dynamic-workflow/execute.js";
 import { TaskRuntime, reportChildOutcome } from "./execution/tasks/runtime.js";
@@ -511,7 +511,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
                 }
             });
         };
-        const run = async (input, callId, programOwner) => {
+        const run = async (input, callId, programOwner, programTaskId) => {
             const target = deferredTarget(manifest, input);
             const name = catalogCallName(input);
             const connection = target ? undefined : manifest.protectedConnections?.find((prefix) => name?.startsWith(`${prefix}__`));
@@ -526,7 +526,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
                     ...(target ?? { name: name, connection: true, timeout: manifest.timeout, retries: 0 }),
                     description: "", inputSchema: {}, offering: manifest.offering,
                 }, { deferredSource: target?.source, connectionName: connection, error });
-                return resolved(input.input ?? {}, callId, programOwner);
+                return resolved(input.input ?? {}, callId, programOwner, programTaskId);
             }
             const clientSchema = manifest.clientOutputSchema;
             const gated = connectionName !== undefined || (!approvalExempt(manifest) && (agent.approval || (manifest.approval && !manifest.connection)) &&
@@ -612,7 +612,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
                         if (!request.connectionOperation?.version)
                             throw new Error("Missing connection tool metadata.");
                     }
-                    const clearance = await session.approve({ ...request, session: session.toolSession() }, requested);
+                    const clearance = await session.approve({ ...request, session: session.toolSession() }, requested, programTaskId);
                     if (session.cancelled())
                         throw new Error(CANCELLED_CALL_RESULT);
                     request.approval = clearance.approval;
@@ -637,7 +637,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
                     startTask = () => { taskStarted = true; };
                 const programTools = manifest.program?.tools === true ? {
                     catalog: programCatalog,
-                    async call(target, value, nestedId) {
+                    async call(target, value, nestedId, taskId) {
                         const offered = callable.get(target);
                         const run = runs.get(target);
                         if (offered === undefined || run === undefined)
@@ -645,7 +645,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
                         const problem = schemaProblem(offered.inputSchema, value, "input");
                         if (problem !== undefined)
                             throw invalidInput(problem);
-                        return (await run(value, nestedId, callId) ?? null);
+                        return (await run(value, nestedId, callId, taskId) ?? null);
                     },
                 } : undefined;
                 // Opted-in turns read their frozen requester even if another person submitted a message or response.
@@ -1717,8 +1717,14 @@ export async function agentSession(input) {
                 signingIn = false;
         }
     };
+    const approvalTask = (interactionId, includeForeground = false) => {
+        const taskId = interactions.approvalProgram(interactionId);
+        const state = taskId === undefined ? undefined : tasks?.programs.approvalState(taskId);
+        return state === "background" || (includeForeground && state === "detachable") ? taskId : undefined;
+    };
+    const detachedApproval = (interactionId) => approvalTask(interactionId) !== undefined;
     const pauseForInteractions = () => {
-        const pending = interactions.pending();
+        const pending = interactions.pending().filter(({ interactionId }) => !detachedApproval(interactionId));
         if (pending.length === 0 || running === undefined || running.cancelledBy !== undefined)
             return;
         const awaiting = pending.map(({ interactionId }) => ({ interactionId }));
@@ -1777,7 +1783,7 @@ export async function agentSession(input) {
     const withdrawInteractions = () => interactions.closeAll("withdrawn", (route) => {
         if (wf.patched("withdraw-forwarded-interaction"))
             closeInteractionOnChild({ ...route, outcome: "withdrawn" });
-    });
+    }, detachedApproval);
     const watchRelayDeadline = (id, command, expiresAt) => {
         tasks?.pauseDeadline(command.admission, id);
         if (expiresAt === undefined) {
@@ -2067,7 +2073,8 @@ export async function agentSession(input) {
         };
     };
     const steerWork = () => tasks?.programs.steer(beginForeground !== undefined && asked === undefined &&
-        signIns.size === 0 && interactions.pending().length === 0 && !running?.approval?.evaluating);
+        signIns.size === 0 && interactions.pending().every(({ interactionId }) => approvalTask(interactionId, true) !== undefined) &&
+        !running?.approval?.evaluating);
     const tools = {
         pinOffering: pinProgramOffering,
         serializeSandbox: () => beginForeground !== undefined && (tasks?.programs.size ?? 0) > 0,
@@ -2238,7 +2245,7 @@ export async function agentSession(input) {
             }
         },
         protocolTurnId: () => running?.id ?? turnId,
-        async approve(call, requested) {
+        async approve(call, requested, programTaskId) {
             const turn = running;
             const held = turn?.approval;
             if (turn === undefined || held === undefined)
@@ -2300,6 +2307,8 @@ export async function agentSession(input) {
                 id: interactionId, call, evaluation: result, requester,
                 generation: held.unreadSteering?.size ? -1 : generation, turnId: turn.id,
                 ...(expiresAt !== undefined && { expiresAt }),
+                ...(programTaskId !== undefined && child === undefined && beginForeground !== undefined &&
+                    wf.patched("preserve-code-mode-approval-on-steer") && { programTaskId }),
             });
             pauseForInteractions();
             try {
@@ -3216,9 +3225,11 @@ export async function agentSession(input) {
             }
             if (requester && !message.schedule && (message.interactionTransport !== undefined ||
                 (forwarded && message.channel === undefined && matchesTaskCaller(message)))) {
-                if (held !== undefined)
+                const foregroundApproval = (held?.evaluating ?? 0) > 0 ||
+                    pending.some(({ interactionId }) => !detachedApproval(interactionId));
+                if (held !== undefined && foregroundApproval)
                     held.messageEpoch += 1;
-                forceSteer = !explicitTurn;
+                forceSteer = !explicitTurn && foregroundApproval;
             }
             else {
                 inbox.push(message);
@@ -4199,11 +4210,13 @@ export async function agentSession(input) {
                     const cacheKeepWarm = clientDeclarations === undefined ? agent.cacheKeepWarm : undefined;
                     let calledAt = 0;
                     let activeTaskNote;
-                    const taskSystemNote = () => taskIdentity === undefined || tasks?.hasStarted !== true
-                        ? undefined
-                        : asker === undefined && outputSchema === undefined
-                            ? TASK_SYSTEM_BLOCK
-                            : FINAL_REPLY_TASK_SYSTEM_BLOCK;
+                    const taskSystemNote = () => {
+                        if (taskIdentity === undefined || tasks?.hasStarted !== true)
+                            return;
+                        const guidance = asker === undefined && outputSchema === undefined ? TASK_SYSTEM_BLOCK : FINAL_REPLY_TASK_SYSTEM_BLOCK;
+                        return interactions.pending().some(({ interactionId }) => detachedApproval(interactionId))
+                            ? `${guidance}\n${TASK_APPROVAL_GUIDANCE}` : guidance;
+                    };
                     const injected = new Map();
                     const pendingAnnouncements = new Map();
                     const capturedSegments = [];
@@ -4390,7 +4403,11 @@ export async function agentSession(input) {
                                     ...(directive?.appendMessages?.map(({ content }) => ({ role: "user", content })) ?? []),
                                     ...(turn.ephemeralContext ?? []),
                                 ];
-                                const taskNote = taskIdentity === undefined ? undefined : tasks?.note(taskIdentity);
+                                const awaitingApproval = new Set(interactions.pending().flatMap(({ interactionId }) => {
+                                    const taskId = approvalTask(interactionId);
+                                    return taskId === undefined ? [] : [taskId];
+                                }));
+                                const taskNote = taskIdentity === undefined ? undefined : tasks?.note(taskIdentity, awaitingApproval);
                                 if (taskNote !== undefined)
                                     append.push(taskNote);
                                 suffix = new Set(append);

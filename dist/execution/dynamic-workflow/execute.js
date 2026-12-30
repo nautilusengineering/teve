@@ -4,7 +4,7 @@ import { driveProgram } from "./workflow.js";
 export function executeProgramTool(options, js, request, { runtime, identity, targets, schedule, ask, publish, cancelled, startTask, callAgent, liveDelegation, childTurnAuth, programTools, pinOffering }) {
     const startedAtMs = Date.now();
     runtime.checkProgramCapacity();
-    return runtime.programs.run(request.tool, request.callId, identity, options, (programId, progress) => {
+    return runtime.programs.run(request.tool, request.callId, identity, options, (programId, progress, taskId) => {
         const release = request.offering === undefined ? undefined : pinOffering?.(request.offering);
         const result = driveProgram({
             programId, step: 0, js, startedAtMs, maxSubagents: options.maxSubagents,
@@ -22,7 +22,7 @@ export function executeProgramTool(options, js, request, { runtime, identity, ta
                 if (host.kind === "tool") {
                     if (!options.tools || programTools === undefined)
                         throw new Error("Tools are unavailable in this program.");
-                    return await programTools.call(host.target, host.input, `${request.callId}:${host.index}`);
+                    return await programTools.call(host.target, host.input, `${request.callId}:${host.index}`, taskId);
                 }
                 if (host.kind === "agent" && callAgent !== undefined)
                     return await callAgent(callId, host);

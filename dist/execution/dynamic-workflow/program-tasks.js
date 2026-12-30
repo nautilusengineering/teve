@@ -13,6 +13,15 @@ export class ProgramTasks {
             await Promise.allSettled([...this.running.values()].map(({ settled }) => settled));
     }
     get size() { return this.running.size; }
+    approvalState(id) {
+        const task = this.running.get(id);
+        if (task === undefined || task.reason !== undefined || task.scope.consideredCancelled)
+            return;
+        if (task.background)
+            return "background";
+        if (task.detach !== undefined)
+            return "detachable";
+    }
     listed(identity) {
         return [...this.running.values()].filter((task) => task.background && (identity === undefined || this.owned(task, identity)))
             .map(({ id, name }) => ({ id, tool: name }));
@@ -74,7 +83,7 @@ export class ProgramTasks {
             try {
                 const output = await drive(wf.uuid4(), (update) => this.publish({
                     type: "call.progress", callId, output: update, ...(task.background && { taskId: id }),
-                }));
+                }), id);
                 if (task.background) {
                     const views = project?.(output) ?? { client: output, model: output };
                     this.publish({ type: "call.settled", taskId: id, callId, outcome: "completed", output: views.client });

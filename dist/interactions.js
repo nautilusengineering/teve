@@ -68,6 +68,10 @@ export class Interactions {
             .map((row) => row.kind === "client-tool" && samePrincipal(auth, row.requester)
             ? { ...row.pending, claimed: row.claim !== undefined } : row.pending);
     }
+    approvalProgram(interactionId) {
+        const row = this.rows.get(interactionId);
+        return row?.kind === "approval" ? row.programTaskId : undefined;
+    }
     memoryFor(key) {
         const remembered = this.remembered.get(key);
         return {
@@ -102,7 +106,9 @@ export class Interactions {
             subject: { callId: call.callId },
             ...(!evaluation.customResponse || evaluation.callerOnly ? { audience: { principalIds: [requester.principalId] } } : {}),
         };
-        const row = { kind: "approval", pending, call, requester, evaluation, generation: args.generation };
+        const row = {
+            kind: "approval", pending, call, requester, evaluation, generation: args.generation, programTaskId: args.programTaskId,
+        };
         this.publishOpen(row);
         return row;
     }
@@ -236,8 +242,10 @@ export class Interactions {
                 this.settle(row, "withdrawn");
         }
     }
-    closeAll(outcome, closeRelay) {
+    closeAll(outcome, closeRelay, keep) {
         for (const row of this.rows.values()) {
+            if (keep?.(row.pending.interactionId))
+                continue;
             this.settle(row, outcome);
             if (row.kind === "relay")
                 closeRelay?.(row.route);

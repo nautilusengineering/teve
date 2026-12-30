@@ -1,6 +1,6 @@
 import { approvalMemoryKey } from "./approval/evaluation.js";
 import { assertWorkflowToolBudget, workflowToolJournalBytes, type WorkflowToolJournalEntry } from "./workflow-tool.js";
-import { FINAL_REPLY_TASK_SYSTEM_BLOCK, renderTaskWaitResult, TASK_SYSTEM_BLOCK } from "./execution/tasks/render.js";
+import { FINAL_REPLY_TASK_SYSTEM_BLOCK, renderTaskWaitResult, TASK_APPROVAL_GUIDANCE, TASK_SYSTEM_BLOCK } from "./execution/tasks/render.js";
 import { callableInProgram } from "./execution/code-mode/catalog.js";
 import { executeProgramTool, type ProgramTools } from "./execution/dynamic-workflow/execute.js";
 import { TaskRuntime, reportChildOutcome } from "./execution/tasks/runtime.js";
@@ -467,7 +467,7 @@ interface SessionTools {
   callConnection(call: PromptCall, run: RunConnection, signInContext?: SignInContext): Promise<unknown>;
   toolSession(): ToolSessionRef;
   runSubscriptionTool(request: RunToolInput): Promise<unknown>;
-  approve(call: RunToolInput, requested: (input?: JSONValue) => void): Promise<{
+  approve(call: RunToolInput, requested: (input?: JSONValue) => void, programTaskId?: string): Promise<{
     approval: NonNullable<RunToolInput["approval"]>;
     clearedBy?: { policy: string } | { interactionId: string };
     input?: JSONValue;
@@ -637,7 +637,7 @@ function completedStep(step: StepResult<ToolSet>): ModelStepSummary {
   };
 }
 
-type ToolRun = (input: unknown, callId: string, programOwner?: string) => Promise<unknown>;
+type ToolRun = (input: unknown, callId: string, programOwner?: string, programTaskId?: string) => Promise<unknown>;
 
 const deferredTarget = (manifest: ToolManifest, input: unknown) =>
   manifest.deferredTargets?.find((target) => target.name === catalogCallName(input));
@@ -798,7 +798,7 @@ function toolRuns(
         });
       };
 
-      const run: ToolRun = async (input, callId, programOwner) => {
+      const run: ToolRun = async (input, callId, programOwner, programTaskId) => {
         const target = deferredTarget(manifest, input);
         const name = catalogCallName(input);
         const connection = target ? undefined : manifest.protectedConnections?.find((prefix) => name?.startsWith(`${prefix}__`));
@@ -812,7 +812,7 @@ function toolRuns(
             ...(target ?? { name: name!, connection: true, timeout: manifest.timeout, retries: 0 }),
             description: "", inputSchema: {}, offering: manifest.offering,
           }, { deferredSource: target?.source, connectionName: connection, error });
-          return resolved((input as { input?: unknown }).input ?? {}, callId, programOwner);
+          return resolved((input as { input?: unknown }).input ?? {}, callId, programOwner, programTaskId);
         }
         const clientSchema = manifest.clientOutputSchema;
         const gated = connectionName !== undefined || (!approvalExempt(manifest) && (agent.approval || (manifest.approval && !manifest.connection)) &&
@@ -894,7 +894,7 @@ function toolRuns(
               request.connectionOperation = inspection as RunToolInput["connectionOperation"];
               if (!request.connectionOperation?.version) throw new Error("Missing connection tool metadata.");
             }
-            const clearance = await session.approve({ ...request, session: session.toolSession() }, requested);
+            const clearance = await session.approve({ ...request, session: session.toolSession() }, requested, programTaskId);
             if (session.cancelled()) throw new Error(CANCELLED_CALL_RESULT);
             request.approval = clearance.approval;
             const started = { type: "call.started" as const, callId, ...(clearance.clearedBy && { clearedBy: clearance.clearedBy }) };
@@ -914,13 +914,13 @@ function toolRuns(
           if (foreground !== undefined) startTask = () => { taskStarted = true; };
           const programTools: ProgramTools | undefined = manifest.program?.tools === true ? {
             catalog: programCatalog,
-            async call(target, value, nestedId) {
+            async call(target, value, nestedId, taskId) {
               const offered = callable.get(target);
               const run = runs.get(target);
               if (offered === undefined || run === undefined) throw new Error("That tool is not in the program catalog.");
               const problem = schemaProblem(offered.inputSchema, value, "input");
               if (problem !== undefined) throw invalidInput(problem);
-              return (await run(value, nestedId, callId) ?? null) as JSONValue;
+              return (await run(value, nestedId, callId, taskId) ?? null) as JSONValue;
             },
           } : undefined;
           // Opted-in turns read their frozen requester even if another person submitted a message or response.
@@ -2058,8 +2058,15 @@ export async function agentSession(input: SessionInput): Promise<void> {
     }
   };
 
+  const approvalTask = (interactionId: string, includeForeground = false) => {
+    const taskId = interactions.approvalProgram(interactionId);
+    const state = taskId === undefined ? undefined : tasks?.programs.approvalState(taskId);
+    return state === "background" || (includeForeground && state === "detachable") ? taskId : undefined;
+  };
+  const detachedApproval = (interactionId: string) => approvalTask(interactionId) !== undefined;
+
   const pauseForInteractions = () => {
-    const pending = interactions.pending();
+    const pending = interactions.pending().filter(({ interactionId }) => !detachedApproval(interactionId));
     if (pending.length === 0 || running === undefined || running.cancelledBy !== undefined) return;
     const awaiting = pending.map(({ interactionId }) => ({ interactionId }));
     if (asked !== undefined) awaiting.push({ interactionId: asked.callId });
@@ -2111,7 +2118,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
   };
   const withdrawInteractions = () => interactions.closeAll("withdrawn", (route) => {
     if (wf.patched("withdraw-forwarded-interaction")) closeInteractionOnChild({ ...route, outcome: "withdrawn" });
-  });
+  }, detachedApproval);
 
   const watchRelayDeadline = (id: string, command: Omit<ChildInteractionClose, "outcome">, expiresAt?: number) => {
     tasks?.pauseDeadline(command.admission, id);
@@ -2381,7 +2388,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
   };
 
   const steerWork = () => tasks?.programs.steer(beginForeground !== undefined && asked === undefined &&
-    signIns.size === 0 && interactions.pending().length === 0 && !running?.approval?.evaluating);
+    signIns.size === 0 && interactions.pending().every(({ interactionId }) => approvalTask(interactionId, true) !== undefined) &&
+    !running?.approval?.evaluating);
 
   const tools: SessionTools = {
     pinOffering: pinProgramOffering,
@@ -2545,7 +2553,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       }
     },
     protocolTurnId: () => running?.id ?? turnId,
-    async approve(call, requested) {
+    async approve(call, requested, programTaskId) {
       const turn = running;
       const held = turn?.approval;
       if (turn === undefined || held === undefined) throw approvalError("Approval is unavailable for this turn.", APPROVAL_UNAVAILABLE);
@@ -2598,6 +2606,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
         id: interactionId, call, evaluation: result, requester,
         generation: held.unreadSteering?.size ? -1 : generation, turnId: turn.id,
         ...(expiresAt !== undefined && { expiresAt }),
+        ...(programTaskId !== undefined && child === undefined && beginForeground !== undefined &&
+          wf.patched("preserve-code-mode-approval-on-steer") && { programTaskId }),
       });
       pauseForInteractions();
       try {
@@ -3548,8 +3558,10 @@ export async function agentSession(input: SessionInput): Promise<void> {
         }
         if (requester && !message.schedule && (message.interactionTransport !== undefined ||
             (forwarded && message.channel === undefined && matchesTaskCaller(message)))) {
-          if (held !== undefined) held.messageEpoch += 1;
-          forceSteer = !explicitTurn;
+          const foregroundApproval = (held?.evaluating ?? 0) > 0 ||
+            pending.some(({ interactionId }) => !detachedApproval(interactionId));
+          if (held !== undefined && foregroundApproval) held.messageEpoch += 1;
+          forceSteer = !explicitTurn && foregroundApproval;
         } else {
           inbox.push(message);
           return await wait();
@@ -4523,12 +4535,12 @@ export async function agentSession(input: SessionInput): Promise<void> {
           const cacheKeepWarm = clientDeclarations === undefined ? agent.cacheKeepWarm : undefined;
           let calledAt = 0;
           let activeTaskNote: string | undefined;
-          const taskSystemNote = () =>
-            taskIdentity === undefined || tasks?.hasStarted !== true
-              ? undefined
-              : asker === undefined && outputSchema === undefined
-                ? TASK_SYSTEM_BLOCK
-                : FINAL_REPLY_TASK_SYSTEM_BLOCK;
+          const taskSystemNote = () => {
+            if (taskIdentity === undefined || tasks?.hasStarted !== true) return;
+            const guidance = asker === undefined && outputSchema === undefined ? TASK_SYSTEM_BLOCK : FINAL_REPLY_TASK_SYSTEM_BLOCK;
+            return interactions.pending().some(({ interactionId }) => detachedApproval(interactionId))
+              ? `${guidance}\n${TASK_APPROVAL_GUIDANCE}` : guidance;
+          };
 
           const injected = new Map<number, ModelMessage[]>();
           const pendingAnnouncements = new Map<
@@ -4706,7 +4718,11 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   ...(directive?.appendMessages?.map(({ content }) => ({ role: "user" as const, content })) ?? []),
                   ...(turn.ephemeralContext ?? []),
                 ];
-                const taskNote = taskIdentity === undefined ? undefined : tasks?.note(taskIdentity);
+                const awaitingApproval = new Set(interactions.pending().flatMap(({ interactionId }) => {
+                  const taskId = approvalTask(interactionId);
+                  return taskId === undefined ? [] : [taskId];
+                }));
+                const taskNote = taskIdentity === undefined ? undefined : tasks?.note(taskIdentity, awaitingApproval);
                 if (taskNote !== undefined) append.push(taskNote);
                 suffix = new Set(append);
                 const baseStepProviderOptions = (settings?.providerOptions ?? call.providerOptions) as

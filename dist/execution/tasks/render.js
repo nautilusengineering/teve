@@ -34,6 +34,7 @@ export const FINAL_REPLY_TASK_SYSTEM_BLOCK = [
     `- Only your final reply reaches your caller. While tasks work, call ${TASK_WAIT_TOOL_NAME} instead of replying. Start every independent task first, then wait.`,
     ...TASK_SYSTEM_BLOCK_CLOSING,
 ].join("\n");
+export const TASK_APPROVAL_GUIDANCE = `- status="waiting_on_person" means the task is paused on a request the person answers in their own card (waitingOn names its kind). Don't redo or re-ask it; if the person asks about that work, tell them it is waiting on their answer.`;
 export const AGENT_SERVE_TOOL_DESCRIPTION = "Runs asynchronously as a task with no prior conversation context. Batch independent calls before waiting; pass taskId only to follow up with an existing agent, or omit to start a new one.";
 export const TASK_ID_INPUT_DESCRIPTION = `Existing task id (${TASK_ID_SOURCE}) to continue; omit to start a new task.`;
 export const renderStoppedTask = (id) => `Stopped ${id}; it won't report back.`;
@@ -102,7 +103,8 @@ function formatDuration(ms) {
 export function renderTasksNote(input) {
     const lines = ["[Tasks]", "<tasks>"];
     for (const task of input.working) {
-        lines.push(`<task ${listedTaskAttributes(task)} status="working"/>`);
+        const status = input.awaitingApproval?.has(task.id) ? 'status="waiting_on_person" waitingOn="approval"' : 'status="working"';
+        lines.push(`<task ${listedTaskAttributes(task)} ${status}/>`);
     }
     lines.push("</tasks>");
     if (input.idle.length > 0) {
