@@ -2,7 +2,7 @@ import { TURN_STATE_QUERY, TurnParticipants } from "./active-turn.js";
 import { STATE_COMMIT_UPDATE, STATE_MAX_ACTIVE_OPERATIONS, STATE_TOOL_FAILURE, SessionState, stateReadResult, } from "./session-state.js";
 import { approvalMemoryKey } from "./approval/evaluation.js";
 import { assertWorkflowToolBudget, workflowToolJournalBytes } from "./workflow-tool.js";
-import { FINAL_REPLY_TASK_SYSTEM_BLOCK, renderTaskWaitResult, TASK_APPROVAL_GUIDANCE, TASK_SYSTEM_BLOCK } from "./execution/tasks/render.js";
+import { FINAL_REPLY_TASK_SYSTEM_BLOCK, renderModelOutput, renderTaskWaitResult, TASK_APPROVAL_GUIDANCE, TASK_SYSTEM_BLOCK } from "./execution/tasks/render.js";
 import { callableInProgram } from "./execution/code-mode/catalog.js";
 import { executeProgramTool } from "./execution/dynamic-workflow/execute.js";
 import { TaskRuntime, reportChildOutcome } from "./execution/tasks/runtime.js";
@@ -787,7 +787,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
                         if (manifest.outputMode !== "views-v1" || raw === undefined)
                             return { client: raw ?? output, model: raw ?? output, label };
                         const views = budget(raw);
-                        return { client: clientView(raw, views), model: views.modelOutput.value, label };
+                        return { client: clientView(raw, views), model: renderModelOutput(views.modelOutput), label };
                     });
                 };
                 let output;

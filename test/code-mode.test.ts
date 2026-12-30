@@ -12,6 +12,7 @@ import { sessionEvents } from "../src/channels/deliver.js";
 import { answerQuestion, cancelTurn, getMessages, getTurnState, pendingInteractions, respond, sendMessage, sessionStreamOffset, streamTurn, sessionWorkflowId, type SessionOutput } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
 import { TASK_BINDING_QUERY, type ChildBinding } from "../src/execution/tasks/types.js";
+import { localToolArtifactStore } from "../src/local-tool-artifacts.js";
 import { EVENTS_TOPIC, MESSAGE_UPDATE, OPEN_QUESTION_QUERY } from "../src/types.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
 import { copyFixture } from "./helpers.js";
@@ -420,7 +421,10 @@ describe("code mode in a Temporal session", () => {
     registry.publicUrl = "https://program.test";
     expect(await registry.load()).toEqual([]);
     await registry.prepareSandboxes();
-    worker = await createTeveWorker({ root, registry, connection: env.nativeConnection, provider });
+    worker = await createTeveWorker({
+      root, registry, connection: env.nativeConnection, provider,
+      toolArtifacts: { project: "code-mode", store: localToolArtifactStore(path.join(root, ".teve", "artifacts")) },
+    });
     running = worker.run();
   }
 
@@ -471,6 +475,21 @@ describe("code mode in a Temporal session", () => {
           return { count, sleep: await ctx.sleep("3 seconds"), private: "client only" };
         },
         toModelOutput: (value) => toolOutput.text("report " + value.count),
+      });
+    `);
+    writeFileSync(path.join(standalone, "tools", "chart.ts"), `
+      import { defineWorkflowTool, toolOutput, toolOutputPart } from "@nautilusengineering/teve/tools";
+      export default defineWorkflowTool({
+        description: "Draw a chart.",
+        inputSchema: { type: "object" },
+        async execute(_, ctx) {
+          await ctx.sleep("3 seconds");
+          return "chart ready";
+        },
+        toModelOutput: () => toolOutput.content([
+          toolOutputPart.text("Sales by month"),
+          toolOutputPart.file("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aDaQAAAAASUVORK5CYII=", { mediaType: "image/png" }),
+        ]),
       });
     `);
     mcp = await startMcpServer(new Set(["test-token"]));
@@ -787,7 +806,7 @@ describe("code mode in a Temporal session", () => {
       .toHaveLength(2);
   });
 
-  test.each(["bash", "report"])("steers standalone %s before completion and preserves the model view", async (tool) => {
+  test.each(["bash", "report", "chart"])("steers standalone %s before completion and preserves the model view", async (tool) => {
     const target = { agent: "standalone", session: `steer-${tool}` };
     const events: SessionOutput[] = [];
     const input = tool === "bash" ? { command: "sleep 3; echo finished" } : {};
@@ -806,13 +825,15 @@ describe("code mode in a Temporal session", () => {
     expect(events.findIndex((event) => event.type === "task.ended")).toBeGreaterThan(reply);
     expect(events.filter((event) => event.type === "call.settled")).toMatchObject([{
       outcome: "completed", taskId,
-      output: tool === "bash" ? "finished\n" : { count: 1, sleep: { waitedSeconds: 3 }, private: "client only" },
+      output: tool === "bash" ? "finished\n" : tool === "chart" ? { type: "tool-artifact-result", result: "chart ready" } : { count: 1, sleep: { waitedSeconds: 3 }, private: "client only" },
     }]);
     const messages = await getMessages(env.client, target);
     const results = messages.filter(({ role, content }) => role === "user" && typeof content === "string" &&
       content.startsWith(`<task_result id="${taskId}"`));
     expect(results).toHaveLength(1);
-    expect(results[0]!.content).toContain(tool === "bash" ? "finished" : "report 1");
+    expect(results[0]!.content).toContain(
+      tool === "bash" ? "finished" : tool === "chart" ? ">Sales by month\n[file: image/png]</task_result>" : "report 1",
+    );
     expect(JSON.stringify(messages)).not.toContain("client only");
   }, 20_000);
 

@@ -1,4 +1,6 @@
+import type { JSONValue } from "ai";
 import { fitStringPrefix, utf8Length } from "../../shared.js";
+import type { ToolModelResult } from "../../types.js";
 import type { AgentTask } from "./table.js";
 import { TASK_CANCEL as TASK_CANCEL_TOOL_NAME, TASK_WAIT as TASK_WAIT_TOOL_NAME } from "./types.js";
 
@@ -193,6 +195,11 @@ export function truncateTaskResult(text: string): string {
   const preview = (cutoff: number) =>
     text.slice(0, cutoff) + `\n[truncated: ${text.length - cutoff} UTF-16 code units omitted. Use read_task to read the rest.]`;
   return preview(fitStringPrefix(text, TASK_RESULTS_MAX_BYTES, (cutoff) => fits(preview(cutoff))));
+}
+
+export function renderModelOutput(output: ToolModelResult): JSONValue {
+  return output.type !== "content" ? output.value : output.value.map((part) =>
+    part.type === "text" ? part.text : `[file: ${part.filename ?? part.mediaType}]`).join("\n");
 }
 
 export function renderTaskResult(id: string, tool: string, status: string, output: unknown) {
