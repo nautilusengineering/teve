@@ -7,7 +7,7 @@ import { CHECKPOINT_MARKER, HANDOFF_REQUEST } from "../src/compaction.js";
 import type { ClaudeTranscriptLine } from "../src/types.js";
 
 interface ToolOutput {
-  content: { type: "text"; text: string }[];
+  content: { type: string; text?: string; data?: string; mimeType?: string }[];
   isError?: boolean;
 }
 
@@ -41,12 +41,20 @@ interface Store {
 const textOf = (content: string | { type: string; text?: string }[]) =>
   typeof content === "string" ? content : content.flatMap((block) => (block.type === "text" && block.text ? [block.text] : [])).join("\n\n");
 
+const written = (output: ToolOutput) =>
+  output.content.map((part) =>
+    part.type === "image" ? { type: "image", source: { type: "base64", data: part.data, media_type: part.mimeType } } : part
+  );
+
+const said = (output: ToolOutput) => output.content.map((part) => part.text ?? `<${part.mimeType}>`).join("");
+
 export interface ScriptedQuery {
   // biome-ignore lint/suspicious/noExplicitAny: the options that teve passes to the SDK.
   options: any;
   first: string;
   content: unknown;
   prior: number;
+  resumed: ClaudeTranscriptLine[];
   tools: Record<string, Record<string, unknown>>;
   annotations: Record<string, { readOnlyHint?: boolean } | undefined>;
 }
@@ -132,7 +140,7 @@ export function createScriptedClaudeSdk(commandFor: (text: string) => string = (
         annotations[tool.name] = tool.annotations;
       }
     }
-    queries.push({ options, first: whole, content: sent.message.content, prior: prior.length, tools, annotations });
+    queries.push({ options, first: whole, content: sent.message.content, prior: prior.length, resumed: prior, tools, annotations });
 
     let parent = prior.findLast((line) => line.uuid !== undefined)?.uuid ?? null;
     const write = async (line: ClaudeTranscriptLine) => {
@@ -346,8 +354,9 @@ export function createScriptedClaudeSdk(commandFor: (text: string) => string = (
               uuid: randomUUID(),
               message: {
                 role: "user",
-                content: [{ type: "tool_result", tool_use_id: callId, content: output.content, is_error: output.isError === true }],
+                content: [{ type: "tool_result", tool_use_id: callId, content: written(output), is_error: output.isError === true }],
               },
+              toolUseResult: written(output),
             });
             const hook = options.hooks?.PostToolUse?.[0]?.hooks?.[0] as ((hook: object) => Promise<{ continue?: boolean }>) | undefined;
             const after = await hook?.({ hook_event_name: "PostToolUse", tool_name: `mcp__teve__${tool}`, tool_use_id: callId });
@@ -361,9 +370,9 @@ export function createScriptedClaudeSdk(commandFor: (text: string) => string = (
             yield result(REFUSED, { is_error: true });
           } else {
             const heard = taken.map((message) => ` Then you said: ${textOf(message.message.content)}`).join("");
-            const said = `${output.isError ? "Tool failed" : "Tool said"}: ${output.content.map((part) => part.text).join("")}${heard}`;
-            yield* say(said);
-            yield result(said);
+            const answer = `${output.isError ? "Tool failed" : "Tool said"}: ${said(output)}${heard}`;
+            yield* say(answer);
+            yield result(answer);
           }
         } else if (text === HANG) {
           yield event({ type: "message_start" });

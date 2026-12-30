@@ -7,6 +7,7 @@ import { claudeEnv, credentialEnv, credentialProblem, nativeModelId } from "../s
 import { TurnInput } from "../src/claude-code/input.js";
 import { createScriptedClaudeSdk, LIMIT_REACHED, LIMITED_TOKEN } from "./claude-sdk.js";
 import { finishedTurn, openCalls, recoveryNote } from "../src/claude-code/recovery.js";
+import { ClaudeMedia } from "../src/claude-code/media.js";
 import { WorkflowTranscript } from "../src/claude-code/transcript.js";
 import {
   type ClaudeSdk,
@@ -491,4 +492,34 @@ test("built-in read-only tools set readOnly: true while mutating and control too
   const catalog = new Map(catalogToolManifests().map((tool) => [tool.name, tool]));
   expect(catalog.get(SEARCH_TOOL_NAME)?.readOnly).toBe(true);
   expect(catalog.get(CALL_TOOL_NAME)?.readOnly).toBeUndefined();
+});
+
+test("a PDF or a file without a store reaches Claude Code as a note", async () => {
+  const file = (mediaType: string) =>
+    ({ type: "file", data: { type: "reference", reference: { teve: "a".repeat(64) } }, mediaType, filename: "report" }) as const;
+  const content = await new ClaudeMedia(undefined).toolContent([{ type: "text", text: "Two files." }, file("application/pdf"), file("image/png")]);
+  expect(content).toEqual([
+    { type: "text", text: "Two files." },
+    { type: "text", text: expect.stringContaining("reads only PNG, JPEG, GIF, and WebP") },
+    { type: "text", text: expect.stringContaining("unavailable on this worker") },
+  ]);
+});
+
+test("an image that cannot be stored leaves a note in the transcript, and the line in memory keeps the image", async () => {
+  const sent: ClaudeTranscriptLine[] = [];
+  const image = { type: "image", source: { type: "base64", data: "A".repeat(3_000_000), media_type: "image/png" } };
+  const media = new ClaudeMedia(undefined);
+  const transcript = new WorkflowTranscript({
+    loaded: [],
+    dehydrate: (line) => media.dehydrate(line),
+    send: async (lines) => { sent.push(...lines); },
+    onFailure: (error) => { throw error; },
+    coalesceMs: 0,
+  });
+  const line = { type: "user", uuid: "u1", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: [image] }] }, toolUseResult: [image] };
+  await transcript.append({ projectKey: "p", sessionId: "s" }, [line]);
+  await transcript.flush();
+  expect(JSON.stringify(sent).length).toBeLessThan(1_000);
+  expect(JSON.stringify(sent)).toContain("could not be kept");
+  expect(transcript.all()).toEqual([line]);
 });

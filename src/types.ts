@@ -316,6 +316,7 @@ export interface ClaudeSteer {
 
 export interface ClaudeToolOutcome {
   text: string;
+  content?: Extract<ToolModelResult, { type: "content" }>["value"];
   error?: boolean;
   endsTurn?: boolean;
   cancelled?: boolean;

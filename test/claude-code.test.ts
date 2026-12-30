@@ -1,7 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { Client } from "@temporalio/client";
 import { ApplicationFailure } from "@temporalio/common";
@@ -41,7 +42,9 @@ import {
   QUEUED_TURN,
 } from "../src/claude-code/turn.js";
 import { workflowBundlerOptions } from "../src/model-activity.js";
-import { AgentRegistry, createTeveWorker } from "../src/worker.js";
+import type { ToolArtifactStore } from "../src/tool-artifacts.js";
+import { claudeImageHandles } from "../src/tool-media-ref.js";
+import { AgentRegistry, createTeveWorker, localToolArtifactStore } from "../src/worker.js";
 import type { ClaudeCredentialRequest, ClaudeLimitReport } from "../src/worker.js";
 import { createScriptedClaudeSdk, HANG, LIMIT_REACHED, LIMITED_TOKEN, REFUSED } from "./claude-sdk.js";
 import { copyFixture } from "./helpers.js";
@@ -59,6 +62,19 @@ let running: Promise<void>;
 let server: Server;
 let eve: EveClient;
 let broken = false;
+const artifactDirectory = mkdtempSync(path.join(tmpdir(), "teve-claude-artifacts-"));
+const localArtifacts = localToolArtifactStore(artifactDirectory);
+const released: string[] = [];
+let artifactsLost = false;
+const artifacts: ToolArtifactStore = {
+  put: (...args) => localArtifacts.put(...args),
+  read: async (...args) => artifactsLost ? undefined : await localArtifacts.read(...args),
+  lease: (...args) => localArtifacts.lease(...args),
+  releaseMedia: async (scope, handles, signal) => {
+    released.push(...handles);
+    await localArtifacts.releaseMedia(scope, handles, signal);
+  },
+};
 const picks: ClaudeCredentialRequest[] = [];
 const reports: ClaudeLimitReport[] = [];
 const before = { key: process.env.ANTHROPIC_API_KEY, token: process.env.CLAUDE_CODE_OAUTH_TOKEN };
@@ -87,6 +103,7 @@ beforeAll(async () => {
     registry,
     connection: environment.nativeConnection,
     models: (id) => (id === "native-mock" ? nativeMock.provider.languageModel("mock") : undefined),
+    toolArtifacts: { project: "claude-code", store: artifacts },
     claudeSdk: async () => {
       if (broken) throw ApplicationFailure.nonRetryable("The Agent SDK is gone.");
       return scripted.sdk;
@@ -117,6 +134,7 @@ afterAll(async () => {
   await running;
   await environment.teardown();
   rmSync(root, { recursive: true, force: true });
+  rmSync(artifactDirectory, { recursive: true, force: true });
   if (before.key === undefined) delete process.env.ANTHROPIC_API_KEY;
   else process.env.ANTHROPIC_API_KEY = before.key;
   if (before.token !== undefined) process.env.CLAUDE_CODE_OAUTH_TOKEN = before.token;
@@ -244,12 +262,66 @@ test("Claude Code reads projected text and errors while the stream carries the c
   }
 });
 
-test("Claude Code refuses tool media and interactive auth without putting bytes in its transcript", async () => {
+const PNG = "iVBORw0KGgo";
+const MEDIA = 'call projected {"error":false,"mode":"media"}';
+const imagesIn = (lines: unknown) => JSON.stringify(lines).split(PNG).length - 1;
+
+test("Claude Code reads a tool's image, and the session keeps only a reference to it", async () => {
+  const ref = { agent: "coder", session: "media" };
+  const media = await turn(ref.session, MEDIA);
+  expect(media.at(-1)).toEqual({ type: "turn.end", text: "Tool said: <image/png>" });
+  const kept = await transcriptOf(ref.session);
+  const handles = claudeImageHandles(kept);
+  expect(handles).toHaveLength(1);
+  for (const batch of kept) {
+    expect(batch.bytes).toBe(batch.lines.reduce((sum, line) => sum + Buffer.byteLength(JSON.stringify(line)), 0));
+  }
+  const history = await client.workflow.getHandle(sessionWorkflowId(ref)).fetchHistory();
+  const payloads: string[] = [];
+  const collect = (value: unknown): void => {
+    if (value instanceof Uint8Array) payloads.push(Buffer.from(value).toString());
+    else if (typeof value === "object" && value !== null) Object.values(value).forEach(collect);
+  };
+  collect(history.events);
+  expect(payloads.join()).toContain("<image/png>");
+  for (const held of [media, kept, await getMessages(client, ref), payloads]) expect(imagesIn(held)).toBe(0);
+
+  await turn(ref.session, "look again");
+  expect(imagesIn(scripted.queries.at(-1)?.resumed)).toBe(2);
+
+  artifactsLost = true;
+  await turn(ref.session, "look once more").finally(() => { artifactsLost = false; });
+  expect(imagesIn(scripted.queries.at(-1)?.resumed)).toBe(0);
+  expect(JSON.stringify(scripted.queries.at(-1)?.resumed)).toContain("no longer available");
+  expect(claudeImageHandles(await transcriptOf(ref.session))).toEqual(handles);
+
+  expect(released).not.toContain(handles[0]);
+  await clearSession(client, ref);
+  await expect.poll(() => released).toContain(handles[0]);
+});
+
+test("a summary frees the images of the conversation that it replaces", async () => {
+  await turn("media-summary", MEDIA);
+  const [handle] = claudeImageHandles(await transcriptOf("media-summary"));
+  expect(handle).toBeDefined();
+  expect(events(await turn("media-summary", "write 5"))[2]).toMatchObject({ outcome: "completed", stage: "summary-only" });
+  await expect.poll(() => released).toContain(handle);
+  expect(claudeImageHandles(await transcriptOf("media-summary"))).toEqual([]);
+});
+
+test("a turn that resumes after a crash says that Claude Code has not seen the image", async () => {
+  const outputs = await turn("media-crash", MEDIA.replace("call", "crash"));
+  expect(outputs.at(-1)).toMatchObject({ type: "turn.end", text: expect.stringContaining("You have not seen the files of this result") });
+});
+
+test("Claude Code gets text for an image that the worker cannot load", async () => {
+  artifactsLost = true;
+  const outputs = await turn("media-lost", MEDIA).finally(() => { artifactsLost = false; });
+  expect(outputs.at(-1)).toMatchObject({ type: "turn.end", text: expect.stringContaining("unavailable on this worker") });
+});
+
+test("Claude Code refuses interactive auth from a tool", async () => {
   const ref = { agent: "coder", session: "media-and-auth" };
-  const media = await turn(ref.session, 'call projected {"error":false,"mode":"media"}');
-  expect(media.at(-1)).toMatchObject({ type: "turn.end", text: expect.stringContaining("Claude Code harness cannot receive tool media") });
-  expect(JSON.stringify(media)).not.toContain("iVBORw0KGgo");
-  expect(JSON.stringify(await getMessages(client, ref))).not.toContain("iVBORw0KGgo");
   const auth = await turn(ref.session, 'call projected {"error":false,"mode":"auth"}');
   expect(auth.at(-1)).toMatchObject({ type: "turn.end", text: expect.stringContaining("Claude Code harness cannot start interactive tool sign-in") });
   expect(auth.some((event) => event.type === "signin.asked")).toBe(false);

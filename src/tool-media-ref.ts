@@ -60,3 +60,18 @@ export function retainToolMedia(before: ModelMessage[], after: ModelMessage[], n
 export function artifactLabel(part: { mediaType: string; filename?: string }): string {
   return `Tool file ${part.filename ?? "without a name"} (${part.mediaType})`;
 }
+
+const CLAUDE_IMAGE = /Tool image \((image\/[a-z]+)\) stored as ([a-f0-9]{64})\./;
+const CLAUDE_IMAGE_LINE = new RegExp(`^${CLAUDE_IMAGE.source}$`);
+const CLAUDE_IMAGES = new RegExp(CLAUDE_IMAGE.source, "g");
+
+export const claudeImageMarker = (handle: string, mediaType: string): string => `Tool image (${mediaType}) stored as ${handle}.`;
+
+export function parseClaudeImageMarker(text: string): { handle: string; mediaType: string } | undefined {
+  const [, mediaType, handle] = CLAUDE_IMAGE_LINE.exec(text) ?? [];
+  return mediaType === undefined || handle === undefined ? undefined : { handle, mediaType };
+}
+
+export function claudeImageHandles(value: unknown): string[] {
+  return [...new Set([...(JSON.stringify(value) ?? "").matchAll(CLAUDE_IMAGES)].map((match) => match[2]!))];
+}

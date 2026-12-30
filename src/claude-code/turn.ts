@@ -9,6 +9,7 @@ import { ApplicationFailure, Context, log } from "@temporalio/activity";
 import { CancelledFailure } from "@temporalio/common";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import { rootMessage } from "../shared.js";
+import type { ArtifactTarget } from "../tools/media-result.js";
 import {
   type AgentManifest,
   CLAUDE_CALL_QUERY,
@@ -29,6 +30,7 @@ import {
 import { type ClaudeCredentials, limitWindows, type RateLimitInfo } from "./credentials.js";
 import { claudeEnv, credentialEnv, credentialProblem, nativeModelId } from "./env.js";
 import { TurnInput } from "./input.js";
+import { ClaudeMedia, type ClaudeToolContent, IMAGE } from "./media.js";
 import { finishedTurn, openCalls, type RecoveryCall, recoveryNote } from "./recovery.js";
 import { WorkflowTranscript } from "./transcript.js";
 import { agentSdkProblem, CLAUDE_AGENT_SDK, CLAUDE_AGENT_SDK_INSTALL, installedPackage } from "./versions.js";
@@ -66,7 +68,7 @@ export function inputTokens(...reports: (ClaudeUsage | undefined)[]): number | u
 }
 
 interface ToolResult {
-  content: { type: "text"; text: string }[];
+  content: ClaudeToolContent[];
   isError?: boolean;
 }
 
@@ -115,6 +117,7 @@ export interface ClaudeTurnDeps {
   sdk?: () => Promise<ClaudeSdk>;
   env?: Record<string, string | undefined>;
   credentials?: ClaudeCredentials;
+  artifacts?: ArtifactTarget;
 }
 
 const MCP_SERVER = "teve";
@@ -131,6 +134,8 @@ export function claudeEffort(
 
 const TOOLS_NOTE = `Your only tools are this agent's, the ${TOOL_PREFIX} tools; you have no shell, file, search or web tools of your own.`;
 const NO_TOOLS_NOTE = "You have no tools in this session: no shell, file, search or web tools. Answer from the conversation.";
+
+const FILES_LOST_NOTE = "You have not seen the files of this result. To see one, call the tool again.";
 
 const BARRIER_MS = 10_000;
 export const CLAUDE_TOOL_CONCURRENCY = 4;
@@ -264,8 +269,6 @@ function loadMcp(): McpParts {
 
 const errorResult = (text: string): ToolResult => ({ content: [{ type: "text", text }], isError: true });
 
-const IMAGE = /^image\/(png|jpeg|gif|webp)$/;
-
 function promptContent(parts: readonly ClaudePromptPart[]): string | Record<string, unknown>[] {
   const blocks = parts.map((part): Record<string, unknown> => {
     if (part.type === "text") return { type: "text", text: part.text };
@@ -349,13 +352,14 @@ export async function runClaudeTurn(input: ClaudeTurnInput, deps: ClaudeTurnDeps
     // attempt that still runs, so what this attempt reads next is all that the earlier ones did.
     if (!input.summarize) await send([], 0);
 
+    const media = new ClaudeMedia(deps.artifacts);
     const lines: ClaudeTranscriptLine[] = [];
     for (let from = 0; ; ) {
       const page = await retryWorkflowRpc(
         () => session.query<ClaudeSessionPage, [number]>(CLAUDE_SESSION_QUERY, from),
         context.cancellationSignal
       );
-      for (const batch of page.batches) lines.push(...batch.lines);
+      for (const batch of page.batches) lines.push(...await Promise.all(batch.lines.map((line) => media.hydrate(line))));
       if (page.next >= page.end) break;
       from = page.next;
     }
@@ -368,6 +372,7 @@ export async function runClaudeTurn(input: ClaudeTurnInput, deps: ClaudeTurnDeps
     };
     const activeTranscript = new WorkflowTranscript({
       loaded: lines,
+      dehydrate: (line) => media.dehydrate(line),
       send: input.summarize ? async () => undefined : send,
       onFailure: halt,
     });
@@ -462,7 +467,7 @@ export async function runClaudeTurn(input: ClaudeTurnInput, deps: ClaudeTurnDeps
         const outcome = state.outcome ?? (await outcomeOf({ callId: call.callId, tool: name, input: call.input }));
         if (outcome === undefined) break;
         if (outcome.endsTurn) return { text: "", silent: true };
-        calls.push({ ...call, name, status: outcome.error ? "failed" : "completed", text: outcome.text });
+        calls.push({ ...call, name, status: outcome.error ? "failed" : "completed", text: outcome.content === undefined ? outcome.text : `${outcome.text}\n${FILES_LOST_NOTE}` });
       }
       if (context.cancellationSignal.aborted) throw new CancelledFailure("The turn was cancelled.");
       if (failure !== undefined) throw failure;
@@ -546,7 +551,10 @@ export async function runClaudeTurn(input: ClaudeTurnInput, deps: ClaudeTurnDeps
       // serialize them so concurrent finishers preserve steer delivery order.
       await enqueueSteers(outcome.steer ?? []);
       if (over || abort.signal.aborted) return await new Promise<ToolResult>(() => undefined);
-      return { content: [{ type: "text", text: outcome.text }], ...(outcome.error && { isError: true }) };
+      const content = outcome.content === undefined
+        ? [{ type: "text" as const, text: outcome.text }]
+        : await media.toolContent(outcome.content);
+      return { content, ...(outcome.error && { isError: true }) };
     };
     let server: InstanceType<McpParts["Server"]> | undefined;
     if (mcp !== undefined) {
@@ -783,6 +791,7 @@ export async function runClaudeTurn(input: ClaudeTurnInput, deps: ClaudeTurnDeps
     if (result.subtype === "error_max_turns" && !input.summarize) {
       const wrapTranscript = new WorkflowTranscript({
         loaded: [...activeTranscript.all()],
+        dehydrate: (line) => media.dehydrate(line),
         send,
         onFailure: halt,
       });

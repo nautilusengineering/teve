@@ -9,7 +9,7 @@ import { approvalExempt, isManagedTaskTool } from "./execution/tasks/tools.js";
 import { validChildBinding } from "./execution/tasks/path.js";
 import { CHILD_ADMIT, CHILD_BINDING_QUERY, CHILD_CLOSE, CHILD_EXPIRED, CHILD_INTERACTION, CHILD_INTERACTION_CLOSE, CHILD_PARENT_STEERING_QUERY, CHILD_RESPONSE, CHILD_SETTLE, TASK_BINDING_QUERY, TASK_IDLE_MS, } from "./execution/tasks/types.js";
 import { INLINE_SIGN_IN_CALLBACK_NAME_REQUIRED, INLINE_SIGN_IN_NONCE_PREFIX, INLINE_SIGN_IN_REQUIRED, SIGN_IN_CALLBACK_BYTES, } from "./tool-auth-ref.js";
-import { retainToolMedia, toolMediaHandles } from "./tool-media-ref.js";
+import { artifactLabel, claudeImageHandles, retainToolMedia, toolMediaHandles } from "./tool-media-ref.js";
 import { defineSearchAttributeKey, HandlerUnfinishedPolicy } from "@temporalio/common";
 import { msToNumber } from "@temporalio/common/lib/time.js";
 import * as wf from "@temporalio/workflow";
@@ -946,6 +946,11 @@ export async function agentSession(input) {
     let claude = input.carried?.claude === undefined
         ? undefined
         : claudeKept(input.carried.claude.id, input.carried.claude.batches, input.carried.claude.summary, measuresClaude ? input.carried.claude.contextTokens : undefined);
+    const releaseClaudeImages = (kept) => {
+        const handles = claudeImageHandles(kept?.batches);
+        if (handles.length > 0 && tracksMediaReferences())
+            releaseMedia(handles);
+    };
     let claudeTurn;
     const sessionScope = wf.CancellationScope.current();
     const recordSteering = (held, auth, message) => {
@@ -3451,11 +3456,15 @@ export async function agentSession(input) {
             const output = await new wf.CancellationScope({ cancellable: true, parent: turn.scope }).run(() => run(call.input, call.callId));
             if (manifest?.outputMode === "views-v1" && isToolResultViews(output)) {
                 const shown = output.modelOutput;
+                if (shown.type === "content") {
+                    return {
+                        text: claudeToolText(undefined, shown.value.map((part) => part.type === "text" ? part.text : artifactLabel(part)).join("\n")),
+                        content: shown.value,
+                    };
+                }
                 return {
-                    text: claudeToolText(undefined, shown.type === "content"
-                        ? "The tool finished. The Claude Code harness cannot receive tool media."
-                        : shown.type === "json" ? JSON.stringify(shown.value) : shown.value),
-                    ...((shown.type === "error-text" || shown.type === "content") && { error: true }),
+                    text: claudeToolText(undefined, shown.type === "json" ? JSON.stringify(shown.value) : shown.value),
+                    ...(shown.type === "error-text" && { error: true }),
                 };
             }
             return {
@@ -3535,6 +3544,7 @@ export async function agentSession(input) {
             if (text.trim() === "")
                 throw new Error("The model returned an empty summary of the conversation.");
             const fresh = (claude = claudeKept(wf.uuid4(), [], text));
+            releaseClaudeImages(kept);
             messages.splice(0, messages.length - recent, { role: "user", content: CHECKPOINT_MARKER }, { role: "assistant", content: text });
             pruneAnnouncementsAfterCompaction(messages);
             events.publish({ type: "context.settled", changeId, kind: "compaction", outcome: "completed", stage: "summary-only" });
@@ -3624,6 +3634,7 @@ export async function agentSession(input) {
         tasks?.clear("parent conversation cleared");
         if (tracksMediaReferences())
             releaseMedia([...toolMediaHandles(messages)]);
+        releaseClaudeImages(claude);
         messages.splice(0);
         announcedInstructions.clear();
         compaction = {};
@@ -4012,6 +4023,7 @@ export async function agentSession(input) {
                         // Native turns can resume from the session's messages after Claude Code exits. Claude Code requires its
                         // own transcript to resume.
                         harness = null;
+                        releaseClaudeImages(claude);
                         claude = undefined;
                     }
                     if (harness === "claude-code") {

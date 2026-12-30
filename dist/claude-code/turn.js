@@ -13,6 +13,7 @@ import { CLAUDE_CALL_QUERY, CLAUDE_SESSION_QUERY, CLAUDE_TOOL_UPDATE, CLAUDE_TRA
 import { limitWindows } from "./credentials.js";
 import { claudeEnv, credentialEnv, credentialProblem, nativeModelId } from "./env.js";
 import { TurnInput } from "./input.js";
+import { ClaudeMedia, IMAGE } from "./media.js";
 import { finishedTurn, openCalls, recoveryNote } from "./recovery.js";
 import { WorkflowTranscript } from "./transcript.js";
 import { agentSdkProblem, CLAUDE_AGENT_SDK, CLAUDE_AGENT_SDK_INSTALL, installedPackage } from "./versions.js";
@@ -32,6 +33,7 @@ export function claudeEffort(providerOptions) {
 }
 const TOOLS_NOTE = `Your only tools are this agent's, the ${TOOL_PREFIX} tools; you have no shell, file, search or web tools of your own.`;
 const NO_TOOLS_NOTE = "You have no tools in this session: no shell, file, search or web tools. Answer from the conversation.";
+const FILES_LOST_NOTE = "You have not seen the files of this result. To see one, call the tool again.";
 const BARRIER_MS = 10_000;
 export const CLAUDE_TOOL_CONCURRENCY = 4;
 const DRAIN_MS = 10_000;
@@ -154,7 +156,6 @@ function loadMcp() {
     }
 }
 const errorResult = (text) => ({ content: [{ type: "text", text }], isError: true });
-const IMAGE = /^image\/(png|jpeg|gif|webp)$/;
 function promptContent(parts) {
     const blocks = parts.map((part) => {
         if (part.type === "text")
@@ -235,11 +236,12 @@ export async function runClaudeTurn(input, deps) {
         // attempt that still runs, so what this attempt reads next is all that the earlier ones did.
         if (!input.summarize)
             await send([], 0);
+        const media = new ClaudeMedia(deps.artifacts);
         const lines = [];
         for (let from = 0;;) {
             const page = await retryWorkflowRpc(() => session.query(CLAUDE_SESSION_QUERY, from), context.cancellationSignal);
             for (const batch of page.batches)
-                lines.push(...batch.lines);
+                lines.push(...await Promise.all(batch.lines.map((line) => media.hydrate(line))));
             if (page.next >= page.end)
                 break;
             from = page.next;
@@ -252,6 +254,7 @@ export async function runClaudeTurn(input, deps) {
         };
         const activeTranscript = new WorkflowTranscript({
             loaded: lines,
+            dehydrate: (line) => media.dehydrate(line),
             send: input.summarize ? async () => undefined : send,
             onFailure: halt,
         });
@@ -341,7 +344,7 @@ export async function runClaudeTurn(input, deps) {
                     break;
                 if (outcome.endsTurn)
                     return { text: "", silent: true };
-                calls.push({ ...call, name, status: outcome.error ? "failed" : "completed", text: outcome.text });
+                calls.push({ ...call, name, status: outcome.error ? "failed" : "completed", text: outcome.content === undefined ? outcome.text : `${outcome.text}\n${FILES_LOST_NOTE}` });
             }
             if (context.cancellationSignal.aborted)
                 throw new CancelledFailure("The turn was cancelled.");
@@ -432,7 +435,10 @@ export async function runClaudeTurn(input, deps) {
             await enqueueSteers(outcome.steer ?? []);
             if (over || abort.signal.aborted)
                 return await new Promise(() => undefined);
-            return { content: [{ type: "text", text: outcome.text }], ...(outcome.error && { isError: true }) };
+            const content = outcome.content === undefined
+                ? [{ type: "text", text: outcome.text }]
+                : await media.toolContent(outcome.content);
+            return { content, ...(outcome.error && { isError: true }) };
         };
         let server;
         if (mcp !== undefined) {
@@ -676,6 +682,7 @@ export async function runClaudeTurn(input, deps) {
         if (result.subtype === "error_max_turns" && !input.summarize) {
             const wrapTranscript = new WorkflowTranscript({
                 loaded: [...activeTranscript.all()],
+                dehydrate: (line) => media.dehydrate(line),
                 send,
                 onFailure: halt,
             });
