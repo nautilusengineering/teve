@@ -29,10 +29,10 @@ const paused = (ms: number, signal?: AbortSignal) => sleep(ms, true, { signal })
  * the read gives no item after it.
  */
 export async function* readSessionStream(
-  client: Client, workflowId: string, topics: string[], from: number, signal?: AbortSignal,
+  client: Client, workflowId: string, topics: string[], from: number, signal?: AbortSignal, updateRunId?: string,
 ): AsyncGenerator<WorkflowStreamItem<unknown>> {
   const { payloadConverter } = client.options.loadedDataConverter;
-  const latest = client.workflow.getHandle(workflowId);
+  const latest = client.workflow.getHandle(workflowId, updateRunId);
   let handle: WorkflowHandle = latest;
   let offset = from;
   let lastItemAt = Date.now();
@@ -45,7 +45,7 @@ export async function* readSessionStream(
     if (quiet) {
       if (!(await paused(Math.min(1_000, Math.max(100, (Date.now() - lastItemAt) / 10)), signal))) return;
       const { runId, historyLength, status } = await latest.describe();
-      closed = CLOSED.has(status.name);
+      closed = CLOSED.has(status.name) || (updateRunId !== undefined && status.name === "CONTINUED_AS_NEW");
       if (seen?.runId === runId && seen.historyLength === historyLength) {
         if (closed) return;
         continue;

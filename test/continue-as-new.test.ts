@@ -289,3 +289,28 @@ test("a session that a route created for a caller keeps its owner in the next ru
   expect(await ownedBy(alice)).toMatchObject({ status: "running" });
   expect(await ownedBy(bob)).toBeUndefined();
 });
+
+test("a delayed turn reader cannot consume a later caller's reply across run rotation", async () => {
+  const agent = "waiter";
+  const session = "delayed-reader";
+  const auth = { authenticator: "test", principalType: "user", principalId: "alice", attributes: { tenant: "one" } };
+  const reader = sendMessage(client, {
+    agent, session, auth, text: 'call sleep {"seconds":60}', signal: AbortSignal.timeout(20_000),
+  });
+  const received: SessionOutput[] = [];
+  for await (const event of reader) {
+    received.push(event);
+    if (event.type !== "tool.call") continue;
+    const first = await runId(agent, session);
+    const other = { ...auth, principalId: "bob", attributes: { tenant: "two" } };
+    for (let i = 0; i < 6; i++) {
+      const next = sendMessage(client, { agent, session, auth: other, turnPolicy: "queue", text: "say other caller" });
+      const events: SessionOutput[] = [];
+      for await (const output of next) events.push(output);
+      expect(events.at(-1)).toMatchObject({ type: "turn.end", text: "other caller" });
+    }
+    expect(await runId(agent, session)).not.toBe(first);
+  }
+  expect(JSON.stringify(received)).not.toContain("other caller");
+  expect(received.at(-1)).toMatchObject({ type: "turn.end", text: expect.stringContaining("Stopped early") });
+});

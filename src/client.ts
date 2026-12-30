@@ -208,10 +208,11 @@ async function* readTurn(
   options: SourceOptions<boolean> = {},
   signal?: AbortSignal,
   deliveryId?: string,
+  runId?: string,
 ): AsyncGenerator<SessionOutput<boolean>> {
   const decoder = new TextDecoder();
   let begun = begins === undefined;
-  for await (const item of readSessionStream(client, workflowId, [EVENTS_TOPIC, MODEL_TOPIC], offset, signal)) {
+  for await (const item of readSessionStream(client, workflowId, [EVENTS_TOPIC, MODEL_TOPIC], offset, signal, runId)) {
     if (item.topic === MODEL_TOPIC) {
       if (!begun) continue;
       const output = modelOutput(item.data, decoder, options.includeReasoning);
@@ -387,7 +388,8 @@ export async function* sendMessage(client: Client, options: SendMessageOptions<b
     (event.type === "message.user" && event.id === message.id) ||
     (event.type === "response.submitted" && event.deliveryId === message.id);
   const begins = (event: SessionEvent) => (begun ||= mine(event));
-  const readFrom = (from: number): TurnReader => (signal) => readTurn(client, workflowId, from, begins, options, signal, message.id);
+  const readFrom = (from: number): TurnReader => (signal) =>
+    readTurn(client, workflowId, from, begins, options, signal, message.id, update.workflowRunId);
   // A repeated ID gets the first send's outcome while its message is before `offset` or gone with an earlier run.
   // A new message is in the stream before its outcome, so a reader that lags behind still reads its turn. A failed
   // Query counts as no message, so the outcome is never lost. A message that submitMessage admitted has no outcome:
@@ -513,7 +515,9 @@ export async function* answerQuestion(client: Client, options: AnswerQuestionOpt
       });
     return { offset, update };
   });
-  yield* turnOutputs(update, (signal) => readTurn(client, workflowId, offset, undefined, options, signal), undefined, options.signal);
+  const read: TurnReader = (signal) =>
+    readTurn(client, workflowId, offset, undefined, options, signal, undefined, update.workflowRunId);
+  yield* turnOutputs(update, read, undefined, options.signal);
 }
 
 /**
