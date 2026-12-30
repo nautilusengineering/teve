@@ -1,3 +1,5 @@
+import type { JSONValue } from "ai";
+import type { ToolModelResult } from "../../types.js";
 import type { AgentTask } from "./table.js";
 export declare function taskReceipt(task: AgentTask, started: boolean): string;
 export declare const TASK_WAIT_DESCRIPTION = "Wait silently until a running task produces a <task_result>, a new message arrives, or timeoutSeconds pass (never stops a task). Call sparingly\u2014only when withholding a reply while waiting; otherwise reply now and results still arrive automatically.";
@@ -41,6 +43,7 @@ export declare function taskResultSize(text: string): {
     lines: number;
 };
 export declare function truncateTaskResult(text: string): string;
+export declare function renderModelOutput(output: ToolModelResult): JSONValue;
 export declare function renderTaskResult(id: string, tool: string, status: string, output: unknown): {
     bytes: number;
     lines: number;
