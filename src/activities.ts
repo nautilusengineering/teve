@@ -16,6 +16,7 @@ import { fromJSONSchema } from "zod";
 import { approvalExempt, isManagedTaskTool, isTaskRead } from "./execution/tasks/tools.js";
 import { delegatedActivities } from "./subagents/session.js";
 import { agentModelValidationSchema } from "./execution/tasks/schema.js";
+import { remoteActivities } from "./subagents/http.js";
 import { isInternalAgent } from "./subagents/discovery.js";
 import { validChildBinding } from "./execution/tasks/path.js";
 import { CHILD_BINDING_QUERY, TASK_IDLE_MS, type ChildBinding } from "./execution/tasks/types.js";
@@ -668,6 +669,9 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
           memos: agent.dynamicConnectionSources.map((file) => [file, memos?.forSource(file)]),
         }
       : undefined;
+    const delegation = agent.manifest.tasks?.dynamic && (tool.workflow === "agent" || tool.workflow === "program")
+      ? agent.manifest.tasks.targets.filter((target) => tool.workflow === "program" || target.name === tool.name)
+      : undefined;
     const deferredMeta =
       deferredEntries !== undefined && deferredEntries.length > 0
         ? dynamicConnectionMeta !== undefined
@@ -686,7 +690,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
       version: offeringVersion(
         declaration, source, memos?.forSource(source), sourceDigest, skills,
         bundleDigest === undefined && policyDigest === undefined ? undefined : executable,
-        deferredMeta,
+        delegation ?? deferredMeta,
       ),
     };
   }
@@ -982,7 +986,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
     const added = await Promise.all(
       [...tools].map(async ([toolName, tool]) => {
         const { $schema: _dialect, ...inputSchema } = (await tool.schema.jsonSchema) as Record<string, unknown>;
-        const endsTurn = endsTurnMode(tool.definition, agent.specialist === undefined);
+        const endsTurn = endsTurnMode(tool.definition, agent.specialist === undefined && agent.dynamicSpecialist === undefined);
         return {
           name: toolName,
           description: endsTurnDescription(tool.definition.description, endsTurn === true),
@@ -2208,6 +2212,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
     },
 
     ...delegatedActivities(registry, checkedOffering),
+    ...remoteActivities(registry, checkedOffering),
 
     async endSandbox(args: EndSandboxInput): Promise<void> {
       await sandboxOf(args.agent, args.session)?.end(args.sandboxSession, args.session, args.reason);

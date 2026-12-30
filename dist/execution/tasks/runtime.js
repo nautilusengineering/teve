@@ -13,6 +13,31 @@ const { admitChild, closeChild, resolveChildModel } = wf.proxyActivities({
     scheduleToCloseTimeout: "20 seconds",
     retry: { maximumAttempts: 3 },
 });
+const { admitRemoteChild, probeRemoteCreate } = wf.proxyActivities({
+    startToCloseTimeout: "15 seconds",
+    scheduleToCloseTimeout: "25 seconds",
+    retry: { maximumAttempts: 1 },
+});
+const retryRemoteCreate = wf.proxyActivities({
+    startToCloseTimeout: "10 seconds",
+    scheduleToCloseTimeout: "35 seconds",
+    retry: { initialInterval: "1 second", maximumAttempts: 3 },
+}).admitRemoteChild;
+const { waitRemoteChild } = wf.proxyActivities({
+    startToCloseTimeout: "16 minutes",
+    scheduleToCloseTimeout: "16 minutes",
+    heartbeatTimeout: "8 seconds",
+    retry: { initialInterval: "1 second", maximumInterval: "10 seconds" },
+});
+const { closeRemoteChild } = wf.proxyActivities({
+    startToCloseTimeout: "12 seconds",
+    scheduleToCloseTimeout: "25 seconds",
+    retry: { maximumAttempts: 2 },
+});
+const remoteFailure = (error) => {
+    const cause = error instanceof wf.ActivityFailure ? error.cause : error;
+    return cause instanceof wf.ApplicationFailure ? cause.message : "The remote agent request could not be confirmed. The outcome is unknown.";
+};
 const MAX_CALLS_PER_TURN = 48;
 const MAX_MANAGED_HISTORY_BYTES = 32 * 1024 * 1024;
 function childAuth(auth) {
@@ -52,6 +77,7 @@ export async function reportChildOutcome(admitted, outcome, outputOf, usage) {
 }
 export class TaskRuntime {
     info;
+    recordRemoteUsage;
     table;
     results = [];
     offeredResults = [];
@@ -60,6 +86,7 @@ export class TaskRuntime {
     hasStarted;
     pending = new Map();
     cleanup = new Set();
+    remoteWaits = new Map();
     timers = new Map();
     pauses = new Map();
     oneShot = new Map();
@@ -67,8 +94,9 @@ export class TaskRuntime {
     programHistory = 0;
     callsThisTurn = 0;
     historyAtTurnStart = 0;
-    constructor(carried, info, publish) {
+    constructor(carried, info, publish, recordRemoteUsage) {
         this.info = info;
+        this.recordRemoteUsage = recordRemoteUsage;
         this.table = new TaskTable(carried);
         this.hasStarted = carried?.started === true || (carried !== undefined && carried.idle.length + carried.terminal.length > 0);
         this.publish = (event) => {
@@ -180,7 +208,7 @@ export class TaskRuntime {
         const task = input.taskId === undefined
             ? [...this.table.working(), ...this.table.idle()].find(({ binding }) => binding.childId === input.childId && binding.parent.callId === input.callId)
             : this.table.get(input.taskId);
-        if (task?.opened && !this.idleExpired(task) && task.owner === input.owner &&
+        if (task?.opened && !task.remoteHttp && !this.idleExpired(task) && task.owner === input.owner &&
             (input.initiator === undefined || task.initiator === input.initiator)) {
             return { binding: task.binding, status: task.calls.length > 0 ? "working" : "idle" };
         }
@@ -210,7 +238,7 @@ export class TaskRuntime {
                 else {
                     this.table.end(task, "completed");
                     this.publish({ type: "task.ended", taskId: task.binding.taskId, outcome: "completed" });
-                    this.close(task.binding);
+                    this.close(task);
                 }
             }
         }
@@ -229,8 +257,10 @@ export class TaskRuntime {
             throw new Error("A delegated request needs a message.");
         const started = input.taskId === undefined;
         const task = started ? oneShot ?? this.create(target, callId, owner, initiator, request.agent) : this.owned(input.taskId, identity, target.name);
-        if (task === undefined || task.target.agent !== target.agent || (!started && task.oneShot))
+        if (task === undefined || task.target.agent !== target.agent || (!started && task.oneShot) ||
+            task.binding.route !== target.route || task.binding.specialistModel !== target.specialistModel || task.remoteHttp !== target.remoteHttp) {
             throw new Error("UNKNOWN_TASK: no matching task is available.");
+        }
         if (!started && this.hasQueuedResult(task.binding.taskId))
             throw new Error("The task has an unread result. Wait for it before resuming.");
         if (!started && this.idleExpired(task)) {
@@ -298,6 +328,8 @@ export class TaskRuntime {
                 throw new Error(`The "${target.name}" tool does not offer a model input.`);
             }
         }
+        if (task.remoteHttp && task.calls.length > 0)
+            throw new Error("Wait for this remote task before sending another message.");
         if (task.calls.length === 0)
             this.checkProgramCapacity();
         const call = this.table.admit(task, callId, Date.now() + TASK_CALL_MS);
@@ -321,7 +353,7 @@ export class TaskRuntime {
             if (provenance !== undefined && utf8Length(JSON.stringify(provenance)) > 16 * 1024) {
                 throw new Error("The delegated turn's identity exceeds its input limit.");
             }
-            await admitChild(target.agent, {
+            const admission = {
                 binding, sequence: call.sequence, callId, message: input.message, auth: childAuth(identity.current),
                 ...(provenance !== undefined && { turnAuth: provenance }),
                 ...(schedule !== undefined && { schedule }),
@@ -329,7 +361,23 @@ export class TaskRuntime {
                 ...(input.outputSchema !== undefined && { outputSchema: input.outputSchema }),
                 ...(task.oneShot && { oneShot: true }),
                 ...(live && { live }),
-            }, request);
+            };
+            if (task.remoteHttp && wf.patched("http-remote-subagent-activities")) {
+                const next = task.remote?.next ?? 0;
+                const args = [target.agent, admission, { ...request, input: null }];
+                const create = task.remote === undefined && wf.patched("idempotent-http-remote-create");
+                const scope = create ? await probeRemoteCreate(...args) : undefined;
+                if (this.table.get(binding.taskId) !== task)
+                    throw new Error("The delegated task was cancelled.");
+                const delivery = scope !== undefined ? await retryRemoteCreate(...args, undefined, scope) :
+                    create ? await admitRemoteChild(...args, undefined, false) : await admitRemoteChild(...args, task.remote);
+                task.remote = { sessionId: delivery.sessionId, destination: delivery.destination, next };
+                if (this.table.get(binding.taskId) === task)
+                    this.followRemote(task, request.agent, admission, delivery, next);
+            }
+            else {
+                await admitChild(target.agent, admission, request);
+            }
             if (this.table.get(binding.taskId) === task)
                 this.open(task);
         });
@@ -346,13 +394,34 @@ export class TaskRuntime {
             return taskReceipt(task, started);
         }
         catch (error) {
-            this.end(task, "failed", "The delegated session could not accept the request.");
+            this.end(task, "failed", task.remoteHttp ? remoteFailure(error) : "The delegated session could not accept the request.");
             throw error;
         }
         finally {
             if (this.pending.get(binding.taskId) === admit)
                 this.pending.delete(binding.taskId);
         }
+    }
+    followRemote(task, parent, admission, delivery, next) {
+        const { binding } = task;
+        const scope = new wf.CancellationScope();
+        this.remoteWaits.set(binding.taskId, scope);
+        const call = { binding, callId: admission.callId, sequence: admission.sequence };
+        void scope.run(async () => {
+            try {
+                const result = await waitRemoteChild(parent, task.target.agent, binding, delivery, next);
+                task.remote.next = result.next;
+                const usage = this.settle({ ...call, outcome: result.outcome, usage: result.usage });
+                this.recordRemoteUsage?.(usage);
+            }
+            catch (error) {
+                if (!wf.isCancellation(error))
+                    this.settle({ ...call, outcome: { type: "error", message: remoteFailure(error) } });
+            }
+            finally {
+                this.remoteWaits.delete(binding.taskId);
+            }
+        });
     }
     create(target, callId, owner, initiator, parentAgent) {
         const taskId = wf.uuid4();
@@ -361,11 +430,14 @@ export class TaskRuntime {
         return {
             binding: {
                 version: 1, taskId, childId,
+                ...(target.route !== undefined && { route: target.route }),
+                ...(target.specialistModel !== undefined && { specialistModel: target.specialistModel }),
                 parent: { sessionId: this.info.workflowId, callId },
                 parentRunId: this.info.firstExecutionRunId,
                 workflowId: taskWorkflowId(this.info.firstExecutionRunId, childId),
             },
             target: { name: target.name, agent: target.agent },
+            ...(target.remoteHttp && { remoteHttp: true }),
             streamParent: sessionNameOfWorkflowId(parent, parentAgent),
             owner, initiator, sequence: 0, touched: Date.now(), opened: false, calls: [],
         };
@@ -374,6 +446,8 @@ export class TaskRuntime {
         if (task.opened)
             return;
         task.opened = true;
+        if (task.remoteHttp)
+            return;
         const { binding } = task;
         this.publish({
             type: "child.opened", name: task.target.name, sessionId: binding.childId,
@@ -505,13 +579,23 @@ export class TaskRuntime {
             ? { type: "task.ended", taskId: binding.taskId, outcome, error: reason }
             : { type: "task.ended", taskId: binding.taskId, outcome, reason });
         if (close)
-            this.close(binding);
+            this.close(task, outcome === "cancelled" || outcome === "failed");
     }
-    close(binding) {
+    close(task, cancel = false) {
+        const { binding } = task;
+        this.remoteWaits.get(binding.taskId)?.cancel();
         const pending = this.pending.get(binding.taskId);
         const closed = wf.CancellationScope.nonCancellable(async () => {
             await pending?.catch(() => undefined);
-            await closeChild(binding);
+            if (task.remoteHttp) {
+                if (task.remote !== undefined) {
+                    const { agent } = task.target;
+                    await closeRemoteChild(agent.slice(0, agent.lastIndexOf("/subagents/")), agent, binding, task.remote, cancel);
+                }
+            }
+            else {
+                await closeChild(binding);
+            }
         }).catch(() => wf.log.warn("teve could not close a delegated session", { taskId: binding.taskId }));
         this.cleanup.add(closed);
         void closed.finally(() => this.cleanup.delete(closed));

@@ -3,6 +3,9 @@ import { createToolClaim } from "./shared.js";
 import { Client } from "./vendor/eve/client/client.js";
 import { createEveSessionRoutePath, EVE_SESSION_ROUTE_PATH } from "./vendor/eve/protocol/routes.js";
 export { SessionStore } from "./vendor/eve/client/session-store.js";
+export const TEVE_CREATE_OPERATION_PATH = `${EVE_SESSION_ROUTE_PATH}/operations`;
+export const TEVE_CREATE_OPERATION_ID = "x-teve-operation-id";
+export const TEVE_CREATE_OPERATION_SCOPE = "x-teve-operation-scope";
 /** Make one secret for each interaction and retain it through retries. */
 export { createToolClaim };
 /** The client-tool routes use the same auth and header resolution as eve's HTTP client. */

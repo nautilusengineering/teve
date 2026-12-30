@@ -1407,7 +1407,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
     if (event.type === "task.ended") interactions.closeRelays(event.taskId);
     events.publish(event);
   };
-  let tasks = input.carried?.tasks === undefined ? undefined : new TaskRuntime(input.carried.tasks, info, publishTask);
+  let tasks = input.carried?.tasks === undefined ? undefined : new TaskRuntime(input.carried.tasks, info, publishTask, recordUsage);
   let taskIdentity: TurnIdentity | undefined;
   let beginForeground: (() => void) | undefined;
   let taskCatalog: AgentManifest["tasks"];
@@ -2987,8 +2987,8 @@ export async function agentSession(input: SessionInput): Promise<void> {
     },
     workingTasks: () => tasks?.working() === true,
     async runTaskTool(manifest, request, startTask, programTools, offeredTasks) {
-      const targets = offeredTasks?.targets ?? taskCatalog?.targets;
-      const offeredIdentity = offeredTasks?.dynamicModels ? taskIdentity : undefined;
+      const targets = offeredTasks?.targets ?? taskCatalog?.targets ?? [];
+      const offeredIdentity = offeredTasks?.dynamicModels || offeredTasks?.dynamic ? taskIdentity : undefined;
       const offeredSchedule = taskSchedule;
       const value = request.input;
       if (tasks === undefined || taskIdentity === undefined) throw new Error("Managed tasks are unavailable in this turn.");
@@ -3007,7 +3007,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
           throw new Error("The program was interrupted by a steering message.");
         }
         return await executeProgramTool(manifest.program, (value as { js: string }).js, request, {
-          runtime: tasks, identity: taskIdentity, targets: targets ?? [], schedule: taskSchedule,
+          runtime: tasks, identity: taskIdentity, targets, schedule: taskSchedule,
           ask: (call, question) => tools.ask(
             { ...call, ...(wf.patched("clean-up-program-prompts") && { program: true }) }, question, true,
           ),
@@ -3022,7 +3022,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
             : beginForeground !== undefined) && { pinToolWork }),
           ...(request.approval !== undefined && {
             async callAgent(callId, host) {
-              const target = targets?.find(({ name }) => name === host.target);
+              const target = targets.find(({ name }) => name === host.target);
               if (target === undefined) throw new Error("This subagent is unavailable.");
               let started = false;
               let requested = false;
@@ -3055,7 +3055,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
           }),
         });
       }
-      const target = targets?.find(({ name, exposed }) => exposed && name === manifest.name);
+      const target = targets.find(({ name, exposed }) => exposed && name === manifest.name);
       if (target === undefined) throw new Error("This subagent was not offered for the turn.");
       return await tasks.admit(target, request.callId, value as { message: string; taskId?: string; model?: string; reasoning?: string }, taskIdentity, request, taskSchedule, undefined, startTask, liveDelegation(), childTurnAuth);
     },
@@ -5103,7 +5103,11 @@ export async function agentSession(input: SessionInput): Promise<void> {
           continue;
         }
         const text = subscriptionEvent === undefined ? await accept(message) : message.text;
-        if (initiator === undefined) initiator = admission?.turnAuth === undefined ? currentTurnAuth() : admission.turnAuth.initiator;
+        if (initiator === undefined) {
+          initiator = admission?.turnAuth === undefined
+            ? (message.initiatorAuth ?? currentTurnAuth())
+            : admission.turnAuth.initiator;
+        }
         if (batch.length > 1) batchCallers.push(messageCaller(message));
         messages.push(...(message.history ?? []).map((entry) => ({
           role: entry.role,
@@ -5200,7 +5204,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
             }
           }
           const beginTasks = (identity = turnIdentity(messageCaller(batch[batch.length - 1]!))) => {
-            tasks ??= new TaskRuntime(undefined, info, publishTask);
+            tasks ??= new TaskRuntime(undefined, info, publishTask, recordUsage);
             taskIdentity = identity;
             taskCatalog = agent.tasks;
             taskSchedule = schedule;
@@ -5210,7 +5214,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
             tasks.beginTurn(agent.tasks?.historyBytes, retainTaskResults);
           };
           if (!directReply && new Set(batchCallers.map(taskOwner)).size <= 1) {
-            if (hasProgram || tasks !== undefined || agent.tasks?.dynamicModels || agent.tasks?.targets.some(({ exposed }) => exposed)) beginTasks();
+            if (hasProgram || tasks !== undefined || agent.tasks?.dynamic || agent.tasks?.dynamicModels || agent.tasks?.targets.some(({ exposed }) => exposed)) beginTasks();
             const canDetach = hasProgram || agent.dynamicDefinitions?.perStep || agent.tools.some((tool) =>
               tool.authoredWorkflow || tool.builtinBash || tool.deferredTargets?.some((target) => target.authoredWorkflow)
             );
@@ -5651,6 +5655,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
                         } }),
                       })),
                   };
+                  if (taskCatalog?.dynamic || taskCatalog?.dynamicModels) taskCatalog = effective.tasks;
                   protect(effective);
                   const stepAnnouncements = pendingUserInstructions(turnInstructions(effective));
                   if (stepNumber === 0 && stepAnnouncements.at(-1)?.key === PROMPT_CACHE_ANNOUNCEMENT_KEY) {

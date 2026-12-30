@@ -1,5 +1,5 @@
 import type { SessionAuthContext } from "../../channels/shims/channel.js";
-import type { ChildBinding, ChildSettlement, TaskTarget } from "./types.js";
+import type { ChildBinding, ChildSettlement, RemoteSession, TaskTarget } from "./types.js";
 export declare const MAX_WORKING_TASKS = 32;
 export declare const MAX_OUTSTANDING_CALLS = 4;
 export declare const MAX_IDLE_TASKS = 10;
@@ -23,6 +23,10 @@ export interface AgentTask {
     touched: number;
     opened: boolean;
     oneShot?: true;
+    remoteHttp?: true;
+    remote?: RemoteSession & {
+        next: number;
+    };
     calls: TaskCall[];
 }
 type TerminalTask = {

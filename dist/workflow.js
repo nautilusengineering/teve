@@ -1096,7 +1096,7 @@ export async function agentSession(input) {
             interactions.closeRelays(event.taskId);
         events.publish(event);
     };
-    let tasks = input.carried?.tasks === undefined ? undefined : new TaskRuntime(input.carried.tasks, info, publishTask);
+    let tasks = input.carried?.tasks === undefined ? undefined : new TaskRuntime(input.carried.tasks, info, publishTask, recordUsage);
     let taskIdentity;
     let beginForeground;
     let taskCatalog;
@@ -2649,8 +2649,8 @@ export async function agentSession(input) {
         },
         workingTasks: () => tasks?.working() === true,
         async runTaskTool(manifest, request, startTask, programTools, offeredTasks) {
-            const targets = offeredTasks?.targets ?? taskCatalog?.targets;
-            const offeredIdentity = offeredTasks?.dynamicModels ? taskIdentity : undefined;
+            const targets = offeredTasks?.targets ?? taskCatalog?.targets ?? [];
+            const offeredIdentity = offeredTasks?.dynamicModels || offeredTasks?.dynamic ? taskIdentity : undefined;
             const offeredSchedule = taskSchedule;
             const value = request.input;
             if (tasks === undefined || taskIdentity === undefined)
@@ -2672,7 +2672,7 @@ export async function agentSession(input) {
                     throw new Error("The program was interrupted by a steering message.");
                 }
                 return await executeProgramTool(manifest.program, value.js, request, {
-                    runtime: tasks, identity: taskIdentity, targets: targets ?? [], schedule: taskSchedule,
+                    runtime: tasks, identity: taskIdentity, targets, schedule: taskSchedule,
                     ask: (call, question) => tools.ask({ ...call, ...(wf.patched("clean-up-program-prompts") && { program: true }) }, question, true),
                     publish: events.publish,
                     cancelled: () => running?.cancelledBy !== undefined,
@@ -2685,7 +2685,7 @@ export async function agentSession(input) {
                         : beginForeground !== undefined) && { pinToolWork }),
                     ...(request.approval !== undefined && {
                         async callAgent(callId, host) {
-                            const target = targets?.find(({ name }) => name === host.target);
+                            const target = targets.find(({ name }) => name === host.target);
                             if (target === undefined)
                                 throw new Error("This subagent is unavailable.");
                             let started = false;
@@ -2721,7 +2721,7 @@ export async function agentSession(input) {
                     }),
                 });
             }
-            const target = targets?.find(({ name, exposed }) => exposed && name === manifest.name);
+            const target = targets.find(({ name, exposed }) => exposed && name === manifest.name);
             if (target === undefined)
                 throw new Error("This subagent was not offered for the turn.");
             return await tasks.admit(target, request.callId, value, taskIdentity, request, taskSchedule, undefined, startTask, liveDelegation(), childTurnAuth);
@@ -4752,8 +4752,11 @@ export async function agentSession(input) {
                     continue;
                 }
                 const text = subscriptionEvent === undefined ? await accept(message) : message.text;
-                if (initiator === undefined)
-                    initiator = admission?.turnAuth === undefined ? currentTurnAuth() : admission.turnAuth.initiator;
+                if (initiator === undefined) {
+                    initiator = admission?.turnAuth === undefined
+                        ? (message.initiatorAuth ?? currentTurnAuth())
+                        : admission.turnAuth.initiator;
+                }
                 if (batch.length > 1)
                     batchCallers.push(messageCaller(message));
                 messages.push(...(message.history ?? []).map((entry) => ({
@@ -4839,7 +4842,7 @@ export async function agentSession(input) {
                         }
                     }
                     const beginTasks = (identity = turnIdentity(messageCaller(batch[batch.length - 1]))) => {
-                        tasks ??= new TaskRuntime(undefined, info, publishTask);
+                        tasks ??= new TaskRuntime(undefined, info, publishTask, recordUsage);
                         taskIdentity = identity;
                         taskCatalog = agent.tasks;
                         taskSchedule = schedule;
@@ -4849,7 +4852,7 @@ export async function agentSession(input) {
                         tasks.beginTurn(agent.tasks?.historyBytes, retainTaskResults);
                     };
                     if (!directReply && new Set(batchCallers.map(taskOwner)).size <= 1) {
-                        if (hasProgram || tasks !== undefined || agent.tasks?.dynamicModels || agent.tasks?.targets.some(({ exposed }) => exposed))
+                        if (hasProgram || tasks !== undefined || agent.tasks?.dynamic || agent.tasks?.dynamicModels || agent.tasks?.targets.some(({ exposed }) => exposed))
                             beginTasks();
                         const canDetach = hasProgram || agent.dynamicDefinitions?.perStep || agent.tools.some((tool) => tool.authoredWorkflow || tool.builtinBash || tool.deferredTargets?.some((target) => target.authoredWorkflow));
                         if (canDetach && harness !== "claude-code" && agent.harness !== "claude-code" && wf.patched("background-on-steer")) {
@@ -5307,6 +5310,8 @@ export async function agentSession(input) {
                                                 } }),
                                         })),
                                     };
+                                    if (taskCatalog?.dynamic || taskCatalog?.dynamicModels)
+                                        taskCatalog = effective.tasks;
                                     protect(effective);
                                     const stepAnnouncements = pendingUserInstructions(turnInstructions(effective));
                                     if (stepNumber === 0 && stepAnnouncements.at(-1)?.key === PROMPT_CACHE_ANNOUNCEMENT_KEY) {

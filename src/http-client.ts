@@ -10,6 +10,10 @@ import type { ClientContextValue } from "./channels/eve.js";
 
 export { SessionStore, type ReplaceSessionOptions } from "./vendor/eve/client/session-store.js";
 export type { SessionSnapshot } from "./vendor/eve/client/types.js";
+export const TEVE_CREATE_OPERATION_PATH = `${EVE_SESSION_ROUTE_PATH}/operations`;
+export const TEVE_CREATE_OPERATION_ID = "x-teve-operation-id";
+export const TEVE_CREATE_OPERATION_SCOPE = "x-teve-operation-scope";
+
 export type { ClientToolDeclaration, ClientToolReceipt, ClientToolResult, PendingInteraction };
 
 export interface ClientToolMessageOptions {

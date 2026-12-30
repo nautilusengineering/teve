@@ -10,6 +10,7 @@ import type { ToolArtifactStorage } from "./tool-artifacts.js";
 import type { CompactionStrategy } from "./compaction.js";
 import type { AgentModelOptionsDefinition } from "./prompt-cache.js";
 import type { Harness, StructuredOutput } from "./types.js";
+import type { HeadersValue } from "./vendor/eve/client/types.js";
 import type { MessagePart } from "./vendor/eve/shared/message-content.js";
 import type { RuntimeSandboxSession } from "./vendor/eve/shared/sandbox-session.js";
 import type { ToolModelOutput, ToolModelOutputContext } from "./vendor/eve/tools/model-output.js";
@@ -345,6 +346,39 @@ export interface TeveConfig {
     temporal?: string;
     toolArtifacts?: ToolArtifactStorage;
 }
+export type RemoteAgentUrl = string | (() => string | Promise<string>);
+export type OutboundAuthFn = () => Promise<{
+    readonly headers: Readonly<Record<string, string>>;
+}>;
+export interface RemoteAgentDefinition {
+    readonly auth?: OutboundAuthFn;
+    readonly description: string;
+    readonly forwardPrincipal?: boolean;
+    readonly headers?: HeadersValue;
+    readonly kind: "remote";
+    readonly path: string;
+    readonly tool?: boolean | "deferred";
+    readonly url: RemoteAgentUrl;
+}
+export type RemoteAgentDefinitionInput = Omit<RemoteAgentDefinition, "kind" | "path"> & {
+    readonly path?: string;
+};
+export declare function defineRemoteAgent(input: RemoteAgentDefinitionInput): RemoteAgentDefinition;
+export interface QueueAgentDefinition {
+    description: string;
+    agent: string;
+    taskQueue: string;
+    authorize(auth: SessionAuthContext): boolean;
+    tool?: false;
+}
+export declare function defineQueueAgent(config: QueueAgentDefinition): {
+    description: string;
+    agent: string;
+    taskQueue: string;
+    authorize(auth: SessionAuthContext): boolean;
+    tool?: false;
+    kind: "remote";
+};
 export declare const defineAgent: (config: AgentConfig) => AgentConfig;
 declare const DISABLED_TOOL: unique symbol;
 /** What `disableTool` returns. */

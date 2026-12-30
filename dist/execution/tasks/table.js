@@ -20,7 +20,7 @@ export function taskOwner(auth) {
     return JSON.stringify([principalIdentity(auth), taskAttributes(auth)]);
 }
 export function sameChild(a, b) {
-    return a.version === b?.version && a.parent.sessionId === b.parent?.sessionId && a.parent.callId === b.parent?.callId &&
+    return a.version === b?.version && a.route === b.route && a.specialistModel === b.specialistModel && a.parent.sessionId === b.parent?.sessionId && a.parent.callId === b.parent?.callId &&
         a.parentRunId === b.parentRunId && a.taskId === b.taskId && a.childId === b.childId && a.workflowId === b.workflowId &&
         canonicalJson(a.model ?? null) === canonicalJson(b.model ?? null);
 }

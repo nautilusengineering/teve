@@ -1,6 +1,11 @@
 export type { SessionUsageLimit, SessionUsageLimitConfig, SessionUsageLimitSetting, SessionUsageExceedPolicy, TokenUsage } from "./session-budget.js";
 export type {
   AgentConfig,
+  RemoteAgentDefinition,
+  RemoteAgentDefinitionInput,
+  RemoteAgentUrl,
+  OutboundAuthFn,
+  QueueAgentDefinition,
   CompactionConfig,
   CompactionStrategy,
   DisabledTool,
@@ -32,6 +37,8 @@ export type {
 } from "./define.js";
 export {
   defineAgent,
+  defineRemoteAgent,
+  defineQueueAgent,
   defineConfig,
   defineDynamic,
   defineInstructions,

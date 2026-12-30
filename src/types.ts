@@ -76,6 +76,7 @@ export type WorkflowToolKind = "sleep" | "no_reply" | "ask_question" | "agent" |
 /** A message with the ID that its sender chose. The session answers each ID once. */
 export interface MessageInput {
   capabilities?: { readonly requestInput?: boolean };
+  initiatorAuth?: SessionAuthContext;
   clientTools?: readonly import("./client-tool-schema.js").ClientToolDeclaration[];
   /** Set by the trusted HTTP adapter when the channel enables declarations. */
   clientToolsAllowedByChannel?: true;
@@ -428,6 +429,7 @@ export type DynamicStepSettings = Pick<AgentManifest,
   "compaction" | "modelProfile" | "experimentalCacheAwareWaits" | "providerOptions" | "summaryProviderOptions" | "approvalTimeoutMs">;
 
 export interface DynamicStepDelta {
+  taskTargets?: TaskCatalog["targets"];
   revision?: string;
   settings?: Partial<DynamicStepSettings>;
   clearSettings?: (keyof DynamicStepSettings)[];

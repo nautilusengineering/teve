@@ -13,6 +13,7 @@ export declare function reportChildOutcome(admitted: ChildAdmission, outcome: Ta
 }, usage?: ChildSettlement["usage"]): Promise<void>;
 export declare class TaskRuntime {
     private readonly info;
+    private readonly recordRemoteUsage?;
     private readonly table;
     private readonly results;
     private readonly offeredResults;
@@ -21,6 +22,7 @@ export declare class TaskRuntime {
     hasStarted: boolean;
     private readonly pending;
     private readonly cleanup;
+    private readonly remoteWaits;
     private readonly timers;
     private readonly pauses;
     private readonly oneShot;
@@ -28,7 +30,7 @@ export declare class TaskRuntime {
     private programHistory;
     private callsThisTurn;
     private historyAtTurnStart;
-    constructor(carried: TaskCarry | undefined, info: wf.WorkflowInfo, publish: (event: TaskEvent) => void);
+    constructor(carried: TaskCarry | undefined, info: wf.WorkflowInfo, publish: (event: TaskEvent) => void, recordRemoteUsage?: ((usage: ChildSettlement["usage"]) => void) | undefined);
     beginTurn(recordedHistoryBytes?: number, retainUnread?: boolean): void;
     reserveProgramHistory(bytes: number): void;
     checkProgramCapacity(): void;
@@ -70,6 +72,7 @@ export declare class TaskRuntime {
         files?: readonly FileRef[];
         outputSchema?: Record<string, unknown>;
     }, identity: TurnIdentity, request: RunToolInput, schedule?: SessionSchedule, oneShot?: AgentTask, startTask?: (taskId: string) => void, live?: ChildAdmission["live"], turnAuth?: () => ChildTurnAuth | undefined): Promise<string>;
+    private followRemote;
     private create;
     private open;
     private activeCall;

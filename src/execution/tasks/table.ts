@@ -2,7 +2,7 @@ import type { SessionAuthContext } from "../../channels/shims/channel.js";
 import { canonicalJson, utf8Length } from "../../shared.js";
 import { principalIdentity } from "../../vendor/eve/shared/principal-identity.js";
 import { renderTooManyTasksError } from "./render.js";
-import type { ChildBinding, ChildSettlement, TaskTarget } from "./types.js";
+import type { ChildBinding, ChildSettlement, RemoteSession, TaskTarget } from "./types.js";
 
 export const MAX_WORKING_TASKS = 32;
 export const MAX_OUTSTANDING_CALLS = 4;
@@ -26,7 +26,7 @@ export function taskOwner(auth: SessionAuthContext | null): string {
 }
 
 export function sameChild(a: ChildBinding, b: ChildBinding | undefined | null): boolean {
-  return a.version === b?.version && a.parent.sessionId === b.parent?.sessionId && a.parent.callId === b.parent?.callId &&
+  return a.version === b?.version && a.route === b.route && a.specialistModel === b.specialistModel && a.parent.sessionId === b.parent?.sessionId && a.parent.callId === b.parent?.callId &&
     a.parentRunId === b.parentRunId && a.taskId === b.taskId && a.childId === b.childId && a.workflowId === b.workflowId &&
     canonicalJson(a.model ?? null) === canonicalJson(b.model ?? null);
 }
@@ -48,6 +48,8 @@ export interface AgentTask {
   touched: number;
   opened: boolean;
   oneShot?: true;
+  remoteHttp?: true;
+  remote?: RemoteSession & { next: number };
   calls: TaskCall[];
 }
 

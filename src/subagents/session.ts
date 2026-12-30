@@ -7,6 +7,8 @@ import type { AgentRegistry, LoadedAgent } from "../loader.js";
 import { SESSION_WORKFLOW } from "../types.js";
 import { isInternalAgent, requireNativeTasks } from "./discovery.js";
 import { canonicalJson } from "../shared.js";
+import { allowsRemote, routeId } from "./definition.js";
+import { validChildBinding } from "../execution/tasks/path.js";
 import { sameChild, taskOwner } from "../execution/tasks/table.js";
 import { CHILD_ADMIT, CHILD_CLOSE, CHILD_PARENT_STEERING_QUERY, type ChildAdmission, type ChildBinding, type ChildCall, type ChildSteering } from "../execution/tasks/types.js";
 
@@ -37,13 +39,17 @@ export function delegatedActivities(registry: AgentRegistry, checkedOffering: (r
     async admitChild(agent: string, admission: ChildAdmission, request: RunToolInput): Promise<void> {
       const { client, info } = Context.current();
       const { binding, sequence } = admission;
-      if (binding.parent.sessionId !== info.workflowExecution?.workflowId || !isInternalAgent(agent)) {
+      if (binding.parent.sessionId !== info.workflowExecution?.workflowId || !isInternalAgent(agent) ||
+          !validChildBinding(binding, binding.workflowId)) {
         throw ApplicationFailure.nonRetryable("Invalid delegated session binding.");
       }
       const { parent, target } = await offeredTarget(agent, request);
       const { model } = binding;
       const dynamicCopy = parent.manifest.tasks?.dynamicModels && target.name === "agent";
-      if (dynamicCopy && taskOwner(request.turn?.auth ?? null) !== taskOwner(admission.auth)) {
+      if (target.remoteHttp || target.route !== binding.route || target.specialistModel !== binding.specialistModel ||
+          (parent.manifest.tasks?.dynamic && !request.offering) ||
+          ((parent.manifest.tasks?.dynamic || dynamicCopy) &&
+            taskOwner(request.turn?.auth ?? null) !== taskOwner(admission.auth))) {
         throw ApplicationFailure.nonRetryable("This subagent is no longer available.");
       }
       const recordedSelection = typeof model === "object" && model.selection !== undefined;
@@ -57,14 +63,22 @@ export function delegatedActivities(registry: AgentRegistry, checkedOffering: (r
         throw ApplicationFailure.nonRetryable("The selected model is no longer available for delegation.");
       }
       requireNativeTasks(parent.manifest.harness);
-      requireNativeTasks(registry.get(agent).manifest.harness);
+      const route = parent.remoteAgents?.get(agent);
+      if (route) {
+        if (routeId(route) !== binding.route || !allowsRemote(route, admission.auth)) {
+          throw ApplicationFailure.nonRetryable("This remote subagent is unavailable.");
+        }
+      } else {
+        if (binding.route !== undefined) throw ApplicationFailure.nonRetryable("This remote subagent is unavailable.");
+        requireNativeTasks(registry.get(agent).manifest.harness);
+      }
       const handle = client.workflow.getHandle(binding.workflowId);
       try {
         if (sequence === 1) {
           await client.workflow.signalWithStart(SESSION_WORKFLOW, {
             workflowId: binding.workflowId,
-            taskQueue: info.taskQueue,
-            args: [{ agent, child: binding }],
+            taskQueue: route?.taskQueue ?? info.taskQueue,
+            args: [{ agent: route?.agent ?? agent, child: binding }],
             signal: CHILD_ADMIT,
             signalArgs: [admission],
             memo: { [MEMO]: binding },
