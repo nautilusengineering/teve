@@ -6,6 +6,7 @@ import type { ModelCall, ModelPart, ModelResult } from "../src/model-activity.js
 import { defineModel, isDefinedModel, modelSignInName, type DefinedModel } from "../src/model-credentials.js";
 import { callCredentialedModel, type CredentialedModelAttempt, type CredentialedModelCall } from "../src/credentialed-model-activity.js";
 import { modelRetryDelay } from "../src/model-retry.js";
+import { MODEL_RESTART } from "../src/types.js";
 import { setupModelActivity as setup } from "./model-activity-harness.js";
 
 const usage = {
@@ -452,11 +453,13 @@ const key = { id: "mock", authKey: "account" };
 
 function credentialed(definition: DefinedModel, fallback = streaming(finish)) {
   const { environment, published } = setup(fallback);
-  const run = (caller: CredentialedModelCall["caller"] = user, streamingTopic?: string, steered?: true): Promise<CredentialedModelAttempt> =>
+  const run = (
+    caller: CredentialedModelCall["caller"] = user, streamingTopic?: string, steered?: true, retry: CredentialedModelCall["retry"] = {},
+  ): Promise<CredentialedModelAttempt> =>
     environment.run<[], CredentialedModelAttempt, () => Promise<CredentialedModelAttempt>>(async () => await callCredentialedModel({
       agent: "mock", modelId: definition.id, credential: { name: modelSignInName(definition), revision: "rev" },
       callId: "turn:model:1", snapshot: "turn:opening", turn: { id: "turn", auth: caller, now: 0 },
-      modelCall: { options, streamingTopic }, caller, steered,
+      modelCall: { options, streamingTopic }, caller, steered, counted: {}, retry,
     }, definition, model => wrapLanguageModel({ model, middleware: [] }), undefined));
   return { run, environment, published };
 }
@@ -519,17 +522,22 @@ test("credentialed streams omit raw payloads and reject secret-bearing events in
   const { result } = await run(user, "model");
   expect(result?.content).toEqual([{ type: "text", text: "hello" }]);
   expect(JSON.stringify(result)).not.toContain(token);
+  const refused = async () => {
+    const failure = await run(user, "model").catch((error: unknown) => error as ApplicationFailure);
+    expect(failure).toMatchObject({ type: "MODEL_CALL_FAILED", nonRetryable: true });
+    expect(JSON.stringify([(failure as ApplicationFailure).message, (failure as ApplicationFailure).details])).not.toContain(token);
+  };
   parts.splice(0, parts.length, { type: "error", error: token });
-  expect(await run(user, "model")).toMatchObject({ failure: { code: "MODEL_CALL_FAILED" } });
+  await refused();
   parts.splice(0, parts.length,
     { type: "text-start", id: "a" },
     { type: "text-delta", id: "a", delta: token.slice(0, 5) },
     { type: "text-delta", id: "a", delta: token.slice(5) },
     { type: "text-end", id: "a" }, finish);
-  expect(await run(user, "model")).toMatchObject({ failure: { code: "MODEL_CALL_FAILED" } });
+  await refused();
   expect(published.flatMap(({ part }) => typeof part === "object" && part !== null && "delta" in part ? [part.delta] : [])).toEqual(["hello"]);
   expect(JSON.stringify(published)).not.toContain(token);
-  expect(heartbeats.mock.calls.every(args => args.length < 2 && args[0] === undefined)).toBe(true);
+  expect(JSON.stringify(heartbeats.mock.calls)).not.toContain(token);
 });
 
 test("a user model refuses absent, invalid and steered callers before reading a token", async () => {
@@ -558,12 +566,12 @@ test("a user model refuses absent, invalid and steered callers before reading a 
   create.mockImplementationOnce(() => new MockLanguageModelV4({
     doGenerate: async () => { throw new Error(secret); },
   }));
-  const failed = await run();
-  expect(failed).toMatchObject({ failure: { code: "MODEL_CALL_FAILED" } });
-  expect(JSON.stringify(failed)).not.toContain(secret);
+  const failed = await run().catch((error: unknown) => error as ApplicationFailure);
+  expect(failed).toMatchObject({ type: "MODEL_CALL_FAILED", nonRetryable: true });
+  expect(JSON.stringify([(failed as ApplicationFailure).message, (failed as ApplicationFailure).details])).not.toContain(secret);
 });
 
-test("a provider 401 evicts and resolves once before retrying without exposing the rejected token", async () => {
+test("a provider 401 asks the workflow to renew, and the renewed call evicts once without exposing the rejected token", async () => {
   const rejected = "rejected-fixture-secret";
   const next = "renewed-fixture-secret";
   const evict = vi.fn();
@@ -572,11 +580,15 @@ test("a provider 401 evicts and resolves once before retrying without exposing t
     ? [{ type: "error", error: Object.assign(new Error(token), { statusCode: 401 }) }] as ModelPart[]
     : [finish])));
   const { run, published } = credentialed(defineModel({ ...key, auth: { getToken, evict }, create }));
-  expect(await run(user, "model")).toHaveProperty("result");
+  const expired = await run(user, "model");
+  expect(expired).toMatchObject({ renew: true });
+  expect(JSON.stringify(expired)).not.toContain(rejected);
+  expect(evict).not.toHaveBeenCalled();
+  expect(await run(user, "model", undefined, { renewed: true, restart: true })).toHaveProperty("result");
   expect(getToken).toHaveBeenCalledTimes(2);
   expect(evict).toHaveBeenCalledTimes(1);
   expect(create.mock.calls.flat().map(({ token }) => token)).toEqual([rejected, next]);
-  expect(published.map(({ part }) => part)).toHaveLength(1);
+  expect(published.map(({ part }) => (part as { type: string }).type)).toEqual([MODEL_RESTART, "finish"]);
   expect(JSON.stringify(published)).not.toContain(rejected);
 });
 

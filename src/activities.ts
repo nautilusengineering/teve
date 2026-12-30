@@ -1515,9 +1515,7 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
         return await callCredentialedModel(
           input, configured.credentialedModel, options.wrapCredentialedModel, process.env[PUBLIC_URL_ENV] || registry.publicUrl,
         );
-      }, { interval: MODEL_HEARTBEAT_INTERVAL_MS,
-        ...(input.counted !== undefined && { details: () => Context.current().info.heartbeatDetails }),
-      });
+      }, { interval: MODEL_HEARTBEAT_INTERVAL_MS, details: () => Context.current().info.heartbeatDetails });
     },
     async runWorkflowProgramStep(input: ProgramStepInput) {
       const { runWorkflowProgramStep } = await import("./execution/code-mode/sandbox.js");

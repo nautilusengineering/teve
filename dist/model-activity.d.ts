@@ -46,11 +46,6 @@ export declare class CredentialModelExpired extends Error {
 }
 /** The activities that run a workflow's model calls on `provider`. */
 export declare function createModelActivities(provider: Pick<ModelProvider, "languageModel">, credential?: CredentialStreamGuard): ModelActivities;
-export declare function streamModel(model: () => Model, options: ModelCall, streamingTopic: string, credential?: {
-    safeOutput(value: unknown): boolean;
-    pendingSecretSuffix(text: string): number;
-    restart?: true;
-}): Promise<ModelResult>;
 /**
  * Bundler options for every worker that loads `workflow.ts`. They put the Web API polyfills first in the
  * bundle, because `ai` reads `TransformStream` when it is evaluated and the workflow sandbox has none.

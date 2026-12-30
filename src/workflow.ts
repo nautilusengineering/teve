@@ -2386,7 +2386,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       const denied = (message: string) => wf.ApplicationFailure.nonRetryable(message, "MODEL_AUTHORIZATION_FAILED");
       const callId = `${turn.id}:${streamingTopic === undefined ? "summary" : "model"}:${step}`;
       const retriesEnabled = wf.patched("credentialed-model-retries");
-      const counted = countedRecovery && retriesEnabled && wf.patched("count-credentialed-model-recovery");
+      const counted = retriesEnabled && wf.patched("count-credentialed-model-recovery");
       const maximum = counted ? MAX_MODEL_STREAM_ATTEMPTS : MODEL_ATTEMPTS;
       let remaining = maximum - (counted ? retryState?.calls ?? 0 : 0);
       if (remaining < 1) throw wf.ApplicationFailure.nonRetryable("The model exhausted its retry allowance.", "MODEL_CALL_FAILED");

@@ -1163,9 +1163,7 @@ export function createActivities(registry, options = {}) {
                     return { failure: { code: "MODEL_CREDENTIAL_FAILED", message: "This worker cannot run credentialed models." } };
                 }
                 return await callCredentialedModel(input, configured.credentialedModel, options.wrapCredentialedModel, process.env[PUBLIC_URL_ENV] || registry.publicUrl);
-            }, { interval: MODEL_HEARTBEAT_INTERVAL_MS,
-                ...(input.counted !== undefined && { details: () => Context.current().info.heartbeatDetails }),
-            });
+            }, { interval: MODEL_HEARTBEAT_INTERVAL_MS, details: () => Context.current().info.heartbeatDetails });
         },
         async runWorkflowProgramStep(input) {
             const { runWorkflowProgramStep } = await import("./execution/code-mode/sandbox.js");

@@ -6,7 +6,7 @@ import { readHttpStatus, walkErrorChain } from "./vendor/eve/shared/error-status
 import type { SessionAuthContext } from "./channels/shims/channel.js";
 import type { ConnectionCaller } from "./connections/runtime.js";
 import type { CredentialModel, DefinedModel, ModelFailureCode } from "./model-credentials.js";
-import { createModelActivities, CredentialModelExpired, streamModel, type Model, type ModelActivityResult, type ModelCall, type ModelResult } from "./model-activity.js";
+import { createModelActivities, CredentialModelExpired, type Model, type ModelActivityResult, type ModelCall } from "./model-activity.js";
 import type { InlineAuthOutcome, InlineAuthPhase } from "./tool-auth-ref.js";
 import { inlineToolAuthorization, ModelAuthorizationUnavailable, PauseForAuthorization } from "./tools/inline-auth.js";
 import { readRetryDetails, type ModelAdjustment, type ModelRetryState } from "./model-retry.js";
@@ -144,31 +144,15 @@ export async function callCredentialedModel(
     state.code = "MODEL_CALL_FAILED";
     const options = { ...input.modelCall!.options, abortSignal: cancellationSignal };
     const topic = input.modelCall!.streamingTopic;
-    if (input.counted !== undefined) {
-      const activities = createModelActivities({ languageModel: () => model }, {
-        safeOutput: authorization.safeOutput,
-        pendingSecretSuffix: authorization.pendingSecretSuffix,
-        restart: input.retry?.restart,
-      });
-      const args = { modelId: input.modelId, options, ...input.counted };
-      return topic === undefined
-        ? await activities.invokeModel(args)
-        : await activities.invokeModelStreaming({ ...args, streamingTopic: topic });
-    }
-    if (topic !== undefined) return await streamModel(() => model, options, topic, {
+    const activities = createModelActivities({ languageModel: () => model }, {
       safeOutput: authorization.safeOutput,
       pendingSecretSuffix: authorization.pendingSecretSuffix,
       restart: input.retry?.restart,
     });
-    const { content, structuredOutputText, finishReason, usage, warnings, providerMetadata, response } = await model.doGenerate(options);
-    const result = {
-      content, structuredOutputText, finishReason, usage, warnings, providerMetadata,
-      ...(response && { response: { id: response.id, timestamp: response.timestamp, modelId: response.modelId } }),
-    };
-    if (!authorization.safeOutput(result)) {
-      throw ApplicationFailure.nonRetryable("Unsafe credentialed model output.", "UnsafeModelOutput");
-    }
-    return result;
+    const args = { modelId: input.modelId, options, ...input.counted };
+    return topic === undefined
+      ? await activities.invokeModel(args)
+      : await activities.invokeModelStreaming({ ...args, streamingTopic: topic });
   };
   const retries = context.info.attempt > 1 ? context.info.attempt - 1 : undefined;
   try {
@@ -176,7 +160,7 @@ export async function callCredentialedModel(
       await authorization.getToken(auth);
       throw new Error();
     }
-    if (input.retry?.renewed && !input.retry.afterSignIn && input.phase === undefined && context.info.attempt === 1 && (input.counted === undefined || input.retry.restart)) {
+    if (input.retry?.renewed && !input.retry.afterSignIn && input.phase === undefined && context.info.attempt === 1 && input.retry.restart) {
       await authorization.forget(auth);
     }
     let result: ModelActivityResult;
@@ -196,20 +180,9 @@ export async function callCredentialedModel(
         await authorization.forget(auth);
         throw error;
       }
-      if (input.retry !== undefined) return {
+      return {
         renew: true, retries, ...(error instanceof CredentialModelExpired && { retryState: error.state }),
       };
-      await authorization.forget(auth);
-      try {
-        result = await call();
-      } catch (retryError) {
-        cancellationSignal.throwIfAborted();
-        if (state.code !== "MODEL_CALL_FAILED" || readHttpStatus(retryError) !== 401) throw retryError;
-        state.code = "MODEL_AUTHORIZATION_FAILED";
-        if (input.interactive && supportsInteractiveAuthorization(auth)) authorization.requireAuth(auth);
-        await authorization.forget(auth);
-        throw retryError;
-      }
     }
     return { result, retries, ...(await authorization.interrupted()) };
   } catch (error) {
@@ -220,8 +193,8 @@ export async function callCredentialedModel(
         inlineAuth?.signedIn?.reason === SIGN_IN_DECLINED) {
       state.code = "MODEL_AUTHORIZATION_FAILED";
     }
-    if (state.code === "MODEL_CALL_FAILED" && input.retry !== undefined) {
-      if (input.counted !== undefined && error instanceof ApplicationFailure && readRetryDetails(error.details) !== undefined) {
+    if (state.code === "MODEL_CALL_FAILED") {
+      if (error instanceof ApplicationFailure && readRetryDetails(error.details) !== undefined) {
         if (!inlineAuth?.signedIn?.ok) throw error;
         throw ApplicationFailure.create({
           message: error.message, type: error.type ?? undefined, nonRetryable: error.nonRetryable ?? undefined,
@@ -234,7 +207,6 @@ export async function callCredentialedModel(
     const message = {
       MODEL_CREDENTIAL_FAILED: `teve couldn't get the ${label} credential.`,
       MODEL_CREATE_FAILED: `teve couldn't build the model from the ${label} credential.`,
-      MODEL_CALL_FAILED: "The credentialed model call failed.",
       MODEL_AUTHORIZATION_FAILED: inlineAuth?.signedIn?.reason === SIGN_IN_DECLINED
         ? `The ${label} sign-in ended without a credential.`
         : input.turn.schedule !== undefined && error instanceof ModelAuthorizationUnavailable
