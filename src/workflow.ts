@@ -196,7 +196,7 @@ import {
   type TurnRef,
   workflowIdOfSession,
 } from "./types.js";
-import { catalogCallName, CALL_TOOL_NAME } from "./connections/catalog-tools.js";
+import { catalogCallName, CALL_TOOL_NAME, SEARCH_TOOL_NAME } from "./connections/catalog-tools.js";
 import type { JsonValue as ProtocolJson } from "./vendor/eve/protocol/session-events/envelope.js";
 import { WEB_SEARCH_TOOL_ID } from "./tools/provider-tool-id.js";
 import { defaultToolModelOutput } from "./vendor/eve/tools/model-output.js";
@@ -643,15 +643,25 @@ const deferredTarget = (manifest: ToolManifest, input: unknown) =>
 
 function deferredRoute(agent: AgentManifest, choice?: StepPreparation["toolChoice"]) {
   if (choice === "none" || (typeof choice === "object" && choice.toolName !== CALL_TOOL_NAME)) return;
-  return agent.tools.find((tool) => tool.name === CALL_TOOL_NAME && tool.deferredTargets?.length);
+  return agent.tools.find((tool) => tool.name === CALL_TOOL_NAME);
 }
 
-function repairDeferredToolCall(route: () => ToolManifest | undefined): ToolCallRepairFunction<ToolSet> {
+function repairDeferredToolCall(
+  route: () => ToolManifest | undefined,
+  authored: boolean,
+  schedules: boolean,
+): ToolCallRepairFunction<ToolSet> {
   return async ({ toolCall, tools, error }) => {
     const { toolName: name, providerExecuted } = toolCall;
     const catalog = route();
     if (!catalog || !NoSuchToolError.isInstance(error) || providerExecuted || Object.hasOwn(tools, name) ||
-        !Object.hasOwn(tools, catalog.name) || !deferredTarget(catalog, { name })) return null;
+        !Object.hasOwn(tools, catalog.name)) return null;
+    const target = authored ? deferredTarget(catalog, { name }) : undefined;
+    const schedule = schedules ? catalog.deferredScheduleTargets?.find((entry) => entry.name === name) : undefined;
+    if (schedule?.ambiguous || (schedule && target)) {
+      throw new Error(`"${name}" matches more than one catalog entry. Find an unambiguous name with ${SEARCH_TOOL_NAME}.`);
+    }
+    if (!target && !schedule) return null;
     let input: unknown;
     try {
       input = toolCall.input.trim() === "" ? {} : JSON.parse(toolCall.input);
@@ -940,7 +950,11 @@ function toolRuns(
               : manifest.connection
                 ? await session.callConnection(
                     promptCall,
-                    (extra) => runConnectionTool({ ...request, ...extra }),
+                    (extra) => runConnectionTool({
+                      ...request, ...extra,
+                      ...(manifest.deferredScheduleTargets?.some((entry) => entry.name === name && !entry.ambiguous)
+                        && { deferredSchedule: true }),
+                    }),
                     { turn: request.turn, offering: request.offering },
                   )
                 : manifest.authoredWorkflow
@@ -4537,10 +4551,14 @@ export async function agentSession(input: SessionInput): Promise<void> {
             rebased = undefined;
             steering = experimental_createSteering();
             let directive: StepPreparation | undefined;
+            const repairAuthored = canRepair && wf.patched("repair-deferred-tool-calls");
+            const repairSchedules = (perStep || openingCatalog.tools.some((tool) => tool.deferredScheduleTargets?.length))
+              && wf.patched("repair-deferred-schedule-calls");
             const result = streamText({
               experimental_steering: steering,
-              repairToolCall: canRepair && wf.patched("repair-deferred-tool-calls")
-                ? repairDeferredToolCall(() => deferredRoute(effective, directive?.toolChoice)) : undefined,
+              repairToolCall: repairAuthored || repairSchedules
+                ? repairDeferredToolCall(() => deferredRoute(effective, directive?.toolChoice), repairAuthored, repairSchedules)
+                : undefined,
               // A workflow cannot download a file. The worker reads each file when it calls the model.
               experimental_download: async (requests) => requests.map(() => null),
               model: provider.languageModel(agent.model),

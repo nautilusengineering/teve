@@ -28,7 +28,7 @@ import { KEEP_WARM_MAX_OUTPUT_TOKENS, keepWarmOptions, withoutLastAnswer } from 
 import { canRunNativeCompaction, compactionHeadLength, hasNativeCompactionRecord, hasNativeCompactionTrigger, nativeCompactionProfileOf, nativeCompactionRecordIndex, prepareModelCompactionRequest, promptCaching, } from "./prompt-cache.js";
 import { invalidInput, schemaProblem } from "./json-schema.js";
 import { ANSWER_UPDATE, CACHE_TOPIC, CANCEL_UPDATE, CLEAR_UPDATE, CLAIM_TOOL_UPDATE, SUBMIT_TOOL_RESULT_UPDATE, WITHDRAW_UPDATE, CLAUDE_CALL_QUERY, CLAUDE_SESSION_QUERY, CLAUDE_TOOL_UPDATE, CLAUDE_TRANSCRIPT_LIMIT_BYTES, CLAUDE_TRANSCRIPT_SIGNAL, DYNAMIC_FRAME_QUERY, EVENTS_QUERY, EVENTS_TOPIC, MAX_TOOL_RESULT_CHARS, MESSAGE_SIGNAL, MESSAGE_UPDATE, MESSAGES_QUERY, PENDING_INTERACTIONS_QUERY, RESPOND_UPDATE, OPEN_QUESTION_QUERY, MODEL_TOPIC, READ_FROM_QUERY, REPLY_TEXT_PLACEHOLDER, replyMessageId, SANDBOX_STATE_QUERY, SIGN_IN_UPDATE, STREAM_ITEMS_QUERY, turnIdOf, workflowIdOfSession, } from "./types.js";
-import { catalogCallName, CALL_TOOL_NAME } from "./connections/catalog-tools.js";
+import { catalogCallName, CALL_TOOL_NAME, SEARCH_TOOL_NAME } from "./connections/catalog-tools.js";
 import { WEB_SEARCH_TOOL_ID } from "./tools/provider-tool-id.js";
 import { defaultToolModelOutput } from "./vendor/eve/tools/model-output.js";
 import { isToolResultViews, toolResultBudget } from "./tools/result.js";
@@ -365,14 +365,21 @@ const deferredTarget = (manifest, input) => manifest.deferredTargets?.find((targ
 function deferredRoute(agent, choice) {
     if (choice === "none" || (typeof choice === "object" && choice.toolName !== CALL_TOOL_NAME))
         return;
-    return agent.tools.find((tool) => tool.name === CALL_TOOL_NAME && tool.deferredTargets?.length);
+    return agent.tools.find((tool) => tool.name === CALL_TOOL_NAME);
 }
-function repairDeferredToolCall(route) {
+function repairDeferredToolCall(route, authored, schedules) {
     return async ({ toolCall, tools, error }) => {
         const { toolName: name, providerExecuted } = toolCall;
         const catalog = route();
         if (!catalog || !NoSuchToolError.isInstance(error) || providerExecuted || Object.hasOwn(tools, name) ||
-            !Object.hasOwn(tools, catalog.name) || !deferredTarget(catalog, { name }))
+            !Object.hasOwn(tools, catalog.name))
+            return null;
+        const target = authored ? deferredTarget(catalog, { name }) : undefined;
+        const schedule = schedules ? catalog.deferredScheduleTargets?.find((entry) => entry.name === name) : undefined;
+        if (schedule?.ambiguous || (schedule && target)) {
+            throw new Error(`"${name}" matches more than one catalog entry. Find an unambiguous name with ${SEARCH_TOOL_NAME}.`);
+        }
+        if (!target && !schedule)
             return null;
         let input;
         try {
@@ -666,7 +673,11 @@ function toolRuns(agent, events, sandbox, session, turn) {
                     : manifest.workflow
                         ? await runWorkflowTool(manifest, input, call.callId, session, request, startTask, programTools, promptCall.program)
                         : manifest.connection
-                            ? await session.callConnection(promptCall, (extra) => runConnectionTool({ ...request, ...extra }), { turn: request.turn, offering: request.offering })
+                            ? await session.callConnection(promptCall, (extra) => runConnectionTool({
+                                ...request, ...extra,
+                                ...(manifest.deferredScheduleTargets?.some((entry) => entry.name === name && !entry.ambiguous)
+                                    && { deferredSchedule: true }),
+                            }), { turn: request.turn, offering: request.offering })
                             : manifest.authoredWorkflow
                                 ? await runAuthoredWorkflowTool(request, promptCall)
                                 : await runAuthoredTool(request, promptCall);
@@ -4209,10 +4220,14 @@ export async function agentSession(input) {
                         rebased = undefined;
                         steering = experimental_createSteering();
                         let directive;
+                        const repairAuthored = canRepair && wf.patched("repair-deferred-tool-calls");
+                        const repairSchedules = (perStep || openingCatalog.tools.some((tool) => tool.deferredScheduleTargets?.length))
+                            && wf.patched("repair-deferred-schedule-calls");
                         const result = streamText({
                             experimental_steering: steering,
-                            repairToolCall: canRepair && wf.patched("repair-deferred-tool-calls")
-                                ? repairDeferredToolCall(() => deferredRoute(effective, directive?.toolChoice)) : undefined,
+                            repairToolCall: repairAuthored || repairSchedules
+                                ? repairDeferredToolCall(() => deferredRoute(effective, directive?.toolChoice), repairAuthored, repairSchedules)
+                                : undefined,
                             // A workflow cannot download a file. The worker reads each file when it calls the model.
                             experimental_download: async (requests) => requests.map(() => null),
                             model: provider.languageModel(agent.model),

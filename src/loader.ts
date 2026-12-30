@@ -66,7 +66,9 @@ import { readProgramSigningKeys } from "./execution/code-mode/signing-keys.js";
 import { programOptions } from "./execution/code-mode/tool.js";
 import { isTaskRead, taskTools } from "./execution/tasks/tools.js";
 import { TASK_CANCEL, TASK_WAIT, type TaskTarget } from "./execution/tasks/types.js";
-import { assertNotConnectionOwned, assertStaticConnectionOwnership } from "./vendor/eve/shared/connection-ownership.js";
+import {
+  assertNotConnectionOwned, assertStaticConnectionOwnership, connectionToolName,
+} from "./vendor/eve/shared/connection-ownership.js";
 import { defineSandbox } from "./vendor/eve/definitions/authoring/sandbox.js";
 import { DefaultSandbox } from "./vendor/eve/sandbox/providers/default.js";
 import { isSandboxEnvironment, type SandboxSelector } from "./vendor/eve/context/sandbox-environment.js";
@@ -1156,6 +1158,11 @@ async function loadAgent(
       })
     );
     const deferred = new Map<string, DeferredTool>(scheduleDeferred);
+    const deferredScheduleTargets = [...scheduleDeferred.keys()].map((name) => ({
+      name,
+      ...(resolvedConnectionNames.some((connection) => name === connection || name.startsWith(connectionToolName(connection, "")))
+        && { ambiguous: true as const }),
+    }));
     const deferredTargets: DeferredTarget[] = [];
     for (const { name, definition, schema, inputSchema, source } of compiledDeferred) {
       deferred.set(name, { definition, schema, inputSchema, source });
@@ -1293,6 +1300,9 @@ async function loadAgent(
             ...tool,
             ...(tool.name === CALL_TOOL_NAME && protectedConnections.length > 0 && {
               protectedConnections, approval: true as const,
+            }),
+            ...(tool.name === CALL_TOOL_NAME && harness !== "claude-code" && deferredScheduleTargets.length > 0 && {
+              deferredScheduleTargets,
             }),
             ...(tool.name === CALL_TOOL_NAME && deferredTargets.length > 0 && {
               deferredTargets,

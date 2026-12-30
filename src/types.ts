@@ -442,6 +442,7 @@ export type DeferredTarget = Pick<ToolManifest,
 
 export interface ToolManifest {
   deferredTargets?: DeferredTarget[];
+  deferredScheduleTargets?: { name: string; ambiguous?: true }[];
   protectedConnections?: string[];
   subscription?: true;
   clientOutputSchema?: Record<string, unknown>;

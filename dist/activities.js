@@ -1073,6 +1073,10 @@ export function createActivities(registry, options = {}) {
                 if (args.programTool || args.connectionName)
                     requireOffering(args);
                 const agent = args.offering === undefined ? await agentFor(args.agent, args.turn) : await checkedOffering(args);
+                if (args.deferredSchedule && !agent.manifest.tools.some((tool) => tool.name === CALL_TOOL_NAME &&
+                    tool.deferredScheduleTargets?.some((entry) => entry.name === catalogCallName(args.input) && !entry.ambiguous))) {
+                    throw ApplicationFailure.nonRetryable("The deferred schedule tool is no longer available. Search the catalog and request it again.", "ToolOfferingChanged");
+                }
                 if ((agent.approval || agent.rootApproval) && args.tool === CALL_TOOL_NAME &&
                     !agent.connections.some(({ connectionName }) => connectionName === catalogCallName(args.input))) {
                     throw ApplicationFailure.nonRetryable("Approval is unavailable for a deferred connection or tool call.", "ApprovalUnavailable");

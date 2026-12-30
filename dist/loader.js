@@ -35,7 +35,7 @@ import { readProgramSigningKeys } from "./execution/code-mode/signing-keys.js";
 import { programOptions } from "./execution/code-mode/tool.js";
 import { isTaskRead, taskTools } from "./execution/tasks/tools.js";
 import { TASK_CANCEL, TASK_WAIT } from "./execution/tasks/types.js";
-import { assertNotConnectionOwned, assertStaticConnectionOwnership } from "./vendor/eve/shared/connection-ownership.js";
+import { assertNotConnectionOwned, assertStaticConnectionOwnership, connectionToolName, } from "./vendor/eve/shared/connection-ownership.js";
 import { defineSandbox } from "./vendor/eve/definitions/authoring/sandbox.js";
 import { DefaultSandbox } from "./vendor/eve/sandbox/providers/default.js";
 import { isSandboxEnvironment } from "./vendor/eve/context/sandbox-environment.js";
@@ -938,6 +938,11 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
             return { name, definition, schema, inputSchema, source };
         }));
         const deferred = new Map(scheduleDeferred);
+        const deferredScheduleTargets = [...scheduleDeferred.keys()].map((name) => ({
+            name,
+            ...(resolvedConnectionNames.some((connection) => name === connection || name.startsWith(connectionToolName(connection, "")))
+                && { ambiguous: true }),
+        }));
         const deferredTargets = [];
         for (const { name, definition, schema, inputSchema, source } of compiledDeferred) {
             deferred.set(name, { definition, schema, inputSchema, source });
@@ -1071,6 +1076,9 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
                         ...tool,
                         ...(tool.name === CALL_TOOL_NAME && protectedConnections.length > 0 && {
                             protectedConnections, approval: true,
+                        }),
+                        ...(tool.name === CALL_TOOL_NAME && harness !== "claude-code" && deferredScheduleTargets.length > 0 && {
+                            deferredScheduleTargets,
                         }),
                         ...(tool.name === CALL_TOOL_NAME && deferredTargets.length > 0 && {
                             deferredTargets,

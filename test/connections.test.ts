@@ -175,6 +175,23 @@ test("a search before the sign-in returns the connection as the tool that signs 
   });
 });
 
+test("discovering lazy MCP tools does not make their names or their sign-in directly callable", async () => {
+  const session = "lazy-mcp-direct";
+  const sender = { authenticator: "app", principalType: "user", principalId: "ada", attributes: {} };
+  provider.issued.set("ada", "secret-token-1");
+  const found = await turn(session, 'call teve__search {"query":"tracker__"}', undefined, sender);
+  expect(of(found, "tool.result")[0]?.output).toMatchObject({
+    results: expect.arrayContaining([expect.objectContaining({ tool: "tracker__list_issues" })]),
+  });
+  const requests = mcp.requests.length;
+  for (const name of ["tracker__list_issues", "list_issues", "tracker"]) {
+    const result = await turn(session, `call ${name} {"team":"TEV"}`, undefined, sender);
+    expect(result.at(-1)).toMatchObject({ type: "turn.end", text: expect.stringContaining("AI_NoSuchToolError") });
+    expect(of(result, "signin.asked")).toEqual([]);
+  }
+  expect(mcp.requests).toHaveLength(requests);
+});
+
 test("a tool call waits for the sign-in, and runs with the token after the callback", async () => {
   let response: Response | undefined;
   const events = await turn("sign-in", callTool("tracker__list_issues", { team: "TEV" }), async (asked) => {
@@ -554,9 +571,14 @@ test("MCP inspection cannot run a deferred schedule with the same prefix", async
     expect(await registry.load()).toEqual([]);
     const name = "schedule__digests__create";
     const local = vi.spyOn(registry.get("linker").deferred.get(name)!.definition, "execute");
-    const result = await callProtected("overlapping-schedule", name, {
+    const input = {
       name: "weekly", expression: { type: "cron", cron: "0 9 * * 5" }, payload: { topic: "Releases" },
+    };
+    const direct = await turn("overlapping-schedule-direct", `call ${name} ${JSON.stringify(input)}`, undefined, requester);
+    expect(direct.at(-1)).toMatchObject({
+      type: "turn.end", text: expect.stringContaining("matches more than one catalog entry"),
     });
+    const result = await callProtected("overlapping-schedule", name, input);
     expect(local).not.toHaveBeenCalled();
     expect(writes()).toHaveLength(0);
     expect(result).toContainEqual(expect.objectContaining({ type: "tool.error", tool: name }));

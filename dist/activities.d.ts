@@ -98,6 +98,7 @@ export interface SandboxToolResult {
     workflowSuspend?: WorkflowToolSuspendResult;
 }
 export interface RunConnectionToolInput extends RunToolInput {
+    deferredSchedule?: true;
     inspect?: true;
     turnId: string;
     auth: SessionAuthContext | null;
