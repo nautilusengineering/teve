@@ -1,5 +1,4 @@
 import { rmSync, writeFileSync } from "node:fs";
-import path from "node:path";
 import { type Client, WorkflowUpdateFailedError } from "@temporalio/client";
 import { ApplicationFailure } from "@temporalio/common";
 import { MockActivityEnvironment, TestWorkflowEnvironment } from "@temporalio/testing";
@@ -9,29 +8,14 @@ import { createActivities } from "../src/activities.js";
 import { sessionOperations } from "../src/channels/session.js";
 import { SessionNotActiveError } from "../src/channels/shims/channel.js";
 import { DEFAULT_TASK_QUEUE, EVENTS_QUERY, type EventsPage, OPEN_QUESTION_QUERY } from "../src/types.js";
-import { channelFileUrl, clearSession, getMessages, pendingInteractions, sendMessage, sessionWorkflowId, streamTurn } from "../src/client.js";
+import { channelFileUrl, getMessages, sendMessage, sessionWorkflowId, streamTurn } from "../src/client.js";
 import { temporalCliPath } from "../src/connect.js";
 import { AgentRegistry, type ChannelHandler, createChannelHandler, createTeveWorker } from "../src/worker.js";
 import type { Inbound, PlatformCall } from "./fixtures/project/lib/chat-adapter.js";
-import { copyFixture, waitForSessionEvent } from "./helpers.js";
+import { copyFixture } from "./helpers.js";
 import { createMockProvider } from "./mock-model.js";
 
 const mock = createMockProvider();
-const ordinaryStream = mock.model.doStream.bind(mock.model);
-mock.model.doStream = async (options) => {
-  const result = await ordinaryStream(options);
-  if (!JSON.stringify(options.prompt.at(-1)).includes("seed budget usage")) return result;
-  return {
-    ...result,
-    stream: result.stream.pipeThrough(new TransformStream({
-      transform(part, output) {
-        output.enqueue(part.type !== "finish" ? part : {
-          ...part, usage: { ...part.usage, inputTokens: { ...part.usage.inputTokens, total: 40_000_000 } },
-        });
-      },
-    })),
-  };
-};
 let root: string;
 let registry: AgentRegistry;
 let environment: TestWorkflowEnvironment;
@@ -671,46 +655,3 @@ test("the session refuses a file whose URL does not parse", async () => {
   await expect(sent).rejects.toThrow("A file of a message needs a `url` that parses and a `mediaType`.");
 });
 
-
-
-test.each(["approve", "deny"] as const)("a channel requester can %s a session budget prompt", async (optionId) => {
-  const thread = `test:budget-${optionId}`;
-  const ref = { agent: "waiter", session: `chat:${thread}` };
-  await webhook({ kind: "message", thread, id: `budget-seed-${optionId}`, text: "seed budget usage" });
-  await expect.poll(() => shown(thread).at(-1)).toBe("You said: seed budget usage");
-  await webhook({ kind: "message", thread, id: `budget-next-${optionId}`, text: "resume this turn" });
-
-  const cardOf = () => callsIn(thread).find((call) => JSON.stringify(call.body)?.includes("eve_input:"));
-  await expect.poll(cardOf, { timeout: 3_000 }).toBeDefined();
-  const card = cardOf()!;
-  const button = (option: string) => JSON.stringify(card.body).match(/eve_input:[^"]+/g)?.find((id) => id.endsWith(`:${option}`));
-  expect(button("approve")).toBeDefined();
-  expect(button("deny")).toBeDefined();
-
-  await webhook({ kind: "action", thread, user: "bob", messageId: card.messageId!, actionId: button("approve")!, value: "approve" });
-  expect(shown(thread)).not.toContain("You said: resume this turn");
-  expect(await pendingInteractions(client, ref)).toMatchObject([{ request: { kind: "budget" } }]);
-
-  await webhook({ kind: "action", thread, messageId: card.messageId!, actionId: button(optionId)!, value: optionId });
-  if (optionId === "approve") {
-    await expect.poll(() => shown(thread).at(-1)).toBe("You said: resume this turn");
-  } else {
-    await waitForSessionEvent(client, sessionWorkflowId(ref), (event) => event.type === "turn.cancelled");
-    await clearSession(client, { ...ref, auth: { authenticator: "chat-test", principalType: "user", principalId: "alice", attributes: {} } });
-    await webhook({ kind: "message", thread, id: "budget-retry", text: "try again" });
-    await expect.poll(() => callsIn(thread).filter((call) => call.method === "postMessage" &&
-      JSON.stringify(call.body)?.includes("eve_input:")).length).toBe(2);
-  }
-});
-
-
-test("a channel without a verified requester receives a terminal usage notice", async () => {
-  const thread = "test:anonymous-meter";
-  await webhook({ kind: "message", thread, id: "anon-seed", text: "seed budget usage" });
-  await expect.poll(() => shown(thread).at(-1)).toBe("You said: seed budget usage");
-  await webhook({ kind: "message", thread, id: "anon-next", text: "no verified requester" });
-  await expect.poll(() => JSON.stringify(shown(thread))).toContain("The session reached its usage limit.");
-  expect(JSON.stringify(shown(thread))).not.toContain("eve_input:");
-  const id = sessionWorkflowId({ agent: "waiter", session: `chat:${thread}` });
-  await expect(client.workflow.getHandle(id).result()).rejects.toMatchObject({ cause: { type: "SESSION_USAGE_LIMIT_REACHED" } });
-});

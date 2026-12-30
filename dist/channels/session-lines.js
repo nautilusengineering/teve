@@ -33,17 +33,14 @@ export function sessionLineTranslator(sessionId, turns = 0, options) {
             return undefined;
         const event = item.data;
         const facts = [];
-        if (event.type === "session.ended") {
-            facts.push({ type: "session.ended", data: { outcome: event.outcome, cause: { turnId: event.turnId }, error: event.error } });
-        }
-        else if (event.type === "compact.delivery") {
+        if (event.type === "compact.delivery") {
             const deliveryId = event.id;
             if (event.outcome === undefined) {
                 facts.push({ type: "delivery.admitted", data: { deliveryId, source: { control: "compact" } } });
             }
             else {
                 facts.push({ type: "delivery.settled", data: {
-                        deliveryId, outcome: event.outcome, ...(event.outcome === "failed" && { reason: event.reason ?? "compaction-failed" }),
+                        deliveryId, outcome: event.outcome, ...(event.outcome === "failed" && { reason: "compaction-failed" }),
                     } });
             }
         }

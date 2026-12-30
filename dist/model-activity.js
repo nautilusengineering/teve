@@ -50,7 +50,6 @@ var __disposeResources = (this && this.__disposeResources) || (function (Suppres
     var e = new Error(message);
     return e.name = "SuppressedError", e.error = error, e.suppressed = suppressed, e;
 });
-import { addTokenUsage, providerCosts, readTokenUsage } from "./session-budget.js";
 // Adapted from `src/activities.ts` of `@temporalio/ai-sdk` 1.24.0 (MIT, see NOTICE).
 import { fileURLToPath } from "node:url";
 import { Context } from "@temporalio/activity";
@@ -238,7 +237,6 @@ async function runModelAttempt(args, streaming, invoke, credential) {
             throw ApplicationFailure.nonRetryable("Received undefined response from model activity.", "InvalidModelResponse");
         return {
             ...result,
-            ...(state.spentUsage !== undefined && { spentUsage: state.spentUsage }),
             ...(state.adjustment !== undefined && { adjustment: state.adjustment }),
             ...(progress.providerTool && { providerToolMayHaveRun: true }),
         };
@@ -248,9 +246,6 @@ async function runModelAttempt(args, streaming, invoke, credential) {
             throw error;
         if (progress.output)
             state.sawOutput = true;
-        if (progress.usage !== undefined) {
-            state.spentUsage = state.spentUsage === undefined ? progress.usage : addTokenUsage(state.spentUsage, progress.usage);
-        }
         const done = (message, type) => ApplicationFailure.nonRetryable(message, type, retryDetails(state));
         const refused = () => {
             const statusCode = readHttpStatus(error);
@@ -367,7 +362,6 @@ export function createModelActivities(provider, credential) {
                     };
                     let response;
                     let finished = false;
-                    let budgetCosts = {};
                     let failure;
                     const unfinishedTools = new Map();
                     const text = new Map();
@@ -459,8 +453,6 @@ export function createModelActivities(provider, credential) {
                             case "finish":
                                 finishReason = part.finishReason;
                                 usage = part.usage;
-                                budgetCosts = providerCosts(part.providerMetadata);
-                                progress.usage = readTokenUsage(usage, budgetCosts);
                                 finished = true;
                                 break;
                             case "error":
@@ -503,7 +495,6 @@ export function createModelActivities(provider, credential) {
                         content,
                         finishReason,
                         usage,
-                        ...(Object.keys(budgetCosts).length > 0 && { budgetCosts }),
                         warnings,
                         request: credential === undefined && retry.nudge === undefined && !retry.imageStripped && retry.adjustment === undefined ? streamed.request : undefined,
                         response: credential !== undefined ? response : response ? { ...response, ...streamed.response } : streamed.response,

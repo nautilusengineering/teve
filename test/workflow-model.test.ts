@@ -40,17 +40,6 @@ test("a model calls its activities with the activity options and no topic", () =
   expect(models.languageModel("mock")).toMatchObject({ specificationVersion: "v4", provider: "temporal", modelId: "mock" });
 });
 
-test.each(["generate", "stream"] as const)("a %s call records its usage once", async (kind) => {
-  const result: ModelResult = { content: [{ type: "text", text: "Hello." }], finishReason: { unified: "stop", raw: undefined }, usage, warnings: [] };
-  temporal.activities.invokeModel.mockResolvedValue(result);
-  temporal.activities.invokeModelStreaming.mockResolvedValue(result);
-  const recorded = vi.fn();
-  const model = activityModels({ streamingTopic: "model", startToCloseTimeout: "10 minutes" }, recorded).languageModel("mock");
-  if (kind === "generate") await model.doGenerate(options);
-  else await read((await model.doStream(options)).stream);
-  expect(recorded.mock.calls).toEqual([[{ inputTokens: 3, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 }]]);
-});
-
 test("a streamed call runs in `invokeModelStreaming` and replays the finished content", async () => {
   const result: ModelResult = {
     content: [

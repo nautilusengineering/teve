@@ -5,9 +5,8 @@ import * as wf from "@temporalio/workflow";
 import { convertToLanguageModelPrompt } from "ai/internal";
 import { MODEL_CONTEXT_OVERFLOW } from "./context-overflow.js";
 import { MAX_MODEL_STREAM_ATTEMPTS, readRetryDetails } from "./model-retry.js";
-import { providerCosts, readTokenUsage } from "./session-budget.js";
 /** Models whose calls run in the `invokeModel` and `invokeModelStreaming` activities, with these options. */
-export function activityModels({ streamingTopic, allowEmptyStop, recovery, ...options }, recordUsage) {
+export function activityModels({ streamingTopic, allowEmptyStop, recovery, ...options }) {
     const activities = wf.proxyActivities(options);
     const recovered = async (modelId, invoke) => {
         try {
@@ -17,23 +16,13 @@ export function activityModels({ streamingTopic, allowEmptyStop, recovery, ...op
             return result;
         }
         catch (error) {
-            const retry = error instanceof wf.ActivityFailure && error.cause instanceof ApplicationFailure
-                ? readRetryDetails(error.cause.details) : undefined;
-            if (retry?.adjustment !== undefined)
-                recovery?.set(modelId, retry.adjustment);
-            if (retry?.spentUsage !== undefined)
-                recordUsage?.(retry.spentUsage);
+            const adjustment = error instanceof wf.ActivityFailure && error.cause instanceof ApplicationFailure
+                ? readRetryDetails(error.cause.details)?.adjustment
+                : undefined;
+            if (adjustment !== undefined)
+                recovery?.set(modelId, adjustment);
             throw error;
         }
-    };
-    const record = (result) => {
-        if (recordUsage === undefined)
-            return;
-        const usage = readTokenUsage(result.usage, result.budgetCosts ?? providerCosts(result.providerMetadata));
-        if (result.spentUsage !== undefined)
-            recordUsage(result.spentUsage);
-        if (usage !== undefined)
-            recordUsage(usage);
     };
     return {
         languageModel: (modelId, compact, onResult, onStreaming, credentialed) => ({
@@ -54,7 +43,6 @@ export function activityModels({ streamingTopic, allowEmptyStop, recovery, ...op
                     if (!Number.isNaN(timestamp.getTime()))
                         result.response.timestamp = timestamp;
                 }
-                record(result);
                 return result;
             },
             async doStream(options) {
@@ -100,9 +88,8 @@ export function activityModels({ streamingTopic, allowEmptyStop, recovery, ...op
                         download: async (requests) => requests.map(() => null),
                         provider: "temporal",
                     });
-                    result = await run({ ...options, prompt, providerOptions: retry.providerOptions ?? options.providerOptions }, spent === undefined ? undefined : { ...spent, spentUsage: undefined });
+                    result = await run({ ...options, prompt, providerOptions: retry.providerOptions ?? options.providerOptions }, spent);
                 }
-                record(result);
                 onResult?.(result);
                 // The activity published the parts as they arrived. This stream gives the AI SDK the finished content.
                 const stream = new ReadableStream({

@@ -63,9 +63,9 @@ export function boundedOutcome(outcome, oneShot) {
         return outcome;
     return { type: "error", message: "The delegated turn exceeded the 50 KiB structured result limit." };
 }
-export async function reportChildOutcome(admitted, outcome, outputOf, usage) {
+export async function reportChildOutcome(admitted, outcome, outputOf) {
     const { binding, callId, sequence } = admitted;
-    const result = { binding, callId, sequence, outcome: boundedOutcome(outcome, admitted.oneShot), ...(outputOf && { outputOf }), ...(usage && { usage }) };
+    const result = { binding, callId, sequence, outcome: boundedOutcome(outcome, admitted.oneShot), ...(outputOf && { outputOf }) };
     try {
         await wf.getExternalWorkflowHandle(binding.parent.sessionId).signal(CHILD_SETTLE, result);
     }
@@ -77,7 +77,6 @@ export async function reportChildOutcome(admitted, outcome, outputOf, usage) {
 }
 export class TaskRuntime {
     info;
-    recordRemoteUsage;
     table;
     results = [];
     offeredResults = [];
@@ -94,9 +93,8 @@ export class TaskRuntime {
     programHistory = 0;
     callsThisTurn = 0;
     historyAtTurnStart = 0;
-    constructor(carried, info, publish, recordRemoteUsage) {
+    constructor(carried, info, publish) {
         this.info = info;
-        this.recordRemoteUsage = recordRemoteUsage;
         this.table = new TaskTable(carried);
         this.hasStarted = carried?.started === true || (carried !== undefined && carried.idle.length + carried.terminal.length > 0);
         this.publish = (event) => {
@@ -411,8 +409,7 @@ export class TaskRuntime {
             try {
                 const result = await waitRemoteChild(parent, task.target.agent, binding, delivery, next);
                 task.remote.next = result.next;
-                const usage = this.settle({ ...call, outcome: result.outcome, usage: result.usage });
-                this.recordRemoteUsage?.(usage);
+                this.settle({ ...call, outcome: result.outcome });
             }
             catch (error) {
                 if (!wf.isCancellation(error))
@@ -540,7 +537,6 @@ export class TaskRuntime {
         if (outcome.type !== "reply") {
             this.end(task, "failed", outcome.type === "error" ? outcome.message : "The delegated turn was cancelled.");
         }
-        return result.usage;
     }
     callResult(task, callId, outcome) {
         const taskId = task.binding.taskId;

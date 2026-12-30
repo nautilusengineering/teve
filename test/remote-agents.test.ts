@@ -14,7 +14,6 @@ import { temporalCliPath } from "../src/connect.js";
 import { defineRemoteAgent } from "../src/define.js";
 import { createTeveWorker, AgentRegistry } from "../src/worker.js";
 import { Client } from "../src/vendor/eve/client/client.js";
-import { readNdjsonStream } from "../src/vendor/eve/client/ndjson.js";
 import { sessionWorkflowId } from "../src/client.js";
 import { createMockProvider } from "./mock-model.js";
 import type { SessionAuthContext } from "../src/channels/shims/channel.js";
@@ -52,7 +51,6 @@ const localMock = createMockProvider();
 const remoteMock = createMockProvider();
 const remotePrincipals: SessionAuthContext[] = [];
 let restartGate: Promise<void> | undefined;
-const resumedUsage = { inputTokens: 151, outputTokens: 17, cacheReadTokens: 10, cacheWriteTokens: 0, costUsd: 0.25 };
 let heldAdmission: { admitted: () => void; release: Promise<void> } | undefined;
 let anonymousHandler: ChannelHandler;
 const durablePath = "/receiver" + TEVE_CREATE_OPERATION_PATH;
@@ -152,31 +150,6 @@ beforeAll(async () => {
         heldAdmission.admitted();
         await heldAdmission.release;
       }
-    }
-    if (restartGate && url.pathname.endsWith("/stream") && response.ok && response.body) {
-      const encoder = new TextEncoder();
-      const original = response.body;
-      const body = ReadableStream.from((async function* () {
-        for await (const record of readNdjsonStream(original, { signal: request.signal })) {
-          if (record.kind === "transport") yield encoder.encode(JSON.stringify(record.record) + "\n");
-          if (record.kind !== "commit" && record.kind !== "progress") continue;
-          const line = record.line;
-          if ("facts" in line) {
-            const consumed = (line.facts as { type: string; data: { turnId?: string } }[])
-              .find(({ type }) => type === "delivery.consumed");
-            if (consumed?.data.turnId !== undefined) {
-              const usage = { type: "usage.recorded", data: { kind: "model", usage: resumedUsage } };
-              yield encoder.encode(JSON.stringify({ ...line, facts: [
-                ...line.facts, { ...usage, scope: { turnId: "unrelated-turn" } },
-                { ...usage, scope: { turnId: consumed.data.turnId } },
-              ] }) + "\n");
-              continue;
-            }
-          }
-          yield encoder.encode(JSON.stringify(line) + "\n");
-        }
-      })());
-      return new Response(body, { status: response.status, headers: response.headers });
     }
     return response;
   }, 0, "127.0.0.1");
@@ -348,10 +321,9 @@ test("resumes from the persisted stream position when the calling worker restart
       const pending = status.raw.pendingActivities?.find(({ activityType }) => activityType?.name === "waitRemoteChild");
       const data = pending?.heartbeatDetails?.payloads?.[0]?.data;
       expect(data).toBeDefined();
-      const checkpoint = JSON.parse(Buffer.from(data!).toString()) as { sessionId: string; next: number; turnId: string; usage: typeof resumedUsage };
+      const checkpoint = JSON.parse(Buffer.from(data!).toString()) as { sessionId: string; next: number; turnId: string };
       expect(checkpoint.next).toBeGreaterThan(0);
       expect(checkpoint.turnId).toBeTruthy();
-      expect(checkpoint.usage).toEqual(resumedUsage);
       return checkpoint;
     }, { timeout: 15_000, interval: 100 });
     workers[0]!.shutdown();
@@ -369,14 +341,8 @@ test("resumes from the persisted stream position when the calling worker restart
     const completions = history.events?.flatMap((event) =>
       event.activityTaskCompletedEventAttributes?.result?.payloads?.map(({ data }) =>
         JSON.parse(Buffer.from(data ?? []).toString())) ?? []);
-    const remotePrompt = remoteMock.model.doStreamCalls.at(-1)!.prompt;
     expect(completions).toContainEqual(expect.objectContaining({
       outcome: { type: "reply", text: "resumed" },
-      usage: {
-        ...resumedUsage,
-        inputTokens: resumedUsage.inputTokens + Math.ceil(JSON.stringify(remotePrompt).length / 4),
-        outputTokens: resumedUsage.outputTokens + 1,
-      },
     }));
     expect(observed.filter(({ path, body }) => path === durablePath && body)).toHaveLength(1);
   } finally {

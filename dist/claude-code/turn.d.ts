@@ -1,4 +1,3 @@
-import { type TokenUsage } from "../session-budget.js";
 import type { ArtifactTarget } from "../tools/media-result.js";
 import { type AgentManifest, type ClaudePromptPart, type TurnRef } from "../types.js";
 import { type ClaudeCredentials } from "./credentials.js";
@@ -12,7 +11,6 @@ export interface ClaudeTurnInput {
     summarize?: boolean;
 }
 export interface ClaudeTurnResult {
-    usage?: TokenUsage;
     text: string;
     silent?: boolean;
     contextTokens?: number;

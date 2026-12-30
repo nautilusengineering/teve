@@ -10,7 +10,6 @@ import { digest } from "../dynamic-step.js";
 import { TASK_RESULTS_MAX_BYTES, truncateTaskResult } from "../execution/tasks/render.js";
 import { taskOwner } from "../execution/tasks/table.js";
 import type { ChildAdmission, ChildBinding, RemoteCreateScope, RemoteDelivery, RemoteSession, TaskOutcome } from "../execution/tasks/types.js";
-import { addTokenUsage, ZERO_USAGE, type TokenUsage } from "../session-budget.js";
 import { utf8Length } from "../shared.js";
 import type { AgentRegistry, LoadedAgent } from "../loader.js";
 import { ClientError } from "../vendor/eve/client/client-error.js";
@@ -19,27 +18,19 @@ import { Client } from "../vendor/eve/client/client.js";
 import {
   createEveSessionCancelRoutePath, createEveSessionEndRoutePath, createEveSessionRoutePath, createEveSessionStreamRoutePath, EVE_SESSION_ROUTE_PATH,
 } from "../vendor/eve/protocol/routes.js";
-import { usage } from "../vendor/eve/protocol/session-events/common.js";
 import type { FactOf } from "../vendor/eve/protocol/session-events/facts.js";
 import { contentSchemas } from "../vendor/eve/protocol/session-events/families/content.js";
 import { deliverySchemas } from "../vendor/eve/protocol/session-events/families/delivery.js";
 import { sessionSchemas } from "../vendor/eve/protocol/session-events/families/session.js";
 import { turnSchemas } from "../vendor/eve/protocol/session-events/families/turn.js";
-import { usageSchemas } from "../vendor/eve/protocol/session-events/families/usage.js";
 import { EVE_SESSION_ID_HEADER } from "../vendor/eve/protocol/session-http.js";
 import { validChildBinding } from "../execution/tasks/path.js";
 
 type RemoteFact = FactOf<"content.completed" | "delivery.consumed" | "delivery.settled" | "session.ended" | "turn.paused" | "turn.settled">;
 
-const remoteUsage = usageSchemas["usage.recorded"].extend({
-  data: z.object({
-    usage: usage.extend({ marketCostUsd: z.number().finite().nonnegative().optional() }),
-  }),
-});
-
 const remoteFact = z.union([
   contentSchemas["content.completed"], deliverySchemas["delivery.consumed"], deliverySchemas["delivery.settled"],
-  sessionSchemas["session.ended"], turnSchemas["turn.paused"], turnSchemas["turn.settled"], remoteUsage,
+  sessionSchemas["session.ended"], turnSchemas["turn.paused"], turnSchemas["turn.settled"],
 ]);
 
 type Checkpoint = {
@@ -47,7 +38,6 @@ type Checkpoint = {
   deliveryId: string;
   next: number;
   turnId?: string;
-  usage?: TokenUsage;
   parts: [id: string, kind: "text" | "result", value: JSONValue][];
 };
 
@@ -232,7 +222,7 @@ export function remoteActivities(registry: AgentRegistry, checkedOffering: (requ
     },
 
     async waitRemoteChild(parent: string, agent: string, binding: ChildBinding, delivery: RemoteDelivery, next: number):
-    Promise<{ outcome: TaskOutcome; next: number; usage?: TokenUsage }> {
+    Promise<{ outcome: TaskOutcome; next: number }> {
       assertParent(binding);
       const activity = Context.current();
       const definition = definitionOf(parent, agent);
@@ -241,9 +231,7 @@ export function remoteActivities(registry: AgentRegistry, checkedOffering: (requ
       const checkpoint: Checkpoint = resumed?.sessionId === delivery.sessionId && resumed.deliveryId === delivery.deliveryId ? resumed : {
         sessionId: delivery.sessionId, deliveryId: delivery.deliveryId, next, parts: [],
       };
-      const complete = (outcome: TaskOutcome) => ({
-        outcome, next: checkpoint.next, ...(checkpoint.usage !== undefined && { usage: checkpoint.usage }),
-      });
+      const complete = (outcome: TaskOutcome) => ({ outcome, next: checkpoint.next });
       const heartbeat = () => activity.heartbeat(checkpoint);
       const timer = setInterval(heartbeat, 1_000);
       heartbeat();
@@ -265,7 +253,7 @@ export function remoteActivities(registry: AgentRegistry, checkedOffering: (requ
           for (const raw of line.facts) {
             const parsed = remoteFact.safeParse(raw);
             if (!parsed.success) continue;
-            const fact = parsed.data as RemoteFact | z.infer<typeof remoteUsage>;
+            const fact = parsed.data as RemoteFact;
             if (fact.type === "session.ended") {
               return complete({ type: "error", message: "The remote session ended before returning a result." });
             }
@@ -276,9 +264,6 @@ export function remoteActivities(registry: AgentRegistry, checkedOffering: (requ
               return complete({ type: "error", message: "The remote session did not consume the request." });
             }
             if (checkpoint.turnId === undefined) continue;
-            if (fact.type === "usage.recorded" && fact.scope?.turnId === checkpoint.turnId) {
-              checkpoint.usage = addTokenUsage(checkpoint.usage ?? ZERO_USAGE, fact.data.usage);
-            }
             if (fact.type === "content.completed" && fact.scope?.turnId === checkpoint.turnId && fact.data.phase === "reply" &&
                 (fact.data.kind === "text" || fact.data.kind === "result") && fact.data.value !== undefined) {
               const value = fact.data.kind === "text" && typeof fact.data.value === "string"

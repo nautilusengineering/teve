@@ -118,7 +118,6 @@ export async function* streamSessionLines(
         if (line === undefined) continue;
         last = offset + 1;
         yield positioned(last, line);
-        if ("facts" in line && line.facts.some((fact) => fact.type === "session.ended")) return;
       }
       events += page.events.length;
       from = page.next;

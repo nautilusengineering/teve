@@ -59,10 +59,10 @@ export function ApprovalCard({
               {summary}
             </pre>
           )}
-          {interaction.request.kind === "approval" && <div className="mt-3 flex flex-col gap-1.5">
+          <div className="mt-3 flex flex-col gap-1.5">
             <label className="text-muted-foreground text-xs" htmlFor={noteId}>Denial note (optional)</label>
             <Input disabled={disabled} id={noteId} maxLength={1024} onChange={(event) => setNote(event.target.value)} value={note} />
-          </div>}
+          </div>
           <div className="mt-3 flex flex-wrap gap-2">
             {interaction.request.options?.map((option) => (
               <Button

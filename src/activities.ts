@@ -75,7 +75,6 @@ import { DYNAMIC_RESULT_BYTES, DYNAMIC_SNAPSHOT_LIMIT, DYNAMIC_SNAPSHOT_PAGED, s
 import {
   assertJsonBudget, digest, DynamicDefinitionError, dynamicMemos, MissingOfferingMemoError, offeringVersion, plainJson, readStepPreparation,
 } from "./dynamic-step.js";
-import type { TokenUsage } from "./session-budget.js";
 import { PROGRAM_LIMITS } from "./execution/code-mode/limits.js";
 import { callableInProgram } from "./execution/code-mode/catalog.js";
 import type { ProgramStepInput } from "./execution/code-mode/types.js";
@@ -1846,19 +1845,6 @@ export function createActivities(registry: AgentRegistry, options: ActivityOptio
 
     async loadAgent(name: string, turn?: TurnRef | "reply", snapshot?: string, historyBytes?: number, options?: true | ChildBinding, state?: StateSnapshot, stateOperation?: number): Promise<AgentManifest> {
       return { ...await loadAgent(name, turn, snapshot, historyBytes, options, state, stateOperation), sessionStateProtocol: "update-v1" };
-    },
-
-    async evaluateSessionUsage(name: string, revision: string, usage: { total: TokenUsage; window: TokenUsage }): Promise<boolean> {
-      const agent = registry.get(name);
-      const policy = agent.manifest.sessionUsage;
-      if (!policy || policy.revision !== revision || !agent.sessionUsageLimit) {
-        throw ApplicationFailure.nonRetryable("The authored session usage limit changed during the turn. Send a new message to retry.");
-      }
-      const exceeded = agent.sessionUsageLimit.limit(usage);
-      if (typeof exceeded !== "boolean") {
-        throw ApplicationFailure.nonRetryable("limits.sessionUsage must return a boolean.");
-      }
-      return exceeded;
     },
 
     async resolveModelStep(

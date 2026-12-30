@@ -11,7 +11,6 @@ export declare const CLIENT_TOOL_TIMEOUT_MS: number;
 export declare const APPROVAL_TIMEOUT_MS: number;
 export declare const APPROVAL_ID_PREFIX = "approval_";
 export { RELAY_ID_PREFIX };
-export declare const isBudgetInteraction: (id: string) => boolean;
 export declare const usesRespondUpdate: (id: string) => boolean;
 export declare const APPROVAL_OPTIONS: readonly [{
     readonly id: "approve";
@@ -111,13 +110,7 @@ export interface RelayRecord {
         pending?: true;
     };
 }
-interface BudgetRecord {
-    kind: "budget";
-    pending: PendingInteraction;
-    requester: SessionAuthContext;
-    resolution?: InteractionResolution;
-}
-type InteractionRecord = ApprovalRecord | BudgetRecord | ClientToolRecord | RelayRecord;
+type InteractionRecord = ApprovalRecord | ClientToolRecord | RelayRecord;
 type ReceiptRecord = [key: string, signature: string, receipt: RespondReceipt];
 export interface InteractionCarry {
     memory: [key: string, outcome: ApprovalMemory[string]][];
@@ -157,7 +150,6 @@ export declare class Interactions {
         expiresAt?: number;
         programTaskId?: string;
     }): ApprovalRecord;
-    openBudget(id: string, turnId: string, requester: SessionAuthContext): BudgetRecord;
     relay(id: string): RelayRecord | undefined;
     openRelay(row: RelayRecord): boolean;
     closeRelays(taskId: string): void;
@@ -190,10 +182,10 @@ export declare class Interactions {
     validate(input: RespondInput, now: number): {
         signature: string;
         prior?: RespondReceipt;
-        rows: (ApprovalRecord | BudgetRecord | RelayRecord)[];
+        rows: (ApprovalRecord | RelayRecord)[];
     };
     private saveReceipt;
     acknowledgeRelay(row: RelayRecord, responseId: string | undefined, result: "applied" | "refused", settlement?: InteractionOutcome): void;
     respondRelay(input: RespondInput, row: RelayRecord, signature: string, responseId: string, send: () => Promise<boolean | "pending" | "undelivered">): Promise<RespondReceipt>;
-    respond(input: RespondInput, now: () => number, authorize: (row: ApprovalRecord, response: ApprovalResponse) => Promise<void>, applied: (row: ApprovalRecord | BudgetRecord, response: ApprovalResponse) => void, forwardedResponseId?: string): Promise<RespondReceipt>;
+    respond(input: RespondInput, now: () => number, authorize: (row: ApprovalRecord, response: ApprovalResponse) => Promise<void>, applied: (row: ApprovalRecord, response: ApprovalResponse) => void, forwardedResponseId?: string): Promise<RespondReceipt>;
 }

@@ -1,4 +1,3 @@
-import { type TokenUsage } from "./session-budget.js";
 import { Context } from "@temporalio/activity";
 import type { WorkerOptions } from "@temporalio/worker";
 import type { wrapProvider } from "ai";
@@ -21,8 +20,6 @@ interface ModelActivityInput {
     retryState?: ModelRetryState;
 }
 export type ModelActivityResult = ModelResult & {
-    spentUsage?: TokenUsage;
-    budgetCosts?: Pick<TokenUsage, "costUsd" | "marketCostUsd">;
     adjustment?: ModelAdjustment;
     providerToolMayHaveRun?: true;
 };

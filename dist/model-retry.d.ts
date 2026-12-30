@@ -1,4 +1,3 @@
-import type { TokenUsage } from "./session-budget.js";
 export declare const MAX_MODEL_STREAM_ATTEMPTS: number;
 export declare const MODEL_RECOVERY_STATE = "teve.model-recovery";
 export type ModelAdjustment = {
@@ -11,7 +10,6 @@ export interface EmptyResponseNudge {
 }
 export interface ModelRetryState {
     calls: number;
-    spentUsage?: TokenUsage;
     emptyRetries: number;
     transientRetries: number;
     stallRetried?: true;

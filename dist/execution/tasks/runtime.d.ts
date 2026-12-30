@@ -10,10 +10,9 @@ import { type ChildAdmission, type ChildBinding, type ChildCall, type ChildSettl
 export declare function boundedOutcome(outcome: TaskOutcome, oneShot?: true): TaskOutcome;
 export declare function reportChildOutcome(admitted: ChildAdmission, outcome: TaskOutcome, outputOf?: {
     callId: string;
-}, usage?: ChildSettlement["usage"]): Promise<void>;
+}): Promise<void>;
 export declare class TaskRuntime {
     private readonly info;
-    private readonly recordRemoteUsage?;
     private readonly table;
     private readonly results;
     private readonly offeredResults;
@@ -30,7 +29,7 @@ export declare class TaskRuntime {
     private programHistory;
     private callsThisTurn;
     private historyAtTurnStart;
-    constructor(carried: TaskCarry | undefined, info: wf.WorkflowInfo, publish: (event: TaskEvent) => void, recordRemoteUsage?: ((usage: ChildSettlement["usage"]) => void) | undefined);
+    constructor(carried: TaskCarry | undefined, info: wf.WorkflowInfo, publish: (event: TaskEvent) => void);
     beginTurn(recordedHistoryBytes?: number, retainUnread?: boolean): void;
     reserveProgramHistory(bytes: number): void;
     checkProgramCapacity(): void;
@@ -85,7 +84,7 @@ export declare class TaskRuntime {
         owner: string;
         deadline: number;
     } | undefined;
-    settle(result: ChildSettlement): ChildSettlement["usage"];
+    settle(result: ChildSettlement): void;
     private callResult;
     private recordResult;
     private end;

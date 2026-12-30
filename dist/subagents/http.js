@@ -6,28 +6,20 @@ import { readBoundedRequestBytes } from "../channels/server.js";
 import { digest } from "../dynamic-step.js";
 import { TASK_RESULTS_MAX_BYTES, truncateTaskResult } from "../execution/tasks/render.js";
 import { taskOwner } from "../execution/tasks/table.js";
-import { addTokenUsage, ZERO_USAGE } from "../session-budget.js";
 import { utf8Length } from "../shared.js";
 import { ClientError } from "../vendor/eve/client/client-error.js";
 import { followStreamLines } from "../vendor/eve/client/open-stream.js";
 import { Client } from "../vendor/eve/client/client.js";
 import { createEveSessionCancelRoutePath, createEveSessionEndRoutePath, createEveSessionRoutePath, createEveSessionStreamRoutePath, EVE_SESSION_ROUTE_PATH, } from "../vendor/eve/protocol/routes.js";
-import { usage } from "../vendor/eve/protocol/session-events/common.js";
 import { contentSchemas } from "../vendor/eve/protocol/session-events/families/content.js";
 import { deliverySchemas } from "../vendor/eve/protocol/session-events/families/delivery.js";
 import { sessionSchemas } from "../vendor/eve/protocol/session-events/families/session.js";
 import { turnSchemas } from "../vendor/eve/protocol/session-events/families/turn.js";
-import { usageSchemas } from "../vendor/eve/protocol/session-events/families/usage.js";
 import { EVE_SESSION_ID_HEADER } from "../vendor/eve/protocol/session-http.js";
 import { validChildBinding } from "../execution/tasks/path.js";
-const remoteUsage = usageSchemas["usage.recorded"].extend({
-    data: z.object({
-        usage: usage.extend({ marketCostUsd: z.number().finite().nonnegative().optional() }),
-    }),
-});
 const remoteFact = z.union([
     contentSchemas["content.completed"], deliverySchemas["delivery.consumed"], deliverySchemas["delivery.settled"],
-    sessionSchemas["session.ended"], turnSchemas["turn.paused"], turnSchemas["turn.settled"], remoteUsage,
+    sessionSchemas["session.ended"], turnSchemas["turn.paused"], turnSchemas["turn.settled"],
 ]);
 function assertParent(binding) {
     if (binding.parent.sessionId !== Context.current().info.workflowExecution?.workflowId ||
@@ -212,9 +204,7 @@ export function remoteActivities(registry, checkedOffering) {
             const checkpoint = resumed?.sessionId === delivery.sessionId && resumed.deliveryId === delivery.deliveryId ? resumed : {
                 sessionId: delivery.sessionId, deliveryId: delivery.deliveryId, next, parts: [],
             };
-            const complete = (outcome) => ({
-                outcome, next: checkpoint.next, ...(checkpoint.usage !== undefined && { usage: checkpoint.usage }),
-            });
+            const complete = (outcome) => ({ outcome, next: checkpoint.next });
             const heartbeat = () => activity.heartbeat(checkpoint);
             const timer = setInterval(heartbeat, 1_000);
             heartbeat();
@@ -251,9 +241,6 @@ export function remoteActivities(registry, checkedOffering) {
                         }
                         if (checkpoint.turnId === undefined)
                             continue;
-                        if (fact.type === "usage.recorded" && fact.scope?.turnId === checkpoint.turnId) {
-                            checkpoint.usage = addTokenUsage(checkpoint.usage ?? ZERO_USAGE, fact.data.usage);
-                        }
                         if (fact.type === "content.completed" && fact.scope?.turnId === checkpoint.turnId && fact.data.phase === "reply" &&
                             (fact.data.kind === "text" || fact.data.kind === "result") && fact.data.value !== undefined) {
                             const value = fact.data.kind === "text" && typeof fact.data.value === "string"

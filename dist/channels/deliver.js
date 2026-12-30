@@ -63,12 +63,7 @@ export async function receiveDelivery(definition, input) {
     const context = await channelContext(definition, state, sessionOf(input, input.auth));
     const replacement = await definition.deliver?.(input.delivery, context);
     const delivered = (replacement ?? input.delivery);
-    const events = definition.events;
-    return {
-        state,
-        ...(events?.["interaction.opened"] || events?.["turn.paused"] || events?.committed ? { requestInput: true } : {}),
-        ...(delivered.message !== undefined ? { message: textOf(delivered.message) } : {}),
-    };
+    return { state, ...(delivered.message !== undefined ? { message: textOf(delivered.message) } : {}) };
 }
 function modelUsageOf(part) {
     if (part === undefined)
@@ -503,21 +498,15 @@ export function translator(input, tables, options) {
                 return { lines: [commit(...facts)], ends: true };
             }
             case "turn.error": {
-                const error = event.error ?? { code: event.code ?? "TURN_FAILED", message: event.message };
-                const settled = event.error === undefined
-                    ? { turnId, outcome: "failed", error }
-                    : { turnId, outcome: "cancelled" };
+                const error = { code: event.code ?? "TURN_FAILED", message: event.message };
                 if (!modelEvents) {
-                    const facts = options?.deliverSessionFailure && event.error
-                        ? [{ type: "session.ended", data: { outcome: "failed", cause: { turnId }, error } }]
-                        : [];
                     return {
-                        lines: [commit(...retire(), { type: "turn.settled", scope, data: settled }, ...facts)],
+                        lines: [commit(...retire(), { type: "turn.settled", scope, data: { turnId, outcome: "failed", error } })],
                         ends: true,
                     };
                 }
                 const { facts, reply } = flushInterrupted("failed", error);
-                facts.push(...openTurnWork("Turn failed.", "turn-failed"), { type: "turn.settled", scope, data: { ...settled, ...(reply.length > 0 && { reply }) } });
+                facts.push(...openTurnWork("Turn failed.", "turn-failed"), { type: "turn.settled", scope, data: { turnId, outcome: "failed", error, ...(reply.length > 0 && { reply }) } });
                 return { lines: [commit(...facts)], ends: true };
             }
             case "turn.cancelled": {
@@ -570,7 +559,7 @@ export async function deliverSegment(definition, input, items, checkpoint = () =
     const tables = restoreTables(input.channel.tables);
     const session = sessionOf(input, input.channel.auth ?? null);
     const channel = await channelContext(definition, state, session);
-    const translate = translator(input, tables, { deliverSessionFailure: true });
+    const translate = translator(input, tables);
     const events = (definition.events ?? {});
     const background = [];
     const within = async (work, name) => {

@@ -33,7 +33,6 @@ let running: Promise<void>;
 let handler: ChannelHandler;
 
 const CALLS = Symbol.for("teve.test.platform-calls");
-const FAILS = Symbol.for("teve.test.usage-check-fails");
 const calls: PlatformCall[] = ((globalThis as typeof globalThis & { [CALLS]?: PlatformCall[] })[CALLS] ??= []);
 
 beforeAll(async () => {
@@ -54,16 +53,6 @@ beforeAll(async () => {
   `);
   writeFileSync(path.join(reviewer, "agent.ts"), 'export default { model: "mock", description: "Review work." };');
   writeFileSync(path.join(managed, "instructions.md"), "Answer questions and delegate reviews.");
-
-  const limited = path.join(root, "agents", "limited");
-  mkdirSync(limited);
-  writeFileSync(path.join(limited, "instructions.md"), "Answer questions.");
-  writeFileSync(path.join(limited, "agent.ts"), `
-    export default {
-      model: "claude-sonnet-5-5", modelOptions: { promptCacheKeepWarm: { interval: "2 seconds" } },
-      limits: { sessionUsage: () => globalThis[Symbol.for("teve.test.usage-check-fails")] === true ? "invalid" : false },
-    };
-  `);
 
   registry = new AgentRegistry(root);
   expect(await registry.load()).toEqual([]);
@@ -488,23 +477,4 @@ test("a keep-warm request ends with the last message of a user or of a tool", ()
   expect(withoutLastAnswer([user, assistant, user])).toEqual([user, assistant, user]);
   expect(withoutLastAnswer([user, assistant, result])).toEqual([user, assistant, result]);
   expect(withoutLastAnswer([])).toEqual([]);
-});
-
-test("a usage limit check that fails while the session waits stops the requests and keeps the session open", async () => {
-  const ref = { agent: "limited", session: "usage-check" };
-  const flags = globalThis as typeof globalThis & { [FAILS]?: boolean };
-  expect((await turn(ref, "hello w-usage-check")).at(-1)).toMatchObject({ type: "turn.end" });
-  flags[FAILS] = true;
-  try {
-    await advance(2_100);
-    await expect.poll(async () => (await cacheEvents(ref)).at(-1), { timeout: 30_000 })
-      .toEqual({ type: "keep-warm.ended", reason: "failed" });
-  } finally {
-    delete flags[FAILS];
-  }
-  expect(fake.warm("w-usage-check")).toHaveLength(0);
-  expect((await client.workflow.getHandle(sessionWorkflowId(ref)).describe()).status.name).toBe("RUNNING");
-  expect((await turn(ref, "again")).at(-1)).toMatchObject({ type: "turn.end" });
-  expect(await getMessages(client, ref)).toHaveLength(4);
-  await endSession(client, ref);
 });

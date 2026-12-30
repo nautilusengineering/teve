@@ -1,5 +1,4 @@
 import { isDefinedModel, modelSignInName, type DefinedModel } from "./model-credentials.js";
-import { readSessionUsageLimit, type SessionUsageLimitConfig } from "./session-budget.js";
 import { discoverExtensions, importExtension, MODULE_FILE, type ExtensionMount, type ProjectInstructions } from "./extensions.js";
 import type { ChildBinding } from "./execution/tasks/types.js";
 import { authoredClientSchema } from "./client-tool-schema.js";
@@ -112,7 +111,6 @@ export interface LoadedTool {
 }
 
 export interface LoadedAgent {
-  sessionUsageLimit?: SessionUsageLimitConfig | false;
   approval?: AgentConfig["approval"];
   rootApproval?: AgentConfig["approval"];
   approvalRevision(): string;
@@ -714,7 +712,6 @@ async function loadAgent(
   root: string, location: AgentLocation, log: (message: string) => void,
   child?: "copy" | "specialist", parentPolicy?: { approval: NonNullable<AgentConfig["approval"]>; revision: () => string },
   parent?: Pick<AgentEntry, "mount" | "logicalPath">,
-  inheritedBudget?: { limit: SessionUsageLimitConfig | false; revision: () => string },
 ): Promise<LoadedAgent> {
   const relative = parent?.logicalPath ?? (path.relative(root, location.dir) || ".");
 
@@ -808,8 +805,6 @@ async function loadAgent(
     }
     return { description, exposed: config.tool !== false };
   })() : undefined;
-  const authoredBudget = readSessionUsageLimit(config.limits, `${relative}/${agentFile}`);
-  const budget = authoredBudget ?? inheritedBudget?.limit;
   const compaction = readCompaction(`${relative}/${agentFile}`, config);
   const { promptCache, providerOptions, experimentalCacheAwareWaits, keepWarm: configuredKeepWarm } =
     readModelOptions(`${relative}/${agentFile}`, config);
@@ -1117,7 +1112,6 @@ async function loadAgent(
     return [];
   });
 
-  const childBudget = budget === undefined ? undefined : { limit: budget, revision: inheritedBudget?.revision ?? approvalRevisionOf };
   const inheritedPolicy = approval === undefined ? undefined : { approval, revision: approvalRevisionOf };
   const children = new Map<string, LoadedAgent>();
   const targets: TaskTarget[] = [];
@@ -1154,7 +1148,7 @@ async function loadAgent(
       conditional.push({ name: target, agent: nested.name, file: logicalPath, remote: true, definition });
       continue;
     }
-    const loaded = await loadAgent(root, nested, log, "specialist", inheritedPolicy, specialistEntry, childBudget);
+    const loaded = await loadAgent(root, nested, log, "specialist", inheritedPolicy, specialistEntry);
     if (disabled.has(target)) continue;
     children.set(nested.name, loaded);
     if (loaded.dynamicSpecialist) {
@@ -1380,7 +1374,6 @@ async function loadAgent(
       approval,
       ...(parentPolicy && { rootApproval: parentPolicy.approval }),
       approvalRevision: approvalRevisionOf,
-      ...(budget !== undefined && { sessionUsageLimit: budget }),
       ...(configuredSandbox === undefined && dynamicTools.length > 0 && { dynamicToolSandbox: getSandbox }),
       channels,
       connections,
@@ -1425,10 +1418,6 @@ async function loadAgent(
         ...(userInstructions.length > 0 && { userInstructions }),
         maxSteps: config.maxSteps ?? 20,
         sessionTimeout: config.sessionTimeout ?? "30 days",
-        ...(budget !== undefined && { sessionUsage: budget === false ? false : {
-          revision: authoredBudget === undefined && inheritedBudget !== undefined ? inheritedBudget.revision() : approvalRevisionOf(),
-          onExceed: budget.onExceed ?? "ask",
-        } }),
         ...(config.eventHistoryBytes !== undefined &&
           config.eventHistoryBytes > 0 && { eventHistoryBytes: config.eventHistoryBytes }),
         tools: [

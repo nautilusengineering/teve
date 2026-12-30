@@ -82,11 +82,9 @@ export function boundedOutcome(outcome: TaskOutcome, oneShot?: true): TaskOutcom
   return { type: "error", message: "The delegated turn exceeded the 50 KiB structured result limit." };
 }
 
-export async function reportChildOutcome(
-  admitted: ChildAdmission, outcome: TaskOutcome, outputOf?: { callId: string }, usage?: ChildSettlement["usage"],
-): Promise<void> {
+export async function reportChildOutcome(admitted: ChildAdmission, outcome: TaskOutcome, outputOf?: { callId: string }): Promise<void> {
   const { binding, callId, sequence } = admitted;
-  const result: ChildSettlement = { binding, callId, sequence, outcome: boundedOutcome(outcome, admitted.oneShot), ...(outputOf && { outputOf }), ...(usage && { usage }) };
+  const result: ChildSettlement = { binding, callId, sequence, outcome: boundedOutcome(outcome, admitted.oneShot), ...(outputOf && { outputOf }) };
   try {
     await wf.getExternalWorkflowHandle(binding.parent.sessionId).signal(CHILD_SETTLE, result);
   } catch (error) {
@@ -122,7 +120,6 @@ export class TaskRuntime {
     carried: TaskCarry | undefined,
     private readonly info: wf.WorkflowInfo,
     publish: (event: TaskEvent) => void,
-    private readonly recordRemoteUsage?: (usage: ChildSettlement["usage"]) => void,
   ) {
     this.table = new TaskTable(carried);
     this.hasStarted = carried?.started === true || (carried !== undefined && carried.idle.length + carried.terminal.length > 0);
@@ -435,8 +432,7 @@ export class TaskRuntime {
       try {
         const result = await waitRemoteChild(parent, task.target.agent, binding, delivery, next);
         task.remote!.next = result.next;
-        const usage = this.settle({ ...call, outcome: result.outcome, usage: result.usage });
-        this.recordRemoteUsage?.(usage);
+        this.settle({ ...call, outcome: result.outcome });
       } catch (error) {
         if (!wf.isCancellation(error)) this.settle({ ...call, outcome: { type: "error", message: remoteFailure(error) } });
       } finally {
@@ -539,7 +535,7 @@ export class TaskRuntime {
     return { name: task.target.name, owner: task.owner, deadline: active.deadline };
   }
 
-  settle(result: ChildSettlement): ChildSettlement["usage"] {
+  settle(result: ChildSettlement): void {
     const outcomeType = result?.outcome?.type;
     if (result?.binding == null || !(outcomeType === "cancelled" ||
         (outcomeType === "reply" && typeof result.outcome.text === "string") ||
@@ -556,7 +552,6 @@ export class TaskRuntime {
     if (outcome.type !== "reply") {
       this.end(task, "failed", outcome.type === "error" ? outcome.message : "The delegated turn was cancelled.");
     }
-    return result.usage;
   }
 
   private callResult(task: AgentTask, callId: string, outcome: TaskOutcome): void {

@@ -53,7 +53,6 @@ A file in `tools/`, `skills/`, or `instructions/`, and `instructions.ts`, can de
 | `sessionTimeout` | `"30 days"` | How long a session waits for its next message before it ends. |
 | `eventHistoryBytes` | `0` | How many bytes of the events of earlier turns a session keeps when it continues as a new workflow run. See [The events of earlier turns](#the-events-of-earlier-turns). |
 | `compaction` | On | When the session replaces older messages with a summary. `false` turns it off. See [Compaction](#compaction). |
-| `limits.sessionUsage` | 40 million uncached input tokens per window | See [Session usage limits](./runtime-features.md#session-usage-limits). |
 | `modelOptions` | None | See [provider options](#provider-options), [prompt caching](#prompt-caching), and [cache keep-warm](#keep-the-cache-of-an-idle-session-warm). |
 | `structuredOutput` | `"reply-tool"` | How the agent answers a message that has an `outputSchema`. `"provider"` asks the model's provider for its own structured output. See [A structured answer from the provider](#a-structured-answer-from-the-provider). |
 | `harness` | teve's own loop | The loop that runs the agent's turns. `"claude-code"` runs them in Claude Code. See [Claude Code harness](#claude-code-harness). |

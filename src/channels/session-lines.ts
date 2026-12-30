@@ -49,15 +49,13 @@ export function sessionLineTranslator(
 
     const event = item.data as TeveEvent;
     const facts: EveEvent[] = [];
-    if (event.type === "session.ended") {
-      facts.push({ type: "session.ended", data: { outcome: event.outcome, cause: { turnId: event.turnId }, error: event.error } });
-    } else if (event.type === "compact.delivery") {
+    if (event.type === "compact.delivery") {
       const deliveryId = event.id;
       if (event.outcome === undefined) {
         facts.push({ type: "delivery.admitted", data: { deliveryId, source: { control: "compact" } } });
       } else {
         facts.push({ type: "delivery.settled", data: {
-          deliveryId, outcome: event.outcome, ...(event.outcome === "failed" && { reason: event.reason ?? "compaction-failed" }),
+          deliveryId, outcome: event.outcome, ...(event.outcome === "failed" && { reason: "compaction-failed" }),
         } });
       }
     } else if ((event.type === "context.started" || event.type === "context.settled") &&

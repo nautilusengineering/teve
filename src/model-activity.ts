@@ -1,4 +1,3 @@
-import { addTokenUsage, providerCosts, readTokenUsage, type TokenUsage } from "./session-budget.js";
 // Adapted from `src/activities.ts` of `@temporalio/ai-sdk` 1.24.0 (MIT, see NOTICE).
 import { fileURLToPath } from "node:url";
 import { Context } from "@temporalio/activity";
@@ -38,8 +37,6 @@ interface ModelActivityInput {
 }
 
 export type ModelActivityResult = ModelResult & {
-  spentUsage?: TokenUsage;
-  budgetCosts?: Pick<TokenUsage, "costUsd" | "marketCostUsd">;
   adjustment?: ModelAdjustment;
   providerToolMayHaveRun?: true;
 };
@@ -199,7 +196,7 @@ async function runModelAttempt(
     context: Context,
     options: ModelCall,
     state: ModelRetryState,
-    progress: { providerTool: boolean; output: boolean; reset: boolean; usage?: TokenUsage },
+    progress: { providerTool: boolean; output: boolean; reset: boolean },
   ) => PromiseLike<ModelResult>,
   credential?: CredentialStreamGuard,
 ): Promise<ModelActivityResult> {
@@ -217,7 +214,7 @@ async function runModelAttempt(
     calls: (checkpoint?.calls ?? 0) + 1,
     adjustment: checkpoint?.adjustment ?? args.adjustment,
   };
-  const progress: Parameters<typeof invoke>[3] = { providerTool: false, output: false, reset: resumed?.reset ?? false };
+  const progress = { providerTool: false, output: false, reset: resumed?.reset ?? false };
   const scoped: NonNullable<ReturnType<typeof providerAttempt.getStore>> = { state, initial: args.adjustment };
   attemptHeartbeats.set(context, () => ({
     attempt, state: checkpoint, ...(progress.providerTool && { providerTool: true }),
@@ -234,16 +231,12 @@ async function runModelAttempt(
     if (result == null) throw ApplicationFailure.nonRetryable("Received undefined response from model activity.", "InvalidModelResponse");
     return {
       ...result,
-      ...(state.spentUsage !== undefined && { spentUsage: state.spentUsage }),
       ...(state.adjustment !== undefined && { adjustment: state.adjustment }),
       ...(progress.providerTool && { providerToolMayHaveRun: true }),
     };
   } catch (error) {
     if (context.cancellationSignal.aborted) throw error;
     if (progress.output) state.sawOutput = true;
-    if (progress.usage !== undefined) {
-      state.spentUsage = state.spentUsage === undefined ? progress.usage : addTokenUsage(state.spentUsage, progress.usage);
-    }
     const done = (message: string, type: string) => ApplicationFailure.nonRetryable(message, type, retryDetails(state));
     const refused = () => {
       const statusCode = readHttpStatus(error);
@@ -356,7 +349,6 @@ export function createModelActivities(provider: Pick<ModelProvider, "languageMod
         };
         let response: Pick<NonNullable<ModelResult["response"]>, "id" | "timestamp" | "modelId"> | undefined;
         let finished = false;
-        let budgetCosts: ReturnType<typeof providerCosts> = {};
         let failure: { error: unknown } | undefined;
         const unfinishedTools = new Map<string, string>();
         const text = new Map<string, string>();
@@ -449,8 +441,6 @@ export function createModelActivities(provider: Pick<ModelProvider, "languageMod
             case "finish":
               finishReason = part.finishReason;
               usage = part.usage;
-              budgetCosts = providerCosts(part.providerMetadata);
-              progress.usage = readTokenUsage(usage, budgetCosts);
               finished = true;
               break;
             case "error":
@@ -499,7 +489,6 @@ export function createModelActivities(provider: Pick<ModelProvider, "languageMod
           content,
           finishReason,
           usage,
-          ...(Object.keys(budgetCosts).length > 0 && { budgetCosts }),
           warnings,
           request: credential === undefined && retry.nudge === undefined && !retry.imageStripped && retry.adjustment === undefined ? streamed.request : undefined,
           response: credential !== undefined ? response : response ? { ...response, ...streamed.response } : streamed.response,

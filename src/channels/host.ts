@@ -8,7 +8,6 @@ import {
 import type { Workflow } from "@temporalio/common";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import { assertJsonBudget } from "../dynamic-step.js";
-import { isBudgetInteraction } from "../interactions.js";
 import { sessionWorkflowId } from "../client.js";
 import { readSessionStream } from "../session-stream.js";
 import type { AgentRegistry, LoadedAgent } from "../loader.js";
@@ -125,12 +124,12 @@ function delivery(
       return {
         deliveryId,
         sessionId,
-        sessionEnded: outcome.type === "error" && outcome.error !== undefined,
+        sessionEnded: false,
         reply: outcome.type === "reply" ? outcome.text : undefined,
         data: outcome.type === "reply" ? outcome.data : undefined,
         interactions: [],
         ...(outcome.type === "error"
-          ? { outcome: "failed", status: "failed", error: outcome.error ?? { code: outcome.code ?? "TURN_FAILED", message: outcome.message } }
+          ? { outcome: "failed", status: "failed", error: { code: outcome.code ?? "TURN_FAILED", message: outcome.message } }
           : outcome.type === "cancelled"
             ? { outcome: "cancelled", status: "cancelled" }
             : { outcome: "completed", status: outcome.type === "reply" ? "completed" : "waiting" }),
@@ -271,19 +270,16 @@ export function channelFrom(
         const [answer] = answers as readonly Answer[];
         if (answer === undefined) throw new Error("respond() requires at least one answer.");
         const handle = client.workflow.getHandle(workflowId);
-        const budget = isBudgetInteraction(answer.interactionId);
-        if (!budget) {
-          const open = await handle.query<string | null>(OPEN_QUESTION_QUERY).catch((error: unknown) => {
-            if (error instanceof WorkflowNotFoundError) return null;
-            throw error;
-          });
-          if (open !== answer.interactionId) {
-            throw new SessionNotActiveError("The session does not wait for an answer to this question.");
-          }
+        const open = await handle.query<string | null>(OPEN_QUESTION_QUERY).catch((error: unknown) => {
+          if (error instanceof WorkflowNotFoundError) return null;
+          throw error;
+        });
+        if (open !== answer.interactionId) {
+          throw new SessionNotActiveError("The session does not wait for an answer to this question.");
         }
         const input: AnswerInput = {
           callId: answer.interactionId,
-          answer: budget && answer.text !== undefined ? "" : (answer.optionId ?? answer.text ?? ""),
+          answer: answer.optionId ?? answer.text ?? "",
           channel: { name: channel, state: responded.state, auth: responded.auth },
         };
         const offset = await WorkflowStreamClient.create(client, workflowId).getOffset();
@@ -365,7 +361,7 @@ export function createChannelHandler(options: ChannelHandlerOptions): ChannelHan
       get claudeCode() { return loaded().manifest.harness === "claude-code"; },
       get runtimeInteractions() {
         const { manifest, hasDynamicTools } = loaded();
-        return !!manifest.sessionUsage || hasDynamicTools === true || manifest.tasks !== undefined || manifest.dynamicDefinitions !== undefined;
+        return hasDynamicTools === true || manifest.tasks !== undefined || manifest.dynamicDefinitions !== undefined;
       },
       get protectedInteractions() {
         const agent = loaded().manifest;

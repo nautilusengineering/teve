@@ -9,7 +9,6 @@ export interface ChannelRecord {
     name: string;
     state?: unknown;
     tables?: unknown;
-    requestInput?: true;
     offset: number;
     auth?: SessionAuthContext | null;
 }
@@ -58,12 +57,10 @@ export declare function receiveDelivery(definition: AnyDefinition, input: {
 }): Promise<{
     state: unknown;
     message?: string;
-    requestInput?: true;
 }>;
 export interface TranslatorOptions {
     /** Emit model run lifecycle, reasoning, usage, structured results, and interrupted partial content. */
     readonly modelEvents?: true;
-    readonly deliverSessionFailure?: true;
     readonly model?: string;
     readonly cancelCause?: (eventId: string | undefined) => Cause | undefined;
 }
