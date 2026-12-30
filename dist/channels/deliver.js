@@ -327,7 +327,7 @@ export function translator(input, tables, options) {
             const started = {
                 type: "turn.started",
                 scope,
-                data: { turnId, cause: { deliveryId: event.id }, follows: null },
+                data: { turnId, cause: { deliveryId: event.id }, follows: null, ...(event.metadata !== undefined && { metadata: event.metadata }) },
             };
             return { lines: [commit(started)], ends: false };
         }

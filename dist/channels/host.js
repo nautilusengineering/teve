@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { WithStartWorkflowOperation, WorkflowNotFoundError, } from "@temporalio/client";
 import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
+import { assertJsonBudget } from "../dynamic-step.js";
 import { sessionWorkflowId } from "../client.js";
 import { readSessionStream } from "../session-stream.js";
 import { createLogger } from "../sandbox/shims/logging.js";
@@ -9,6 +10,7 @@ import { checkEventInput, closestEventsHint, readEventCatalog } from "../subscri
 import { ANSWER_UPDATE, DEFAULT_TASK_QUEUE, EVENTS_TOPIC, MODEL_TOPIC, MESSAGE_UPDATE, OPEN_QUESTION_QUERY, SESSION_WORKFLOW, } from "../types.js";
 import { EVE_SESSION_ROUTE_PATH } from "../vendor/eve/protocol/routes.js";
 import { localDev, placeholderAuth, vercelOidc } from "../vendor/eve/public/channels/auth.js";
+import { MAX_MESSAGE_PARTS } from "../vendor/eve/shared/message-content.js";
 import { InvalidSessionHistoryError } from "../vendor/eve/shared/session-history.js";
 import { validateSessionHistory } from "../vendor/eve/internal/session-history.js";
 import { sessionEvents } from "./deliver.js";
@@ -47,25 +49,71 @@ function delivery(client, sessionId, deliveryId, update, turn) {
         },
     };
 }
-export function receivingChannel(agent, reference) {
+function registeredChannel(agent, reference) {
     const definition = channelDefinition(reference);
-    const found = definition === undefined ? undefined : [...agent.channels].find(([, candidate]) => candidate === definition);
+    const channels = [...agent.channels];
+    let found = definition === undefined ? undefined : channels.find(([, candidate]) => candidate === definition);
+    if (found === undefined && definition?.routes.length) {
+        const fingerprint = (channel) => channel.routes.map(({ method, path }) => `${method.toUpperCase()} ${path}`).sort().join("\n");
+        const key = fingerprint(definition);
+        const matches = channels.filter(([, candidate]) => fingerprint(candidate) === key);
+        if (matches.length > 1)
+            throw new Error("ctx.to(): the channel matches multiple registered channels by route shape.");
+        found = matches[0];
+    }
     if (found === undefined) {
-        throw new Error("to(): the channel passed as the first argument is not one of this agent's channels. Import the default export of channels/<name>.ts and pass that value.");
+        throw new Error("ctx.to(): the channel passed as the first argument is not registered in this agent's channels/. Import the default export of channels/<name>.ts and pass that value.");
     }
-    const [name, channel] = found;
-    if (channel.receive === undefined) {
-        throw new Error(`to(): channel "${name}" does not implement receive().`);
-    }
+    return found;
+}
+export function receivingChannel(agent, reference) {
+    const [name, channel] = registeredChannel(agent, reference);
+    requireReceive(name, channel);
     return [name, channel];
 }
-export function channelFrom(host, agent, channel, schedule) {
+function requireReceive(name, channel) {
+    if (channel.receive === undefined) {
+        throw new Error(`ctx.to(): channel "${name}" does not implement receive(). Declare a receive hook to accept cross-channel sessions.`);
+    }
+}
+export function channelTo(host, agent) {
+    return (channel, target) => {
+        const [name, receiver] = registeredChannel(agent, channel);
+        return {
+            async send(message, { auth, context, history, idempotencyKey, metadata, outputSchema, title, turnPolicy }) {
+                if (idempotencyKey !== undefined && (typeof idempotencyKey !== "string" || !idempotencyKey || idempotencyKey.length > 256)) {
+                    throw new Error("idempotencyKey must be a nonempty string of at most 256 characters.");
+                }
+                if (typeof message !== "string" && (!Array.isArray(message) || message.length > MAX_MESSAGE_PARTS)) {
+                    throw new Error(`Channel messages must be text or up to ${MAX_MESSAGE_PARTS} parts.`);
+                }
+                requireReceive(name, receiver);
+                const from = channelFrom(host, agent.manifest.name, name, undefined, { turnPolicy });
+                const delivery = await receiver.receive({
+                    message, target: target, auth,
+                    ...(context !== undefined && { context }),
+                    ...(history !== undefined && { history }),
+                    ...(idempotencyKey !== undefined && { idempotencyKey }),
+                    ...(metadata !== undefined && { metadata }),
+                    ...(outputSchema !== undefined && { outputSchema }),
+                    ...(title !== undefined && { title }),
+                    ...(turnPolicy !== undefined && { turnPolicy }),
+                }, { from });
+                return delivery;
+            },
+        };
+    };
+}
+export function channelFrom(host, agent, channel, schedule, handoff) {
     const { registry, client, taskQueue } = host;
     return (address) => {
         const workflowId = sessionWorkflowId({ agent, session: `${channel}:${address}` });
         return {
             async send(message, sent = {}) {
-                const policy = sent.turnPolicy ?? registry.get(agent).channels.get(channel)?.turnPolicy;
+                const policy = sent.turnPolicy ?? handoff?.turnPolicy ?? registry.get(agent).channels.get(channel)?.turnPolicy;
+                const mode = typeof policy === "object" ? policy.mode : policy;
+                const matchCaller = handoff !== undefined && mode !== "queue" &&
+                    !(typeof policy === "object" && policy.mode === "steer" && policy.principal === "retain");
                 const history = validateSessionHistory(sent.history);
                 if (history?.some((entry) => entry.text === undefined)) {
                     throw new InvalidSessionHistoryError("teve session history supports plain text entries only.");
@@ -76,11 +124,15 @@ export function channelFrom(host, agent, channel, schedule) {
                     channel: { name: channel, state: sent.state, auth: sent.auth ?? null },
                     ...(sent.context !== undefined && { context: sent.context }),
                     ...(sent.ephemeralContext !== undefined && { ephemeralContext: sent.ephemeralContext }),
-                    ...(policy !== undefined && { turnPolicy: policy }),
+                    ...(mode !== undefined && { turnPolicy: mode }),
+                    ...(matchCaller && { matchSteeringCaller: true }),
+                    ...(sent.metadata !== undefined && { metadata: sent.metadata }),
                     ...(schedule !== undefined && { schedule }),
                     ...(history !== undefined && history.length > 0 && { history }),
                     ...(sent.outputSchema !== undefined && { outputSchema: sent.outputSchema }),
                 };
+                if (handoff !== undefined)
+                    assertJsonBudget(input, 1024 * 1024, "Channel handoff payload");
                 const update = await client.workflow.startUpdateWithStart(MESSAGE_UPDATE, {
                     args: [input],
                     updateId: input.id,
@@ -201,6 +253,7 @@ export function createChannelHandler(options) {
         const sessions = sessionOperations(host);
         const args = attachRouteSessionCreator({
             from: from(found.agent, found.channel),
+            to: (channel, target) => channelTo({ registry, client, taskQueue }, loaded())(channel, target),
             attachSession: sessions.attachSession,
             resolveSession: sessions.resolveSession,
             describe: () => describe(found.agent),

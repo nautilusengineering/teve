@@ -499,7 +499,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
                 }
             });
         };
-        const run = async (input, callId, programOwner) => {
+        const run = async (input, callId, programOwner, stepMessages) => {
             const target = deferredTarget(manifest, input);
             const name = catalogCallName(input);
             const connection = target ? undefined : manifest.protectedConnections?.find((prefix) => name?.startsWith(`${prefix}__`));
@@ -514,7 +514,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
                     ...(target ?? { name: name, connection: true, timeout: manifest.timeout, retries: 0 }),
                     description: "", inputSchema: {}, offering: manifest.offering,
                 }, { deferredSource: target?.source, connectionName: connection, error });
-                return resolved(input.input ?? {}, callId, programOwner);
+                return resolved(input.input ?? {}, callId, programOwner, stepMessages);
             }
             const clientSchema = manifest.clientOutputSchema;
             const gated = connectionName !== undefined || (!approvalExempt(manifest) && (agent.approval || (manifest.approval && !manifest.connection)) &&
@@ -618,6 +618,11 @@ function toolRuns(agent, events, sandbox, session, turn) {
                     requested(input);
                     events.publish({ type: "call.started", callId });
                 }
+                const channel = session.toolChannel();
+                const step = {
+                    ...(stepMessages !== undefined && { stepMessages }),
+                    ...(channel !== undefined && { channel }),
+                };
                 const programTools = manifest.program?.tools === true ? {
                     catalog: programCatalog,
                     async call(target, value, nestedId) {
@@ -628,7 +633,7 @@ function toolRuns(agent, events, sandbox, session, turn) {
                         const problem = schemaProblem(offered.inputSchema, value, "input");
                         if (problem !== undefined)
                             throw invalidInput(problem);
-                        return (await run(value, nestedId, callId) ?? null);
+                        return (await run(value, nestedId, callId, stepMessages) ?? null);
                     },
                 } : undefined;
                 // Opted-in turns read their frozen requester even if another person submitted a message or response.
@@ -641,10 +646,10 @@ function toolRuns(agent, events, sandbox, session, turn) {
                     : manifest.workflow
                         ? await runWorkflowTool(manifest, input, call.callId, session, request, startTask, programTools, promptCall.program)
                         : manifest.connection
-                            ? await session.callConnection(promptCall, (extra) => runConnectionTool({ ...request, ...extra }), { turn: request.turn, offering: request.offering })
+                            ? await session.callConnection(promptCall, (extra) => runConnectionTool({ ...request, ...extra, ...(manifest.name === CALL_TOOL_NAME && step) }), { turn: request.turn, offering: request.offering })
                             : manifest.authoredWorkflow
-                                ? await runAuthoredWorkflowTool(request, promptCall)
-                                : await runAuthoredTool(request, promptCall);
+                                ? await runAuthoredWorkflowTool({ ...request, ...step }, promptCall)
+                                : await runAuthoredTool({ ...request, ...step }, promptCall);
                 if (manifest.outputMode === "views-v1" && isToolResultViews(output)) {
                     const raw = output;
                     const views = budget(raw, !wf.patched("tool-result-budget-v2"));
@@ -713,7 +718,9 @@ function buildTools(agent, events, sandbox, session, turn, textOnly) {
                 execute: async (input, options) => {
                     if (textOnly)
                         throw new Error("A text-only step cannot run tools.");
-                    const output = await runs.get(manifest.name)(input, options.toolCallId);
+                    const messages = options.messages.filter(({ role }) => role !== "system");
+                    const stepMessages = utf8Length(JSON.stringify(messages)) <= DYNAMIC_FRAME_BYTES ? messages : null;
+                    const output = await runs.get(manifest.name)(input, options.toolCallId, undefined, stepMessages);
                     if ((deferredTarget(manifest, input) ?? manifest).outputMode !== "views-v1")
                         return output;
                     return isToolResultViews(output) ? output.modelOutput : defaultToolModelOutput(output);
@@ -2044,6 +2051,7 @@ export async function agentSession(input) {
         };
     };
     const tools = {
+        toolChannel: () => turnIdentity().channel,
         workingTasks: () => tasks?.working() === true,
         async runTaskTool(manifest, request, startTask, programTools) {
             const value = request.input;
@@ -3129,7 +3137,9 @@ export async function agentSession(input) {
             [...inbox, ...deferred].filter((entry) => entry.id !== undefined && !entry.admissionOnly).length >= 4) {
             throw wf.ApplicationFailure.nonRetryable("Use an admission-only send while approval is pending.", "InteractionConflict");
         }
-        const explicitTurn = message.history !== undefined || message.outputSchema !== undefined || message.replyTo !== undefined ||
+        const handoffMismatch = message.matchSteeringCaller === true &&
+            !sameSubscriptionCaller(auth ?? null, currentTurnAuth() ?? null);
+        const explicitTurn = handoffMismatch || message.history !== undefined || message.outputSchema !== undefined || message.replyTo !== undefined ||
             message.clientTools !== undefined;
         const first = pending[0];
         const typedApproval = requester && identified(auth) && message.interactionTransport !== undefined &&
@@ -3149,7 +3159,7 @@ export async function agentSession(input) {
             deferred.push(message);
             return await wait();
         }
-        if (message.clientTools === undefined && asked !== undefined && asked.answer === undefined &&
+        if (!handoffMismatch && message.clientTools === undefined && asked !== undefined && asked.answer === undefined &&
             (!duringApproval || requester)) {
             const typed = answerFromText(message.text, { interactionId: asked.interactionId ?? asked.callId, request: asked.question });
             if (typed !== undefined) {
@@ -3836,7 +3846,11 @@ export async function agentSession(input) {
                     auth: message.hookContinuation ? (message.auth ?? null) : messageCaller(message),
                     ...(message.hookSlugs !== undefined && { hookSlugs: message.hookSlugs }),
                 });
-                events.publish({ type: "message.user", text: message.text, ...(message.id !== undefined && { id: message.id }) });
+                events.publish({
+                    type: "message.user", text: message.text,
+                    ...(message.id !== undefined && { id: message.id }),
+                    ...(message.metadata !== undefined && { metadata: message.metadata }),
+                });
                 if (message.id !== undefined && !message.admissionOnly)
                     waiting.push(message.id);
             }

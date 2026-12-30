@@ -426,7 +426,7 @@ export function translator(input: SegmentInput, tables: Tables, options?: Transl
       const started: EveEvent = {
         type: "turn.started",
         scope,
-        data: { turnId, cause: { deliveryId: event.id }, follows: null },
+        data: { turnId, cause: { deliveryId: event.id }, follows: null, ...(event.metadata !== undefined && { metadata: event.metadata }) },
       };
       return { lines: [commit(started)], ends: false };
     }

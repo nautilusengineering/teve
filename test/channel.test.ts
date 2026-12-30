@@ -40,6 +40,27 @@ beforeAll(async () => {
     import { defineChannel } from "@nautilusengineering/teve/channels";
     export default defineChannel({ routes: [] });
   `);
+  writeFileSync(waiter + "/channels/intake.ts", `
+    import { defineChannel, POST } from "@nautilusengineering/teve/channels";
+    import chat from "./chat.js";
+    export default defineChannel({
+      routes: [POST("/intake", async (_request, ctx) => {
+        const delivery = await ctx.to(chat, { threadId: "test:intake", adapterName: "test" }).send(
+          'call forward {"mode":"identity"}', {
+            auth: { authenticator: "intake", principalType: "service", principalId: "verified-event", attributes: {} },
+            metadata: { source: "intake" },
+            history: [{ role: "assistant", text: "Earlier investigation" }],
+            context: ["Incoming incident"],
+            idempotencyKey: "intake:event-1",
+            turnPolicy: { mode: "queue" },
+            title: "Investigate",
+          },
+        );
+        const [started] = await Array.fromAsync(delivery.stream());
+        return Response.json({ sessionId: delivery.sessionId, started });
+      })],
+    });
+  `);
   writeFileSync(waiter + "/tools/forward.ts", `
     import { defineTool } from "@nautilusengineering/teve";
     import { defineChannel } from "@nautilusengineering/teve/channels";
@@ -50,11 +71,14 @@ beforeAll(async () => {
       inputSchema: { type: "object" },
       async execute({ mode }, ctx) {
         if (mode === "identity") return ctx.session.auth;
+        if (mode === "messages") return { messages: ctx.messages, channel: ctx.channel };
         const channel = mode === "foreign" ? defineChannel({ routes: [] }) : mode === "silent" ? silent : chat;
-        const target = { threadId: "test:" + mode, adapterName: "test" };
+        const target = { threadId: "test:" + mode, adapterName: "test",
+          ...(mode === "large-target" && { transient: "x".repeat(270000) }),
+        };
         const auth = ctx.session.auth.current;
         if (mode === "spoof") auth.attributes.tenant = "other";
-        const delivery = await ctx.to(channel, target).send(mode === "large" ? "x".repeat(262144) : 'call forward {"mode":"identity"}', {
+        const delivery = await ctx.to(channel, target).send('call forward {"mode":"identity"}', {
           auth, idempotencyKey: mode === "invalid" ? "" : ctx.session.id + ":" + ctx.callId,
           history: [{ role: "assistant", text: "Prior answer" }], context: ["Background"], turnPolicy: "queue",
         });
@@ -113,7 +137,7 @@ const webhook = async (body: Inbound) => {
 };
 
 test("the channel's routes are the adapter's webhook", async () => {
-  expect(handler.routes()).toEqual(["GET /eve/v1/test", "POST /eve/v1/test"]);
+  expect(handler.routes()).toEqual(["GET /eve/v1/test", "POST /eve/v1/test", "POST /intake"]);
   expect(await handler(new Request("http://localhost/other", { method: "POST" }))).toBeUndefined();
 });
 
@@ -258,6 +282,54 @@ test("ctx.to sends history, context and caller to the channel and returns its de
   });
 });
 
+test("a route handoff keeps the verified service auth and send options", async () => {
+  const invoke = () => handler(new Request("http://localhost/intake", { method: "POST" }));
+  const response = await invoke();
+  expect(await response?.json()).toMatchObject({
+    sessionId: "teve:waiter:chat:test:intake",
+    started: { type: "turn.started", data: { metadata: { source: "intake" } } },
+  });
+  expect(await (await invoke())?.json()).toMatchObject({ sessionId: "teve:waiter:chat:test:intake" });
+  const history = await getMessages(client, { agent: "waiter", session: "chat:test:intake" });
+  expect(history.slice(0, 2)).toEqual([
+    { role: "assistant", content: "Earlier investigation" },
+    { role: "user", content: "Incoming incident" },
+  ]);
+  expect(history.filter((message) => message.role === "tool")).toEqual([
+    expect.objectContaining({ content: [expect.objectContaining({
+      output: { type: "json", value: {
+        current: { authenticator: "intake", principalType: "service", principalId: "verified-event", attributes: {} },
+        initiator: { authenticator: "intake", principalType: "service", principalId: "verified-event", attributes: {} },
+      } },
+    })] }),
+  ]);
+});
+
+test("ctx.messages contains the invoking model step, including context and preceding tool results", async () => {
+  await handoff("step-context", 'call forward {"mode":"identity"}');
+  const events = [];
+  for await (const event of sendMessage(client, {
+    agent: "waiter", session: "step-context", auth: caller,
+    text: 'call forward {"mode":"messages"}', context: ["Request context"],
+  })) events.push(event);
+  const result = events.find((event) => event.type === "tool.result");
+  expect(result).toMatchObject({ output: {
+    channel: { kind: "unknown", metadata: {} },
+    messages: [
+      { role: "user" }, { role: "assistant" }, { role: "tool" }, { role: "assistant" },
+      { role: "user", content: "Request context" },
+      { role: "user", content: 'call forward {"mode":"messages"}' },
+    ],
+  } });
+});
+
+test("only the Temporal message payload counts against the handoff budget", async () => {
+  const events = await handoff("large-target", 'call forward {"mode":"large-target"}');
+  expect(events.find((event) => event.type === "tool.result")).toMatchObject({
+    output: { id: "teve:waiter:chat:test:large-target" },
+  });
+});
+
 test("a retried send reaches one turn and replay skips the recorded workflow step", async () => {
   const events = await handoff("retry-source", "call fork {}");
   expect(events.find((event) => event.type === "tool.result")).toMatchObject({
@@ -268,11 +340,10 @@ test("a retried send reaches one turn and replay skips the recorded workflow ste
 });
 
 test.each([
-  ["foreign", "not one of this agent's channels"],
+  ["foreign", "not registered in this agent's channels"],
   ["silent", "does not implement receive"],
   ["spoof", "current caller"],
   ["invalid", "idempotencyKey"],
-  ["large", "256 KiB"],
   ["outside", "inside ctx.step()"],
 ])("refuses a %s handoff", async (mode, reason) => {
   const text = mode === "outside" ? 'call fork {"outside":true}' : "call forward " + JSON.stringify({ mode });

@@ -5,7 +5,6 @@ import { catalogCallName, CALL_TOOL_NAME, SEARCH_TOOL_NAME } from "./connections
 import { subscriptionSources } from "./connections/catalog.js";
 import { ConnectionApprovalActiveKey } from "./connections/shims/eve.js";
 import { flattenToolModelOutput } from "./sandbox/builtin-tools.js";
-import { MAX_MESSAGE_PARTS } from "./vendor/eve/shared/message-content.js";
 import { defaultToolModelOutput } from "./vendor/eve/tools/model-output.js";
 import { fromJSONSchema } from "zod";
 import { approvalExempt, isManagedTaskTool, isTaskRead } from "./execution/tasks/tools.js";
@@ -18,7 +17,7 @@ import { INLINE_SIGN_IN_REQUIRED } from "./tool-auth-ref.js";
 import { ApplicationFailure, Context, log } from "@temporalio/activity";
 import { WithStartWorkflowOperation, WorkflowNotFoundError, WorkflowUpdateFailedError } from "@temporalio/client";
 import { deliverSegment, projectDynamicChannel, receiveDelivery, } from "./channels/deliver.js";
-import { channelFrom, receivingChannel } from "./channels/host.js";
+import { channelTo } from "./channels/host.js";
 import { UNKNOWN_WINDOW_THRESHOLD } from "./compaction.js";
 import { runClaudeTurn } from "./claude-code/turn.js";
 import { callConnection, connectionConfigFingerprint, PUBLIC_URL_ENV, startConnectionSignIn, } from "./connections/runtime.js";
@@ -83,7 +82,6 @@ async function runWorkflowToolExecution(definition, value, baseCtx, recorded, ca
         return never();
     };
     const workflowCtx = {
-        ...baseCtx,
         async step(name, fn) {
             if (suspended !== undefined)
                 return never();
@@ -125,7 +123,8 @@ async function runWorkflowToolExecution(definition, value, baseCtx, recorded, ca
             return await triggerSuspend({ kind: "sleep", ms });
         },
     };
-    const finished = Promise.resolve().then(() => definition.execute(value, workflowCtx));
+    const ctx = Object.defineProperties(workflowCtx, Object.getOwnPropertyDescriptors(baseCtx));
+    const finished = Promise.resolve().then(() => definition.execute(value, ctx));
     const raced = await Promise.race([
         finished.then((output) => ({ kind: "done", output })),
         suspendReady.promise.then((workflowSuspend) => ({ kind: "suspend", workflowSuspend })),
@@ -674,6 +673,7 @@ export function createActivities(registry, options = {}) {
         const delegated = isInternalAgent(args.agent) || isDelegatedWorkflowId(context.info.workflowExecution?.workflowId) ||
             args.session?.parent !== undefined || args.turn?.parent !== undefined;
         const current = structuredClone(caller);
+        const sendTo = channelTo({ registry, client: context.client, taskQueue: context.info.taskQueue }, agent);
         const to = (channel, target) => {
             if (delegated)
                 throw new Error("ctx.to() isn't available in a delegated session. Send from a tool on the root agent.");
@@ -684,40 +684,32 @@ export function createActivities(registry, options = {}) {
             };
             checkStep();
             return {
-                async send(message, { auth, context: extra, history, idempotencyKey, outputSchema, title, turnPolicy }) {
+                async send(message, options) {
                     checkStep();
                     context.cancellationSignal.throwIfAborted();
+                    const { auth } = options;
                     if (auth !== null && (!auth || !sameSubscriptionCaller(current, auth))) {
                         throw new Error("ctx.to() requires the current caller's auth or null.");
                     }
-                    if (idempotencyKey !== undefined &&
-                        (typeof idempotencyKey !== "string" || !idempotencyKey || idempotencyKey.length > 256)) {
-                        throw new Error("idempotencyKey must contain 1 to 256 characters.");
-                    }
-                    if (typeof message !== "string" && (!Array.isArray(message) || message.length > MAX_MESSAGE_PARTS)) {
-                        throw new Error(`Channel messages must be text or up to ${MAX_MESSAGE_PARTS} parts.`);
-                    }
-                    if (extra !== undefined && (!Array.isArray(extra) || !extra.every((entry) => typeof entry === "string"))) {
-                        throw new Error("Channel context must be an array of strings.");
-                    }
-                    if (turnPolicy !== undefined && turnPolicy !== "queue" && turnPolicy !== "steer") {
-                        throw new Error('Channel turnPolicy must be "queue" or "steer".');
-                    }
-                    const [name, receiver] = receivingChannel(agent, channel);
-                    const input = {
-                        message, target: target,
-                        auth: auth === null ? null : structuredClone(current),
-                        context: extra, history, idempotencyKey, outputSchema, title, turnPolicy,
-                    };
-                    assertJsonBudget(input, 256 * 1024, "Channel handoff");
-                    if (!safeOutput(input))
+                    if (!safeOutput({ message, target, options }))
                         throw new Error("A channel handoff cannot contain a credential.");
-                    const from = channelFrom({ registry, client: context.client, taskQueue: context.info.taskQueue }, args.agent, name);
-                    return await context.client.withAbortSignal(context.cancellationSignal, () => contextStorage.run(new ContextContainer(), () => receiver.receive(input, { from })));
+                    return await context.client.withAbortSignal(context.cancellationSignal, () => contextStorage.run(new ContextContainer(), () => sendTo(channel, target).send(message, { ...options, auth: auth === null ? null : structuredClone(current) })));
                 },
             };
         };
         return to;
+    }
+    function toolStepContext(args, agent) {
+        return {
+            get messages() {
+                if (args.stepMessages === null)
+                    throw new Error("The tool's model step exceeds the 1024 KiB message snapshot limit.");
+                return args.stepMessages ?? [];
+            },
+            get channel() {
+                return projectDynamicChannel(args.channel === undefined ? undefined : agent.channels.get(args.channel.name), args.channel, args.turn?.schedule !== undefined);
+            },
+        };
     }
     function approvalSession(args) {
         return toolSession(Context.current().info.workflowExecution?.workflowId ?? "", args.session, args.turn?.id ?? "");
@@ -902,7 +894,10 @@ export function createActivities(registry, options = {}) {
         try {
             return await withHeartbeat(async () => {
                 const result = await contextStorage.run(container, () => withModelCall(async () => {
+                    const step = toolStepContext(args, agent);
                     const baseCtx = {
+                        get messages() { return step.messages; },
+                        get channel() { return step.channel; },
                         agent: args.agent,
                         sessionId,
                         session: toolSession(sessionId, session, session.turnId),
@@ -1194,7 +1189,10 @@ export function createActivities(registry, options = {}) {
                                 claude: agent.manifest.harness === "claude-code",
                             });
                             try {
+                                const step = toolStepContext(args, agent);
                                 const output = await toolOutputOf(tool.definition.execute(checked ? checked.value : input, {
+                                    get messages() { return step.messages; },
+                                    get channel() { return step.channel; },
                                     agent: args.agent,
                                     sessionId,
                                     session: toolSession(sessionId, args.session, args.turnId, args.auth),

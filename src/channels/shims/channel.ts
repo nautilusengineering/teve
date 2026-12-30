@@ -99,13 +99,30 @@ export interface ChannelSendOptions<TState = undefined> {
   readonly idempotencyKey?: string;
   readonly context?: readonly string[];
   readonly ephemeralContext?: readonly string[];
-  readonly turnPolicy?: TurnPolicy;
+  readonly turnPolicy?: ChannelTurnPolicy;
+  readonly metadata?: JsonObject;
   readonly answerText?: string;
   readonly state?: Partial<TState>;
   readonly history?: readonly SessionHistoryMessage[];
   readonly outputSchema?: JsonObject;
   readonly title?: string;
 }
+
+export type ChannelTurnPolicy =
+  | TurnPolicy
+  | { readonly mode: "queue" }
+  | { readonly mode: "steer"; readonly principal?: "match" | "retain" };
+
+export type ChannelHandoffOptions =
+  Pick<ChannelSendOptions, "context" | "history" | "idempotencyKey" | "metadata" | "outputSchema" | "title" | "turnPolicy"> &
+  { readonly auth: SessionAuthContext | null };
+
+export type ChannelTo = <TChannel extends Channel<any, any, any, any>>(
+  channel: TChannel,
+  target: InferReceiveTarget<TChannel>,
+) => {
+  send(message: MessageContent, options: ChannelHandoffOptions): Promise<TChannel extends Channel<any, any, any, infer D> ? D : Delivery>;
+};
 
 export interface ChannelRespondOptions<TState = undefined> {
   readonly auth: SessionAuthContext | null;
@@ -239,6 +256,7 @@ export interface AgentDescription {
 
 export interface RouteHandlerArgs<TState = undefined> {
   readonly from: ChannelFrom<TState>;
+  readonly to: ChannelTo;
   readonly resolveSession: ChannelResolveSession;
   attachSession: AttachSessionFn;
   /** Keeps the server from closing before `task` settles. */
@@ -323,6 +341,7 @@ export interface ChannelDefinition<
   TCtx = void,
   TReceiveTarget = Record<string, unknown>,
   TMetadata extends Record<string, unknown> = Record<string, unknown>,
+  TDelivery extends Delivery = Delivery,
 > {
   readonly turnPolicy?: TurnPolicy;
   deliver?(
@@ -332,7 +351,7 @@ export interface ChannelDefinition<
   readonly state?: TState;
   context?(state: NonNullable<TState>, channel: ChannelContext): TCtx;
   readonly routes: readonly RouteDefinition<TState>[];
-  receive?(input: ReceiveInput<TReceiveTarget>, ctx: ChannelReceiveContext<TState>): Promise<Delivery>;
+  receive?(input: ReceiveInput<TReceiveTarget>, ctx: ChannelReceiveContext<TState>): Promise<TDelivery>;
   readonly events?: ChannelEvents<TCtx>;
   readonly experimental?: { readonly subscriptions?: ChannelSubscriptionsDefinition };
   /** Reads a file of a message. The worker calls it inside a model call, with the reference that `send` received. */
@@ -358,10 +377,11 @@ export interface Channel<
   TState = undefined,
   TReceiveTarget = Record<string, unknown>,
   TMetadata extends Record<string, unknown> = Record<string, unknown>,
+  TDelivery extends Delivery = Delivery,
 > extends TypedReceiveTarget<TReceiveTarget> {
-  readonly [CHANNEL]: ChannelDefinition<TState, unknown, TReceiveTarget, TMetadata>;
+  readonly [CHANNEL]: ChannelDefinition<TState, unknown, TReceiveTarget, TMetadata, TDelivery>;
   readonly routes: readonly RouteDefinition<TState>[];
-  readonly receive?: ChannelDefinition<TState, unknown, TReceiveTarget, TMetadata>["receive"];
+  readonly receive?: ChannelDefinition<TState, unknown, TReceiveTarget, TMetadata, TDelivery>["receive"];
   readonly turnPolicy?: TurnPolicy;
 }
 
@@ -370,9 +390,10 @@ export function defineChannel<
   TCtx = void,
   TReceiveTarget = Record<string, unknown>,
   TMetadata extends Record<string, unknown> = Record<string, unknown>,
->(definition: ChannelDefinition<TState, TCtx, TReceiveTarget, TMetadata>): Channel<TState, TReceiveTarget, TMetadata> {
+  TDelivery extends Delivery = Delivery,
+>(definition: ChannelDefinition<TState, TCtx, TReceiveTarget, TMetadata, TDelivery>): Channel<TState, TReceiveTarget, TMetadata, TDelivery> {
   return {
-    [CHANNEL]: definition as ChannelDefinition<TState, unknown, TReceiveTarget, TMetadata>,
+    [CHANNEL]: definition as ChannelDefinition<TState, unknown, TReceiveTarget, TMetadata, TDelivery>,
     routes: definition.routes,
     receive: definition.receive,
     turnPolicy: definition.turnPolicy,
