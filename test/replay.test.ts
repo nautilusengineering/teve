@@ -133,6 +133,13 @@ test.each([
   ["hooks-0.4.4-opening-emit.json.gz", "teve:emitter:hook-emit-1"],
   ["session-before-cancelled-turn-note.json.gz", "teve:waiter:before-cancelled-turn-note"],
   ["session-with-background-compaction.json.gz", "teve:background:wait"],
+  ["length-limited-reply.json.gz", "teve:weather:length-limit"],
+  ["deliver-before-continue-as-new.json.gz", "teve:waiter:gated:thread"],
+  ["media-token-estimates.json.gz", "teve:compactor:tools"],
+  ["delegated-model-lock.json.gz", "teve:open:open-binding"],
+  ["approval-kept-on-steer.json.gz", "teve:main:steer-inner-approval-cancel"],
+  ["deferred-schedule-repair.json.gz", "teve:planner:chat:plan:repair-forced"],
+  ["tool-labels.json.gz", "teve:fetcher:labels"],
 ])("the session in %s replays on this version's workflow", async (file, workflowId) => {
   const bytes = readFileSync(new URL(`./fixtures/histories/${file}`, import.meta.url));
   const history: unknown = JSON.parse((file.endsWith(".gz") ? gunzipSync(bytes) : bytes).toString("utf8"));
