@@ -274,7 +274,7 @@ export function createChannelHandler(options: ChannelHandlerOptions): ChannelHan
       get claudeCode() { return loaded().manifest.harness === "claude-code"; },
       get runtimeInteractions() {
         const { manifest, hasDynamicTools } = loaded();
-        return hasDynamicTools === true || manifest.tasks !== undefined || manifest.dynamicDefinitions !== undefined;
+        return !!manifest.sessionUsage || hasDynamicTools === true || manifest.tasks !== undefined || manifest.dynamicDefinitions !== undefined;
       },
       get protectedInteractions() {
         const agent = loaded().manifest;

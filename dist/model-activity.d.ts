@@ -1,3 +1,4 @@
+import { type TokenUsage } from "./session-budget.js";
 import type { WorkerOptions } from "@temporalio/worker";
 import type { wrapProvider } from "ai";
 /** An AI SDK provider. It resolves a model ID to a model. */
@@ -20,7 +21,9 @@ export interface ModelActivities {
         modelId: string;
         options: ModelCall;
         streamingTopic: string;
-    }): Promise<ModelResult>;
+    }): Promise<ModelResult & {
+        budgetCosts?: Pick<TokenUsage, "costUsd" | "marketCostUsd">;
+    }>;
 }
 /** The activities that run a workflow's model calls on `provider`. */
 export declare function createModelActivities(provider: ModelProvider): ModelActivities;

@@ -50,6 +50,7 @@ var __disposeResources = (this && this.__disposeResources) || (function (Suppres
     var e = new Error(message);
     return e.name = "SuppressedError", e.error = error, e.suppressed = suppressed, e;
 });
+import { providerCosts } from "./session-budget.js";
 // Adapted from `src/activities.ts` of `@temporalio/ai-sdk` 1.24.0 (MIT, see NOTICE).
 import { fileURLToPath } from "node:url";
 import { Context } from "@temporalio/activity";
@@ -97,6 +98,7 @@ export function createModelActivities(provider) {
                     };
                     let response;
                     let finished = false;
+                    let budgetCosts = {};
                     let failure;
                     const text = new Map();
                     const textMetadata = new Map();
@@ -158,6 +160,7 @@ export function createModelActivities(provider) {
                             case "finish":
                                 finishReason = part.finishReason;
                                 usage = part.usage;
+                                budgetCosts = providerCosts(part.providerMetadata);
                                 finished = true;
                                 break;
                             case "error":
@@ -182,6 +185,7 @@ export function createModelActivities(provider) {
                         content,
                         finishReason,
                         usage,
+                        ...(Object.keys(budgetCosts).length > 0 && { budgetCosts }),
                         warnings,
                         request: streamed.request,
                         response: response ? { ...response, ...streamed.response } : streamed.response,

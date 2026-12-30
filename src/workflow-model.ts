@@ -2,7 +2,8 @@
 // Adapted from `src/provider.ts` of `@temporalio/ai-sdk` 1.24.0 (MIT, see NOTICE).
 import { ApplicationFailure } from "@temporalio/common";
 import * as wf from "@temporalio/workflow";
-import type { Model, ModelActivities, ModelPart } from "./model-activity.js";
+import { providerCosts, type TokenUsage } from "./session-budget.js";
+import type { Model, ModelActivities, ModelPart, ModelResult } from "./model-activity.js";
 
 export interface ActivityModelOptions extends wf.ActivityOptions {
   /** The topic of the workflow's stream that takes the parts of a streamed call. */
@@ -10,8 +11,21 @@ export interface ActivityModelOptions extends wf.ActivityOptions {
 }
 
 /** Models whose calls run in the `invokeModel` and `invokeModelStreaming` activities, with these options. */
-export function activityModels({ streamingTopic, ...options }: ActivityModelOptions): { languageModel(modelId: string): Model } {
+export function activityModels(
+  { streamingTopic, ...options }: ActivityModelOptions,
+  recordUsage?: (usage: TokenUsage) => void,
+): { languageModel(modelId: string): Model } {
   const activities = wf.proxyActivities<ModelActivities>(options);
+  const record = (result: ModelResult & { budgetCosts?: Pick<TokenUsage, "costUsd" | "marketCostUsd"> }) => {
+    if (recordUsage === undefined || result.usage?.inputTokens == null || result.usage?.outputTokens == null) return;
+    recordUsage({
+      inputTokens: result.usage.inputTokens.total ?? 0,
+      outputTokens: result.usage.outputTokens.total ?? 0,
+      cacheReadTokens: result.usage.inputTokens.cacheRead ?? 0,
+      cacheWriteTokens: result.usage.inputTokens.cacheWrite ?? 0,
+      ...(result.budgetCosts ?? providerCosts(result.providerMetadata)),
+    });
+  };
   return {
     languageModel: (modelId) => ({
       specificationVersion: "v4",
@@ -29,6 +43,7 @@ export function activityModels({ streamingTopic, ...options }: ActivityModelOpti
           const timestamp = new Date(result.response.timestamp);
           if (!Number.isNaN(timestamp.getTime())) result.response.timestamp = timestamp;
         }
+        record(result);
         return result;
       },
 
@@ -37,6 +52,7 @@ export function activityModels({ streamingTopic, ...options }: ActivityModelOpti
           throw ApplicationFailure.nonRetryable("This model cannot stream. Pass `streamingTopic` to `activityModels`.");
         }
         const result = await activities.invokeModelStreaming({ modelId, options, streamingTopic });
+        record(result);
         // The activity published the parts as they arrived. This stream gives the AI SDK the finished content.
         const stream = new ReadableStream<ModelPart>({
           start(controller) {

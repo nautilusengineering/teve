@@ -587,17 +587,20 @@ export function translator(input: SegmentInput, tables: Tables, options?: Transl
         return { lines: [commit(...facts)], ends: true };
       }
       case "turn.error": {
-        const error: ErrorInfo = { code: "TURN_FAILED", message: event.message };
+        const error: ErrorInfo = event.error ?? { code: "TURN_FAILED", message: event.message };
+        const settled = event.error === undefined
+          ? { turnId, outcome: "failed" as const, error }
+          : { turnId, outcome: "cancelled" as const };
         if (!modelEvents) {
           return {
-            lines: [commit(...retire(), { type: "turn.settled", scope, data: { turnId, outcome: "failed", error } })],
+            lines: [commit(...retire(), { type: "turn.settled", scope, data: settled })],
             ends: true,
           };
         }
         const { facts, reply } = flushInterrupted("failed", error);
         facts.push(
           ...openTurnWork("Turn failed.", "turn-failed"),
-          { type: "turn.settled", scope, data: { turnId, outcome: "failed", error, ...(reply.length > 0 && { reply }) } },
+          { type: "turn.settled", scope, data: { ...settled, ...(reply.length > 0 && { reply }) } },
         );
         return { lines: [commit(...facts)], ends: true };
       }

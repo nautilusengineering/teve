@@ -1,3 +1,4 @@
+import type { TokenUsage } from "../../session-budget.js";
 import type { JSONValue } from "ai";
 import type { FileRef, SessionSchedule, TurnOutcome } from "../../types.js";
 import type { PendingInteraction } from "../../interactions.js";
@@ -60,6 +61,7 @@ export interface ChildAdmission {
 export type TaskOutcome = Extract<TurnOutcome, { type: "reply" | "error" | "cancelled" }>;
 
 export interface ChildSettlement {
+  usage?: TokenUsage;
   binding: ChildBinding;
   sequence: number;
   callId: string;
@@ -73,7 +75,7 @@ export type ChildInteractionNotice = {
   id: string;
 } & (
   | { kind: "opened"; pending: PendingInteraction }
-  | { kind: "settled"; outcome: InteractionOutcome; responseId?: string }
+  | { kind: "settled"; outcome: InteractionOutcome; responseId?: string; usage?: TokenUsage }
   | { kind: "acknowledged"; responseId: string; accepted: boolean }
 );
 export interface ChildResponse {

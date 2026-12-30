@@ -33,7 +33,10 @@ export function sessionLineTranslator(sessionId, turns = 0, options) {
             return undefined;
         const event = item.data;
         const facts = [];
-        if (event.type === "cancel.ignored") {
+        if (event.type === "session.ended") {
+            facts.push({ type: "session.ended", data: { outcome: event.outcome, cause: { turnId: event.turnId }, error: event.error } });
+        }
+        else if (event.type === "cancel.ignored") {
             facts.push({ type: "delivery.admitted", data: { deliveryId: event.id, source: SOURCE } }, { type: "delivery.settled", data: { deliveryId: event.id, outcome: "ignored" } });
         }
         else if (event.type === "message.withdrawn") {

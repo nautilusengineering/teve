@@ -1,3 +1,4 @@
+import { readSessionUsageLimit } from "./session-budget.js";
 import { discoverExtensions, importExtension, MODULE_FILE } from "./extensions.js";
 import { authoredClientSchema } from "./client-tool-schema.js";
 import { checkApprovalDefinition, parseApprovalTimeout } from "./approval/evaluation.js";
@@ -485,7 +486,7 @@ function mergeEntries(target, additions) {
         }
     }
 }
-async function loadAgent(root, location, log, child, parentPolicy, parent) {
+async function loadAgent(root, location, log, child, parentPolicy, parent, inheritedBudget) {
     const relative = parent?.logicalPath ?? (path.relative(root, location.dir) || ".");
     const agentFile = listFiles(location.dir).find((name) => /^agent\.(ts|mts|js|mjs)$/.test(name));
     if (!agentFile)
@@ -570,6 +571,8 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
         }
         return { description, exposed: config.tool !== false };
     })() : undefined;
+    const authoredBudget = readSessionUsageLimit(config.limits, `${relative}/${agentFile}`);
+    const budget = authoredBudget ?? inheritedBudget?.limit;
     const compaction = readCompaction(`${relative}/${agentFile}`, config);
     const { promptCache, providerOptions, keepWarm: configuredKeepWarm } = readModelOptions(`${relative}/${agentFile}`, config);
     const keepWarm = child === "copy" ? undefined : configuredKeepWarm;
@@ -839,6 +842,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
         dynamicTools.push({ file: logicalPath, slug: name, prefix, shadowed, dynamic: exported });
         return [];
     });
+    const childBudget = budget === undefined ? undefined : { limit: budget, revision: inheritedBudget?.revision ?? approvalRevisionOf };
     const inheritedPolicy = approval === undefined ? undefined : { approval, revision: approvalRevisionOf };
     const children = new Map();
     const targets = [];
@@ -852,7 +856,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
         if (!NAME.test(target))
             throw new Error(`${relative}: invalid subagent name "${target}".`);
         const nested = { name: internalAgentName(location.name, target), dir: file };
-        const loaded = await loadAgent(root, nested, log, "specialist", inheritedPolicy, specialistEntry);
+        const loaded = await loadAgent(root, nested, log, "specialist", inheritedPolicy, specialistEntry, childBudget);
         if (disabled.has(target))
             continue;
         const visibility = loaded.specialist;
@@ -1031,6 +1035,7 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
             approval,
             ...(parentPolicy && { rootApproval: parentPolicy.approval }),
             approvalRevision: approvalRevisionOf,
+            ...(budget !== undefined && { sessionUsageLimit: budget }),
             ...(configuredSandbox === undefined && dynamicTools.length > 0 && { dynamicToolSandbox: getSandbox }),
             channels,
             connections,
@@ -1062,6 +1067,10 @@ async function loadAgent(root, location, log, child, parentPolicy, parent) {
                 ...(userInstructions.length > 0 && { userInstructions }),
                 maxSteps: config.maxSteps ?? 20,
                 sessionTimeout: config.sessionTimeout ?? "30 days",
+                ...(budget !== undefined && { sessionUsage: budget === false ? false : {
+                        revision: authoredBudget === undefined && inheritedBudget !== undefined ? inheritedBudget.revision() : approvalRevisionOf(),
+                        onExceed: budget.onExceed ?? "ask",
+                    } }),
                 ...(config.eventHistoryBytes !== undefined &&
                     config.eventHistoryBytes > 0 && { eventHistoryBytes: config.eventHistoryBytes }),
                 tools: [

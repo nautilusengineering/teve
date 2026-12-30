@@ -129,6 +129,7 @@ async function stream(sessionId, request, childWorkflowId) {
                     write({ at: new Date().toISOString(), facts: [{ type: "session.started", data: {} }] });
                     next = 1;
                 }
+                let sessionEnded = false;
                 let reached = !follow && (end === 0 || from > end);
                 if (!reached) {
                     if (follow) {
@@ -147,6 +148,7 @@ async function stream(sessionId, request, childWorkflowId) {
                         if (line !== undefined && index >= from) {
                             moveTo(index);
                             write(line);
+                            sessionEnded ||= "facts" in line && line.facts.some((fact) => fact.type === "session.ended");
                             next = index + 1;
                         }
                         if (index >= end) {
@@ -159,7 +161,9 @@ async function stream(sessionId, request, childWorkflowId) {
                     }
                 }
                 if (!reached && !signal.aborted) {
-                    write({ at: new Date().toISOString(), facts: [{ type: "session.ended", data: { outcome: "completed" } }] });
+                    if (!sessionEnded) {
+                        write({ at: new Date().toISOString(), facts: [{ type: "session.ended", data: { outcome: "completed" } }] });
+                    }
                     write({ $eve: "stream.ended" });
                 }
             }

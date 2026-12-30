@@ -1,3 +1,4 @@
+import { providerCosts, type TokenUsage } from "./session-budget.js";
 // Adapted from `src/activities.ts` of `@temporalio/ai-sdk` 1.24.0 (MIT, see NOTICE).
 import { fileURLToPath } from "node:url";
 import { Context } from "@temporalio/activity";
@@ -23,7 +24,7 @@ type ProviderMetadata = NonNullable<Extract<ModelPart, { type: "reasoning-end" }
  */
 export interface ModelActivities {
   invokeModel(args: { modelId: string; options: ModelCall }): Promise<ModelResult>;
-  invokeModelStreaming(args: { modelId: string; options: ModelCall; streamingTopic: string }): Promise<ModelResult>;
+  invokeModelStreaming(args: { modelId: string; options: ModelCall; streamingTopic: string }): Promise<ModelResult & { budgetCosts?: Pick<TokenUsage, "costUsd" | "marketCostUsd"> }>;
 }
 
 const HEARTBEAT_INTERVAL_MS = 2_000;
@@ -67,6 +68,7 @@ export function createModelActivities(provider: ModelProvider): ModelActivities 
         };
         let response: Pick<NonNullable<ModelResult["response"]>, "id" | "timestamp" | "modelId"> | undefined;
         let finished = false;
+        let budgetCosts: ReturnType<typeof providerCosts> = {};
         let failure: { error: unknown } | undefined;
         const text = new Map<string, string>();
         const textMetadata = new Map<string, ProviderMetadata | undefined>();
@@ -132,6 +134,7 @@ export function createModelActivities(provider: ModelProvider): ModelActivities 
             case "finish":
               finishReason = part.finishReason;
               usage = part.usage;
+              budgetCosts = providerCosts(part.providerMetadata);
               finished = true;
               break;
             case "error":
@@ -160,6 +163,7 @@ export function createModelActivities(provider: ModelProvider): ModelActivities 
           content,
           finishReason,
           usage,
+          ...(Object.keys(budgetCosts).length > 0 && { budgetCosts }),
           warnings,
           request: streamed.request,
           response: response ? { ...response, ...streamed.response } : streamed.response,

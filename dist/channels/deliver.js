@@ -482,15 +482,18 @@ export function translator(input, tables, options) {
                 return { lines: [commit(...facts)], ends: true };
             }
             case "turn.error": {
-                const error = { code: "TURN_FAILED", message: event.message };
+                const error = event.error ?? { code: "TURN_FAILED", message: event.message };
+                const settled = event.error === undefined
+                    ? { turnId, outcome: "failed", error }
+                    : { turnId, outcome: "cancelled" };
                 if (!modelEvents) {
                     return {
-                        lines: [commit(...retire(), { type: "turn.settled", scope, data: { turnId, outcome: "failed", error } })],
+                        lines: [commit(...retire(), { type: "turn.settled", scope, data: settled })],
                         ends: true,
                     };
                 }
                 const { facts, reply } = flushInterrupted("failed", error);
-                facts.push(...openTurnWork("Turn failed.", "turn-failed"), { type: "turn.settled", scope, data: { turnId, outcome: "failed", error, ...(reply.length > 0 && { reply }) } });
+                facts.push(...openTurnWork("Turn failed.", "turn-failed"), { type: "turn.settled", scope, data: { ...settled, ...(reply.length > 0 && { reply }) } });
                 return { lines: [commit(...facts)], ends: true };
             }
             case "turn.cancelled": {

@@ -37,9 +37,9 @@ export function boundedOutcome(outcome, oneShot) {
         return outcome;
     return { type: "error", message: "The delegated turn exceeded the 50 KiB structured result limit." };
 }
-export async function reportChildOutcome(admitted, outcome, outputOf) {
+export async function reportChildOutcome(admitted, outcome, outputOf, usage) {
     const { binding, callId, sequence } = admitted;
-    const result = { binding, callId, sequence, outcome: boundedOutcome(outcome, admitted.oneShot), ...(outputOf && { outputOf }) };
+    const result = { binding, callId, sequence, outcome: boundedOutcome(outcome, admitted.oneShot), ...(outputOf && { outputOf }), ...(usage && { usage }) };
     try {
         await wf.getExternalWorkflowHandle(binding.parent.sessionId).signal(CHILD_SETTLE, result);
     }
@@ -401,6 +401,7 @@ export class TaskRuntime {
         if (outcome.type !== "reply") {
             this.end(task, "failed", outcome.type === "error" ? outcome.message : "The delegated turn was cancelled.");
         }
+        return result.usage;
     }
     callResult(task, callId, outcome) {
         const taskId = task.binding.taskId;
