@@ -1,6 +1,6 @@
 # Fork a conversation into a new thread
 
-Read the calling tool's model input from `ctx.messages`. Copy the user and
+Read the calling tool's model input with `await ctx.messages()`. Copy the user and
 assistant text you want the fork to see, and send it as `history` to your
 channel. This example keeps the last three messages and checks that the
 source is on the same channel.
@@ -18,7 +18,7 @@ export default defineTool({
     if (kind !== "channel:threads" || typeof metadata.group !== "string") {
       return { forked: false };
     }
-    const history = ctx.messages.slice(-3).flatMap(({ role, content }) => {
+    const history = (await ctx.messages()).slice(-3).flatMap(({ role, content }) => {
       if (role !== "user" && role !== "assistant") return [];
       const text = typeof content === "string"
         ? content
