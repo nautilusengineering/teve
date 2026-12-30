@@ -2378,11 +2378,11 @@ export async function agentSession(input: SessionInput): Promise<void> {
     const credential = manifest.modelCredential;
     const modelProvider = streaming ? turnProvider : provider;
     if (credential === undefined || !wf.patched("authored-model-sign-in")) {
-      return modelProvider.languageModel(manifest.model, compact, onResult, onStreaming, caller);
+      return modelProvider.languageModel(manifest.model, compact, onResult, onStreaming);
     }
     let renewed: true | undefined;
     let afterSignIn: true | undefined;
-    return modelProvider.languageModel(manifest.model, compact, onResult, onStreaming, caller, async (options, streamingTopic, retryState, adjustment) => {
+    return modelProvider.languageModel(manifest.model, compact, onResult, onStreaming, async (options, streamingTopic, retryState, adjustment) => {
       const denied = (message: string) => wf.ApplicationFailure.nonRetryable(message, "MODEL_AUTHORIZATION_FAILED");
       const callId = `${turn.id}:${streamingTopic === undefined ? "summary" : "model"}:${step}`;
       const retriesEnabled = wf.patched("credentialed-model-retries");
@@ -2467,7 +2467,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
             remaining = maximum - (retryState?.calls ?? 0);
           } else remaining--;
           if (remaining < 1 || failure?.nonRetryable) throw error;
-          await wf.sleep(Math.max(1, failure?.nextRetryDelay === undefined ? details.retryAfterMs ?? backoff() : Number(failure.nextRetryDelay)));
+          await wf.sleep(Math.max(1, failure?.nextRetryDelay === undefined ? backoff() : Number(failure.nextRetryDelay)));
           restart = true;
           attempt = await run();
         }
@@ -3604,7 +3604,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
                   ? turnCall.system
                   : [turnCall.system];
               const response = await generateText({
-                model: provider.languageModel(agent.model, undefined, undefined, undefined, turnCall.caller),
+                model: provider.languageModel(agent.model),
                 ...(countedRecovery && { maxRetries: 0 }),
                 ...(systemPrompt !== "" && { system: systemPrompt }),
                 messages: requestMessages,
@@ -3642,7 +3642,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
         model: protectedSummary
           ? modelForStep(agent, turnCall?.caller ?? null, during.turn, turnCall!.credentialSnapshot!, during.step,
             !options?.idle && !options?.background, turnCall?.credentialSteered, undefined, undefined, undefined, false)
-          : provider.languageModel(agent.compaction?.model ?? agent.model, undefined, undefined, undefined, turnCall?.caller),
+          : provider.languageModel(agent.compaction?.model ?? agent.model),
         ...(countedRecovery && { maxRetries: 0 }),
         system,
         messages: [{ role: "user", content: prompt }],
@@ -4847,15 +4847,17 @@ export async function agentSession(input: SessionInput): Promise<void> {
     return { status: "withdrawn" };
   });
 
-  wf.setHandler(wf.defineUpdate<void, [CompactInput?]>(COMPACT_UPDATE), async (options) => {
-    const auth = options?.auth ?? null;
-    if (child !== undefined || (initiator !== undefined && !sameSubscriptionCaller(initiator, auth))) {
+  const authorizeCompact = (options?: CompactInput) => {
+    if (child !== undefined || (initiator !== undefined && !sameSubscriptionCaller(initiator, options?.auth ?? null))) {
       throw wf.ApplicationFailure.nonRetryable("Only the session owner can compact this conversation.", "InteractionForbidden");
     }
     if (pendingCompact !== undefined || continuing || !acceptingEvents || hookEndSession !== undefined ||
         (running !== undefined && initiator === undefined)) {
       throw wf.ApplicationFailure.nonRetryable("The session cannot accept another compaction now.", "InteractionConflict");
     }
+  };
+  wf.setHandler(wf.defineUpdate<void, [CompactInput?]>(COMPACT_UPDATE), async (options) => {
+    const auth = options?.auth ?? null;
     const id = wf.currentUpdateInfo()?.id ?? wf.uuid4();
     if (utf8Length(JSON.stringify([id, auth])) > SESSION_QUEUE_MAX_BYTES) {
       throw wf.ApplicationFailure.nonRetryable("The compaction request is too large.", "InteractionInvalid");
@@ -4868,7 +4870,7 @@ export async function agentSession(input: SessionInput): Promise<void> {
       throw wf.ApplicationFailure.nonRetryable(SESSION_USAGE_LIMIT_REACHED.message, "CompactionFailed", { reason: request.failure });
     }
     if (request.failure !== undefined) throw wf.ApplicationFailure.nonRetryable("Session compaction failed.", "CompactionFailed");
-  });
+  }, { validator: authorizeCompact });
 
   const clearConversation = (id: string) => {
     if (pendingCompact?.scope !== undefined) {

@@ -2,7 +2,6 @@ import { type TokenUsage } from "./session-budget.js";
 import type { WorkerOptions } from "@temporalio/worker";
 import type { wrapProvider } from "ai";
 import { type ModelAdjustment, type ModelRetryState } from "./model-retry.js";
-import type { SessionAuthContext } from "./channels/shims/channel.js";
 /** An AI SDK provider. It resolves a model ID to a model. */
 export type ModelProvider = ReturnType<typeof wrapProvider>;
 /** An AI SDK language model. */
@@ -16,7 +15,6 @@ export type ModelPart = Awaited<ReturnType<Model["doStream"]>>["stream"] extends
  */
 interface ModelActivityInput {
     modelId: string;
-    caller?: SessionAuthContext;
     options: ModelCall;
     adjustment?: ModelAdjustment;
     retryState?: ModelRetryState;

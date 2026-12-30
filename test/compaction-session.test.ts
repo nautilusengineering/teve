@@ -4,8 +4,9 @@ import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";
 import type { ModelMessage } from "ai";
 import { afterAll, beforeAll, expect, test } from "vitest";
-import { cancelTurn, compactSession, getMessages, type SessionOutput, sendMessage } from "../src/client.js";
+import { cancelTurn, compactSession, getMessages, type SessionOutput, sendMessage, sessionWorkflowId } from "../src/client.js";
 import { CHECKPOINT_MARKER } from "../src/compaction.js";
+import { COMPACT_UPDATE } from "../src/types.js";
 import { temporalCliPath } from "../src/connect.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
 import { copyFixture } from "./helpers.js";
@@ -325,6 +326,9 @@ test("manual compaction binds the owner's subject and tenant even between turns"
   for (const caller of [null, { ...auth, subject: "other" }, { ...auth, attributes: { tenant: "b" } }]) {
     await expect(compactSession(client, { ...ref, auth: caller })).rejects.toMatchObject({ cause: { type: "InteractionForbidden" } });
   }
+  const { events } = await client.workflow.getHandle(sessionWorkflowId(ref)).fetchHistory();
+  expect(events?.some((event) =>
+    event.workflowExecutionUpdateAcceptedEventAttributes?.acceptedRequest?.input?.name === COMPACT_UPDATE)).toBe(false);
   expect(mock.model.doGenerateCalls).toHaveLength(count);
   await compactSession(client, { ...ref, auth });
   expect(mock.model.doGenerateCalls).toHaveLength(count + 1);

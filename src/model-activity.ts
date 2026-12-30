@@ -14,7 +14,6 @@ import {
 import { providerAttempt, providerRejection, withoutImages } from "./tools/provider-tools.js";
 import { readHttpStatus } from "./vendor/eve/shared/error-status.js";
 import { isObject } from "./vendor/eve/shared/guards.js";
-import type { SessionAuthContext } from "./channels/shims/channel.js";
 import { MODEL_RESTART } from "./types.js";
 
 /** An AI SDK provider. It resolves a model ID to a model. */
@@ -33,7 +32,6 @@ type ProviderMetadata = NonNullable<Extract<ModelPart, { type: "reasoning-end" }
  */
 interface ModelActivityInput {
   modelId: string;
-  caller?: SessionAuthContext;
   options: ModelCall;
   adjustment?: ModelAdjustment;
   retryState?: ModelRetryState;

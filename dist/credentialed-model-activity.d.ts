@@ -42,9 +42,6 @@ export interface CredentialedModelAttempt {
     renew?: true;
 }
 export interface CredentialedModelFailureDetails {
-    statusCode?: number;
-    errorClass?: string;
-    retryAfterMs?: number;
     signInAccepted?: true;
 }
 export declare function callCredentialedModel(input: CredentialedModelCall, definition: DefinedModel, wrap: (model: CredentialModel) => Model, publicUrl: string | undefined): Promise<CredentialedModelAttempt>;

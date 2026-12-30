@@ -1,61 +1,12 @@
 import { Context } from "@temporalio/activity";
 import { ApplicationFailure } from "@temporalio/common";
-import { msToNumber } from "@temporalio/common/lib/time.js";
-import { isObject } from "./vendor/eve/shared/guards.js";
-import { readHttpStatus, walkErrorChain } from "./vendor/eve/shared/error-status.js";
+import { readHttpStatus } from "./vendor/eve/shared/error-status.js";
 import { createModelActivities, CredentialModelExpired } from "./model-activity.js";
 import { inlineToolAuthorization, ModelAuthorizationUnavailable, PauseForAuthorization } from "./tools/inline-auth.js";
 import { readRetryDetails } from "./model-retry.js";
 import { supportsInteractiveAuthorization } from "./vendor/eve/shared/connection-types.js";
 import { SIGN_IN_DECLINED } from "./connections/shims/eve.js";
 import { isConnectionAuthorizationFailedError } from "./vendor/eve/connections/errors.js";
-function providerFailure(error, safeOutput, signInAccepted) {
-    const details = signInAccepted ? { signInAccepted } : {};
-    let nonRetryable = false;
-    try {
-        const status = readHttpStatus(error);
-        if (status !== undefined && Number.isInteger(status) && status >= 100 && status <= 599) {
-            details.statusCode = status;
-        }
-        for (const cause of walkErrorChain(error)) {
-            if (!isObject(cause))
-                continue;
-            const name = cause.name === "Error" && cause instanceof Error ? cause.constructor.name : cause.name;
-            if (typeof name === "string" && /^[A-Za-z][A-Za-z0-9_.$]{0,79}$/u.test(name) && safeOutput(name)) {
-                if (details.errorClass === undefined || details.errorClass === "Error" || details.errorClass === "ApplicationFailure") {
-                    details.errorClass = name;
-                }
-            }
-            if (cause instanceof ApplicationFailure) {
-                nonRetryable ||= cause.nonRetryable === true;
-                if (cause.nextRetryDelay !== undefined && cause.nextRetryDelay !== null) {
-                    const delay = msToNumber(cause.nextRetryDelay);
-                    if (Number.isSafeInteger(delay) && delay >= 0)
-                        details.retryAfterMs ??= delay;
-                }
-            }
-            const headers = cause.responseHeaders ?? (isObject(cause.response) ? cause.response.headers : undefined);
-            const retryAfter = headers instanceof Headers ? headers.get("retry-after")
-                : isObject(headers) ? Object.entries(headers).find(([key]) => key.toLowerCase() === "retry-after")?.[1]
-                    : undefined;
-            if (typeof retryAfter === "string" && retryAfter.trim() !== "") {
-                const numeric = Number(retryAfter);
-                const delay = Number.isFinite(numeric) ? Math.ceil(numeric * 1000) : Math.max(0, Date.parse(retryAfter) - Date.now());
-                if (Number.isSafeInteger(delay) && delay >= 0)
-                    details.retryAfterMs ??= delay;
-            }
-        }
-    }
-    catch {
-    }
-    return ApplicationFailure.create({
-        type: "MODEL_CALL_FAILED",
-        message: "The credentialed model call failed.",
-        nonRetryable,
-        details: [details],
-        ...(details.retryAfterMs !== undefined && { nextRetryDelay: Math.max(1, details.retryAfterMs) }),
-    });
-}
 function validCaller(caller) {
     const nonblank = (value) => typeof value === "string" && value.trim() !== "";
     return caller?.principalType === "user" && nonblank(caller.principalId) && nonblank(caller.authenticator) &&
@@ -168,7 +119,11 @@ export async function callCredentialedModel(input, definition, wrap, publicUrl) 
                     details: [...error.details, { signInAccepted: true }],
                 });
             }
-            throw providerFailure(error, authorization.safeOutput, inlineAuth?.signedIn?.ok ? true : undefined);
+            throw ApplicationFailure.create({
+                type: "MODEL_CALL_FAILED", message: "The credentialed model call failed.",
+                nonRetryable: error instanceof ApplicationFailure && error.nonRetryable === true,
+                ...(inlineAuth?.signedIn?.ok && { details: [{ signInAccepted: true }] }),
+            });
         }
         const message = {
             MODEL_CREDENTIAL_FAILED: `teve couldn't get the ${label} credential.`,
