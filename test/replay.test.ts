@@ -141,6 +141,8 @@ test.each([
   ["deferred-schedule-repair.json.gz", "teve:planner:chat:plan:repair-forced"],
   ["tool-labels.json.gz", "teve:fetcher:labels"],
   ["retain-turn-caller.json.gz", "teve:main:retain"],
+  ["credentialed-model-sign-in.json.gz", "teve:echo:credential-interactive"],
+  ["remote-agent-task.json.gz", "teve:parent:eve-8c298f2c-731d-433e-9124-688181265e8e"],
 ])("the session in %s replays on this version's workflow", async (file, workflowId) => {
   const bytes = readFileSync(new URL(`./fixtures/histories/${file}`, import.meta.url));
   const history: unknown = JSON.parse((file.endsWith(".gz") ? gunzipSync(bytes) : bytes).toString("utf8"));
