@@ -17,7 +17,7 @@ import { sessionEvents } from "./deliver.js";
 import { matchPath, scoped } from "./routing.js";
 import { eveChannel } from "./eve.js";
 import { messageParts, sessionOperations, withSessionHost } from "./session.js";
-import { attachRouteSessionCreator, channelDefinition, SessionNotActiveError, } from "./shims/channel.js";
+import { attachRouteSessionCreator, channelDefinition, SessionNotActiveError, turnPolicyInput, } from "./shims/channel.js";
 const log = createLogger("channels");
 export const EVE_CHANNEL = "eve";
 const DEFAULT_EVE_CHANNEL = channelDefinition(eveChannel({ auth: [vercelOidc(), localDev(), placeholderAuth()] }));
@@ -116,9 +116,8 @@ export function channelFrom(host, agent, channel, schedule, handoff) {
             },
             async send(message, sent = {}) {
                 const policy = sent.turnPolicy ?? handoff?.turnPolicy ?? registry.get(agent).channels.get(channel)?.turnPolicy;
-                const mode = typeof policy === "object" ? policy.mode : policy;
-                const matchCaller = handoff !== undefined && mode !== "queue" &&
-                    !(typeof policy === "object" && policy.mode === "steer" && policy.principal === "retain");
+                const turn = turnPolicyInput(policy);
+                const matchCaller = handoff !== undefined && turn.turnPolicy !== "queue" && turn.retainTurnCaller === undefined;
                 const history = validateSessionHistory(sent.history);
                 if (history?.some((entry) => entry.text === undefined)) {
                     throw new InvalidSessionHistoryError("teve session history supports plain text entries only.");
@@ -129,7 +128,7 @@ export function channelFrom(host, agent, channel, schedule, handoff) {
                     channel: { name: channel, state: sent.state, auth: sent.auth ?? null },
                     ...(sent.context !== undefined && { context: sent.context }),
                     ...(sent.ephemeralContext !== undefined && { ephemeralContext: sent.ephemeralContext }),
-                    ...(mode !== undefined && { turnPolicy: mode }),
+                    ...turn,
                     ...(matchCaller && { matchSteeringCaller: true }),
                     ...(sent.metadata !== undefined && { metadata: sent.metadata }),
                     ...(schedule !== undefined && { schedule }),

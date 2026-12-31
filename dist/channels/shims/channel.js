@@ -1,4 +1,14 @@
 import { EveError } from "../../vendor/eve/shared/eve-error.js";
+export function turnPolicyInput(policy) {
+    if (policy === undefined)
+        return {};
+    if (typeof policy === "string")
+        return { turnPolicy: policy };
+    return {
+        turnPolicy: policy.mode,
+        ...(policy.mode === "steer" && policy.principal === "retain" && { retainTurnCaller: true }),
+    };
+}
 // eve keeps the function that creates a session off the public route arguments. teve does the same.
 // An agent's files import teve from the built package while tests run teve from source, so the key is global.
 const SESSION_CREATOR = Symbol.for("teve.route-session-creator");

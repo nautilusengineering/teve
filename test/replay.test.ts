@@ -140,6 +140,7 @@ test.each([
   ["approval-kept-on-steer.json.gz", "teve:main:steer-inner-approval-cancel"],
   ["deferred-schedule-repair.json.gz", "teve:planner:chat:plan:repair-forced"],
   ["tool-labels.json.gz", "teve:fetcher:labels"],
+  ["retain-turn-caller.json.gz", "teve:main:retain"],
 ])("the session in %s replays on this version's workflow", async (file, workflowId) => {
   const bytes = readFileSync(new URL(`./fixtures/histories/${file}`, import.meta.url));
   const history: unknown = JSON.parse((file.endsWith(".gz") ? gunzipSync(bytes) : bytes).toString("utf8"));

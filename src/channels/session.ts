@@ -38,6 +38,7 @@ import {
   type Session,
   type SessionAuthContext,
   SessionNotActiveError,
+  turnPolicyInput,
 } from "./shims/channel.js";
 
 export interface SessionHost {
@@ -185,7 +186,7 @@ export function sessionOperations(host: SessionHost): SessionOperations {
             ...(options.clientToolsAllowedByChannel && { clientToolsAllowedByChannel: true as const }),
             ...(options.context !== undefined && { context: options.context }),
             ...(options.ephemeralContext !== undefined && { ephemeralContext: options.ephemeralContext }),
-            ...(options.turnPolicy !== undefined && { turnPolicy: options.turnPolicy }),
+            ...turnPolicyInput(options.turnPolicy),
             ...(options.interactionTransport === "http" && {
               interactionTransport: "http" as const,
               ...(options.admissionOnly !== false && { admissionOnly: true as const }),
@@ -382,7 +383,7 @@ export function sessionOperations(host: SessionHost): SessionOperations {
           ...(input.input?.clientToolsAllowedByChannel && { clientToolsAllowedByChannel: true as const }),
           ...(input.input?.context !== undefined && { context: input.input.context }),
           ...(input.input?.ephemeralContext !== undefined && { ephemeralContext: input.input.ephemeralContext }),
-          ...(input.input?.turnPolicy !== undefined && { turnPolicy: input.input.turnPolicy }),
+          ...turnPolicyInput(input.input?.turnPolicy),
           ...(input.interactionTransport === "http" && {
             interactionTransport: "http" as const,
             ...(input.admissionOnly !== false && { admissionOnly: true as const }),

@@ -3,7 +3,7 @@ import { type AuthFn } from "../vendor/eve/public/channels/auth.js";
 import { type JsonObject } from "../vendor/eve/shared/json.js";
 import type { MessageContent } from "../vendor/eve/shared/message-content.js";
 import { type ForwardedSessionPrincipal, type TrustedForwarders } from "./forwarded-principal.js";
-import { type Channel, type SessionAuthContext, type TurnPolicy } from "./shims/channel.js";
+import { type Channel, type SessionAuthContext, type ChannelTurnPolicy, type TurnPolicy } from "./shims/channel.js";
 export type { ForwardedSessionPrincipal, TrustedForwarders } from "./forwarded-principal.js";
 export type ClientContextValue = string | readonly string[] | JsonObject;
 export interface EveMessageContext {
@@ -18,7 +18,7 @@ export interface EveMessageContext {
 export interface EveMessageResult {
     readonly auth: SessionAuthContext | null;
     readonly clientContext?: ClientContextValue;
-    readonly turnPolicy?: TurnPolicy;
+    readonly turnPolicy?: ChannelTurnPolicy;
 }
 export declare const defaultEveAuth: (ctx: EveMessageContext) => SessionAuthContext;
 export interface EveChannelConfig {
