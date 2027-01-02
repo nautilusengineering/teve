@@ -510,7 +510,7 @@ function credentialed(definition: DefinedModel, fallback = streaming(finish)) {
   const run = (
     caller: CredentialedModelCall["caller"] = user, streamingTopic?: string, steered?: true, retry: CredentialedModelCall["retry"] = {},
   ): Promise<CredentialedModelAttempt> =>
-    environment.run<[], CredentialedModelAttempt, () => Promise<CredentialedModelAttempt>>(async () => await callCredentialedModel({
+    environment.run<() => Promise<CredentialedModelAttempt>>(async () => await callCredentialedModel({
       agent: "mock", modelId: definition.id, credential: { name: modelSignInName(definition), revision: "rev" },
       callId: "turn:model:1", snapshot: "turn:opening", turn: { id: "turn", auth: caller, now: 0 },
       modelCall: { options, streamingTopic }, caller, steered, counted: {}, retry,

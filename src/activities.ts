@@ -119,7 +119,7 @@ import {
   reportOccurrenceFailure,
   setScheduleCaller,
 } from "./schedules/runtime.js";
-import { msToNumber } from "@temporalio/common/lib/time.js";
+import { msToNumber } from "@temporalio/common/time";
 import { artifactScope, releaseToolArtifactMedia, toolArtifactTarget, updateToolArtifactLease, type ToolArtifactStorage } from "./tool-artifacts.js";
 import { archiveToolClientResult, projectStoredToolResult } from "./tools/media-result.js";
 import { withToolMedia } from "./tools/read-file-media.js";

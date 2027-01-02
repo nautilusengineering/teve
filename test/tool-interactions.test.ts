@@ -5,7 +5,7 @@ import { PassThrough } from "node:stream";
 import { createActivities } from "../src/activities.js";
 import { createChat } from "../src/chat.js";
 import { type Workflow, defaultPayloadConverter } from "@temporalio/common";
-import { historyToJSON } from "@temporalio/common/lib/proto-utils.js";
+import { historyToJSON } from "@temporalio/common/proto-utils";
 import { type Client, WithStartWorkflowOperation, WorkflowContinuedAsNewError } from "@temporalio/client";
 import { MockActivityEnvironment, TestWorkflowEnvironment } from "@temporalio/testing";
 import { DefaultLogger, Runtime, type Worker } from "@temporalio/worker";

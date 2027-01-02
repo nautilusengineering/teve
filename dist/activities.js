@@ -39,7 +39,7 @@ import { HOOK_ACTION_SIGNAL, } from "./hooks/types.js";
 import { memoryOperationId, qualifyMemoryTools, readRecall, recalledMessage, resolveMemoryScope, } from "./memory.js";
 import { ContextContainer, contextScopeValue, contextStorage, SandboxKey, withContextScopeValue } from "./sandbox/shims/context.js";
 import { dispatchFixedSchedule, dispatchOccurrence, occurrenceHost, PermanentScheduleError, reportOccurrenceFailure, setScheduleCaller, } from "./schedules/runtime.js";
-import { msToNumber } from "@temporalio/common/lib/time.js";
+import { msToNumber } from "@temporalio/common/time";
 import { artifactScope, releaseToolArtifactMedia, toolArtifactTarget, updateToolArtifactLease } from "./tool-artifacts.js";
 import { archiveToolClientResult, projectStoredToolResult } from "./tools/media-result.js";
 import { withToolMedia } from "./tools/read-file-media.js";

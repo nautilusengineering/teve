@@ -14,7 +14,7 @@ import { CHILD_ADMIT, CHILD_BINDING_QUERY, CHILD_CLOSE, CHILD_EXPIRED, CHILD_INT
 import { INLINE_SIGN_IN_CALLBACK_NAME_REQUIRED, INLINE_SIGN_IN_NONCE_PREFIX, INLINE_SIGN_IN_REQUIRED, SIGN_IN_CALLBACK_BYTES, } from "./tool-auth-ref.js";
 import { artifactLabel, claudeImageHandles, retainToolMedia, toolMediaHandles } from "./tool-media-ref.js";
 import { defineSearchAttributeKey, HandlerUnfinishedPolicy } from "@temporalio/common";
-import { msToNumber } from "@temporalio/common/lib/time.js";
+import { msToNumber } from "@temporalio/common/time";
 import * as wf from "@temporalio/workflow";
 import { decodePayloadWire, encodePayloadWire, WorkflowStream, } from "@temporalio/workflow-streams/workflow";
 import { experimental_createSteering, generateText, jsonSchema, NoSuchToolError, Output, stepCountIs, streamText, tool, } from "ai";

@@ -1,4 +1,4 @@
-import { msToNumber } from "@temporalio/common/lib/time.js";
+import { msToNumber } from "@temporalio/common/time";
 export const APPROVAL_INPUT_BYTES = 96 * 1024;
 const precedence = { "not-applicable": 0, approved: 1, "user-approval": 2, denied: 3 };
 export function approvalMemoryKey(call) {
