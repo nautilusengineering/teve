@@ -146,11 +146,11 @@ async function runWorkflowToolExecution(definition, value, baseCtx, recorded, ca
     }
     return raced;
 }
-function createSandboxTracker(sandbox, id, record) {
+function createSandboxTracker(sandbox, id, record, caller) {
     let opening;
     return {
         async get() {
-            opening ??= sandbox.open(id, record.session);
+            opening ??= sandbox.open(id, record.session, caller);
             return (await opening).sandbox;
         },
         async patch() {
@@ -912,7 +912,10 @@ export function createActivities(registry, options = {}) {
             phase: args.inlineAuthPhase,
         });
         const tracker = sandboxed && agent.sandbox
-            ? createSandboxTracker(agent.sandbox, sandboxed.session, sandboxed.record)
+            ? createSandboxTracker(agent.sandbox, sandboxed.session, sandboxed.record, {
+                turn: { id: session.turnId, sequence: session.turnSequence },
+                auth: { current: session.auth, initiator: session.initiator },
+            })
             : undefined;
         const getSandbox = async () => {
             if (!tracker) {
@@ -1823,7 +1826,10 @@ export function createActivities(registry, options = {}) {
                 if (args.kind !== "opening" || !args.sandbox || !sandbox)
                     return await run();
                 const opening = args.sandbox;
-                const tracker = createSandboxTracker(sandbox, opening.id, opening);
+                const tracker = createSandboxTracker(sandbox, opening.id, opening, {
+                    turn: { id: args.turnId, sequence: args.sequence },
+                    auth: args.auth,
+                });
                 try {
                     const result = await run(tracker.get);
                     const key = opening.project;

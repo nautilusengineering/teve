@@ -169,6 +169,24 @@ test("a tool of an agent with a sandbox reads the sender too", async () => {
   expect((await whoCalled("boxed", "box")).session.auth).toEqual({ current: null, initiator: alice });
 });
 
+test("the sandbox definition reads the sender whose call starts the sandbox, and the next sender after a delete", async () => {
+  const shared = globalThis as { boxedSandboxSessions?: ToolSession[] };
+  shared.boxedSandboxSessions = [];
+  const opened = shared.boxedSandboxSessions;
+
+  await send("boxed", "opened", { text: 'call bash {"command":"true"}', auth: alice });
+  await send("boxed", "opened", { text: 'call bash {"command":"true"}', auth: bob });
+  expect(opened).toMatchObject([
+    { id: expect.stringMatching(/^teve:boxed:opened:/), turn: { sequence: 0 }, auth: { current: alice, initiator: alice } },
+  ]);
+
+  await send("boxed", "opened", { text: "call drop_sandbox {}", auth: bob });
+  await send("boxed", "opened", { text: 'call bash {"command":"true"}', auth: bob });
+  expect(opened.slice(1)).toMatchObject([
+    { id: expect.stringMatching(/^teve:boxed:opened:/), turn: { sequence: 3 }, auth: { current: bob, initiator: alice } },
+  ]);
+});
+
 test("a message that joins a turn names the sender for the tool calls after it, as it does for a connection", async () => {
   const first: SessionOutput[] = [];
   let joined: Promise<SessionOutput[]> | undefined;

@@ -292,17 +292,22 @@ export class AgentSandbox {
             },
         };
     }
-    context(sessionId, turnId) {
+    context(sessionId, turnId, caller) {
         const { root } = this.input;
         return {
             kind: "session",
             resolveProjectPath: (target) => path.resolve(root, target),
-            session: { auth: { current: null, initiator: null }, id: sessionId, turn: { id: turnId, sequence: 0 } },
+            session: {
+                auth: { current: null, initiator: null },
+                turn: { id: turnId, sequence: 0 },
+                ...structuredClone(caller),
+                id: sessionId,
+            },
             storagePath: resolveSandboxCacheDirectory(root),
         };
     }
-    async open(sessionId, recorded) {
-        const context = this.context(sessionId, "sandbox-initialization");
+    async open(sessionId, recorded, caller) {
+        const context = this.context(sessionId, "sandbox-initialization", caller);
         const artifact = await this.prepare();
         const persisted = resolvePersistedSandboxSessionState(recorded, this.provider);
         if (persisted !== null) {
