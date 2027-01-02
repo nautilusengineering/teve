@@ -136,6 +136,25 @@ const { status } = await withdrawMessage(client, { ...ref, deliveryId });
 - Over HTTP, send `{ "deliveryId": "..." }` to `POST /eve/v1/session/:sessionId/withdraw`. `createTeveHttpClient` has `withdrawMessage(sessionId, deliveryId)`, and `useTeveAgent` has `withdrawMessage(deliveryId)`.
 - Deploy the worker before the code that calls this. An earlier worker refuses the Update.
 
+## Let the same person join a turn (`retainTurnCaller`)
+
+A turn pins its sender once it runs a shell command, an authored workflow tool, or a subagent. A message joins that turn only if its identity and attributes match. An app that puts a request ID in the attributes never matches, so each follow-up waits for the turn to end. If the turn waits for an answer to a question, it does not end.
+
+To let the same person join, set `retainTurnCaller: "principal"` on the `sendMessage` update.
+
+```ts
+await client.workflow.startUpdateWithStart("sendMessage", {
+	args: [{ id, text, auth, retainTurnCaller: "principal" }],
+	// ...
+});
+```
+
+- The message joins only if the authenticator, issuer, principal type, and principal ID match the turn's sender. Other senders wait for a turn of their own.
+- The turn keeps the attributes of its first message. Use the setting only if a change of attributes does not change what the person can access.
+- The message withdraws an open question, and is never the answer to it. An open approval or sign-in still blocks the message.
+
+`true` admits every sender and does not pass an open question. It is the value that [`principal: "retain"`](./reference.md#a-message-during-a-turn) sets.
+
 ## Replace a saved client session
 
 `SessionStore` and `useTeveAgent` can swap a store-owned session in place with `replaceSession(snapshot)`. Pass `{ resume: true }` to catch up from the saved event cursor. Replacement aborts local requests and reads while server turns continue. If the client rejects the snapshot during hydration or attachment, the current session stays usable.

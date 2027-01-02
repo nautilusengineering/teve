@@ -141,6 +141,7 @@ test.each([
   ["deferred-schedule-repair.json.gz", "teve:planner:chat:plan:repair-forced"],
   ["tool-labels.json.gz", "teve:fetcher:labels"],
   ["retain-turn-caller.json.gz", "teve:main:retain"],
+  ["retain-past-own-question.json.gz", "teve:main:retain-question"],
   ["credentialed-model-sign-in.json.gz", "teve:echo:credential-interactive"],
   ["remote-agent-task.json.gz", "teve:parent:eve-8c298f2c-731d-433e-9124-688181265e8e"],
 ])("the session in %s replays on this version's workflow", async (file, workflowId) => {

@@ -3699,8 +3699,10 @@ export async function agentSession(input) {
             first?.interactionId.startsWith(APPROVAL_ID_PREFIX) && wf.patched("typed-local-approval-requester");
         // Other verified senders in the same task scope can steer without owning its tasks or interactions.
         const owner = taskIdentity?.current;
-        const retained = outsideTaskOwner && message.retainTurnCaller === true && !explicitTurn && !duringApproval;
-        const collaborator = identified(owner) && identified(auth) && asked === undefined && signIns.size === 0 &&
+        const samePerson = message.retainTurnCaller === "principal" && samePrincipal(owner, auth);
+        const retained = outsideTaskOwner && (message.retainTurnCaller === true || samePerson) && !explicitTurn && !duringApproval;
+        const collaborator = identified(owner) && identified(auth) && signIns.size === 0 &&
+            (asked === undefined || (retained && samePerson && wf.patched("retain-past-own-question"))) &&
             ((retained && wf.patched("steer-retaining-turn-caller")) ||
                 ((held ?? running?.prospectiveApproval)?.delegatedSteering !== undefined &&
                     !samePrincipal(owner, auth) && sameTaskAuthScope(owner, auth)));
@@ -3709,7 +3711,7 @@ export async function agentSession(input) {
             deferred.push(message);
             return await wait();
         }
-        if (!handoffMismatch && message.clientTools === undefined && asked !== undefined && asked.answer === undefined &&
+        if (!handoffMismatch && !outsideTaskOwner && message.clientTools === undefined && asked !== undefined && asked.answer === undefined &&
             (!duringApproval || requester)) {
             const typed = answerFromText(message.text, { interactionId: asked.interactionId ?? asked.callId, request: asked.question });
             if (typed !== undefined) {
