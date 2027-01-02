@@ -106,7 +106,7 @@ export interface MessageInput {
     history?: readonly SessionHistoryMessage[];
     metadata?: import("./vendor/eve/shared/json.js").JsonObject;
     matchSteeringCaller?: true;
-    retainTurnCaller?: true;
+    retainTurnCaller?: true | "principal";
     /** Requests a separate turn with a schema-validated result in data. */
     outputSchema?: Record<string, unknown>;
     /**

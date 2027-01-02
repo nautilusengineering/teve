@@ -14,7 +14,7 @@ import { temporalCliPath } from "../src/connect.js";
 import { type AgentTask, MAX_IDLE_TASKS, TaskTable, taskOwner } from "../src/execution/tasks/table.js";
 import { CHILD_ADMIT, CHILD_CLOSE, CHILD_INTERACTION, CHILD_RESPONSE, CHILD_SETTLE, TASK_BINDING_QUERY, TASK_CALL_MS, type ChildBinding, type ChildInteractionNotice, type ChildOpened } from "../src/execution/tasks/types.js";
 import * as delegated from "../src/subagents/session.js";
-import { type EventsPage, EVENTS_QUERY, MESSAGE_UPDATE, type SessionEvent } from "../src/types.js";
+import { type EventsPage, EVENTS_QUERY, MESSAGE_UPDATE, type MessageInput, OPEN_QUESTION_QUERY, type SessionEvent } from "../src/types.js";
 import { AgentRegistry, createTeveWorker } from "../src/worker.js";
 import type { ResolveTurn } from "../src/loader.js";
 import { localToolArtifactStore } from "../src/local-tool-artifacts.js";
@@ -226,6 +226,9 @@ describe("managed tasks on a native session", () => {
           });
           calls.push(call("eve__task_cancel", { taskId: taskIds[0] }));
         }
+      } else if (command === "confer") {
+        if (prompt.includes('"toolName":"confer"')) text = prompt.includes('"status":"cancelled"') ? "Moved on." : "Answered.";
+        else calls.push(call("confer", {}));
       } else if (command === "ask-working" && taskIds.length === 0) {
         calls.push(call("reviewer", { message: "hold-ask-working" }));
       } else if (command === "ask-working" && !prompt.includes('"toolName":"ask"')) {
@@ -348,6 +351,13 @@ describe("managed tasks on a native session", () => {
     writeFileSync(path.join(main, "tools", "agent.ts"), 'export { default } from "@nautilusengineering/teve/tools/agent";');
     writeFileSync(path.join(main, "tools", "ask.ts"),
       'export default { description: "Ask the person.", inputSchema: { type: "object" }, endsTurn: true, execute: () => "asked" };');
+    writeFileSync(path.join(main, "tools", "confer.ts"), `
+      import { defineWorkflowTool } from "@nautilusengineering/teve/tools";
+      export default defineWorkflowTool({
+        description: "Ask the person for a decision.", inputSchema: { type: "object" },
+        execute: (input, ctx) => ctx.ask({ prompt: "Enable it?", options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] }),
+      });
+    `);
     const child = path.join(main, "subagents", "reviewer");
     mkdirSync(path.join(child, "tools"), { recursive: true });
     writeFileSync(path.join(child, "agent.ts"), 'export default { model: "task-child", description: "Review work" };');
@@ -696,6 +706,38 @@ describe("managed tasks on a native session", () => {
     ]);
     await respond(env.client, { ...ref, auth: alice, answers: [{ interactionId: opened.interactionId, optionId: "deny" }] });
     expect(await waiting.result()).toEqual({ type: "reply", text: "Other tenant's turn." });
+  }, 25_000);
+
+  test("a message that retains its own principal withdraws a question, never answers it, and keeps others out", async () => {
+    const session = "retain-question";
+    const ref = { agent: "main", session };
+    const question = () => parent(session).query<string | null>(OPEN_QUESTION_QUERY);
+    const follow = (text: string, auth: typeof alice, retainTurnCaller: MessageInput["retainTurnCaller"]) =>
+      parent(session).startUpdate(MESSAGE_UPDATE, {
+        args: [{ id: crypto.randomUUID(), text, auth, turnPolicy: "steer", retainTurnCaller }],
+        waitForStage: "ACCEPTED",
+      });
+    const observed = await send(session, "root:confer");
+    expect(observed).toContainEqual(expect.objectContaining({ type: "question.asked", tool: "confer" }));
+    const opened = await question();
+    expect(opened).toBeTruthy();
+
+    const nextRequest = { ...alice, attributes: { ...alice.attributes, request: "two" } };
+    const carol = await follow("other", { ...nextRequest, principalId: "carol" }, "principal");
+    const anyone = await follow("other", nextRequest, true);
+    expect(await question()).toBe(opened);
+
+    const offset = await sessionStreamOffset(env.client, ref);
+    const moved = await follow("yes", nextRequest, "principal");
+    expect(await moved.result()).toEqual({ type: "reply", text: "Moved on." });
+    const events = (await parent(session).query<EventsPage, [number]>(EVENTS_QUERY, offset)).events.map(([, event]) => event);
+    expect(events).toContainEqual(expect.objectContaining({ type: "message.user", text: "yes" }));
+    expect(events).toContainEqual(expect.objectContaining({ type: "tool.result", tool: "confer", output: { status: "cancelled" } }));
+    expect(await question()).toBeNull();
+    for (const waiting of [carol, anyone]) expect(await waiting.result()).toEqual({ type: "reply", text: "Other tenant's turn." });
+    if (process.env.TEVE_RECORD_RETAIN_QUESTION === "1") {
+      writeFileSync(new URL("./fixtures/histories/retain-past-own-question.json", import.meta.url), historyToJSON(await parent(session).fetchHistory()));
+    }
   }, 25_000);
 
   test("a held message stays in the conversation after its model step is cancelled", async () => {
