@@ -198,6 +198,8 @@ async function withinIdleStopTimeout(stop: (signal: AbortSignal) => Promise<void
 const artifacts = new Map<string, Promise<SandboxJson>>();
 const pendingStarts = new Map<string, Promise<SandboxSessionState | null>>();
 
+export type SandboxCaller = Pick<SandboxSessionContext["session"], "auth" | "turn">;
+
 export class AgentSandbox {
   private readonly provider: SandboxProviderRuntime;
   private artifact: Promise<SandboxJson> | undefined;
@@ -366,18 +368,27 @@ export class AgentSandbox {
     };
   }
 
-  private context(sessionId: string, turnId: string): SandboxSessionContext {
+  private context(sessionId: string, turnId: string, caller?: SandboxCaller): SandboxSessionContext {
     const { root } = this.input;
     return {
       kind: "session",
       resolveProjectPath: (target) => path.resolve(root, target),
-      session: { auth: { current: null, initiator: null }, id: sessionId, turn: { id: turnId, sequence: 0 } },
+      session: {
+        auth: { current: null, initiator: null },
+        turn: { id: turnId, sequence: 0 },
+        ...structuredClone(caller),
+        id: sessionId,
+      },
       storagePath: resolveSandboxCacheDirectory(root),
     };
   }
 
-  async open(sessionId: string, recorded: SandboxSessionState | null): Promise<OpenedSandbox> {
-    const context = this.context(sessionId, "sandbox-initialization");
+  async open(
+    sessionId: string,
+    recorded: SandboxSessionState | null,
+    caller?: SandboxCaller
+  ): Promise<OpenedSandbox> {
+    const context = this.context(sessionId, "sandbox-initialization", caller);
     const artifact = await this.prepare();
     const persisted = resolvePersistedSandboxSessionState(recorded, this.provider);
     if (persisted !== null) {

@@ -1,4 +1,4 @@
-import type { SandboxJson } from "../vendor/eve/sandbox/provider.js";
+import type { SandboxJson, SandboxSessionContext } from "../vendor/eve/sandbox/provider.js";
 import { type SandboxSessionEndReason, type SandboxSessionState } from "../vendor/eve/sandbox/state.js";
 import { type SandboxEnvironmentIdentity, type SandboxSelector } from "../vendor/eve/context/sandbox-environment.js";
 import { type SandboxProviderResourceFile } from "../vendor/eve/shared/sandbox-provider.js";
@@ -31,6 +31,7 @@ export declare function buildSandboxResources(input: {
         dir: string;
     }[];
 }): SandboxResources;
+export type SandboxCaller = Pick<SandboxSessionContext["session"], "auth" | "turn">;
 export declare class AgentSandbox {
     private readonly input;
     private readonly provider;
@@ -58,7 +59,7 @@ export declare class AgentSandbox {
     private build;
     private prepareContext;
     private context;
-    open(sessionId: string, recorded: SandboxSessionState | null): Promise<OpenedSandbox>;
+    open(sessionId: string, recorded: SandboxSessionState | null, caller?: SandboxCaller): Promise<OpenedSandbox>;
     private resume;
     private start;
     private wrap;

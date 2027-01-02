@@ -74,7 +74,7 @@ export default defineSandbox(async () => {
 
 - `prepare` runs once for each template. To fetch a private repository there, set a network policy that adds the token for the fetch, and set the policy back afterward.
 - `authenticateGitHub` makes the sandbox's firewall add the token to requests to `github.com` and `api.github.com`. The token does not enter the sandbox, and `git push` and `gh pr create` work from `bash`. A provider without a network policy needs `delivery: "command"`, which writes the token into the sandbox.
-- The `defineSandbox` function runs when teve creates the session's sandbox, not when teve resumes it. A token that expires stops working in a session that outlives it.
+- The `defineSandbox` function runs when teve creates the session's sandbox, not when teve resumes it. Its `session.auth.current` is the sender whose call creates the sandbox. A token that expires stops working in a session that outlives it.
 
 ## Author a shared extension
 
