@@ -776,7 +776,7 @@ export default defineWorkflowTool({
         tool: "update_price",
         callId: "c-legacy",
         input: { sku: "X", price: 1 },
-        session: { sessionId: "s", turnId: "t", turnSequence: 0, auth: null, initiator: null },
+        session: { turnId: "t", turnSequence: 0, auth: null, initiator: null },
       })
     ).rejects.toThrow("durable workflow tool execution");
   });

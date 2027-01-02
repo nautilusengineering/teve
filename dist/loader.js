@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { msToNumber } from "@temporalio/common/lib/time.js";
+import { msToNumber } from "@temporalio/common/time";
 import { asSchema, jsonSchema } from "ai";
 import { build, formatMessages } from "esbuild";
 import { COMPACTION_STRATEGIES, DEFAULT_COMPACTION_THRESHOLD } from "./compaction.js";

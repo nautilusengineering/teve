@@ -1,5 +1,5 @@
 import type { Duration } from "@temporalio/common";
-import { msToNumber } from "@temporalio/common/lib/time.js";
+import { msToNumber } from "@temporalio/common/time";
 import type { RunToolInput } from "../activities.js";
 import type { Approval, ApprovalContext, ApprovalPolicy, ApprovalStatus } from "./definition.js";
 

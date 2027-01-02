@@ -23,7 +23,7 @@ import {
 } from "./tool-auth-ref.js";
 import { artifactLabel, claudeImageHandles, retainToolMedia, toolMediaHandles } from "./tool-media-ref.js";
 import { defineSearchAttributeKey, HandlerUnfinishedPolicy } from "@temporalio/common";
-import { msToNumber } from "@temporalio/common/lib/time.js";
+import { msToNumber } from "@temporalio/common/time";
 import * as wf from "@temporalio/workflow";
 import {
   decodePayloadWire, encodePayloadWire, type PollInput, type PollResult, WorkflowStream, type WorkflowStreamState,
